@@ -7,7 +7,8 @@ import qs.Ui
 
 // Bar widget for the ai-dlp proxy. The shield shows whether traffic to
 // AI services is being inspected and lights up for a moment (accent) whenever
-// secrets are redacted or an image/PDF is sent; it turns urgent if the proxy is down.
+// secrets are redacted or an image/PDF is sent; it turns urgent when something that
+// looks like a secret was sent unredacted (a possible miss) or the proxy is down.
 // Left click opens the live request list, right click switches inspection on
 // or off, middle click re-reads the state.
 Panel {
@@ -23,8 +24,13 @@ Panel {
   readonly property color faint: Qt.darker(foreground, 1.9)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   property bool cursorActive: false
-  // "all", "flagged", or one category: "allowed", "redacted", "attachments".
+  // The version of this file; the shell keeps loaded QML until it restarts, so a newer
+  // manifest on disk means the panel is out of date (see the banner).
+  readonly property string builtVersion: "1.2.0"
+  // "all", "flagged", "notes", or one category: "allowed", "redacted", "suspects", "attachments".
   property string filter: dlp.showAllowedSetting ? "all" : "flagged"
+  property string query: ""
+  property bool showHistory: false
   // The request shown in the detail view (an event), or null for the lists.
   property var detailEntry: null
   property double now: Date.now()
@@ -37,7 +43,7 @@ Panel {
   // Plain text with every [REDACTED:rule] marker in bold accent; the rest is escaped.
   function highlight(text) {
     var colour = String(accent)
-    return escapeMarkup(text).replace(/\[REDACTED:[A-Za-z0-9_.\-]{1,64}\]/g, function(m) {
+    return escapeMarkup(text).replace(/\[REDACTED:[A-Za-z0-9_.\-]{1,64}(:[0-9a-f]{4})?\]/g, function(m) {
       return "<b><font color=\"" + colour + "\">" + m + "</font></b>"
     })
   }
@@ -46,7 +52,20 @@ Panel {
     filter = filter === category ? "all" : category
   }
 
+  function cycleFilter() {
+    filter = filter === "all" ? "flagged" : (filter === "flagged" ? "notes" : "all")
+  }
+
+  function matches(e) {
+    var q = query.trim().toLowerCase()
+    if (q === "") return true
+    var hay = [e.host, e.path, e.app, Object.keys(e.rules || {}).join(" "), (e.notes || []).join(" "),
+               (e.suspects || []).map(function(x) { return x.rule + " " + x.hint }).join(" ")].join(" ").toLowerCase()
+    return hay.indexOf(q) >= 0
+  }
+
   function showDetail(entry) {
+    showHistory = false
     detailEntry = entry
     dlp.loadDetail(entry.id)
     scroller.contentY = 0
@@ -65,9 +84,12 @@ Panel {
   })[dlp.status] || ""
 
   readonly property var visibleRecent: dlp.recent.filter(function(e) {
+    if (!matches(e)) return false
     if (filter === "all") return true
-    if (filter === "flagged") return e.action !== "allowed" || e.attachments.length > 0
+    if (filter === "flagged") return e.action !== "allowed" || e.attachments.length > 0 || e.suspects.length > 0
+    if (filter === "notes") return e.notes.length > 0
     if (filter === "attachments") return e.attachments.length > 0
+    if (filter === "suspects") return e.suspects.length > 0
     return e.action === filter
   }).slice(0, 25)
 
@@ -88,6 +110,7 @@ Panel {
   }
 
   function toneFor(action) {
+    if (action === "suspects") return root.urgent
     if (action === "redacted" || action === "attachments") return root.accent
     return root.dim
   }
@@ -150,7 +173,7 @@ Panel {
     text: root.glyph
     tooltipText: strings.t("title") + " · " + root.stateText
     active: dlp.flash !== "" || dlp.status === "proxyDown"
-    activeColor: dlp.flash !== "" ? root.accent : root.urgent
+    activeColor: dlp.flash !== "" && dlp.flash !== "suspect" ? root.accent : root.urgent
     opacity: dlp.busy ? pulse.value : (dlp.status === "on" || dlp.status === "proxyDown" ? 1.0 : 0.45)
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) dlp.toggle()
@@ -194,12 +217,14 @@ Panel {
       }
       onCloseRequested: {
         if (root.detailEntry !== null) root.detailEntry = null
+        else if (root.showHistory) root.showHistory = false
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "r" || t === "R") dlp.refresh()
-        else if (t === "a" || t === "A") root.filter = root.filter === "all" ? "flagged" : "all"
+        else if (t === "a" || t === "A") root.cycleFilter()
+        else if (t === "h" || t === "H") { root.showHistory = !root.showHistory; if (root.showHistory) dlp.loadHistory() }
       }
 
       Flickable {
@@ -271,6 +296,36 @@ Panel {
             color: dlp.lastError !== "" || dlp.feedError !== "" ? root.urgent : root.dim
           }
 
+          // ---------- Health: widget out of date, CA trust, reveal, version ----------
+          Notice {
+            visible: dlp.widgetVersion !== "" && dlp.widgetVersion !== root.builtVersion
+            text: strings.t("health.widgetStale").arg(dlp.widgetVersion)
+            tone: root.accent
+            actionText: strings.t("health.restartShell")
+            onAction: dlp.restartShell()
+          }
+
+          Notice {
+            visible: dlp.installed && dlp.received && !dlp.caTrusted
+            text: strings.t("health.caNotTrusted")
+            tone: root.urgent
+          }
+
+          Notice {
+            visible: dlp.reveal
+            text: strings.t("health.reveal")
+            tone: root.accent
+          }
+
+          Notice {
+            visible: dlp.version !== ""
+            text: dlp.updateAvailable ? strings.t("health.update").arg(dlp.version).arg(dlp.latest)
+                                      : strings.t("health.version").arg(dlp.version)
+            tone: dlp.updateAvailable ? root.accent : root.faint
+            actionText: dlp.updateAvailable ? strings.t("health.releaseNotes") : ""
+            onAction: dlp.openRelease()
+          }
+
           PanelSeparator { foreground: root.foreground }
 
           // ---------- Detail view of one request ----------
@@ -279,36 +334,60 @@ Panel {
             width: parent.width
           }
 
+          // ---------- Last 7 days ----------
+          HistoryView {
+            visible: root.detailEntry === null && root.showHistory
+            width: parent.width
+          }
+
           // ---------- Today ----------
           Column {
-            visible: root.detailEntry === null
+            visible: root.detailEntry === null && !root.showHistory
             width: parent.width
             spacing: Style.space(8)
 
-            PanelSectionHeader {
-              text: strings.t("counts.title")
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(todayHeader.implicitHeight, historyLink.implicitHeight)
+
+              PanelSectionHeader {
+                id: todayHeader
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("counts.title")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              LinkText {
+                id: historyLink
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("history.open")
+                hint: strings.t("history.hint")
+                onClicked: { root.showHistory = true; dlp.loadHistory() }
+              }
             }
 
             Grid {
               id: stats
               width: parent.width
-              columns: 3
+              columns: 4
               spacing: Style.spacing.xs
               readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
 
               StatTile { width: stats.cellWidth; action: "allowed"; value: dlp.counts.allowed }
               StatTile { width: stats.cellWidth; action: "redacted"; value: dlp.counts.redacted }
+              StatTile { width: stats.cellWidth; action: "suspects"; value: dlp.counts.suspects }
               StatTile { width: stats.cellWidth; action: "attachments"; value: dlp.counts.attachments }
             }
           }
 
-          PanelSeparator { visible: root.detailEntry === null; foreground: root.foreground }
+          PanelSeparator { visible: root.detailEntry === null && !root.showHistory; foreground: root.foreground }
 
           // ---------- Recent requests ----------
           Column {
-            visible: root.detailEntry === null
+            visible: root.detailEntry === null && !root.showHistory
             width: parent.width
             spacing: Style.space(4)
 
@@ -344,23 +423,42 @@ Panel {
                   anchors.margins: -Style.space(4)
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: root.filter = root.filter === "all" ? "flagged" : "all"
+                  onClicked: root.cycleFilter()
                 }
 
                 PanelToolTip {
                   visible: filterMouse.containsMouse
-                  text: root.filter === "all" || root.filter === "flagged" ? strings.t("filter.hint") : strings.t("filter.clear")
+                  text: ["all", "flagged", "notes"].indexOf(root.filter) >= 0 ? strings.t("filter.hint") : strings.t("filter.clear")
                   fontFamily: root.fontFamily
                 }
               }
+            }
+
+            Item { width: 1; height: Style.space(2) }
+
+            // Search: host, path, app, rule, note.
+            TextField {
+              id: searchField
+              width: parent.width
+              placeholderText: strings.t("search.placeholder")
+              foreground: root.foreground
+              accent: root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              verticalPadding: Style.space(4)
+              text: root.query
+              onTextChanged: root.query = text
+              Keys.onEscapePressed: { if (text !== "") text = ""; else focus = false }
             }
 
             Item { width: 1; height: Style.space(4) }
 
             Caption {
               visible: root.visibleRecent.length === 0
-              text: root.filter === "all" ? strings.t("recent.empty")
-                : (root.filter === "flagged" ? strings.t("recent.emptyFlagged") : strings.t("recent.emptyFiltered"))
+              text: root.query.trim() !== "" ? strings.t("recent.emptySearch")
+                : (root.filter === "all" ? strings.t("recent.empty")
+                : (root.filter === "flagged" ? strings.t("recent.emptyFlagged")
+                : (root.filter === "notes" ? strings.t("recent.emptyNotes") : strings.t("recent.emptyFiltered"))))
               color: root.dim
             }
 
@@ -431,6 +529,80 @@ Panel {
       color: dlp.detailLoading ? root.dim : root.urgent
     }
 
+    Caption {
+      visible: dlp.actionBusy || dlp.actionMessage !== ""
+      text: dlp.actionBusy ? strings.t("action.busy") : dlp.actionMessage
+      color: dlp.actionBusy ? root.dim : (dlp.actionOk ? root.accent : root.urgent)
+    }
+
+    // Possible misses: text that still looks like a secret was sent unredacted. Only the
+    // rule and where it was found are shown; the value stays in the stored copy.
+    Column {
+      visible: dv.d !== null && !dv.d.error && dv.d.suspects && dv.d.suspects.length > 0
+      width: parent.width
+      spacing: Style.space(8)
+
+      PanelSectionHeader {
+        text: strings.t("detail.suspectsTitle")
+        foreground: root.urgent
+        fontFamily: root.fontFamily
+      }
+
+      Caption {
+        text: strings.t("detail.suspectsHelp")
+        color: root.dim
+      }
+
+      Repeater {
+        model: dv.d && dv.d.suspects ? dv.d.suspects : []
+        BorderSurface {
+          required property var modelData
+          required property int index
+          width: parent.width
+          implicitHeight: suspectColumn.implicitHeight + Style.space(14)
+          color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.06)
+          radius: Style.cornerRadius
+          borderSpec: Border.controlSpec("normal", root.urgent, Commons.Color.accent)
+
+          Column {
+            id: suspectColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.margins: Style.space(8)
+            spacing: Style.space(6)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "󰀦  " + strings.t("rule." + modelData.rule) + " · " + modelData.hint
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              wrapMode: Text.WrapAnywhere
+            }
+
+            Row {
+              spacing: Style.space(14)
+              LinkText {
+                text: strings.t("action.redact")
+                hint: strings.t("action.redactHint")
+                enabled: !dlp.actionBusy
+                onClicked: dlp.suspectAction(dv.entry.id, index, "redact")
+              }
+              LinkText {
+                text: strings.t("action.allow")
+                hint: strings.t("action.allowSuspectHint")
+                enabled: !dlp.actionBusy
+                onClicked: dlp.suspectAction(dv.entry.id, index, "allow")
+              }
+            }
+          }
+        }
+      }
+    }
+
     // What was redacted: each change with a little of the text around it. The copy is
     // stored after redaction, so the secret itself never appears here.
     Column {
@@ -447,7 +619,7 @@ Panel {
       }
 
       Caption {
-        visible: dv.d !== null && dv.d.changes.length === 0
+        visible: dv.d !== null && dv.d.changes.length === 0 && !(dv.d.suspects && dv.d.suspects.length > 0)
         text: !dv.d ? "" : (!dv.d.stored ? strings.t("detail.bodyNotStored")
           : (dv.entry.action === "allowed" ? strings.t("detail.nothingRedacted") : strings.t("detail.noPreview")))
         color: root.dim
@@ -471,13 +643,24 @@ Panel {
             anchors.margins: Style.space(8)
             spacing: Style.space(3)
 
-            Text {
-              textFormat: Text.PlainText
-              text: modelData.rule + (modelData.count > 1 ? "  ×" + Commons.I18n.formatNumber(modelData.count) : "")
-              color: root.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
+            RowLayout {
+              width: parent.width
+              Text {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: modelData.rule + (modelData.count > 1 ? "  ×" + Commons.I18n.formatNumber(modelData.count) : "")
+                color: root.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              LinkText {
+                visible: modelData.allowable
+                text: strings.t("action.allow")
+                hint: strings.t("action.allowRedactionHint")
+                enabled: !dlp.actionBusy
+                onClicked: dlp.allowMarker(dv.entry.id, modelData.marker)
+              }
             }
 
             // Escaped first, so only the [REDACTED:…] markers are styled and nothing in the
@@ -485,7 +668,7 @@ Panel {
             Text {
               width: parent.width
               textFormat: Text.StyledText
-              text: root.highlight(modelData.before + "[REDACTED:" + modelData.rule + "]" + modelData.after)
+              text: root.highlight(modelData.before + modelData.marker + modelData.after)
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -653,6 +836,7 @@ Panel {
           textFormat: Text.PlainText
           text: {
             var parts = [row.entry.host]
+            if (row.entry.app) parts.push(row.entry.app)
             if (row.entry.bytes > 0) parts.push(root.sizeText(row.entry.bytes))
             if (row.entry.test) parts.push(strings.t("action.test"))
             return parts.join(" · ")
@@ -676,6 +860,22 @@ Panel {
           elide: Text.ElideRight
         }
 
+        // Possible misses: still looked like a secret after redaction.
+        Repeater {
+          model: row.entry.suspects || []
+          Text {
+            required property var modelData
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: "󰀦  " + strings.t("rule." + modelData.rule) + " · " + modelData.hint
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            elide: Text.ElideRight
+          }
+        }
+
         // What ai-dlp did beyond plain redaction: files removed, content sent unscanned, ...
         Repeater {
           model: row.entry.notes || []
@@ -684,7 +884,7 @@ Panel {
             Layout.fillWidth: true
             textFormat: Text.PlainText
             text: "󰋽  " + modelData
-            color: root.dim
+            color: Qt.tint(root.dim, Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45))
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
@@ -708,6 +908,210 @@ Panel {
           }
         }
       }
+    }
+  }
+
+  // A one-line notice with an optional action link on the right.
+  component Notice: Item {
+    id: notice
+    property string text: ""
+    property color tone: root.dim
+    property string actionText: ""
+    signal action()
+    width: parent ? parent.width : 0
+    implicitHeight: visible ? Math.max(noticeText.implicitHeight, noticeLink.implicitHeight) : 0
+
+    Text {
+      id: noticeText
+      anchors.left: parent.left
+      anchors.right: noticeLink.visible ? noticeLink.left : parent.right
+      anchors.rightMargin: noticeLink.visible ? Style.space(8) : 0
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: notice.text
+      color: notice.tone
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+    }
+
+    LinkText {
+      id: noticeLink
+      visible: notice.actionText !== ""
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      text: notice.actionText
+      onClicked: notice.action()
+    }
+  }
+
+  // Small bold capitals that act as a link (with a tooltip).
+  component LinkText: Text {
+    id: link
+    property string hint: ""
+    signal clicked()
+    textFormat: Text.PlainText
+    color: !enabled ? root.faint : (linkMouse.containsMouse ? root.foreground : root.dim)
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    font.bold: true
+    font.letterSpacing: 1.2
+
+    MouseArea {
+      id: linkMouse
+      anchors.fill: parent
+      anchors.margins: -Style.space(4)
+      hoverEnabled: true
+      enabled: link.enabled
+      cursorShape: Qt.PointingHandCursor
+      onClicked: link.clicked()
+    }
+
+    PanelToolTip {
+      visible: linkMouse.containsMouse && link.hint !== ""
+      text: link.hint
+      fontFamily: root.fontFamily
+    }
+  }
+
+  // The last 7 days: a bar per day (redacted, possible misses), then the rules that
+  // fired most and the services they were sent to.
+  component HistoryView: Column {
+    id: hv
+    readonly property var h: dlp.history
+    readonly property int peak: {
+      var m = 1
+      if (h) h.days.forEach(function(d) { m = Math.max(m, d.redacted + d.suspects) })
+      return m
+    }
+    spacing: Style.space(10)
+
+    Item {
+      width: parent.width
+      implicitHeight: Math.max(historyTitle.implicitHeight, historyBack.implicitHeight)
+      PanelSectionHeader {
+        id: historyTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        text: strings.t("history.title")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+      }
+      LinkText {
+        id: historyBack
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: strings.t("history.close")
+        onClicked: root.showHistory = false
+      }
+    }
+
+    Caption {
+      visible: dlp.historyLoading || !hv.h
+      text: dlp.historyLoading ? strings.t("detail.loading") : strings.t("history.empty")
+      color: root.dim
+    }
+
+    Row {
+      visible: !!hv.h
+      width: parent.width
+      height: Style.space(90)
+      spacing: Style.space(6)
+      Repeater {
+        model: hv.h ? hv.h.days : []
+        Column {
+          required property var modelData
+          width: (hv.width - Style.space(6) * 6) / 7
+          height: parent.height
+          spacing: Style.space(2)
+          Item {
+            width: parent.width
+            height: parent.height - dayLabel.height - Style.space(2)
+            Rectangle {
+              anchors.bottom: parent.bottom
+              width: parent.width
+              height: Math.max(modelData.redacted > 0 ? 2 : 0, parent.height * modelData.redacted / hv.peak)
+              radius: 2
+              color: root.accent
+            }
+            Rectangle {
+              anchors.bottom: parent.bottom
+              anchors.bottomMargin: parent.height * modelData.redacted / hv.peak
+              width: parent.width
+              height: Math.max(modelData.suspects > 0 ? 2 : 0, parent.height * modelData.suspects / hv.peak)
+              radius: 2
+              color: root.urgent
+            }
+            MouseArea { id: dayMouse; anchors.fill: parent; hoverEnabled: true }
+            PanelToolTip {
+              visible: dayMouse.containsMouse
+              text: strings.t("history.dayHint").arg(modelData.date).arg(modelData.redacted)
+                .arg(modelData.suspects).arg(modelData.allowed)
+              fontFamily: root.fontFamily
+            }
+          }
+          Text {
+            id: dayLabel
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            textFormat: Text.PlainText
+            text: modelData.date.substring(8)
+            color: root.faint
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+    }
+
+    Caption {
+      visible: !!hv.h
+      text: strings.t("history.legend")
+      color: root.dim
+    }
+
+    PanelSectionHeader {
+      visible: !!hv.h && hv.h.rules.length > 0
+      text: strings.t("history.rules")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+    Repeater {
+      model: hv.h ? hv.h.rules : []
+      CountLine { required property var modelData; name: modelData.name; count: modelData.count }
+    }
+
+    PanelSectionHeader {
+      visible: !!hv.h && hv.h.hosts.length > 0
+      text: strings.t("history.hosts")
+      foreground: root.foreground
+      fontFamily: root.fontFamily
+    }
+    Repeater {
+      model: hv.h ? hv.h.hosts : []
+      CountLine { required property var modelData; name: modelData.name; count: modelData.count }
+    }
+  }
+
+  component CountLine: RowLayout {
+    property string name: ""
+    property int count: 0
+    width: parent ? parent.width : 0
+    Text {
+      Layout.fillWidth: true
+      textFormat: Text.PlainText
+      text: parent.name
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideMiddle
+    }
+    Text {
+      textFormat: Text.PlainText
+      text: Commons.I18n.formatNumber(parent.count)
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
     }
   }
 }

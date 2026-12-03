@@ -1,5 +1,5 @@
 [Unit]
-Description=ai-dlp: secret-redacting proxy for traffic to Anthropic
+Description=ai-dlp: secret-redacting proxy for traffic to AI services
 After=network-online.target
 Wants=network-online.target
 

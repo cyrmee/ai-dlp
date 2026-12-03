@@ -4,10 +4,21 @@
   dlpwatch watch        stream one JSON state object per line whenever something changes
   dlpwatch status       print the current state once
   dlpwatch detail ID    print what was redacted in one stored request:
-                        {method, host, path, changes: [{rule, before, after, count}], total, file}
+                        {method, host, path, changes: [{rule, marker, allowable, before, after, count}],
+                         suspects: [{rule, hint}], total, file}
+  dlpwatch history      7 days: {days: [{date, allowed, redacted, suspects}], rules, hosts}
+  dlpwatch suspect ID N redact|allow
+                        act on possible miss N of a stored request: redact that value from
+                        now on, or mark it as not secret (asks for authentication)
+  dlpwatch allowfp ID MARKER
+                        mark the value behind a redaction marker as not secret
 
-State: {installed, proxy, firewall, counts: {allowed, redacted, attachments} (today),
-        recent: [newest-first events, at most RECENT], error}
+State: {installed, proxy, firewall, counts: {allowed, redacted, suspects, attachments} (today),
+        recent: [newest-first events, at most RECENT], error, version, latest, caTrusted,
+        reveal, widgetVersion}
+
+Values never pass through this helper's output: actions read them from the stored copy
+(readable by its owner only) and hand them straight to ai-dlp's root helpers.
 
 Only reads the proxy's event log (action, host, path, rule names and counts;
 it never contains secret values) and asks systemd whether the units are active.
@@ -28,10 +39,26 @@ RECENT = 200
 REQUESTS = Path(os.environ.get("AI_DLP_REQUESTS_DIR", "/var/log/ai-dlp/requests"))
 CONTEXT = 70          # characters of surrounding text shown on each side of a redaction
 MAX_CHANGES = 30
-REDACTION = re.compile(r"\[REDACTED:([A-Za-z0-9_.\-]{1,64})\]")
+REDACTION = re.compile(r"\[REDACTED:([A-Za-z0-9_.\-]{1,64})(?::([0-9a-f]{4}))?\]")
 REQUEST_ID = re.compile(r"^\d{13}-[0-9a-f]{8}$")
 POLL = 0.5
 STATUS_EVERY = 5.0
+HEALTH_EVERY = 60.0
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ai-dlp-widget"
+REPO = "cyrmee/ai-dlp"
+LATEST_EVERY = 6 * 3600
+CA = Path("/etc/ai-dlp/ca.pem")
+CA_BUNDLE = Path("/etc/ca-certificates/extracted/tls-ca-bundle.pem")
+ADDON = Path("/etc/ai-dlp/ai_dlp.py")
+OPTIONS = Path("/etc/ai-dlp/options.conf")
+MANIFEST = Path(__file__).resolve().parent / "manifest.json"
+SECRETS_CMD = "/usr/local/bin/ai-dlp-secrets"
+ALLOW_CMD = "/usr/local/lib/ai-dlp/allow-values"
+# Friendly names for the apps that talk to AI services (process name -> label).
+APP_NAMES = {"claude": "Claude Code", "chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
+             "firefox": "Firefox", "antigravity": "Antigravity", "code": "VS Code", "cursor": "Cursor",
+             "python3": "Python", "python": "Python", "curl": "curl", "gemini": "Gemini CLI",
+             "codex": "Codex", "zed": "Zed", "windsurf": "Windsurf", "node": "Node"}
 # Older versions also logged "blocked"; nothing is blocked any more, so those lines are skipped.
 ACTIONS = ("allowed", "redacted")
 
@@ -58,6 +85,10 @@ def clean(event):
         "test": event.get("test") is True,
         "id": event["id"] if isinstance(event.get("id"), str) and REQUEST_ID.match(event["id"]) else "",
         "notes": [bounded(n, 200) for n in (event.get("notes") or [])[:20] if isinstance(n, str)],
+        "port": int(event["port"]) if isinstance(event.get("port"), int) and 0 < event["port"] < 65536 else 0,
+        "suspects": [{"rule": bounded(x.get("rule"), 40), "hint": bounded(x.get("hint"), 80)}
+                     for x in (event.get("suspects") or [])[:20] if isinstance(x, dict)],
+        "app": "",
         "attachments": [
             {"kind": bounded(a.get("kind"), 16), "media": bounded(a.get("media"), 80),
              "bytes": max(0, int(a.get("bytes") or 0)), "name": bounded(a.get("name"), 120),
@@ -86,10 +117,162 @@ def installed():
     return Path("/etc/systemd/system/ai-dlp-proxy.service").exists()
 
 
+def _socket_inode(port):
+    """Inode of this account's TCP socket with local port `port` (from /proc/net/tcp*)."""
+    me = os.getuid()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            try:
+                if len(f) > 9 and int(f[1].rsplit(":", 1)[1], 16) == port and int(f[7]) == me:
+                    return f[9]
+            except ValueError:
+                continue
+    return None
+
+
+def app_name(comm):
+    base = comm.split("/")[-1].lower()
+    for key, label in APP_NAMES.items():
+        if base == key or base.startswith(key):
+            return label
+    return comm[:40]
+
+
+def app_for_port(port):
+    """The name of this account's process that owns the client side of the connection
+    (other accounts' processes are not visible, by design)."""
+    inode = _socket_inode(port) if port else None
+    if not inode or inode == "0":
+        return ""
+    target = f"socket:[{inode}]"
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            for fd in os.listdir(fd_dir):
+                if os.readlink(f"{fd_dir}/{fd}") == target:
+                    return app_name(Path(f"/proc/{pid}/comm").read_text().strip())
+        except OSError:
+            continue
+    return ""
+
+
+class AppNames:
+    """Remembers which app sent each event (looked up while its connection is open)."""
+
+    def __init__(self):
+        self.path = CACHE / "apps.json"
+        try:
+            self.map = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            self.map = {}
+        self.dirty = False
+
+    def lookup(self, event, live):
+        k = f"{event['time']}-{event['port']}"
+        if k in self.map:
+            return str(self.map[k])[:40]
+        if not live or not event["port"]:
+            return ""
+        name = app_for_port(event["port"])
+        if name:
+            self.map[k] = name
+            if len(self.map) > 2000:
+                for old in sorted(self.map)[:500]:
+                    del self.map[old]
+            self.dirty = True
+        return name
+
+    def save(self):
+        if not self.dirty:
+            return
+        try:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.map))
+            tmp.replace(self.path)
+            self.dirty = False
+        except OSError:
+            pass
+
+
+def installed_version():
+    try:
+        m = re.search(r'^VERSION = "([^"]+)"', ADDON.read_text(errors="replace"), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+def latest_version(check):
+    """The latest release tag on GitHub, cached for LATEST_EVERY (only if check is on)."""
+    path = CACHE / "latest.json"
+    try:
+        cached = json.loads(path.read_text())
+    except (OSError, ValueError):
+        cached = {}
+    if not check or time.time() - cached.get("checked", 0) < LATEST_EVERY:
+        return str(cached.get("latest", ""))[:20]
+    latest = ""
+    try:
+        import urllib.error
+        import urllib.request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            opener.open(urllib.request.Request(f"https://github.com/{REPO}/releases/latest", method="HEAD"), timeout=8)
+        except urllib.error.HTTPError as e:
+            m = re.search(r"/tag/v?([0-9][0-9A-Za-z.\-]*)$", e.headers.get("Location", ""))
+            latest = m.group(1) if m else ""
+    except Exception:
+        latest = ""
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"checked": time.time(), "latest": latest or cached.get("latest", "")}))
+    except OSError:
+        pass
+    return str(latest or cached.get("latest", ""))[:20]
+
+
+def ca_trusted():
+    try:
+        body = "".join(CA.read_text().strip().splitlines()[1:-1])
+        bundle = CA_BUNDLE.read_text().replace("\n", "")
+        return bool(body) and body in bundle
+    except OSError:
+        return False
+
+
+def reveal_on():
+    try:
+        return any(re.match(r"\s*reveal\s*=\s*on\b", l) for l in OPTIONS.read_text().splitlines())
+    except OSError:
+        return False
+
+
+def widget_version():
+    try:
+        return str(json.loads(MANIFEST.read_text()).get("version", ""))[:20]
+    except (OSError, ValueError):
+        return ""
+
+
 class Feed:
     def __init__(self):
         self.recent = []
-        self.counts = {**dict.fromkeys(ACTIONS, 0), "attachments": 0}
+        self.counts = {**dict.fromkeys(ACTIONS, 0), "suspects": 0, "attachments": 0}
+        self.apps = AppNames()
+        self.check_updates = os.environ.get("AI_DLP_CHECK_UPDATES", "1") != "0"
+        self.health = {}
         self.day = date.today()
         self.proxy = self.firewall = "unknown"
         self.error = ""
@@ -97,13 +280,15 @@ class Feed:
         self.inode = None
         self.buffer = ""
 
-    def add(self, event):
+    def add(self, event, live=False):
         if event is None:
             return
+        event["app"] = self.apps.lookup(event, live)
         if datetime.fromtimestamp(event["time"] / 1000).date() == self.day:
             self.counts[event["action"]] += 1
             if not event["test"]:
                 self.counts["attachments"] += len(event["attachments"])
+                self.counts["suspects"] += len(event["suspects"])
         self.recent.insert(0, event)
         del self.recent[RECENT:]
 
@@ -148,10 +333,11 @@ class Feed:
                 for line in complete:
                     event = parse(line)
                     if event:
-                        self.add(event)
+                        self.add(event, live=True)
                         changed = True
+                self.apps.save()
         if date.today() != self.day:
-            self.day, self.counts = date.today(), {**dict.fromkeys(ACTIONS, 0), "attachments": 0}
+            self.day, self.counts = date.today(), {**dict.fromkeys(ACTIONS, 0), "suspects": 0, "attachments": 0}
             changed = True
         return changed
 
@@ -165,9 +351,15 @@ class Feed:
             self.error = ""
         return (self.proxy, self.firewall, self.error) != before
 
+    def poll_health(self):
+        before = dict(self.health)
+        self.health = {"version": installed_version(), "latest": latest_version(self.check_updates),
+                       "caTrusted": ca_trusted(), "reveal": reveal_on(), "widgetVersion": widget_version()}
+        return self.health != before
+
     def state(self):
         return {"installed": self.proxy != "missing", "proxy": self.proxy, "firewall": self.firewall,
-                "counts": self.counts, "recent": self.recent, "error": self.error}
+                "counts": self.counts, "recent": self.recent, "error": self.error, **self.health}
 
 
 def emit(feed):
@@ -175,28 +367,110 @@ def emit(feed):
     sys.stdout.flush()
 
 
-def detail(rid):
-    """One stored request, bounded; ids are checked so no other file can be read."""
+def read_record(rid):
+    """(record, error) for one stored request; ids are checked so no other file is read."""
     if not REQUEST_ID.match(rid or ""):
-        return {"error": "invalid request id"}
+        return None, "invalid request id"
     path = REQUESTS / f"{rid}.json"
     try:
-        record = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return json.loads(path.read_text(encoding="utf-8", errors="replace")), ""
     except FileNotFoundError:
-        return {"error": "not stored any more (only the last requests are kept)"}
+        return None, "not stored any more (only the last requests are kept)"
     except PermissionError:
-        return {"error": "no permission to read stored requests (re-run the installer)"}
+        return None, "no permission to read stored requests (re-run the installer)"
     except (OSError, ValueError) as e:
-        return {"error": f"could not read the stored request: {e}"[:200]}
+        return None, f"could not read the stored request: {e}"[:200]
+
+
+def detail(rid):
+    record, error = read_record(rid)
+    if record is None:
+        return {"error": error}
     body = record.get("body")
+    allowable = {r.get("marker") for r in record.get("redactions") or [] if isinstance(r, dict)}
+    result = changes(body if isinstance(body, str) else "")
+    for c in result["changes"]:
+        c["allowable"] = c["marker"] in allowable
     return {
         "method": bounded(record.get("method"), 10),
         "host": bounded(record.get("host"), 253),
         "path": bounded(record.get("path"), 2000),
         "stored": isinstance(body, str),
-        **changes(body if isinstance(body, str) else ""),
-        "file": str(path),
+        **result,
+        # rule and where it was found; never the value
+        "suspects": [{"rule": bounded(x.get("rule"), 40), "hint": bounded(x.get("hint"), 80)}
+                     for x in (record.get("suspects") or [])[:20] if isinstance(x, dict)],
+        "file": str(REQUESTS / f"{rid}.json"),
     }
+
+
+def _run_with_values(command, values):
+    """Run an ai-dlp helper with the values on its stdin (pkexec asks for authentication)."""
+    data = "".join(v + "\n" for v in values).encode("utf-8", errors="surrogateescape")
+    try:
+        out = subprocess.run(command, input=data, capture_output=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "message": f"could not run {Path(command[-1]).name}: {e}"[:200]}
+    text = (out.stdout or out.stderr).decode("utf-8", "replace").strip().splitlines()
+    return {"ok": out.returncode == 0, "message": (text[-1] if text else "")[:200]}
+
+
+def act_on_suspect(rid, index, what):
+    record, error = read_record(rid)
+    if record is None:
+        return {"ok": False, "message": error}
+    suspects = [x for x in record.get("suspects") or [] if isinstance(x, dict)]
+    try:
+        value = suspects[int(index)]["value"]
+    except (ValueError, IndexError, KeyError):
+        return {"ok": False, "message": "no such possible miss"}
+    if not isinstance(value, str) or not value or "\n" in value:
+        return {"ok": False, "message": "unusable value"}
+    if what == "redact":
+        return _run_with_values([SECRETS_CMD], [value])
+    if what == "allow":
+        return _run_with_values(["pkexec", ALLOW_CMD], [value])
+    return {"ok": False, "message": "unknown action"}
+
+
+def allow_marker(rid, marker):
+    record, error = read_record(rid)
+    if record is None:
+        return {"ok": False, "message": error}
+    fps = [r.get("fp") for r in record.get("redactions") or []
+           if isinstance(r, dict) and r.get("marker") == marker and re.fullmatch(r"[0-9a-f]{64}", str(r.get("fp")))]
+    if not fps:
+        return {"ok": False, "message": "this redaction cannot be marked (a listed secret, or an old request)"}
+    return _run_with_values(["pkexec", ALLOW_CMD, "--fp", fps[0]], [])
+
+
+def history(days=7):
+    """Daily counts and the top rules and services over the last `days` days."""
+    first = date.fromordinal(date.today().toordinal() - days + 1)
+    since_ms = datetime.combine(first, datetime.min.time()).timestamp() * 1000
+    per_day = {date.fromordinal(first.toordinal() + i).isoformat(): {"allowed": 0, "redacted": 0, "suspects": 0}
+               for i in range(days)}
+    rules, hosts = {}, {}
+    for path in (ROTATED, EVENTS):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            e = parse(line)
+            if not e or e["test"] or e["time"] < since_ms:
+                continue
+            day = datetime.fromtimestamp(e["time"] / 1000).date().isoformat()
+            if day not in per_day:
+                continue
+            per_day[day][e["action"]] += 1
+            per_day[day]["suspects"] += len(e["suspects"])
+            for rule, n in e["rules"].items():
+                rules[rule] = rules.get(rule, 0) + n
+            if e["action"] == "redacted" or e["suspects"]:
+                hosts[e["host"]] = hosts.get(e["host"], 0) + 1
+    top = lambda d: [{"name": k, "count": v} for k, v in sorted(d.items(), key=lambda kv: -kv[1])[:8]]
+    return {"days": [{"date": k, **v} for k, v in per_day.items()], "rules": top(rules), "hosts": top(hosts)}
 
 
 def _squash(text):
@@ -227,16 +501,18 @@ def changes(body):
     found, order = {}, []
     for text in texts:
         for m in REDACTION.finditer(text):
+            marker = m.group(0)
             before = _squash(text[max(0, m.start() - CONTEXT * 2):m.start()])
             after = _squash(text[m.end():m.end() + CONTEXT * 2])
             before = ("…" + before[-CONTEXT:].lstrip()) if len(before) > CONTEXT or m.start() > CONTEXT * 2 else before
             after = (after[:CONTEXT].rstrip() + "…") if len(after) > CONTEXT or len(text) - m.end() > CONTEXT * 2 else after
-            key = (m.group(1), before, after)
+            key = (m.group(1), marker, before, after)
             if key not in found:
                 found[key] = 0
                 order.append(key)
             found[key] += 1
-    items = [{"rule": r, "before": b, "after": a, "count": found[(r, b, a)]} for r, b, a in order]
+    items = [{"rule": r, "marker": mk, "before": b, "after": a, "count": found[(r, mk, b, a)]}
+             for r, mk, b, a in order]
     return {"changes": items[:MAX_CHANGES], "total": sum(found.values()), "distinct": len(items)}
 
 
@@ -245,9 +521,19 @@ def main(argv):
     if mode == "detail":
         print(json.dumps(detail(argv[1] if len(argv) > 1 else "")))
         return 0
+    if mode == "history":
+        print(json.dumps(history()))
+        return 0
+    if mode == "suspect" and len(argv) == 4 and argv[3] in ("redact", "allow"):
+        print(json.dumps(act_on_suspect(argv[1], argv[2], argv[3])))
+        return 0
+    if mode == "allowfp" and len(argv) == 3:
+        print(json.dumps(allow_marker(argv[1], argv[2])))
+        return 0
     feed = Feed()
     feed.load_history()
     feed.poll_status()
+    feed.poll_health()
     if mode == "status":
         emit(feed)
         return 0
@@ -256,7 +542,7 @@ def main(argv):
         return 2
     feed.open_log(seek_end=True)
     emit(feed)
-    last_status = time.monotonic()
+    last_status = last_health = time.monotonic()
     try:
         while True:
             time.sleep(POLL)
@@ -264,6 +550,9 @@ def main(argv):
             if time.monotonic() - last_status >= STATUS_EVERY:
                 last_status = time.monotonic()
                 changed |= feed.poll_status()
+            if time.monotonic() - last_health >= HEALTH_EVERY:
+                last_health = time.monotonic()
+                changed |= feed.poll_health()
             if changed:
                 emit(feed)
     except (BrokenPipeError, KeyboardInterrupt):

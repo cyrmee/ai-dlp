@@ -1,0 +1,12 @@
+#!/bin/bash
+# Root helper (ai-dlp-harvest.service): collect secret values from the folders the owner
+# lists in ~/.config/ai-dlp/harvest.conf, reading them AS the owner, and replace the
+# proxy's harvested list with them. Values never reach a terminal or the journal.
+set -euo pipefail
+owner=$(cat /etc/ai-dlp/owner 2>/dev/null || true)
+[[ -n $owner ]] || { echo "harvest: no owner recorded (re-run the installer)"; exit 0; }
+home=$(getent passwd "$owner" | cut -d: -f6)
+conf="$home/.config/ai-dlp/harvest.conf"
+[[ -f $conf ]] || { echo "harvest: $conf not found; nothing to do"; exit 0; }
+runuser -u "$owner" -- env HOME="$home" /usr/bin/python3 -I /etc/ai-dlp/aidlp_tool.py harvest-values "$conf" \
+  | /usr/bin/python3 -I /etc/ai-dlp/aidlp_tool.py write-list /etc/ai-dlp/harvested.txt

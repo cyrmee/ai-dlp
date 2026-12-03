@@ -38,6 +38,7 @@ import asyncio
 import base64
 import contextvars
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -71,10 +72,29 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
+VERSION = "0.3.0"
+
+
+def _default_state_dir() -> Path:
+    """Private state of the proxy (marker key, learned secrets): readable by it and root only."""
+    if sys.platform == "darwin" or os.name == "nt":
+        state = CONFIG_DIR / "state"
+    else:
+        state = Path("/var/lib/ai-dlp")
+    return Path(os.environ.get("AI_DLP_STATE_DIR", state))
+
+
+STATE_DIR = _default_state_dir()
 # On Windows the list lives in the state folder, whose ACL admits only SYSTEM and
 # Administrators (the config folder is readable by all users).
 SECRETS_FILE = Path(os.environ.get(
     "AI_DLP_SECRETS", CONFIG_DIR / "state" / "secrets.txt" if os.name == "nt" else CONFIG_DIR / "secrets.txt"))
+# Values collected automatically from your .env files and configs (ai-dlp harvest).
+HARVESTED_FILE = Path(os.environ.get("AI_DLP_HARVESTED", SECRETS_FILE.with_name("harvested.txt")))
+# Fingerprints of values you marked as not secret (ai-dlp allow): never redacted or reported.
+ALLOW_FILE = Path(os.environ.get("AI_DLP_ALLOW", CONFIG_DIR / "allow.txt"))
+# key = value settings, e.g. "reveal = on" (see Options).
+OPTIONS_FILE = Path(os.environ.get("AI_DLP_OPTIONS", CONFIG_DIR / "options.conf"))
 GITLEAKS_CONFIG = Path(os.environ.get("AI_DLP_GITLEAKS_CONFIG", CONFIG_DIR / "gitleaks.toml"))
 # The gitleaks command (a list, so tests can run a script through the interpreter).
 GITLEAKS_CMD = [os.environ.get("AI_DLP_GITLEAKS") or shutil.which("gitleaks") or "gitleaks"]
@@ -100,7 +120,7 @@ ECHO_HEADER = "x-ai-dlp-echo"
 # One JSON line per request (action, host, path, rule names/counts; never values),
 # read by the Omarchy bar widget. Rotated to events.jsonl.1 past EVENTS_MAX_BYTES.
 EVENTS_FILE = Path(os.environ.get("AI_DLP_EVENTS", LOG_DIR / "events.jsonl"))
-EVENTS_MAX_BYTES = 5_000_000
+EVENTS_MAX_BYTES = 20_000_000   # with events.jsonl.1: about a week of history
 
 log = logging.getLogger("ai-dlp")
 
@@ -109,8 +129,103 @@ class ScanError(Exception):
     """Content could not be scanned reliably (the caller falls back, never blocks)."""
 
 
-def placeholder(rule: str) -> bytes:
-    return b"[REDACTED:" + rule.encode() + b"]"
+# Markers carry a short id derived from the value: the same secret always gets the same
+# marker ([REDACTED:password-assignment:3f9a]), so the model can tell one password from
+# another, and resent conversation history stays byte-for-byte identical (prompt caching).
+# The id is an HMAC with a key kept on this machine: it reveals nothing about the value.
+MARKER_IDS = os.environ.get("AI_DLP_MARKER_IDS", "1") != "0"
+MARKER_ID_LEN = 4
+_marker_key: bytes | None = None
+
+
+def marker_key() -> bytes:
+    """The machine's marker key (STATE_DIR/marker.key, created on first use)."""
+    global _marker_key
+    if _marker_key is not None:
+        return _marker_key
+    path = STATE_DIR / "marker.key"
+    key = b""
+    try:
+        key = path.read_bytes()
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(os.urandom(32))
+            key = path.read_bytes()
+        except OSError as e:
+            log.warning("ai-dlp: could not create %s (%s); marker ids will change on restart", path, e)
+    except OSError as e:
+        log.warning("ai-dlp: could not read %s (%s); marker ids will change on restart", path, e)
+    _marker_key = key if len(key) >= 32 else os.urandom(32)
+    return _marker_key
+
+
+def fingerprint(secret: str) -> str:
+    """A keyed fingerprint of a value: identifies it in allow lists and the widget without
+    revealing it (useless without this machine's key)."""
+    return hmac.new(marker_key(), secret.encode("utf-8", errors="surrogateescape"), hashlib.sha256).hexdigest()
+
+
+def marker_id(secret: str) -> str:
+    return fingerprint(secret)[:MARKER_ID_LEN]
+
+
+def placeholder(rule: str, secret: str | None = None) -> bytes:
+    tag = rule if secret is None or not MARKER_IDS else f"{rule}:{marker_id(secret)}"
+    return b"[REDACTED:" + tag.encode() + b"]"
+
+
+# Any marker ai-dlp writes, with or without an id.
+MARKER_RX = re.compile(r"\[REDACTED:([A-Za-z0-9_.\-]{1,64})(?::([0-9a-f]{%d}))?\]" % MARKER_ID_LEN)
+_MARKER_RX_B = re.compile(MARKER_RX.pattern.encode())
+
+
+def _subn_outside_markers(rx, repl, data):
+    """rx.subn on data, leaving existing markers untouched (a short secret such as "3f9a"
+    must not rewrite the id inside [REDACTED:rule:3f9a])."""
+    marker = _MARKER_RX_B if isinstance(data, bytes) else MARKER_RX
+    parts, total, pos = [], 0, 0
+    for m in marker.finditer(data):
+        seg, n = rx.subn(repl, data[pos:m.start()])
+        parts += [seg, m.group(0)]
+        total += n
+        pos = m.end()
+    seg, n = rx.subn(repl, data[pos:])
+    parts.append(seg)
+    return data[:0].join(parts), total + n
+
+
+# --- Fayda ID check digits ------------------------------------------------------------
+# FIN/UIN and VID numbers end in a Verhoeff check digit. A 12- or 16-digit number is
+# redacted when its check digit is right, or when an ID label (uin, fin, vid, fan, ...)
+# stands just before it; other numbers of that length (order numbers, timestamps) are not.
+_VERHOEFF_D = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+               [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+               [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+               [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]]
+_VERHOEFF_P = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+               [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+               [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8]]
+CHECKSUM_RULES = ("fayda-fin-uin", "fayda-fan-vid")
+# Matching errs towards redaction: a label found by accident (e.g. "fin" in "define")
+# only means the number is redacted, as it was before check digits were used.
+_ID_LABEL = re.compile(r"(?i)(uin|fin|vid|fan|individual.?id|national.?id|fayda|regid|\brid)[^0-9\n]{0,25}$")
+
+
+def verhoeff_ok(digits: str) -> bool:
+    c = 0
+    for i, ch in enumerate(reversed(digits)):
+        c = _VERHOEFF_D[c][_VERHOEFF_P[i % 8][int(ch)]]
+    return c == 0
+
+
+def id_plausible(secret: str, texts: list[str]) -> bool:
+    """A FIN/UIN or FAN/VID finding is kept if its check digit is right or it is labelled."""
+    if verhoeff_ok(re.sub(r"[^0-9]", "", secret)):
+        return True
+    rx = _number_rx(secret)
+    return any(_ID_LABEL.search(t[max(0, m.start() - 40):m.start()]) for t in texts for m in rx.finditer(t))
 
 
 def encodings(value: str) -> list[bytes]:
@@ -233,12 +348,22 @@ class DomainList:
 class SecretList:
     """Exact secret values, reloaded whenever the file changes."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *more: Path):
         self.path = path
         self._mtime: float | None = None
         self.values: list[str] = []
+        self._more = [SecretList(m) for m in more]
 
     def current(self) -> list[str]:
+        own = self._current()
+        if not self._more:
+            return own
+        extra = [v for m in self._more for v in m._current()]
+        if not extra:
+            return own
+        return sorted(set(own) | set(extra), key=len, reverse=True)
+
+    def _current(self) -> list[str]:
         try:
             mtime = self.path.stat().st_mtime
         except FileNotFoundError:
@@ -248,8 +373,159 @@ class SecretList:
             self._mtime = mtime
             text = self.path.read_text(encoding="utf-8", errors="surrogateescape")
             self.values = sorted({l for l in text.splitlines() if len(l) >= MIN_LEN}, key=len, reverse=True)
-            log.info("ai-dlp: loaded %d known secret(s)", len(self.values))
+            log.info("ai-dlp: loaded %d known secret(s) from %s", len(self.values), self.path.name)
         return self.values
+
+
+class AllowList:
+    """Fingerprints (see fingerprint()) of values marked as not secret: one per line, a
+    64-character hex fingerprint optionally followed by a comment. Reloaded on change."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._mtime: float | None = None
+        self.values: frozenset[str] = frozenset()
+
+    def current(self) -> frozenset[str]:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            self._mtime, self.values = None, frozenset()
+            return self.values
+        if mtime != self._mtime:
+            self._mtime = mtime
+            try:
+                lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                lines = []
+            self.values = frozenset(l.split()[0].lower() for l in lines
+                                    if l.split() and re.fullmatch(r"[0-9a-fA-F]{64}", l.split()[0]))
+        return self.values
+
+
+class Options:
+    """Settings in OPTIONS_FILE ("key = value" lines; # comments). Reloaded on change.
+
+      reveal = on    put redacted values back into tool calls the model writes (see
+                     RevealStream). Off by default."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._mtime: float | None = None
+        self.values: dict[str, str] = {}
+
+    def get(self, key: str, default: str = "") -> str:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            self._mtime, self.values = None, {}
+            return default
+        if mtime != self._mtime:
+            self._mtime = mtime
+            values = {}
+            try:
+                for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = line.split("#", 1)[0]
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        values[k.strip().lower()] = v.strip().lower()
+            except OSError:
+                pass
+            self.values = values
+        return self.values.get(key, default)
+
+    def on(self, key: str) -> bool:
+        return self.get(key) in ("on", "true", "yes", "1")
+
+
+LEARN_TTL = 7 * 86400      # a value found once is redacted everywhere for this long
+LEARN_MAX = 5_000          # per account
+LEARN_SAVE_EVERY = 30      # seconds
+
+
+def learnable(value: str) -> bool:
+    """Distinctive enough to redact everywhere: ID numbers, 8+ characters, or 6+ with three
+    kinds of character. A short or plain value a rule matched by mistake (pwd=test) is
+    redacted where it was found, but not remembered."""
+    if _is_number(value):
+        return True
+    if _AUDIT_WORDS.match(value) and len(value) < 12:
+        return False
+    kinds = sum(any(f(c) for c in value) for f in (str.islower, str.isupper, str.isdigit,
+                                                     lambda c: not c.isalnum()))
+    return len(value) >= 8 or (len(value) >= 6 and kinds >= 3)
+
+
+class LearnedSecrets:
+    """Values the rules found once, remembered per local account, so a secret caught in one
+    form (PGPASSWORD='...') is redacted wherever it appears later (db_password=...), with
+    the same marker. Kept per account: one user cannot probe another's secrets. Persisted
+    in STATE_DIR so a restart does not forget them."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.by_uid: dict[int, OrderedDict] = {}
+        self._dirty = False
+        self._saved = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8", errors="surrogateescape"))
+        except (OSError, ValueError):
+            return
+        now = time.time()
+        for uid, items in (data.items() if isinstance(data, dict) else []):
+            od = OrderedDict()
+            for item in items if isinstance(items, list) else []:
+                if (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
+                        and isinstance(item[1], str) and isinstance(item[2], (int, float))
+                        and now - item[2] < LEARN_TTL):
+                    od[(item[0], item[1])] = float(item[2])
+            if od:
+                self.by_uid[int(uid)] = od
+
+    def add(self, uid: int | None, pairs) -> None:
+        od = self.by_uid.setdefault(-1 if uid is None else uid, OrderedDict())
+        now = time.time()
+        for pair in pairs:
+            od[pair] = now
+            od.move_to_end(pair)
+            self._dirty = True
+        while len(od) > LEARN_MAX:
+            od.popitem(last=False)
+        self.save()
+
+    def current(self, uid: int | None) -> list[tuple[str, str]]:
+        od = self.by_uid.get(-1 if uid is None else uid)
+        if not od:
+            return []
+        cutoff = time.time() - LEARN_TTL
+        for pair in [p for p, t in od.items() if t < cutoff]:
+            del od[pair]
+            self._dirty = True
+        return list(od)
+
+    def forget(self, fingerprints) -> None:
+        for od in self.by_uid.values():
+            for pair in [p for p in od if fingerprint(p[1]) in fingerprints]:
+                del od[pair]
+                self._dirty = True
+
+    def save(self, force: bool = False) -> None:
+        if not self._dirty or (not force and time.time() - self._saved < LEARN_SAVE_EVERY):
+            return
+        self._saved, self._dirty = time.time(), False
+        data = {str(uid): [[r, v, t] for (r, v), t in od.items()] for uid, od in self.by_uid.items()}
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.unlink(missing_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.warning("ai-dlp: could not save learned secrets: %s", e)
 
 
 class Gitleaks:
@@ -734,8 +1010,8 @@ MARKER_LABELS: set[str] = {"known-secret", "url-password", "password-assignment"
 def is_own_marker(value: str) -> bool:
     """True if value is exactly a marker ai-dlp writes, e.g. [REDACTED:aws-access-token]
     echoed back in a conversation. Text merely shaped like one ([REDACTED:hunter2]) is not."""
-    return (value.startswith("[REDACTED:") and value.endswith("]")
-            and value[len("[REDACTED:"):-1] in MARKER_LABELS)
+    m = MARKER_RX.fullmatch(value)
+    return m is not None and m.group(1) in MARKER_LABELS
 
 
 def _without_markers(text: str, labels) -> str:
@@ -746,7 +1022,8 @@ def _without_markers(text: str, labels) -> str:
     [REDACTED:<the secret>], is still checked."""
     if not labels:
         return text
-    marker = re.compile(r"\[REDACTED:(?:" + "|".join(map(re.escape, sorted(labels))) + r")\]")
+    marker = re.compile(r"\[REDACTED:(?:" + "|".join(map(re.escape, sorted(labels))) + r")(?::[0-9a-f]{%d})?\]"
+                        % MARKER_ID_LEN)
     return marker.sub(" ", text)
 
 
@@ -892,7 +1169,7 @@ def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> by
     for rule, secret in hits:
         found = 0
         if _is_number(secret):
-            body, n = _replace_number(body, secret, placeholder(rule))
+            body, n = _replace_number(body, secret, placeholder(rule, secret))
             found += n
             if found:
                 counts[rule] += found
@@ -901,9 +1178,9 @@ def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> by
             if len(secret) >= SHORT_LEN:
                 n = body.count(form)
                 if n:
-                    body = body.replace(form, placeholder(rule))
+                    body = body.replace(form, placeholder(rule, secret))
             else:
-                body, n = _word_rx(form).subn(placeholder(rule), body)
+                body, n = _subn_outside_markers(_word_rx(form), placeholder(rule, secret), body)
             found += n
         if found:
             counts[rule] += found
@@ -968,16 +1245,227 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
 
 
+# --- Possible misses ------------------------------------------------------------------
+# After a request has left, what was sent is checked again with looser patterns than the
+# redaction rules. Anything that still looks like a secret is reported ("suspect" events)
+# so a miss is seen within seconds, and can be marked in the widget: redact from now on,
+# or not a secret. Only new text is checked (conversation history is resent every turn).
+_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+                    r"|credentials?|auth[_-]?key|client[_-]?secret")
+_AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
+                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?([^\s\"'`]{6,200})")
+# Key names that hold counts, limits, names or locations, not credentials.
+_AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type|method|policy|length|url|uri"
+                             r"|endpoint|file|path|dir|name|header|expir|ttl|timeout|enabled|required|field|label"
+                             r"|hint|reset|rule|strength|regex|pattern|mode|kind|format)")
+_AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH)=|\bsshpass\s+-p\s*)"
+                        r"['\"]?([^\s'\"]{4,200})")
+_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
+# 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
+# that long have known formats gitleaks already finds (JWTs, keys).
+_AUDIT_TOKEN = re.compile(r"(?<![A-Za-z0-9+/=_\-.~])([A-Za-z0-9+_\-~]{24,100}={0,2})(?![A-Za-z0-9+/=_\-.~])")
+_WORDISH = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}")
+_AUDIT_TOKEN_SKIP = re.compile(r"(?i)^(toolu_|srvtoolu_|msg_|req_|call_|chatcmpl-|file_|sha\d+-|run_|resp_|thread_"
+                               r"|asst_|org-|user_|sess_|evt_|[0-9a-f-]+$)")
+_AUDIT_UUIDISH = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
+_AUDIT_CODEISH = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*[();,]*$|.*\(|^[A-Za-z_]+[;,]$")
+AUDIT_SKIP_KEYS = frozenset({"signature", "data", "encrypted_content", "id", "tool_use_id", "request_id", "uuid",
+                             "session_id", "file_id", "media_type", "type", "model", "role", "name", "stop_reason",
+                             "cache_control", "url", "source", "citations", "metadata", "user_id",
+                             "additional_metadata", "device_id", "anonymous_id", "event_id", "trace_id",
+                             "span_id", "parent_id", "message_id", "conversation_id", "organization_uuid"})
+AUDIT_SEEN_MAX = 50_000
+# Words and identifiers (channels, fake-key, settings.token): code or prose, not passwords.
+_AUDIT_WORDS = re.compile(r"^[A-Za-z]+(?:[_.\-][A-Za-z]+)*$")
+
+
+def _entropy(value: str) -> float:
+    counts = Counter(value)
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def _token_like(value: str) -> bool:
+    """A long random-looking string: mixed case and digits, high entropy, no structure."""
+    if _AUDIT_TOKEN_SKIP.match(value) or _AUDIT_UUIDISH.search(value):
+        return False
+    upper = sum(c.isupper() for c in value)
+    lower = sum(c.islower() for c in value)
+    digits = sum(c.isdigit() for c in value)
+    if not (upper >= 2 and lower >= 2 and digits >= 2 and _entropy(value) >= 4.2):
+        return False
+    # Identifiers and prose (test_short_listed_secret..., getUserSettings2FA) are mostly
+    # runs of letters; random tokens rarely have four lowercase letters in a row.
+    return sum(len(w) for w in _WORDISH.findall(value)) <= len(value) * 0.3
+
+
+def _audit_value_ok(value: str) -> bool:
+    """Is this assignment value worth reporting (not a placeholder, reference or code)?"""
+    if "[REDACTED" in value or MARKER_RX.search(value):
+        return False
+    return not (_FALLBACK_PW_PLACEHOLDERS.match(value) or _FALLBACK_VARREF.match(value)
+                or _AUDIT_CODEISH.match(value) or _AUDIT_WORDS.match(value))
+
+
+def audit_text(text: str) -> list[tuple[str, str, str]]:
+    """(rule, value, hint) for everything in text that still looks like a secret. The hint
+    names where it was found, never the value."""
+    out = []
+    for m in _AUDIT_ASSIGN.finditer(text):
+        key, value = m.group(1), m.group(2).rstrip(",;)]}")
+        if len(value) >= 6 and not _AUDIT_KEY_SKIP.search(key) and _audit_value_ok(value):
+            out.append(("possible-password", value, f"{key[-40:]}= …"))
+    for m in _AUDIT_CLI.finditer(text):
+        if _audit_value_ok(m.group(1)):
+            out.append(("possible-password", m.group(1), m.group(0)[:m.start(1) - m.start(0)].strip()[-30:] + " …"))
+    for m in _AUDIT_BASIC.finditer(text):
+        if _audit_value_ok(m.group(1)):
+            out.append(("possible-password", m.group(1), "--user name: …"))
+    for m in _AUDIT_TOKEN.finditer(text):
+        if _token_like(m.group(1)):
+            out.append(("possible-token", m.group(1), f"random-looking string of {len(m.group(1))} characters"))
+    return out
+
+
+def audit_strings(obj, out: list[str], key: str | None = None) -> None:
+    """The strings of a parsed request worth auditing: not ids, signatures or media data."""
+    if isinstance(obj, str):
+        if key not in AUDIT_SKIP_KEYS and len(obj) >= 6:
+            out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            audit_strings(v, out, k if isinstance(k, str) else None)
+    elif isinstance(obj, list):
+        for v in obj:
+            audit_strings(v, out, key)
+
+
+def audit_body(body: bytes, content_type: str = "") -> list[tuple[str, str, str]]:
+    """Possible misses in a request body as it was sent: (rule, value, hint), unique."""
+    try:
+        doc = json.loads(body)
+        texts: list[str] = []
+        audit_strings(doc, texts)
+    except ValueError:
+        token = _MEDIA.set(None)
+        try:
+            texts = texts_of(body, content_type)
+        except Exception:
+            texts = [body.decode("utf-8", errors="replace")]
+        finally:
+            _MEDIA.reset(token)
+    seen, out = set(), []
+    for text in texts:
+        for rule, value, hint in audit_text(text):
+            if value not in seen:
+                seen.add(value)
+                out.append((rule, value, hint))
+    return out
+
+
+# --- Reveal (opt-in) ------------------------------------------------------------------
+# With "reveal = on", a marker the model writes into a tool call ([REDACTED:rule:3f9a]
+# inside a Bash command, say) is replaced by the real value on its way back to the agent,
+# so `psql` can be run with a password the model never saw. Only markers from the same
+# account's own requests are filled in, and only inside tool-call input (never text).
+# Off by default: a model tricked by injected instructions could also write the marker
+# into a command that sends it somewhere else.
+REVEAL_HOLD = 96              # longest marker that may still be cut off at a fragment's end
+
+
+class RevealStream:
+    """Rewrites an Anthropic Messages server-sent-event stream, filling markers inside
+    tool_use input (input_json_delta fragments, which may split a marker) with values."""
+
+    def __init__(self, vault: dict[str, str], on_done=None):
+        self.vault = vault
+        self.on_done = on_done
+        self.buf = b""
+        self.tool_blocks: set[int] = set()
+        self.pending: dict[int, str] = {}
+        self.revealed = 0
+
+    def _fill(self, text: str) -> str:
+        def sub(m: re.Match) -> str:
+            value = self.vault.get(m.group(0))
+            if value is None:
+                return m.group(0)
+            self.revealed += 1
+            return json.dumps(value, ensure_ascii=False)[1:-1]  # partial_json is JSON text
+        return MARKER_RX.sub(sub, text)
+
+    def _split(self, text: str) -> tuple[str, str]:
+        """(ready, held): hold back a possible marker cut off at the end."""
+        cut = text.rfind("[")
+        if cut >= 0 and "]" not in text[cut:] and len(text) - cut <= REVEAL_HOLD \
+                and "[REDACTED:".startswith(text[cut:cut + 10]):
+            return text[:cut], text[cut:]
+        return text, ""
+
+    @staticmethod
+    def _event(name: str, data: dict) -> bytes:
+        return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+
+    def _process(self, raw: bytes) -> bytes:
+        lines = raw.split(b"\n")
+        data_at = next((i for i, l in enumerate(lines) if l.startswith(b"data:")), None)
+        if data_at is None:
+            return raw + b"\n\n"
+        try:
+            data = json.loads(lines[data_at][5:])
+        except ValueError:
+            return raw + b"\n\n"
+        if not isinstance(data, dict):
+            return raw + b"\n\n"
+        kind, index = data.get("type"), data.get("index")
+        prefix = b""
+        if kind == "content_block_start" and isinstance(data.get("content_block"), dict) \
+                and data["content_block"].get("type") in ("tool_use", "server_tool_use"):
+            self.tool_blocks.add(index)
+        elif kind == "content_block_delta" and index in self.tool_blocks \
+                and isinstance(data.get("delta"), dict) and data["delta"].get("type") == "input_json_delta":
+            text = self.pending.pop(index, "") + str(data["delta"].get("partial_json", ""))
+            ready, held = self._split(text)
+            if held:
+                self.pending[index] = held
+            data["delta"]["partial_json"] = self._fill(ready)
+            lines[data_at] = b"data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        elif kind == "content_block_stop" and index in self.pending:
+            prefix = self._event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
+                "type": "input_json_delta", "partial_json": self._fill(self.pending.pop(index))}})
+        return prefix + b"\n".join(lines) + b"\n\n"
+
+    def __call__(self, chunk: bytes) -> bytes:
+        if not chunk:  # end of the response
+            out = b""
+            if self.buf.strip():
+                out = self._process(self.buf.rstrip(b"\n"))
+            self.buf = b""
+            for index, text in list(self.pending.items()):
+                out += self._event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
+                    "type": "input_json_delta", "partial_json": self._fill(text)}})
+            self.pending.clear()
+            if self.on_done:
+                self.on_done(self.revealed)
+            return out
+        self.buf += chunk.replace(b"\r\n", b"\n")
+        out = []
+        while b"\n\n" in self.buf:
+            raw, self.buf = self.buf.split(b"\n\n", 1)
+            if raw.strip():
+                out.append(self._process(raw))
+        return b"".join(out)
+
+
 def _redact_str(text: str, secrets: list[tuple[str, str]], counts: Counter) -> str:
     for rule, secret in secrets:
-        mark = placeholder(rule).decode()
+        mark = placeholder(rule, secret).decode()
         if _is_number(secret):
             text, n = _number_rx(secret).subn(mark, text)
         elif len(secret) >= SHORT_LEN:
             n = text.count(secret)
             text = text.replace(secret, mark)
         else:
-            text, n = _word_rx(secret).subn(mark, text)
+            text, n = _subn_outside_markers(_word_rx(secret), mark, text)
         if n:
             counts[rule] += n
     return text
@@ -1003,7 +1491,7 @@ def _rebuild_json(obj, secrets, removals: dict, counts: Counter, in_tools=False,
             for rule, secret in secrets:
                 if _is_number(secret) and secret.replace(" ", "").replace("-", "") == str(obj):
                     counts[rule] += 1
-                    return placeholder(rule).decode()
+                    return placeholder(rule, secret).decode()
         return obj
     if isinstance(obj, list) and not isinstance(obj, _Pairs):  # (_Pairs, a JSON object, is a list too)
         return [_rebuild_json(v, secrets, removals, counts, in_tools, False, key) for v in obj]
@@ -1070,24 +1558,37 @@ def _rebuild_multipart(body: bytes, content_type: str, secrets, removals: dict, 
     return sep.join(pieces)
 
 
+_FOUND: contextvars.ContextVar = contextvars.ContextVar("ai_dlp_found", default=None)
+
+
 async def redact(body: bytes, known: list[str], gitleaks: Gitleaks, content_type: str = "",
-                 ocr: OCR | None = None, notes: list[str] | None = None) -> tuple[bytes, Counter]:
+                 ocr: OCR | None = None, notes: list[str] | None = None,
+                 learned=(), allow=frozenset(), found: list | None = None) -> tuple[bytes, Counter]:
     """Redact every secret and ID in a request. Nothing is refused: what cannot be replaced
     in place is rebuilt (JSON, forms, upload parts), images/PDFs holding a secret are
-    replaced by a short note, and content that cannot be read is sent and noted."""
+    replaced by a short note, and content that cannot be read is sent and noted.
+
+    learned: (rule, value) pairs found in earlier requests, redacted with their rule.
+    allow:   fingerprints of values marked as not secret (rule findings only).
+    found:   if given, receives every (rule, value) the request was checked for."""
     notes = notes if notes is not None else []
     token_notes = _NOTES.set(notes)
+    token_found = _FOUND.set(found)
     try:
-        return await _redact(body, known, gitleaks, content_type, ocr, notes)
+        return await _redact(body, known, gitleaks, content_type, ocr, notes, learned, allow)
     finally:
         _NOTES.reset(token_notes)
+        _FOUND.reset(token_found)
 
 
-async def _redact(body, known, gitleaks, content_type, ocr, notes):
+async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), allow=frozenset()):
     original = body
     counts: Counter = Counter()
-    known_hits = [("known-secret", s) for s in known]
-    body = replace_all(body, [h for h in known_hits if any(f in body for f in encodings(h[1]))], counts)
+    known_set = set(known)
+    known_hits = [("known-secret", s) for s in known] + [
+        (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
+    present_known = [h for h in known_hits if any(f in body for f in encodings(h[1]))]
+    body = replace_all(body, present_known, counts)
     media: list[bytes] = []
     token = _MEDIA.set(media)
     try:
@@ -1132,9 +1633,16 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes):
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.
-    hits = sorted({(rule, secret) for rule, secret in hits if not is_own_marker(secret)},
-                  key=lambda rs: (-len(rs[1]), rs))
+    hits = {(rule, secret) for rule, secret in hits if not is_own_marker(secret)}
+    # Fayda numbers: the check digit (or an ID label) must confirm them.
+    hits = {(r, s) for r, s in hits if r not in CHECKSUM_RULES or id_plausible(s, scanned)}
+    if allow:
+        hits = {(r, s) for r, s in hits if fingerprint(s) not in allow}
+    hits = sorted(hits, key=lambda rs: (-len(rs[1]), rs))
     secrets = sorted(set(known_hits) | set(hits), key=lambda rs: len(rs[1]), reverse=True)
+    found = _FOUND.get()
+    if found is not None:  # what this request held: rule findings and listed values present
+        found.extend(sorted(set(hits) | set(present_known), key=lambda rs: len(rs[1]), reverse=True))
 
     # Images/PDFs holding a secret are removed (replaced by a note), not sent.
     removals: dict[bytes, set[str]] = {}
@@ -1453,7 +1961,7 @@ def displayable_body(body: bytes, content_type: str = "") -> tuple[str, bool]:
 
 
 def store_request(method: str, host: str, path: str, headers: list[list[str]],
-                  body: str | None, truncated: bool = False) -> str | None:
+                  body: str | None, truncated: bool = False, redactions: list[dict] | None = None) -> str | None:
     """Save one request for the detail view; returns its id (None when off or on error)."""
     global _last_request_ms
     if KEEP_REQUESTS <= 0:
@@ -1464,7 +1972,9 @@ def store_request(method: str, host: str, path: str, headers: list[list[str]],
     rid = f"{_last_request_ms}-{os.urandom(4).hex()}"
     record = {"id": rid, "method": method[:10], "host": host[:253],
               "path": path.split("?")[0][:2000],  # query dropped: some APIs put keys there
-              "headers": headers, "body": body, "truncated": truncated}
+              "headers": headers, "body": body, "truncated": truncated,
+              # {rule, id, fp} per marker: lets the widget mark a redaction as not secret
+              "redactions": redactions or []}
     try:
         REQUESTS_DIR.mkdir(mode=0o750, exist_ok=True)
         tmp = REQUESTS_DIR / f".{rid}.tmp"
@@ -1484,7 +1994,8 @@ def store_request(method: str, host: str, path: str, headers: list[list[str]],
 def record_event(action: str, host: str, path: str, method: str = "", size: int = 0,
                  counts: Counter | None = None, reason: str = "", test: bool = False,
                  attachments: list[dict] | None = None, request_id: str | None = None,
-                 notes: list[str] | None = None) -> None:
+                 notes: list[str] | None = None, client_port: int | None = None,
+                 suspects: list[dict] | None = None) -> None:
     event = {"time": int(time.time() * 1000), "action": action, "host": host[:253],
              "method": method[:10], "path": path.split("?")[0][:200], "bytes": size}
     if request_id:
@@ -1499,6 +2010,10 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         event["test"] = True
     if attachments:
         event["attachments"] = attachments[:50]
+    if client_port:
+        event["port"] = int(client_port)  # lets the widget name the app (its own processes only)
+    if suspects:
+        event["suspects"] = suspects[:20]
     try:
         if EVENTS_FILE.exists() and EVENTS_FILE.stat().st_size > EVENTS_MAX_BYTES:
             EVENTS_FILE.replace(EVENTS_FILE.with_name(EVENTS_FILE.name + ".1"))
@@ -1508,9 +2023,18 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         log.warning("ai-dlp: could not write event log: %s", e)
 
 
+VAULT_MAX = 2_000            # markers remembered per account for reveal
+
+
 class AiDLP:
     def __init__(self) -> None:
-        self.secrets = SecretList(SECRETS_FILE)
+        self.secrets = SecretList(SECRETS_FILE, HARVESTED_FILE)
+        self.allow = AllowList(ALLOW_FILE)
+        self.options = Options(OPTIONS_FILE)
+        self.learned = LearnedSecrets(STATE_DIR / "learned.json")
+        # marker -> value, per account, for reveal (memory only)
+        self.vault: dict[int, OrderedDict] = {}
+        self._audited: OrderedDict = OrderedDict()
         self.gitleaks = Gitleaks()
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
@@ -1543,6 +2067,10 @@ class AiDLP:
     def running(self) -> None:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
+        log.info("ai-dlp %s running", VERSION)
+
+    def done(self) -> None:
+        self.learned.save(force=True)
 
     def tls_clienthello(self, data) -> None:
         """Decide per connection, from the TLS ClientHello.
@@ -1572,9 +2100,53 @@ class AiDLP:
             return
         data.ignore_connection = True
 
-    def _may_store(self, flow) -> bool:
+    def _may_store(self, flow, uid: int | None = None) -> bool:
         """Keep a copy only of requests from the account the installer gave access to."""
-        return KEEP_REQUESTS > 0 and REQUESTS_UID >= 0 and client_uid(flow) == REQUESTS_UID
+        if uid is None:
+            uid = client_uid(flow)
+        return KEEP_REQUESTS > 0 and REQUESTS_UID >= 0 and uid == REQUESTS_UID
+
+    def _remember(self, uid: int | None, found: list[tuple[str, str]]) -> None:
+        """Learn the rule findings (redacted wherever they appear from now on) and keep
+        marker -> value for reveal. Listed values (known-secret) are already known."""
+        rules = [(r, v) for r, v in found if r != "known-secret" and learnable(v)]
+        if rules:
+            self.learned.add(uid, rules)
+        vault = self.vault.setdefault(-1 if uid is None else uid, OrderedDict())
+        for r, v in found:
+            vault[placeholder(r, v).decode()] = v
+            vault.move_to_end(placeholder(r, v).decode())
+        while len(vault) > VAULT_MAX:
+            vault.popitem(last=False)
+
+    def _audit(self, cleaned: bytes, ctype: str, skip: set[str]) -> list[tuple[str, str, str]]:
+        """Possible misses in what was sent, from text not audited before."""
+        try:
+            doc = json.loads(cleaned)
+        except ValueError:
+            doc = None
+        if doc is not None:
+            texts: list[str] = []
+            audit_strings(doc, texts)
+            new = []
+            for t in texts:
+                h = hashlib.sha256(t.encode("utf-8", errors="surrogateescape")).digest()
+                if h in self._audited:
+                    continue
+                self._audited[h] = True
+                new.append(t)
+            while len(self._audited) > AUDIT_SEEN_MAX:
+                self._audited.popitem(last=False)
+            found, seen = [], set()
+            for t in new:
+                for rule, value, hint in audit_text(t):
+                    if value not in seen:
+                        seen.add(value)
+                        found.append((rule, value, hint))
+        else:
+            found = audit_body(cleaned, ctype)
+        allow = self.allow.current()
+        return [(r, v, h) for r, v, h in found if v not in skip and fingerprint(v) not in allow]
 
     def _inspected(self, flow) -> bool:
         """Scan when the connection was opened to a listed name (TLS SNI) OR the request
@@ -1608,9 +2180,13 @@ class AiDLP:
                          counts=Counter(r for r, _ in found) or None,
                          notes=["undecodable content-encoding: " + ("content removed" if found else "only readable bytes scanned")])
             return
+        uid = client_uid(flow)
+        found: list[tuple[str, str]] = []
         try:
             cleaned, counts = await redact(content, self.secrets.current(), self.gitleaks,
-                                           req.headers.get("content-type", ""), self.ocr, notes)
+                                           req.headers.get("content-type", ""), self.ocr, notes,
+                                           learned=self.learned.current(uid), allow=self.allow.current(),
+                                           found=found)
         except Exception as e:
             # Never refuse a request: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: %s: scanner error (%s); redacted with the built-in rules", where, type(e).__name__)
@@ -1618,6 +2194,15 @@ class AiDLP:
             cleaned, counts = _fallback_redact(content, self.secrets.current())
         if cleaned != content:
             req.set_content(cleaned)
+        self._remember(uid, found)
+        suspects = []
+        try:
+            suspects = self._audit(cleaned, req.headers.get("content-type", ""), {v for _, v in found})
+        except Exception as e:  # a report only; never break the request over it
+            log.warning("ai-dlp: possible-miss check failed for %s: %s", where, e)
+        if suspects:
+            log.warning("ai-dlp: %d possible miss(es) in %s: %s", len(suspects), where,
+                        ", ".join(sorted({r for r, _, _ in suspects})))
         if counts:
             log.warning("ai-dlp: redacted %s in %s", _summary(counts), where)
         for n in notes:
@@ -1632,18 +2217,56 @@ class AiDLP:
             kinds = Counter(a["kind"] for a in attachments)
             log.warning("ai-dlp: flagged %s sent to %s", _summary(kinds), where)
         rid = None
-        if self._may_store(flow):
+        may_store = self._may_store(flow, uid)
+        if may_store:
             try:  # what actually left the machine: the redacted body
                 text, truncated = displayable_body(cleaned, req.headers.get("content-type", ""))
+                redactions = [{"rule": r, "marker": placeholder(r, v).decode(), "fp": fingerprint(v)}
+                              for r, v in found if r != "known-secret"][:200]
                 rid = store_request(req.method, req.pretty_host, req.path,
-                                    safe_headers(req.headers.fields, self.secrets.current()), text, truncated)
+                                    safe_headers(req.headers.fields, self.secrets.current()), text, truncated,
+                                    redactions)
+                if rid and suspects:
+                    # The values stay in the stored copy (it already holds them, unredacted;
+                    # readable by its owner only) so the widget can act on them.
+                    self._add_suspects(rid, suspects)
             except Exception as e:
                 log.warning("ai-dlp: could not store request details: %s", e)
+        peer = getattr(getattr(flow, "client_conn", None), "peername", None)
         record_event("redacted" if counts else "allowed", req.pretty_host, req.path, req.method,
                      len(content), counts, test=echo, attachments=attachments, request_id=rid,
-                     notes=notes)
+                     notes=notes, client_port=peer[1] if may_store and isinstance(peer, tuple) else None,
+                     suspects=[{"rule": r, "hint": h[:80]} for r, _, h in suspects])
         if echo:
             flow.response = http.Response.make(200, cleaned, {"content-type": "application/octet-stream"})
+
+    @staticmethod
+    def _add_suspects(rid: str, suspects) -> None:
+        path = REQUESTS_DIR / f"{rid}.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["suspects"] = [{"rule": r, "hint": h[:80], "value": v} for r, v, h in suspects]
+        tmp = REQUESTS_DIR / f".{rid}.s.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    def _reveal_vault(self, flow) -> dict | None:
+        """The vault for this response's account, if reveal is on and the response is the
+        model's answer to an inspected request from the account the installer set up."""
+        if not self.options.on("reveal") or not self._inspected(flow):
+            return None
+        uid = client_uid(flow)
+        if uid is None or uid != REQUESTS_UID:
+            return None
+        vault = self.vault.get(uid)
+        return dict(vault) if vault else None
+
+    def _revealed(self, flow, n: int) -> None:
+        if n:
+            log.warning("ai-dlp: revealed %d value(s) in tool calls from %s", n, flow.request.pretty_host)
+            record_event("allowed", flow.request.pretty_host, flow.request.path, "REVEAL",
+                         notes=[f"reveal: filled {n} redacted value(s) into tool calls the model wrote"])
 
     def requestheaders(self, flow) -> None:
         # Relayed (not inspected) uploads stream straight through instead of being buffered.
@@ -1652,7 +2275,50 @@ class AiDLP:
 
     def responseheaders(self, flow) -> None:
         # Responses are never inspected: stream them all (SSE output, video, downloads).
-        flow.response.stream = True
+        # With reveal on, a streamed model answer is rewritten on the fly (tool calls only);
+        # a JSON one is buffered and rewritten in response().
+        ctype = flow.response.headers.get("content-type", "")
+        vault = self._reveal_vault(flow) if ctype.startswith(("text/event-stream", "application/json")) else None
+        if vault and ctype.startswith("text/event-stream"):
+            flow.response.stream = RevealStream(vault, lambda n: self._revealed(flow, n))
+            return
+        flow.response.stream = not vault
+
+    def response(self, flow) -> None:
+        if flow.response.stream:
+            return
+        vault = self._reveal_vault(flow)
+        if not vault:
+            return
+        try:
+            doc = json.loads(flow.response.get_content() or b"")
+        except ValueError:
+            return
+        filled = [0]
+
+        def fill(obj):
+            if isinstance(obj, str):
+                def sub(m):
+                    value = vault.get(m.group(0))
+                    if value is None:
+                        return m.group(0)
+                    filled[0] += 1
+                    return value
+                return MARKER_RX.sub(sub, obj)
+            if isinstance(obj, dict):
+                return {k: fill(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [fill(v) for v in obj]
+            return obj
+        content = doc.get("content") if isinstance(doc, dict) else None
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use") and "input" in block:
+                block["input"] = fill(block["input"])
+        if filled[0]:
+            flow.response.set_content(json.dumps(doc, ensure_ascii=False).encode())
+            self._revealed(flow, filled[0])
 
     async def websocket_message(self, flow) -> None:
         if not self._inspected(flow):
@@ -1663,7 +2329,12 @@ class AiDLP:
         try:
             # Binary frames (e.g. voice audio) are treated like audio: flagged, not blocked.
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
-            cleaned, counts = await redact(msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr)
+            uid = client_uid(flow)
+            found: list[tuple[str, str]] = []
+            cleaned, counts = await redact(msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
+                                           learned=self.learned.current(uid), allow=self.allow.current(),
+                                           found=found)
+            self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: websocket scanner error; redacted with the built-in rules")

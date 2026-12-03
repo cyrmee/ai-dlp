@@ -1,0 +1,24 @@
+# Maintainer: Mehretab Ayalew <cyrmee@gmail.com>
+# Build:   cd packaging/arch && makepkg -si
+# Updates: rebuild with a new pkgver (or `ai-dlp version` shows when one is out).
+pkgname=ai-dlp
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Local proxy that redacts secrets and personal IDs from traffic to AI services"
+arch=('any')
+url="https://github.com/cyrmee/ai-dlp"
+license=('MIT')
+depends=('mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
+         'nftables' 'p11-kit' 'acl' 'polkit')
+optdepends=('omarchy-shell: bar widget (copy /usr/share/ai-dlp/omarchy/ai-dlp.widget to ~/.config/omarchy/plugins)')
+install=ai-dlp.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')  # set with `updpkgsums` once the tag is published
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -d "$pkgdir/usr/share/ai-dlp"
+  cp -r core linux omarchy README.md LICENSE "$pkgdir/usr/share/ai-dlp/"
+  chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option}
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ai-dlp.widget",
   "name": "AI DLP",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "ai-dlp",
   "license": "MIT",
-  "description": "Watch the ai-dlp proxy: every request to an AI service as it is allowed or has secrets redacted, images and PDFs sent, and turn inspection on or off.",
+  "description": "Watch the ai-dlp proxy: requests to AI services as they are allowed or have secrets redacted, possible misses, images and PDFs, and turn inspection on or off.",
   "kinds": [
     "bar-widget"
   ],
@@ -21,7 +21,9 @@
     "defaults": {
       "showAllowed": true,
       "notifyRedacted": true,
-      "notifyAttachments": true
+      "notifyAttachments": true,
+      "notifySuspects": true,
+      "checkUpdates": true
     },
     "schema": [
       {
@@ -37,9 +39,21 @@
         "defaultValue": true
       },
       {
+        "key": "notifySuspects",
+        "type": "boolean",
+        "label": "Notify when something that looks like a secret was sent unredacted",
+        "defaultValue": true
+      },
+      {
         "key": "notifyAttachments",
         "type": "boolean",
         "label": "Notify when an image or PDF is sent to an AI service",
+        "defaultValue": true
+      },
+      {
+        "key": "checkUpdates",
+        "type": "boolean",
+        "label": "Check GitHub for new ai-dlp releases (every 6 hours)",
         "defaultValue": true
       }
     ]

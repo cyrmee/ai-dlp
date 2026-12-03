@@ -3,46 +3,113 @@
 set -uo pipefail
 
 CA=/etc/ai-dlp/ca.pem
+TOOL=/etc/ai-dlp/aidlp_tool.py
+REPO=cyrmee/ai-dlp
+HARVEST_CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf
 elevate() { if [[ -t 0 ]] && command -v sudo >/dev/null; then sudo "$@"; else pkexec "$@"; fi; }
 
 usage() {
-  cat <<'EOF'
+  cat <<'USAGE'
 ai-dlp: redact secrets from everything sent to AI services
 
-  ai-dlp status        proxy + firewall state
-  ai-dlp domains       inspected domains, and whether the CA covers each
-  ai-dlp on            route all HTTPS through the proxy (listed domains are inspected)
-  ai-dlp off           stop routing (AI traffic goes out unscanned!)
-  ai-dlp test [--claude]  send fake secrets through the proxy and check they are redacted;
+  ai-dlp status            proxy, routing, CA trust and version
+  ai-dlp version           installed and running version, and the latest release
+  ai-dlp domains           inspected domains, and whether the CA covers each
+  ai-dlp on                route all HTTPS through the proxy (listed domains are inspected)
+  ai-dlp off               stop routing (AI traffic goes out unscanned!)
+  ai-dlp test [--claude]   send fake secrets through the proxy and check they are redacted;
                            --claude also checks a new Claude Code session can connect
-  ai-dlp log [-f]      redaction events (rule names + counts, never values)
-  ai-dlp add-secrets   add secret values to the exact-match list (see --help)
-EOF
+  ai-dlp log [-f]          proxy log: redactions, possible misses, notes (never values)
+  ai-dlp add-secrets ...   add secret values to the exact-match list (see --help)
+  ai-dlp harvest           folders scanned for secret values, and the last result
+  ai-dlp harvest add DIR   scan DIR (.env files, configs) every 15 minutes
+  ai-dlp harvest remove DIR
+  ai-dlp harvest now       scan now
+  ai-dlp allow             mark values (one per line on stdin) as not secret
+  ai-dlp reveal on|off     fill redacted values back into tool calls the model writes
+                           (off by default; see the README before turning it on)
+USAGE
+}
+
+installed_version() { sed -n 's/^VERSION = "\(.*\)"$/\1/p' /etc/ai-dlp/ai_dlp.py 2>/dev/null | head -1; }
+running_version() {
+  journalctl -u ai-dlp-proxy -o cat --no-pager -n 2000 2>/dev/null | sed -n 's/.*ai-dlp \([0-9][0-9.]*\) running.*/\1/p' | tail -1
+}
+latest_version() {
+  curl -fsS -o /dev/null -w '%{redirect_url}' --max-time 8 "https://github.com/$REPO/releases/latest" 2>/dev/null \
+    | sed -n 's|.*/tag/v\{0,1\}\(.*\)$|\1|p'
+}
+ca_trusted() {
+  [[ -r $CA ]] || return 1
+  local body; body=$(sed '1d;$d' "$CA" | tr -d '\n')
+  tr -d '\n' < /etc/ca-certificates/extracted/tls-ca-bundle.pem 2>/dev/null | grep -qF "$body"
 }
 
 cmd_status() {
   printf 'proxy:    %s\n' "$(systemctl is-active ai-dlp-proxy)"
-  printf 'firewall: %s\n' "$(systemctl is-active ai-dlp-firewall)"
-  printf 'CA cert:  %s\n' "$([[ -r $CA ]] && echo "$CA" || echo missing)"
+  printf 'routing:  %s\n' "$(systemctl is-active ai-dlp-firewall)"
+  printf 'CA:       %s\n' "$(ca_trusted && echo "trusted ($CA)" || echo "NOT trusted (re-run the installer)")"
+  printf 'version:  %s\n' "$(installed_version)"
+  printf 'reveal:   %s\n' "$(grep -qE '^\s*reveal\s*=\s*on' /etc/ai-dlp/options.conf 2>/dev/null && echo on || echo off)"
   printf 'NODE_EXTRA_CA_CERTS in this shell: %s\n' "${NODE_EXTRA_CA_CERTS:-<not set>}"
 }
 
-TOOL=/etc/ai-dlp/aidlp_tool.py
+cmd_version() {
+  local inst run latest
+  inst=$(installed_version); run=$(running_version); latest=$(latest_version)
+  echo "installed: ${inst:-unknown}"
+  echo "running:   ${run:-unknown}${run:+$([[ $run != "$inst" ]] && echo '  (restart pending: sudo systemctl restart ai-dlp-proxy)')}"
+  echo "latest:    ${latest:-unknown (offline?)}"
+  if [[ -n $latest && -n $inst && $latest != "$inst" ]] \
+     && [[ $(printf '%s\n%s\n' "$inst" "$latest" | sort -V | tail -1) == "$latest" ]]; then
+    echo "An update is available: https://github.com/$REPO/releases/latest"
+  fi
+}
 
-cmd_test() { python3 -I "$TOOL" selftest "$CA" "$@"; }
-cmd_domains() { python3 -I "$TOOL" domains /etc/ai-dlp/domains.txt "$CA"; }
+cmd_harvest() {
+  mkdir -p "$(dirname "$HARVEST_CONF")"
+  [[ -f $HARVEST_CONF ]] || printf '# Folders ai-dlp scans for secret values (.env files, configs), one per line.\n' > "$HARVEST_CONF"
+  case ${1:-} in
+    add)    shift; [[ -d ${1:-} ]] || { echo "not a folder: ${1:-}" >&2; return 2; }
+            dir=$(readlink -f "$1")
+            grep -qxF "$dir" "$HARVEST_CONF" || echo "$dir" >> "$HARVEST_CONF"
+            echo "added $dir"; echo "scanning now..."; cmd_harvest now ;;
+    remove) shift; dir=$(readlink -f "${1:-}")
+            grep -vxF "$dir" "$HARVEST_CONF" > "$HARVEST_CONF.tmp" && mv "$HARVEST_CONF.tmp" "$HARVEST_CONF"
+            echo "removed $dir (its values are dropped at the next scan)" ;;
+    now)    elevate systemctl start ai-dlp-harvest.service
+            journalctl -u ai-dlp-harvest -o cat --no-pager -n 4 | grep -E 'harvest|list' ;;
+    "")     echo "Folders scanned every 15 minutes ($HARVEST_CONF):"
+            grep -vE '^\s*(#|$)' "$HARVEST_CONF" | sed 's/^/  /' || echo "  (none: ai-dlp harvest add ~/source)"
+            echo "Last result:"
+            journalctl -u ai-dlp-harvest -o short --no-pager -n 6 2>/dev/null | grep -E 'harvest|list' | sed 's/^/  /' ;;
+    *)      usage; return 2 ;;
+  esac
+}
+
+cmd_reveal() {
+  case ${1:-} in
+    on|off) elevate /usr/local/lib/ai-dlp/set-option reveal "$1" ;;
+    *) echo "usage: ai-dlp reveal on|off" >&2; return 2 ;;
+  esac
+}
 
 case ${1:-} in
-  status) cmd_status ;;
-  on)     elevate systemctl enable --now ai-dlp-proxy ai-dlp-firewall && cmd_status
-          echo
-          echo "All HTTPS from your apps now goes through the proxy; only the listed domains"
-          echo "(ai-dlp domains) are decrypted and inspected. AI apps started before the"
-          echo "current certificate was installed cannot connect: restart them." ;;
-  off)    elevate systemctl disable --now ai-dlp-firewall && cmd_status ;;
-  test)   shift; cmd_test "$@" ;;
-  domains) cmd_domains ;;
-  log)    shift; journalctl -u ai-dlp-proxy -o short-iso "$@" | grep -E 'ai-dlp|Traceback|Error' ;;
+  status)  cmd_status ;;
+  version|--version) cmd_version ;;
+  on)      elevate systemctl enable --now ai-dlp-proxy ai-dlp-firewall && cmd_status
+           echo
+           echo "All HTTPS from your apps now goes through the proxy; only the listed domains"
+           echo "(ai-dlp domains) are decrypted and inspected. AI apps started before the"
+           echo "current certificate was installed cannot connect: restart them." ;;
+  off)     elevate systemctl disable --now ai-dlp-firewall && cmd_status ;;
+  test)    shift; /usr/bin/python3 -I "$TOOL" selftest "$CA" "$@" ;;
+  domains) /usr/bin/python3 -I "$TOOL" domains /etc/ai-dlp/domains.txt "$CA" ;;
+  log)     shift; journalctl -u ai-dlp-proxy -o short-iso "$@" | grep -E 'ai-dlp|Traceback|Error' ;;
   add-secrets) shift; exec /usr/local/bin/ai-dlp-secrets "$@" ;;
-  *)      usage ;;
+  harvest) shift; cmd_harvest "$@" ;;
+  allow)   shift; [[ -t 0 ]] && { echo "Pipe the values in, one per line: ... | ai-dlp allow" >&2; exit 2; }
+           elevate /usr/local/lib/ai-dlp/allow-values "$@" ;;
+  reveal)  shift; cmd_reveal "$@" ;;
+  *)       usage ;;
 esac

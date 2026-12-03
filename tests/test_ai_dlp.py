@@ -25,13 +25,23 @@ os.environ["AI_DLP_DOMAINS"] = str(DOMAINS)
 os.environ["AI_DLP_CA"] = str(TMP / "no-ca.pem")  # hermetic: ignore the installed CA
 os.environ["AI_DLP_EVENTS"] = str(EVENTS)
 os.environ["AI_DLP_GITLEAKS_CONFIG"] = str(ROOT / "gitleaks.toml")
+os.environ["AI_DLP_STATE_DIR"] = str(TMP)
+os.environ["AI_DLP_HARVESTED"] = str(TMP / "harvested.txt")
+os.environ["AI_DLP_ALLOW"] = str(TMP / "allow.txt")
+os.environ["AI_DLP_OPTIONS"] = str(TMP / "options.conf")
+# Most tests compare exact markers; MarkerIdTests switch the ids on.
+os.environ["AI_DLP_MARKER_IDS"] = "0"
 
 sys.path.insert(0, str(ROOT))
 import ai_dlp as dlp  # noqa: E402
 import make_ca  # noqa: E402
 
-# Run the stand-in gitleaks through this interpreter (works on Windows too).
-dlp.GITLEAKS_CMD = [sys.executable, str(HERE / "fake_gitleaks.py")]
+# Run the stand-in gitleaks through this interpreter (works on Windows too), or the real
+# binary when AI_DLP_TEST_GITLEAKS names one (CI runs both).
+REAL_GITLEAKS = os.environ.get("AI_DLP_TEST_GITLEAKS")
+dlp.GITLEAKS_CMD = [REAL_GITLEAKS] if REAL_GITLEAKS else [sys.executable, str(HERE / "fake_gitleaks.py")]
+# A gitleaks that always fails, for the fallback tests (works with either of the above).
+BROKEN_GITLEAKS = [sys.executable, "-c", "import sys; sys.exit(3)"]
 
 
 def rnd(n, abc=string.ascii_letters + string.digits):
@@ -422,6 +432,7 @@ class RedactTests(unittest.TestCase):
     def test_gitleaks_failure_falls_back_to_built_in_rules(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
         notes = []
+        self.gl.cmd = BROKEN_GITLEAKS
         out, counts = run(dlp.redact(body_of(f"FORCE_GITLEAKS_ERROR key {aws} fin 123456789012"), [], self.gl, "", None, notes))
         self.assertNotIn(aws.encode(), out)
         self.assertNotIn(b"123456789012", out)
@@ -485,6 +496,7 @@ class AddonHookTests(unittest.TestCase):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello")))))
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of(f"k={aws}")))))
+        self.addon.gitleaks.cmd = BROKEN_GITLEAKS
         run(self.addon.request(self.Flow(self.Req("claude.ai", body_of(f"FORCE_GITLEAKS_ERROR {aws}")))))
         run(self.addon.request(self.Flow(self.Req("example.com", body_of(f"k={aws}")))))
         ev = self.events()
@@ -525,6 +537,7 @@ class AddonHookTests(unittest.TestCase):
         self.assertEqual(flow.request._body, body)
 
     def test_scanner_error_is_not_blocked(self):
+        self.addon.gitleaks.cmd = BROKEN_GITLEAKS
         flow = self.Flow(self.Req("claude.ai", body_of("FORCE_GITLEAKS_ERROR now")))
         run(self.addon.request(flow))
         self.assertIsNone(flow.response)  # sent on, not refused
@@ -1031,10 +1044,10 @@ class FaydaIdTests(unittest.TestCase):
         return json.loads(out)["messages"][0]["content"][0]["text"]
 
     def test_each_id_type_is_redacted(self):
-        cases = {"fin 123456789012.": "fin [REDACTED:fayda-fin-uin].",
-                 "uin: 987654321098": "uin: [REDACTED:fayda-fin-uin]",
-                 "vid 1234567812345678": "vid [REDACTED:fayda-fan-vid]",
-                 "FAN 1234 5678 9012 3456 ok": "FAN [REDACTED:fayda-fan-vid] ok",
+        cases = {"fin 123456789010.": "fin [REDACTED:fayda-fin-uin].",
+                 "uin: 987654321096": "uin: [REDACTED:fayda-fin-uin]",
+                 "vid 1234567812345675": "vid [REDACTED:fayda-fan-vid]",
+                 "FAN 1234 5678 9012 3455 ok": "FAN [REDACTED:fayda-fan-vid] ok",
                  "fin 1111-2222-3333": "fin [REDACTED:fayda-fin-uin]",
                  "regid 10001100010001120251125103000": "regid [REDACTED:fayda-regid]"}
         for text, want in cases.items():
@@ -1043,39 +1056,39 @@ class FaydaIdTests(unittest.TestCase):
 
     def test_look_alikes_are_left_alone(self):
         for text in ("ts 1795612345123", "id 123e4567-e89b-12d3-a456-426614174000",
-                     "toolu_01ab123456789012cd", "v1.123456789012", "0.123456789012345",
-                     "n 12345678901234567890"):
+                     "toolu_01ab123456789010cd", "v1.123456789010", "0.123456789010345",
+                     "n 12345678901034557890"):
             body = body_of(text)
             out, counts = self.redact(body)
             self.assertEqual(out, body, text)
 
     def test_json_number_becomes_a_quoted_marker(self):
-        body = b'{"messages":[{"role":"user","content":"look up this person"}],"fin":123456789012,"n":[1795612345123]}'
+        body = b'{"messages":[{"role":"user","content":"look up this person"}],"fin":123456789010,"n":[1795612345123]}'
         out, counts = self.redact(body)
         doc = json.loads(out)  # still valid JSON
         self.assertEqual(doc["fin"], "[REDACTED:fayda-fin-uin]")
         self.assertEqual(doc["n"], [1795612345123])
 
     def test_json_shaped_number_inside_a_string_stays_valid_json(self):
-        # code pasted into a message, e.g. a test fixture: {"fin":123456789012,"n":1}
+        # code pasted into a message, e.g. a test fixture: {"fin":123456789010,"n":1}
         body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text",
-                           "text": 'fixture {"fin":123456789012,"n":[1]} end'}]}]}).encode()
+                           "text": 'fixture {"fin":123456789010,"n":[1]} end'}]}]}).encode()
         out, counts = self.redact(body)
         self.assertEqual(self.text_of(out), 'fixture {"fin":[REDACTED:fayda-fin-uin],"n":[1]} end')
 
     def test_same_digits_inside_decimals_negatives_and_uuids_are_untouched(self):
         body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text",
-                           "text": "fin 123456789012 id 123e4567-e89b-12d3-a456-123456789012"}]}],
-                           "x": 0.123456789012, "y": -123456789012, "z": 123456789012}).encode()
+                           "text": "fin 123456789010 id 123e4567-e89b-12d3-a456-123456789010"}]}],
+                           "x": 0.123456789010, "y": -123456789010, "z": 123456789010}).encode()
         out, counts = self.redact(body)
         doc = json.loads(out)
-        self.assertEqual(self.text_of(out), "fin [REDACTED:fayda-fin-uin] id 123e4567-e89b-12d3-a456-123456789012")
-        self.assertEqual((doc["x"], doc["y"], doc["z"]), (0.123456789012, -123456789012, "[REDACTED:fayda-fin-uin]"))
+        self.assertEqual(self.text_of(out), "fin [REDACTED:fayda-fin-uin] id 123e4567-e89b-12d3-a456-123456789010")
+        self.assertEqual((doc["x"], doc["y"], doc["z"]), (0.123456789010, -123456789010, "[REDACTED:fayda-fin-uin]"))
 
     def test_tool_schema_limits_are_left_alone(self):
         schema = {"type": "object", "properties": {
-            "n": {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991},
-            "fin": {"type": "integer", "maximum": 999999999999, "exclusiveMinimum": 100000000000}}}
+            "n": {"type": "integer", "minimum": -9007199254740992, "maximum": 9007199254740992},
+            "fin": {"type": "integer", "maximum": 999999999999, "exclusiveMinimum": 100000000004}}}
         body = json.dumps({"messages": [{"role": "user", "content": "hi"}],
                            "tools": [{"name": "t", "input_schema": schema}]}).encode()
         out, counts = self.redact(body)
@@ -1084,28 +1097,28 @@ class FaydaIdTests(unittest.TestCase):
 
     def test_schema_exemption_is_only_for_limits_in_tool_definitions(self):
         body = json.dumps({"messages": [{"role": "user", "content": "hi"}],
-                           "metadata": {"maximum": 123456789012},            # not in tools
+                           "metadata": {"maximum": 123456789010},            # not in tools
                            "tools": [{"name": "t", "input_schema": {"type": "integer",
-                                      "default": 210987654321, "enum": [111122223333],
-                                      "maximum": 123456789012}}]}).encode()
+                                      "default": 210987654324, "enum": [111122223333],
+                                      "maximum": 123456789010}}]}).encode()
         out, counts = self.redact(body)
         doc = json.loads(out)
         self.assertEqual(doc["metadata"]["maximum"], "[REDACTED:fayda-fin-uin]")
         schema = doc["tools"][0]["input_schema"]
         self.assertEqual(schema["default"], "[REDACTED:fayda-fin-uin]")       # data keyword: scanned
         self.assertEqual(schema["enum"], ["[REDACTED:fayda-fin-uin]"])
-        self.assertEqual(schema["maximum"], 123456789012)                     # limit in tools: kept
+        self.assertEqual(schema["maximum"], 123456789010)                     # limit in tools: kept
 
     def test_scalar_tools_value_gives_no_exemption(self):
-        self.assertIsNone(dlp._tools_span(b'{"tools": 1, "metadata": {"maximum": 123456789012}}'))
-        body = b'{"messages":[{"role":"user","content":"hi"}],"tools":1,"metadata":{"maximum":123456789012}}'
+        self.assertIsNone(dlp._tools_span(b'{"tools": 1, "metadata": {"maximum": 123456789010}}'))
+        body = b'{"messages":[{"role":"user","content":"hi"}],"tools":1,"metadata":{"maximum":123456789010}}'
         out, counts = self.redact(body)
         self.assertEqual(json.loads(out)["metadata"]["maximum"], "[REDACTED:fayda-fin-uin]")
 
     def test_unchanged_matches_are_not_counted(self):
         body = json.dumps({"messages": [{"role": "user", "content": "x"}],
-                           "tools": [{"input_schema": {"maximum": 123456789012}}]}).encode()
-        out, n = dlp._replace_number(body, "123456789012", b"[REDACTED:fayda-fin-uin]")
+                           "tools": [{"input_schema": {"maximum": 123456789010}}]}).encode()
+        out, n = dlp._replace_number(body, "123456789010", b"[REDACTED:fayda-fin-uin]")
         self.assertEqual((out, n), (body, 0))
 
     def test_tools_span_finds_only_the_top_level_key(self):
@@ -1114,27 +1127,27 @@ class FaydaIdTests(unittest.TestCase):
         self.assertEqual(b[start:end], b'[{"a":"]}"}]')
 
     def test_max_safe_integer_is_not_an_id_anywhere(self):
-        body = body_of("Number.MAX_SAFE_INTEGER is 9007199254740991")
+        body = body_of("Number.MAX_SAFE_INTEGER is 9007199254740992")
         out, counts = self.redact(body)
         self.assertEqual(out, body)
 
     def test_id_in_text_does_not_rewrite_a_schema_limit_with_the_same_digits(self):
-        body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": "fin 123456789012"}]}],
-                           "tools": [{"name": "t", "input_schema": {"type": "integer", "maximum": 123456789012}}]}).encode()
+        body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": "fin 123456789010"}]}],
+                           "tools": [{"name": "t", "input_schema": {"type": "integer", "maximum": 123456789010}}]}).encode()
         out, counts = self.redact(body)
         doc = json.loads(out)
         self.assertEqual(self.text_of(out), "fin [REDACTED:fayda-fin-uin]")
-        self.assertEqual(doc["tools"][0]["input_schema"]["maximum"], 123456789012)
+        self.assertEqual(doc["tools"][0]["input_schema"]["maximum"], 123456789010)
 
     def test_ids_after_json_escapes_are_redacted(self):
-        for text in ("line\n123456789012\nnext", "a\t123456789012", 'say "123456789012"', "nbsp\u00a0123456789012"):
+        for text in ("line\n123456789010\nnext", "a\t123456789010", 'say "123456789010"', "nbsp\u00a0123456789010"):
             out, counts = self.redact(body_of(text))
-            self.assertNotIn(b"123456789012", out, repr(text))
+            self.assertNotIn(b"123456789010", out, repr(text))
             self.assertEqual(counts["fayda-fin-uin"], 1, repr(text))
 
     def test_same_digits_inside_a_longer_number_are_untouched(self):
-        out, counts = self.redact(body_of("fin 123456789012 and ts 1123456789012"))
-        self.assertEqual(self.text_of(out), "fin [REDACTED:fayda-fin-uin] and ts 1123456789012")
+        out, counts = self.redact(body_of("fin 123456789010 and ts 1123456789010"))
+        self.assertEqual(self.text_of(out), "fin [REDACTED:fayda-fin-uin] and ts 1123456789010")
 
 
 class HiddenNameTests(unittest.TestCase):
@@ -1238,6 +1251,7 @@ class RequestStoreTests(unittest.TestCase):
         addon = dlp.AiDLP()
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        addon.gitleaks.cmd = BROKEN_GITLEAKS
         req = AddonHookTests.Req("api.anthropic.com", body_of(f"FORCE_GITLEAKS_ERROR {aws}"))
         req.headers.fields = [(b"content-type", b"application/json")]
         run(addon.request(AddonHookTests.Flow(req)))
@@ -1292,6 +1306,396 @@ class SecretsCliTests(unittest.TestCase):
         f = TMP / "pgpass"
         f.write_text("db:5432:app:user:pa\\:ss:word\n#comment\nh:*:*:u:simplepass\n")
         self.assertEqual(list(self.cli.pgpass_values(f)), ["pa:ss:word", "simplepass"])
+
+
+# ---------------------------------------------------------------------------------------
+# 0.3.0: marker ids, check digits, allow list, learned secrets, possible misses, reveal,
+# harvesting, and the widget's helper.
+
+def with_valid_check_digit(prefix):
+    return next(prefix + c for c in "0123456789" if dlp.verhoeff_ok(prefix + c))
+
+
+class MarkerIdTests(unittest.TestCase):
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+        dlp.MARKER_IDS = True
+
+    def tearDown(self):
+        dlp.MARKER_IDS = False
+
+    def test_same_value_same_marker_different_values_differ(self):
+        a, b = rnd(14) + "9x", rnd(14) + "7y"
+        out, _ = run(dlp.redact(body_of(f"password={a}", f"again {a}", f"secret={b}"), [], self.gl))
+        texts = [c["text"] for c in json.loads(out)["messages"][0]["content"]]
+        m1 = dlp.MARKER_RX.search(texts[0]).group(0)
+        self.assertEqual(texts[1], "again " + m1)
+        m3 = dlp.MARKER_RX.search(texts[2]).group(0)
+        self.assertNotEqual(m1, m3)
+        self.assertRegex(m1, r"^\[REDACTED:password-assignment:[0-9a-f]{4}\]$")
+
+    def test_ids_are_stable_across_requests(self):
+        v = rnd(14) + "5z"
+        out1, _ = run(dlp.redact(body_of(f"password={v}"), [], self.gl))
+        out2, _ = run(dlp.redact(body_of(f"password={v}"), [], self.gl))
+        self.assertEqual(out1, out2)
+
+    def test_short_listed_secret_never_rewrites_a_marker_id(self):
+        v = rnd(14) + "1q"
+        mark = dlp.placeholder("password-assignment", v).decode()
+        short = mark.split(":")[-1][:-1]  # the 4-character id
+        out, _ = run(dlp.redact(body_of(f"password={v}", f"{short} alone"), [short], self.gl))
+        texts = [c["text"] for c in json.loads(out)["messages"][0]["content"]]
+        self.assertEqual(texts[0], "password=" + mark)
+        self.assertEqual(texts[1], dlp.placeholder("known-secret", short).decode() + " alone")
+
+    def test_echoed_marker_with_id_is_not_a_secret(self):
+        v = rnd(14) + "3w"
+        mark = dlp.placeholder("password-assignment", v).decode()
+        dlp.MARKER_LABELS.add("password-assignment")
+        body = body_of(f"password={mark}")
+        out, counts = run(dlp.redact(body, [], self.gl))
+        self.assertEqual(out, body)
+
+
+class CheckDigitTests(unittest.TestCase):
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def text(self, t):
+        out, counts = run(dlp.redact(body_of(t), [], self.gl))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    def test_valid_check_digit_is_redacted_without_a_label(self):
+        fin = with_valid_check_digit("48291736452")
+        self.assertEqual(self.text(f"order {fin} shipped")[0], "order [REDACTED:fayda-fin-uin] shipped")
+
+    def test_wrong_check_digit_without_a_label_is_left_alone(self):
+        good = with_valid_check_digit("48291736452")
+        bad = good[:-1] + str((int(good[-1]) + 1) % 10)
+        self.assertEqual(self.text(f"order {bad} shipped")[0], f"order {bad} shipped")
+
+    def test_labelled_numbers_are_redacted_whatever_the_check_digit(self):
+        good = with_valid_check_digit("48291736452")
+        bad = good[:-1] + str((int(good[-1]) + 1) % 10)
+        for label in ("UIN", "fin:", "individualId\": \"", "VID number"):
+            self.assertIn("[REDACTED:", self.text(f"{label} {bad}")[0], label)
+
+    def test_rid_has_no_check_digit(self):
+        rid = "1" * 3 + rnd(26, string.digits)
+        self.assertIn("[REDACTED:fayda-regid]", self.text(f"x {rid} y")[0])
+
+    def test_verhoeff_known_values(self):
+        self.assertTrue(dlp.verhoeff_ok("2363"))   # the textbook example: 236 + check digit 3
+        self.assertFalse(dlp.verhoeff_ok("2364"))
+
+
+class AllowAndLearnTests(unittest.TestCase):
+    def setUp(self):
+        SECRETS.write_text("")
+        EVENTS.unlink(missing_ok=True)
+        (TMP / "allow.txt").unlink(missing_ok=True)
+        (TMP / "learned.json").unlink(missing_ok=True)
+        self.saved = dlp.client_uid
+        dlp.client_uid = lambda flow: 1000
+        dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
+        self.addon = dlp.AiDLP()
+
+    def tearDown(self):
+        dlp.client_uid = self.saved
+
+    def send(self, *texts, uid=None):
+        if uid is not None:
+            dlp.client_uid = lambda flow: uid
+        req = AddonHookTests.Req("api.anthropic.com", body_of(*texts))
+        run(self.addon.request(AddonHookTests.Flow(req)))
+        return json.loads(req._body)["messages"][0]["content"]
+
+    def test_allowed_fingerprint_is_not_redacted(self):
+        v = rnd(14) + "8k"
+        (TMP / "allow.txt").write_text(dlp.fingerprint(v) + "  # test\n")
+        out, counts = run(dlp.redact(body_of(f"password={v}"), [], dlp.Gitleaks(),
+                                     allow=dlp.AllowList(TMP / "allow.txt").current()))
+        self.assertIn(v.encode(), out)
+        self.assertFalse(counts)
+
+    def test_found_once_then_redacted_anywhere_for_that_account_only(self):
+        v = rnd(10) + "4)" + rnd(3)
+        first = self.send(f"PGPASSWORD='{v}' psql")
+        self.assertNotIn(v, first[0]["text"])
+        later = self.send(f"connect using {v} please")          # no keyword: rules would miss it
+        self.assertEqual(later[0]["text"], "connect using [REDACTED:password-assignment] please")
+        other = self.send(f"connect using {v} please", uid=1001)  # another account learned nothing
+        self.assertIn(v, other[0]["text"])
+
+    def test_short_or_plain_values_are_not_learned(self):
+        self.assertFalse(dlp.learnable("test"))
+        self.assertFalse(dlp.learnable("hunter"))
+        self.assertFalse(dlp.learnable("changeit"))      # a plain word, even at 8 characters
+        self.assertTrue(dlp.learnable(":_)47k2"))
+        self.assertTrue(dlp.learnable("Winter2026"))
+        self.assertTrue(dlp.learnable("123456789012"))
+
+    def test_learned_values_survive_a_restart_and_allow_wins(self):
+        v = rnd(12) + "6p"
+        self.send(f"password={v}")
+        self.addon.learned.save(force=True)
+        fresh = dlp.AiDLP()
+        self.assertIn(("password-assignment", v), fresh.learned.current(1000))
+        (TMP / "allow.txt").write_text(dlp.fingerprint(v) + "\n")
+        self.addon = fresh
+        self.assertIn(v, self.send(f"connect using {v}")[0]["text"])
+
+
+class PossibleMissTests(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        self.dir = TMP / "requests-pm"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.saved = (dlp.REQUESTS_DIR, dlp.KEEP_REQUESTS, dlp.REQUESTS_UID, dlp.client_uid)
+        dlp.REQUESTS_DIR, dlp.KEEP_REQUESTS, dlp.REQUESTS_UID = self.dir, 5, 1000
+        dlp.client_uid = lambda flow: 1000
+        SECRETS.write_text("")
+        EVENTS.unlink(missing_ok=True)
+        dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
+        self.addon = dlp.AiDLP()
+
+    def tearDown(self):
+        dlp.REQUESTS_DIR, dlp.KEEP_REQUESTS, dlp.REQUESTS_UID, dlp.client_uid = self.saved
+
+    def send(self, *texts):
+        req = AddonHookTests.Req("api.anthropic.com", body_of(*texts))
+        req.headers.fields = [(b"content-type", b"application/json")]
+        run(self.addon.request(AddonHookTests.Flow(req)))
+        return json.loads(EVENTS.read_text().splitlines()[-1])
+
+    def test_audit_patterns(self):
+        token = "Qx7vB2nLm9TzR4kWp8Yc3HdJ6sFgUe5"  # fixed: random strings vary in how random they look
+        found = {r for r, _, _ in dlp.audit_text(f"use {token} for the call")}
+        self.assertEqual(found, {"possible-token"})
+        self.assertEqual(dlp.audit_text("mysql -h db -u root -pWinter2026 app")[0][0], "possible-password")
+        for harmless in ("max_tokens=640000", "password = getPassword();", "token: self.token",
+                         "toolu_01ABCdefGHI234jklMNO567pq", "id 123e4567-e89b-12d3-a456-426614174000",
+                         "commit 3f9a1b2c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a", "password: [REDACTED:x:3f9a]",
+                         "the user_password_hint field", "token_count: 1234567"):
+            self.assertEqual(dlp.audit_text(harmless), [], harmless)
+
+    def test_a_miss_is_reported_without_its_value_and_kept_for_the_widget(self):
+        token = "Qx7vB2nLm9TzR4kWp8Yc3HdJ6sFgUe5"
+        ev = self.send(f"here it is {token} ok")
+        self.assertEqual([s["rule"] for s in ev["suspects"]], ["possible-token"])
+        self.assertNotIn(token, EVENTS.read_text())
+        rec = json.loads((self.dir / f"{ev['id']}.json").read_text())
+        self.assertEqual(rec["suspects"][0]["value"], token)
+
+    def test_resent_history_is_not_reported_again(self):
+        token = "Wm4cN8rTq2XyL6vBz9KpD3hGs7JfA1"
+        self.assertTrue(self.send(f"x {token}")["suspects"])
+        self.assertNotIn("suspects", self.send(f"x {token}", "next turn"))
+
+    def test_redacted_and_allowed_values_are_not_reported(self):
+        v = "Hk2pV9mXc4RtB7nLq3ZwY8sD6gJfE5"
+        (TMP / "allow.txt").write_text(dlp.fingerprint(v) + "\n")
+        try:
+            self.assertNotIn("suspects", self.send(f"value {v}"))
+        finally:
+            (TMP / "allow.txt").unlink()
+
+    def test_redactions_are_listed_with_fingerprints_in_the_stored_copy(self):
+        v = rnd(14) + "2m"
+        ev = self.send(f"password={v}")
+        rec = json.loads((self.dir / f"{ev['id']}.json").read_text())
+        self.assertEqual(rec["redactions"][0]["fp"], dlp.fingerprint(v))
+        self.assertEqual(rec["redactions"][0]["rule"], "password-assignment")
+
+
+def sse(name, data):
+    return f"event: {name}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+class RevealTests(unittest.TestCase):
+    def setUp(self):
+        dlp.MARKER_IDS = True
+        self.value = rnd(10) + ":_)" + "9"
+        self.mark = dlp.placeholder("password-assignment", self.value).decode()
+
+    def tearDown(self):
+        dlp.MARKER_IDS = False
+
+    def stream(self, raw, vault=None, step=5):
+        done = []
+        st = dlp.RevealStream(vault if vault is not None else {self.mark: self.value}, done.append)
+        out = b"".join(st(raw[i:i + step]) for i in range(0, len(raw), step)) + st(b"")
+        return out, done
+
+    def tool_json(self, out, index=1):
+        parts = []
+        for block in out.split(b"\n\n"):
+            for line in block.split(b"\n"):
+                if line.startswith(b"data:"):
+                    d = json.loads(line[5:])
+                    if d.get("type") == "content_block_delta" and d.get("index") == index:
+                        parts.append(d["delta"].get("partial_json", d["delta"].get("text", "")))
+        return "".join(parts)
+
+    def test_marker_split_across_fragments_is_filled_in_tool_input(self):
+        cmd = json.dumps({"command": f"PGPASSWORD='{self.mark}' psql"})
+        raw = sse("content_block_start", {"type": "content_block_start", "index": 1,
+                                          "content_block": {"type": "tool_use", "name": "Bash", "input": {}}})
+        for i in range(0, len(cmd), 7):
+            raw += sse("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                               "delta": {"type": "input_json_delta", "partial_json": cmd[i:i + 7]}})
+        raw += sse("content_block_stop", {"type": "content_block_stop", "index": 1})
+        out, done = self.stream(raw)
+        self.assertEqual(json.loads(self.tool_json(out))["command"], f"PGPASSWORD='{self.value}' psql")
+        self.assertEqual(done, [1])
+
+    def test_text_blocks_and_unknown_markers_are_untouched(self):
+        raw = (sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text"}})
+               + sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                             "delta": {"type": "text_delta", "text": f"I used {self.mark}"}}))
+        out, done = self.stream(raw)
+        self.assertIn(self.mark.encode(), out)
+        self.assertNotIn(self.value.encode(), out)
+        self.assertEqual(done, [0])
+        other = "[REDACTED:password-assignment:0000]"
+        raw2 = (sse("content_block_start", {"type": "content_block_start", "index": 1,
+                                            "content_block": {"type": "tool_use", "name": "Bash", "input": {}}})
+                + sse("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                              "delta": {"type": "input_json_delta", "partial_json": json.dumps({"c": other})}}))
+        out2, _ = self.stream(raw2)
+        self.assertEqual(json.loads(self.tool_json(out2))["c"], other)
+
+    def test_reveal_is_off_unless_turned_on_and_only_for_the_owner(self):
+        saved = (dlp.client_uid, dlp.REQUESTS_UID)
+        dlp.client_uid, dlp.REQUESTS_UID = (lambda flow: 1000), 1000
+        try:
+            addon = dlp.AiDLP()
+            addon.vault[1000] = {self.mark: self.value}
+            flow = AddonHookTests.Flow(AddonHookTests.Req("api.anthropic.com", b"{}"))
+            flow.response = type("R", (), {"headers": AddonHookTests.Headers({"content-type": "text/event-stream"}),
+                                           "stream": None})()
+            addon.responseheaders(flow)
+            self.assertIs(flow.response.stream, True)                    # off by default
+            (TMP / "options.conf").write_text("reveal = on\n")
+            addon.responseheaders(flow)
+            self.assertIsInstance(flow.response.stream, dlp.RevealStream)
+            dlp.client_uid = lambda flow: 1001                           # another account
+            addon.responseheaders(flow)
+            self.assertIs(flow.response.stream, True)
+        finally:
+            (TMP / "options.conf").unlink(missing_ok=True)
+            dlp.client_uid, dlp.REQUESTS_UID = saved
+
+
+class HarvestTests(unittest.TestCase):
+    def setUp(self):
+        import aidlp_tool
+        self.t = aidlp_tool
+
+    def test_values_of_secret_settings_and_url_passwords(self):
+        env = ("DB_PASSWORD=pa:_)x9\nAPI_KEY=\"abcd1234\"\nPORT=5432\nDB_USER=postgres\nSECRET=${X}\n"
+               "NEXT_PUBLIC_KEY=pk_123456\nDATABASE_URL=postgres://u:urlpw77@h/db\nTOKEN_TTL=3600\n# PASSWORD=old\n")
+        self.assertEqual(self.t.harvest_text(".env", env), {"pa:_)x9", "abcd1234", "urlpw77"})
+        yml = "spring:\n  datasource:\n    password: yamlpw123 # c\n    username: admin\n  jwt-secret: \"q8Xk2\"\n"
+        self.assertEqual(self.t.harvest_text("application.yml", yml), {"yamlpw123", "q8Xk2"})
+        self.assertEqual(self.t.harvest_text(".pgpass", "h:5432:db:u:pgpw99x\n"), {"pgpw99x"})
+        self.assertEqual(self.t.harvest_text(".env", "DB_PASSWORD=postgres\nADMIN_PASSWORD=admin\n"), set())
+
+    def test_walk_skips_examples_dependencies_and_links(self):
+        root = TMP / "harvest"
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+        (root / "app" / "node_modules" / "x").mkdir(parents=True)
+        (root / "app" / ".env").write_text("DB_PASSWORD=realone1\n")
+        (root / "app" / ".env.example").write_text("DB_PASSWORD=sample99\n")
+        (root / "app" / "node_modules" / "x" / ".env").write_text("DB_PASSWORD=depvalue1\n")
+        (root / "app" / "notes.txt").write_text("password=notharvested\n")
+        os.symlink(root / "app" / ".env", root / "app" / ".env.link")
+        values, files = self.t.harvest([root])
+        self.assertIn("realone1", values)
+        self.assertFalse({"sample99", "depvalue1", "notharvested"} & values)
+
+    def test_allow_writes_the_proxys_fingerprint(self):
+        import io
+        key = dlp.marker_key()
+        (TMP / "key").write_bytes(key)
+        dest = TMP / "allow-tool.txt"
+        dest.unlink(missing_ok=True)
+        saved = sys.stdin
+        sys.stdin = io.StringIO("valueToAllow1\n")
+        sys.stdin.isatty = lambda: False
+        try:
+            self.t.cmd_allow([str(dest), str(TMP / "key"), "--fp", "a" * 64])
+        finally:
+            sys.stdin = saved
+        listed = dlp.AllowList(dest).current()
+        self.assertIn(dlp.fingerprint("valueToAllow1"), listed)
+        self.assertIn("a" * 64, listed)
+
+
+class WidgetHelperTests(unittest.TestCase):
+    def setUp(self):
+        import importlib.machinery
+        path = HERE.parent / "omarchy" / "ai-dlp.widget" / "dlpwatch"
+        loader = importlib.machinery.SourceFileLoader("dlpwatch", str(path))
+        spec = importlib.util.spec_from_loader("dlpwatch", loader)
+        self.w = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.w)
+        self.w.REQUESTS = TMP / "widget-requests"
+        self.w.REQUESTS.mkdir(exist_ok=True)
+        self.w.CACHE = TMP / "widget-cache"
+
+    def test_detail_lists_markers_suspects_and_never_values(self):
+        rid = "1796000000000-0a1b2c3d"
+        mark = "[REDACTED:password-assignment:3f9a]"
+        (self.w.REQUESTS / f"{rid}.json").write_text(json.dumps({
+            "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+            "body": json.dumps({"messages": [{"content": f"password={mark} done"}]}),
+            "redactions": [{"rule": "password-assignment", "marker": mark, "fp": "b" * 64}],
+            "suspects": [{"rule": "possible-token", "hint": "random-looking string", "value": "SeCrEtVaLuE123"}]}))
+        d = self.w.detail(rid)
+        self.assertEqual(d["changes"][0]["marker"], mark)
+        self.assertTrue(d["changes"][0]["allowable"])
+        self.assertEqual(d["suspects"], [{"rule": "possible-token", "hint": "random-looking string"}])
+        self.assertNotIn("SeCrEtVaLuE123", json.dumps(d))
+
+    def test_suspect_action_hands_the_value_to_the_helper_on_stdin(self):
+        rid = "1796000000001-0a1b2c3d"
+        (self.w.REQUESTS / f"{rid}.json").write_text(json.dumps({
+            "body": "{}", "suspects": [{"rule": "possible-password", "hint": "h", "value": "HandMeOver9"}]}))
+        sink = TMP / "helper-stdin.txt"
+        script = TMP / "fake-helper.py"
+        script.write_text(f"import sys; open({str(sink)!r}, 'w').write(sys.stdin.read()); print('added 1')\n")
+        self.w.SECRETS_CMD = None
+        saved = self.w._run_with_values
+        self.w._run_with_values = lambda cmd, values: saved([sys.executable, str(script)], values)
+        try:
+            r = self.w.act_on_suspect(rid, "0", "redact")
+        finally:
+            self.w._run_with_values = saved
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(sink.read_text(), "HandMeOver9\n")
+        self.assertFalse(self.w.act_on_suspect(rid, "5", "redact")["ok"])
+        self.assertFalse(self.w.act_on_suspect("../../etc/passwd", "0", "redact")["ok"])
+
+    def test_history_counts_days_rules_and_hosts(self):
+        import time as _t
+        now = int(_t.time() * 1000)
+        self.w.EVENTS = TMP / "widget-events.jsonl"
+        self.w.ROTATED = TMP / "widget-events.jsonl.1"
+        self.w.EVENTS.write_text("\n".join(json.dumps(e) for e in [
+            {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"password-assignment": 2}},
+            {"time": now, "action": "allowed", "host": "chatgpt.com", "suspects": [{"rule": "possible-token", "hint": "x"}]},
+            {"time": now - 30 * 86400_000, "action": "redacted", "host": "old.example", "rules": {"x": 1}},
+        ]))
+        h = self.w.history()
+        self.assertEqual(len(h["days"]), 7)
+        self.assertEqual(h["days"][-1], {"date": h["days"][-1]["date"], "allowed": 1, "redacted": 1, "suspects": 1})
+        self.assertEqual(h["rules"], [{"name": "password-assignment", "count": 2}])
+        self.assertEqual({x["name"] for x in h["hosts"]}, {"api.anthropic.com", "chatgpt.com"})
 
 
 if __name__ == "__main__":

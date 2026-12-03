@@ -1,0 +1,16 @@
+# The installer sets up what a package cannot ship as plain files: the proxy's system
+# user, its certificate authority (made for the domains in /etc/ai-dlp/domains.txt) and
+# its trust, and the services. It keeps your domain list, secret lists and settings.
+
+post_install() {
+  AI_DLP_NO_PACMAN=1 /usr/share/ai-dlp/linux/install.sh
+  echo "Turn routing on with: ai-dlp on"
+}
+
+post_upgrade() {
+  AI_DLP_NO_PACMAN=1 /usr/share/ai-dlp/linux/install.sh
+}
+
+pre_remove() {
+  /usr/share/ai-dlp/linux/uninstall.sh
+}

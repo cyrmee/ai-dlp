@@ -1,0 +1,9 @@
+[Unit]
+Description=ai-dlp: collect secret values from your project folders
+After=ai-dlp-proxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/ai-dlp/harvest
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,5 @@
+#!/bin/bash
+# Root helper: mark values (on stdin) or fingerprints (--fp HEX) as not secret, so the
+# proxy no longer redacts or reports them. Run by `ai-dlp allow` and the bar widget.
+set -euo pipefail
+exec /usr/bin/python3 -I /etc/ai-dlp/aidlp_tool.py allow /etc/ai-dlp/allow.txt /var/lib/ai-dlp/marker.key "$@"

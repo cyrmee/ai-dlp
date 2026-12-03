@@ -19,8 +19,12 @@ if [[ -f /etc/systemd/system/claude-dlp-proxy.service ]]; then
   exit 1
 fi
 
-step "Installing mitmproxy, gitleaks and OCR tools (tesseract, poppler) from the Arch repos"
-pacman -S --needed --noconfirm mitmproxy gitleaks python-cryptography tesseract tesseract-data-eng poppler
+# The Arch package (packaging/arch) installs the dependencies itself and runs this with
+# AI_DLP_NO_PACMAN=1 (pacman cannot be called from inside a pacman transaction).
+if [[ ${AI_DLP_NO_PACMAN:-0} != 1 ]]; then
+  step "Installing mitmproxy, gitleaks and OCR tools (tesseract, poppler) from the Arch repos"
+  pacman -S --needed --noconfirm mitmproxy gitleaks python-cryptography tesseract tesseract-data-eng poppler
+fi
 
 step "Creating system user ai-dlp"
 install -Dm644 "$SRC/ai-dlp.sysusers" /etc/sysusers.d/ai-dlp.conf
@@ -37,10 +41,18 @@ if ! grep -qE '^\s*relay ' "$ETC/domains.txt"; then
     sed -n '/^# --- Relayed, not inspected/,$p' "$CORE/domains.txt"; } >> "$ETC/domains.txt"
 fi
 [[ -f $ETC/secrets.txt ]] || install -m640 -o root -g ai-dlp /dev/null "$ETC/secrets.txt"
-install -Dm755 "$SRC/merge-secrets" /usr/local/lib/ai-dlp/merge-secrets
+[[ -f $ETC/harvested.txt ]] || install -m640 -o root -g ai-dlp /dev/null "$ETC/harvested.txt"
+[[ -f $ETC/allow.txt ]] || printf '# Fingerprints of values marked as not secret (ai-dlp allow, or the bar widget).\n' \
+  | install -m644 -o root -g root /dev/stdin "$ETC/allow.txt"
+[[ -f $ETC/options.conf ]] || printf '# ai-dlp options. reveal = on fills redacted values back into tool calls\n# the model writes (see the README). Change with: ai-dlp reveal on|off\nreveal = off\n' \
+  | install -m644 -o root -g root /dev/stdin "$ETC/options.conf"
+for helper in merge-secrets harvest allow-values set-option; do
+  install -Dm755 "$SRC/$helper" "/usr/local/lib/ai-dlp/$helper"
+done
 install -Dm755 "$SRC/ai-dlp" /usr/local/bin/ai-dlp
 install -Dm755 "$SRC/ai-dlp-secrets" /usr/local/bin/ai-dlp-secrets
-install -m644 "$SRC/ai-dlp-proxy.service" "$SRC/ai-dlp-firewall.service" /etc/systemd/system/
+install -m644 "$SRC/ai-dlp-proxy.service" "$SRC/ai-dlp-firewall.service" \
+  "$SRC/ai-dlp-harvest.service" "$SRC/ai-dlp-harvest.timer" /etc/systemd/system/
 
 step "Chrome/Chromium: no QUIC and no Encrypted Client Hello (both would hide or skip the proxy)"
 for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
@@ -60,11 +72,11 @@ old_ca=$(mktemp); new_ca=$(mktemp); trap 'rm -f "$old_ca" "$new_ca"' EXIT
 [[ -f $ETC/ca.pem ]] && cp "$ETC/ca.pem" "$old_ca" || : > "$old_ca"
 # $STATE belongs to the proxy user, so the CA is made AS that user: root never creates,
 # follows or reads files there. The public certificate comes back on stdout.
-result=$(runuser -u ai-dlp -- python3 -I "$ETC/make_ca.py" "$ETC/domains.txt" "$STATE" -)
+result=$(runuser -u ai-dlp -- /usr/bin/python3 -I "$ETC/make_ca.py" "$ETC/domains.txt" "$STATE" -)
 sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' <<< "$result" > "$new_ca"
 # Never trust what the unprivileged side returned without checking it as root: exactly
 # one CA certificate whose critical name constraints are exactly the listed domains.
-python3 -I "$ETC/make_ca.py" --verify "$new_ca" "$ETC/domains.txt" \
+/usr/bin/python3 -I "$ETC/make_ca.py" --verify "$new_ca" "$ETC/domains.txt" \
   || { echo "Refusing to trust the certificate returned for the proxy (see above)." >&2; exit 1; }
 grep -E '^(domains|ca): ' <<< "$result"
 install -m644 -o root -g root "$new_ca" "$ETC/ca.pem"
@@ -95,6 +107,9 @@ owner=${SUDO_USER:-}
 [[ -z $owner && -n ${PKEXEC_UID:-} ]] && owner=$(id -nu "$PKEXEC_UID" 2>/dev/null || true)
 install -d -m 755 -o ai-dlp -g ai-dlp /var/log/ai-dlp
 install -d -m 750 -o ai-dlp -g ai-dlp /var/log/ai-dlp/requests
+if [[ -z $owner && -f $ETC/owner ]]; then
+  owner=$(cat "$ETC/owner")   # e.g. run by pacman: keep the account chosen at first install
+fi
 if [[ -n $owner && $owner != root ]] && command -v setfacl >/dev/null; then
   setfacl -m "u:$owner:rx" -d -m "u:$owner:r" /var/log/ai-dlp/requests
   find /var/log/ai-dlp/requests -type f -exec setfacl -m "u:$owner:r" {} +
@@ -103,6 +118,20 @@ if [[ -n $owner && $owner != root ]] && command -v setfacl >/dev/null; then
   printf '[Service]\nEnvironment=AI_DLP_REQUESTS_UID=%s\n' "$(id -u "$owner")" \
     > /etc/systemd/system/ai-dlp-proxy.service.d/requests.conf
   echo "Keeping request details for $owner only (readable by ai-dlp and $owner)"
+  echo "$owner" > "$ETC/owner"
+  # Harvesting: folders the owner lists are scanned for secret values (as the owner).
+  ohome=$(getent passwd "$owner" | cut -d: -f6)
+  if [[ -n $ohome && ! -e $ohome/.config/ai-dlp/harvest.conf ]]; then
+    runuser -u "$owner" -- mkdir -p "$ohome/.config/ai-dlp"
+    printf '# Folders ai-dlp scans for secret values (.env files, configs), one per line.\n# Add with: ai-dlp harvest add ~/source\n' \
+      | runuser -u "$owner" -- tee "$ohome/.config/ai-dlp/harvest.conf" >/dev/null
+  fi
+  # Keep an installed copy of the Omarchy widget up to date (as the owner).
+  widget="$ohome/.config/omarchy/plugins/ai-dlp.widget"
+  if [[ -d $widget && -d $SRC/../omarchy/ai-dlp.widget ]]; then
+    runuser -u "$owner" -- cp -r "$SRC/../omarchy/ai-dlp.widget/." "$widget/"
+    echo "Updated the Omarchy widget in $widget (it asks for a shell restart if needed)."
+  fi
 else
   rm -f /etc/systemd/system/ai-dlp-proxy.service.d/requests.conf
   echo "NOTE: could not tell which user to give access; request details are not kept." >&2
@@ -111,6 +140,7 @@ fi
 step "Starting the proxy"
 systemctl daemon-reload
 systemctl enable ai-dlp-proxy
+systemctl enable --now ai-dlp-harvest.timer
 systemctl restart ai-dlp-proxy   # also picks up an updated addon/unit on re-install
 sleep 2
 if ! systemctl is-active -q ai-dlp-proxy; then
@@ -136,8 +166,9 @@ cat <<EOF
 Installed. Inspected domains: see \`ai-dlp domains\`.
 
 Next steps:
-  1. Add your own secret values (exact match, on top of gitleaks):
-       ai-dlp add-secrets path/to/.env        # see ai-dlp add-secrets --help
+  1. Let ai-dlp pick up the secret values in your projects (.env files, configs):
+       ai-dlp harvest add ~/source            # rescanned every 15 minutes
+     or add values by hand:  ai-dlp add-secrets path/to/.env
   2. Turn routing on:        ai-dlp on
   3. Check it works:         ai-dlp test --claude
   4. Claude Code: add  "env": {"NODE_EXTRA_CA_CERTS": "$ETC/ca.pem"}  to ~/.claude/settings.json

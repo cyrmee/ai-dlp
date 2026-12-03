@@ -10,8 +10,18 @@
   aidlp_tool.py domains DOMAINS_FILE CA_PEM
       lists each domain and whether the CA covers it (only covered ones are inspected).
   aidlp_tool.py add-secrets DEST [--pgpass FILE] [ENV_FILE ...]   (values also read from stdin)
-      merges secret values (8+ characters) into the exact-match list DEST. Run with
+      merges secret values (4+ characters) into the exact-match list DEST. Run with
       the rights needed to write DEST (root / Administrator). Prints counts only.
+  aidlp_tool.py harvest-values CONFIG
+      prints, one per line, the secret values found in the folders CONFIG lists (.env
+      files, configs, .pgpass/.netrc): values of password/secret/token/key settings and
+      passwords in connection URLs. Run as the folders' owner; the output goes to
+      write-list, never to a terminal (`ai-dlp harvest` prints counts only).
+  aidlp_tool.py write-list DEST
+      replaces the list DEST with the values on stdin (root; used for harvested.txt).
+  aidlp_tool.py allow DEST KEYFILE [--fp HEX ...]
+      adds the fingerprints of values on stdin (and/or --fp fingerprints) to the
+      not-secret list DEST. KEYFILE is the proxy's marker key. Prints counts only.
 """
 
 from __future__ import annotations
@@ -26,6 +36,7 @@ import ssl
 import string
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -215,8 +226,212 @@ def cmd_add_secrets(args: list[str]) -> int:
     return 0
 
 
+# --- harvesting -------------------------------------------------------------------------
+HARVEST_KEY = re.compile(r"(?i)(pass(word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+                         r"|credentials?|auth[_-]?(key|token|secret|pass)|client[_-]?secret|signing[_-]?key"
+                         r"|encryption[_-]?key|master[_-]?key|salt|dsn)")
+# Settings whose values are not secret even though the key matches (public keys, ids, names).
+HARVEST_KEY_SKIP = re.compile(r"(?i)(public|publishable|_id$|_ids$|username|user_name|_user$|_url$|_uri$|_host$"
+                              r"|_port$|_path$|_file$|_dir$|_name$|_type$|_method$|_mode$|expir|ttl|timeout|length"
+                              r"|enabled|_header|issuer|audience|algorithm|realm|scope|_limit|_max|_min|_count"
+                              r"|endpoint|url$|uri$|logger|level|class|content|policy|format|prefix|suffix|version"
+                              r"|strength|regex|pattern|hint|label|reset|provider|store[_-]?type|validity)")
+HARVEST_URL_PW = re.compile(r"(?i)[a-z][a-z0-9+.\-]{1,20}://[^\s:/@\"']{1,64}:([^\s@/\"']{3,128})@")
+HARVEST_PLACEHOLDER = re.compile(
+    r"(?i)^(null|none|nil|true|false|undefined|empty|string|required|optional|changeme|change_me|password|passwd"
+    r"|secret|example|placeholder|redacted|todo|xxx+|\*+|\.+|<[^>]*>|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*"
+    r"|\$\([^)]*\)|\{\{.*\}\}|%\([^)]*\)s|(your|my)[_-]?.*|\[REDACTED:[^\]]*\]|[0-9]{1,5})$")
+HARVEST_FILES = re.compile(
+    r"^(\.env(\.[A-Za-z0-9_-]+)?|.*\.env|.*\.properties|application[A-Za-z0-9_.-]*\.ya?ml|bootstrap[A-Za-z0-9_.-]*\.ya?ml"
+    r"|docker-compose[A-Za-z0-9_.-]*\.ya?ml|compose[A-Za-z0-9_.-]*\.ya?ml|values[A-Za-z0-9_.-]*\.ya?ml"
+    r"|secrets?[A-Za-z0-9_.-]*\.(ya?ml|json|toml|ini|conf)|.*\.tfvars|\.pgpass|\.netrc|\.my\.cnf|credentials"
+    r"|config\.(json|toml|ya?ml|ini))$")
+HARVEST_SKIP_FILES = re.compile(r"(?i)(example|sample|template|dist|defaults?)(\.|$)")
+HARVEST_SKIP_DIRS = {".git", "node_modules", "target", "build", "dist", "out", "vendor", ".venv", "venv",
+                     "__pycache__", ".gradle", ".idea", ".next", ".cache", ".terraform", "site-packages", "bower_components"}
+HARVEST_MAX_FILE = 256 * 1024
+HARVEST_MAX_FILES = 20_000
+HARVEST_MAX_DEPTH = 8
+HARVEST_MAX_VALUES = 20_000
+# Plain words up to 11 letters (postgres, admin, changeit): defaults, not secrets worth
+# redacting in every conversation. Anything with a digit or symbol is kept.
+HARVEST_PLAIN = re.compile(
+    r"^([A-Za-z_\-./:]{1,40}"                  # words, identifiers, class/header names, mime types
+    r"|[0-9]{1,7}"                             # ports, timeouts, small numbers
+    r"|v?[0-9]+(\.[0-9]+)+([\-+][A-Za-z0-9.]+)?"  # versions
+    r"|[a-z][a-z0-9+.\-]*://[^@\s]*"            # URLs without credentials
+    r"|[a-z][a-z0-9_]*(\.[a-z0-9_]+)+)$")       # package names, hosts (com.example.auth, db.local)
+_ASSIGN = re.compile(r"""^\s*(?:export\s+)?(?:-\s+)?["']?([A-Za-z0-9_.\-\[\]]{1,120})["']?\s*[:=]\s*(.*?)\s*$""")
+
+
+def _clean_value(raw: str) -> str:
+    value = raw.strip()
+    if value[:1] in "'\"" and value[-1:] == value[:1] and len(value) >= 2:
+        return value[1:-1]
+    for sep in (" #", "\t#"):  # trailing comment of an unquoted value
+        if sep in value:
+            value = value.split(sep, 1)[0].rstrip()
+    return value.rstrip(",")
+
+
+def harvest_text(name: str, text: str):
+    """Secret values in one file's text: (setting values whose key names a secret, URL
+    passwords, .pgpass / .netrc passwords). Placeholders and references are skipped."""
+    found = set()
+    if name == ".pgpass":
+        found.update(_pgpass_values_text(text))
+    elif name == ".netrc":
+        found.update(re.findall(r"(?:^|\s)password\s+(\S+)", text))
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";", "//")):
+            continue
+        for m in HARVEST_URL_PW.finditer(line):
+            found.add(m.group(1))
+        m = _ASSIGN.match(line)
+        if not m:
+            continue
+        key, value = m.group(1), _clean_value(m.group(2))
+        if HARVEST_KEY.search(key) and not HARVEST_KEY_SKIP.search(key) and value \
+                and not value.startswith(("{", "[", "|", ">", "&", "*")) and " " not in value:
+            found.add(value)
+    # Plain words and short values (DB_PASSWORD=postgres in a dev .env) are skipped: redacting
+    # them everywhere would garble conversations about code. Add such values by hand if needed.
+    return {v for v in found if len(v) >= MIN_LEN and not HARVEST_PLACEHOLDER.match(v) and not HARVEST_PLAIN.match(v)}
+
+
+def _pgpass_values_text(text: str):
+    for raw in text.splitlines():
+        if not raw or raw.startswith("#"):
+            continue
+        fields, cur, esc = [], "", False
+        for ch in raw:
+            if esc:
+                cur, esc = cur + ch, False
+            elif ch == "\\":
+                esc = True
+            elif ch == ":" and len(fields) < 4:
+                fields.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        if len(fields) == 4:
+            yield cur
+
+
+def harvest_folders(config: Path) -> list[Path]:
+    """The folders listed in the harvest config: one path per line (~ allowed), # comments."""
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.append(Path(line).expanduser())
+    return out
+
+
+def harvest(folders: list[Path]) -> tuple[set[str], int]:
+    """(values, files read) from every matching file under the folders (and ~/.pgpass,
+    ~/.netrc). Symbolic links are not followed."""
+    values, files = set(), 0
+    home = Path.home()
+    extra = [home / ".pgpass", home / ".netrc"]
+    candidates = [p for p in extra if p.is_file() and not p.is_symlink()]
+    for top in folders:
+        if not top.is_dir():
+            continue
+        base = len(top.parts)
+        for root, dirs, names in os.walk(top):
+            depth = len(Path(root).parts) - base
+            dirs[:] = [d for d in dirs if d not in HARVEST_SKIP_DIRS and not d.startswith(".")
+                       and depth < HARVEST_MAX_DEPTH]
+            for n in names:
+                if HARVEST_FILES.match(n) and not HARVEST_SKIP_FILES.search(n):
+                    candidates.append(Path(root) / n)
+            if len(candidates) > HARVEST_MAX_FILES:
+                break
+    for path in candidates[:HARVEST_MAX_FILES]:
+        try:
+            if path.is_symlink() or path.stat().st_size > HARVEST_MAX_FILE:
+                continue
+            text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        except OSError:
+            continue
+        files += 1
+        values |= harvest_text(path.name, text)
+    return values, files
+
+
+def cmd_harvest_values(args: list[str]) -> int:
+    if len(args) != 1:
+        print(__doc__)
+        return 2
+    if sys.stdout.isatty():
+        print("Refusing to print secret values to a terminal; pipe into write-list.", file=sys.stderr)
+        return 2
+    values, files = harvest(harvest_folders(Path(args[0]).expanduser()))
+    sys.stdout.write("".join(v + "\n" for v in sorted(values) if "\n" not in v))
+    print(f"harvest: {len(values)} value(s) from {files} file(s)", file=sys.stderr)
+    return 0
+
+
+def _write_private(dest: Path, lines: list[str], mode: int = 0o640) -> None:
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write("".join(l + "\n" for l in lines))
+    if dest.exists() and hasattr(os, "chown"):
+        st = dest.stat()
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode & 0o777)
+    os.replace(tmp, dest)
+
+
+def cmd_write_list(args: list[str]) -> int:
+    if len(args) != 1:
+        print(__doc__)
+        return 2
+    values = sorted({v for v in sys.stdin.read().splitlines() if len(v) >= MIN_LEN})[:HARVEST_MAX_VALUES]
+    _write_private(Path(args[0]), values)
+    print(f"harvested list now holds {len(values)} value(s)")
+    return 0
+
+
+def cmd_allow(args: list[str]) -> int:
+    import hashlib
+    import hmac
+    if len(args) < 2:
+        print(__doc__)
+        return 2
+    dest, key = Path(args[0]), Path(args[1]).read_bytes()
+    fps, rest = [], args[2:]
+    while rest:
+        if rest[0] == "--fp" and len(rest) > 1 and re.fullmatch(r"[0-9a-fA-F]{64}", rest[1]):
+            fps.append(rest[1].lower())
+            rest = rest[2:]
+        else:
+            print(f"bad argument: {rest[0][:20]}", file=sys.stderr)
+            return 2
+    if not sys.stdin.isatty():
+        for v in sys.stdin.read().splitlines():
+            if v:
+                fps.append(hmac.new(key, v.encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest())
+    existing = dest.read_text(encoding="utf-8").splitlines() if dest.exists() else []
+    have = {l.split()[0] for l in existing if l.split()}
+    new = [fp for fp in dict.fromkeys(fps) if fp not in have]
+    _write_private(dest, existing + [f"{fp}  # {time.strftime('%Y-%m-%d')}" for fp in new], 0o644)
+    print(f"Marked {len(new)} value(s) as not secret.")
+    return 0
+
+
 def main(argv: list[str]) -> int:
-    commands = {"selftest": cmd_selftest, "domains": cmd_domains, "add-secrets": cmd_add_secrets}
+    commands = {"selftest": cmd_selftest, "domains": cmd_domains, "add-secrets": cmd_add_secrets,
+                "harvest-values": cmd_harvest_values, "write-list": cmd_write_list, "allow": cmd_allow}
     if not argv or argv[0] not in commands:
         print(__doc__)
         return 2

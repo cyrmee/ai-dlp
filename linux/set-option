@@ -1,0 +1,14 @@
+#!/bin/bash
+# Root helper: set one option in /etc/ai-dlp/options.conf (ai-dlp reveal on|off).
+set -euo pipefail
+key=${1:-}; value=${2:-}
+[[ $key =~ ^(reveal)$ && $value =~ ^(on|off)$ ]] || { echo "usage: set-option reveal on|off" >&2; exit 2; }
+f=/etc/ai-dlp/options.conf
+touch "$f"
+if grep -qE "^\s*$key\s*=" "$f"; then
+  sed -i -E "s/^\s*$key\s*=.*/$key = $value/" "$f"
+else
+  printf '%s = %s\n' "$key" "$value" >> "$f"
+fi
+chmod 644 "$f"
+echo "$key = $value"
