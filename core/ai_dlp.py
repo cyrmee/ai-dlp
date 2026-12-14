@@ -72,7 +72,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 def _default_state_dir() -> Path:
@@ -1246,10 +1246,13 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
 
 
 # --- Possible misses ------------------------------------------------------------------
-# After a request has left, what was sent is checked again with looser patterns than the
-# redaction rules. Anything that still looks like a secret is reported ("suspect" events)
-# so a miss is seen within seconds, and can be marked in the widget: redact from now on,
-# or not a secret. Only new text is checked (conversation history is resent every turn).
+# Looser patterns than the redaction rules: key=value settings named like a credential,
+# passwords on command lines, curl -u user:password and long random-looking strings.
+# They run BEFORE a request leaves, and what they find is redacted like any other finding
+# (possible-password, possible-token); a false positive is let through by marking it as
+# not a secret in the widget. After the request has left, what was sent is checked once
+# more with the same patterns as a safety net: anything still found there is reported
+# ("suspect" events). Only new text is checked there (history is resent every turn).
 _AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
                     r"|credentials?|auth[_-]?key|client[_-]?secret")
 _AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
@@ -1268,7 +1271,8 @@ _WORDISH = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}")
 _AUDIT_TOKEN_SKIP = re.compile(r"(?i)^(toolu_|srvtoolu_|msg_|req_|call_|chatcmpl-|file_|sha\d+-|run_|resp_|thread_"
                                r"|asst_|org-|user_|sess_|evt_|[0-9a-f-]+$)")
 _AUDIT_UUIDISH = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
-_AUDIT_CODEISH = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*[();,]*$|.*\(|^[A-Za-z_]+[;,]$")
+_AUDIT_CODEISH = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*[();,]*$|.*\(|^[A-Za-z_]+[;,]$"
+                            r"|^[A-Za-z_][A-Za-z0-9_.]*\[")
 AUDIT_SKIP_KEYS = frozenset({"signature", "data", "encrypted_content", "id", "tool_use_id", "request_id", "uuid",
                              "session_id", "file_id", "media_type", "type", "model", "role", "name", "stop_reason",
                              "cache_control", "url", "source", "citations", "metadata", "user_id",
@@ -1311,7 +1315,10 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
     names where it was found, never the value."""
     out = []
     for m in _AUDIT_ASSIGN.finditer(text):
-        key, value = m.group(1), m.group(2).rstrip(",;)]}")
+        raw = m.group(2)
+        key, value = m.group(1), raw.rstrip(",;)]}")
+        if _FALLBACK_VARREF.match(raw.rstrip(",;")):  # ${DB_SECRET}: the brace is part of it
+            continue
         if len(value) >= 6 and not _AUDIT_KEY_SKIP.search(key) and _audit_value_ok(value):
             out.append(("possible-password", value, f"{key[-40:]}= …"))
     for m in _AUDIT_CLI.finditer(text):
@@ -1339,22 +1346,49 @@ def audit_strings(obj, out: list[str], key: str | None = None) -> None:
             audit_strings(v, out, key)
 
 
-def audit_body(body: bytes, content_type: str = "") -> list[tuple[str, str, str]]:
-    """Possible misses in a request body as it was sent: (rule, value, hint), unique."""
+def audit_texts(body: bytes, content_type: str = "") -> list[str]:
+    """The texts of a request body the possible-miss patterns look at."""
     try:
         doc = json.loads(body)
         texts: list[str] = []
         audit_strings(doc, texts)
+        return texts
     except ValueError:
         token = _MEDIA.set(None)
         try:
-            texts = texts_of(body, content_type)
+            return texts_of(body, content_type)
         except Exception:
-            texts = [body.decode("utf-8", errors="replace")]
+            return [body.decode("utf-8", errors="replace")]
         finally:
             _MEDIA.reset(token)
+
+
+# audit_text results by text hash: a conversation's history is resent with every turn.
+_AUDIT_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
+
+
+def _audit_cached(text: str) -> tuple:
+    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    hit = _AUDIT_CACHE.get(h)
+    if hit is None:
+        hit = _AUDIT_CACHE[h] = tuple(audit_text(text))
+        while len(_AUDIT_CACHE) > AUDIT_SEEN_MAX:
+            _AUDIT_CACHE.popitem(last=False)
+    else:
+        _AUDIT_CACHE.move_to_end(h)
+    return hit
+
+
+def audit_hits(body: bytes, content_type: str = "") -> set[tuple[str, str]]:
+    """(rule, value) for everything in a request that looks like a secret to the looser
+    possible-miss patterns: redacted before the request leaves."""
+    return {(rule, value) for text in audit_texts(body, content_type) for rule, value, _ in _audit_cached(text)}
+
+
+def audit_body(body: bytes, content_type: str = "") -> list[tuple[str, str, str]]:
+    """Possible misses in a request body as it was sent: (rule, value, hint), unique."""
     seen, out = set(), []
-    for text in texts:
+    for text in audit_texts(body, content_type):
         for rule, value, hint in audit_text(text):
             if value not in seen:
                 seen.add(value)
@@ -1630,6 +1664,14 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     # gitleaks' built-in global allowlist skips values shaped like $name (e.g. "$uperman1"),
     # and no config can turn that off: ai-dlp's own password rules always run as well.
     hits = list(set(hits) | set(fallback_scan(scanned, PASSWORD_RULES)))
+    # No possible misses: what the looser patterns find is redacted too, before it leaves.
+    # A value a rule (or a list) already names keeps that rule's name.
+    try:
+        named = {s for _, s in hits} | {s for _, s in known_hits}
+        hits = list(set(hits) | {(r, s) for r, s in audit_hits(original, content_type) if s not in named})
+    except Exception as e:  # never lose the rule findings over it
+        log.warning("ai-dlp: possible-miss patterns failed (%s)", e)
+        _note(f"possible-miss patterns failed: {str(e)[:80]}")
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.

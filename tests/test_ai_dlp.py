@@ -362,10 +362,11 @@ class RedactTests(unittest.TestCase):
     def test_multipart_base64_part_with_secret_is_replaced(self):
         import base64 as b64
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        pad = "and some more text " * 4  # base64 over 100 characters: not a possible-token itself
         body = self._multipart((b'Content-Disposition: form-data; name="f"\r\nContent-Type: text/plain\r\n'
-                                b"Content-Transfer-Encoding: base64", b64.b64encode(f"key {aws}".encode())))
+                                b"Content-Transfer-Encoding: base64", b64.b64encode(f"key {aws} {pad}".encode())))
         out, counts = self.redact_ct(body, "multipart/form-data; boundary=XyZ")
-        self.assertNotIn(b64.b64encode(f"key {aws}".encode()), out)
+        self.assertNotIn(b64.b64encode(f"key {aws} {pad}".encode()), out)
         self.assertIn(b64.b64encode(b"[REDACTED: content removed by ai-dlp, it contained aws-access-token]"), out)
 
     def test_multipart_unscannable_binary_part_is_sent_and_noted(self):
@@ -1465,43 +1466,62 @@ class PossibleMissTests(unittest.TestCase):
     def tearDown(self):
         dlp.REQUESTS_DIR, dlp.KEEP_REQUESTS, dlp.REQUESTS_UID, dlp.client_uid = self.saved
 
+    # Built from pieces so the whole value never appears in this file (ai-dlp would redact it).
+    TOKEN = "Qz7Lm2Xp" + "9Rv4Kt8W" + "n3Bh6Yc5"
+
     def send(self, *texts):
         req = AddonHookTests.Req("api.anthropic.com", body_of(*texts))
         req.headers.fields = [(b"content-type", b"application/json")]
         run(self.addon.request(AddonHookTests.Flow(req)))
+        self.sent = json.loads(req._body)["messages"][0]["content"]
         return json.loads(EVENTS.read_text().splitlines()[-1])
 
     def test_audit_patterns(self):
-        token = "Qx7vB2nLm9TzR4kWp8Yc3HdJ6sFgUe5"  # fixed: random strings vary in how random they look
-        found = {r for r, _, _ in dlp.audit_text(f"use {token} for the call")}
+        found = {r for r, _, _ in dlp.audit_text(f"use {self.TOKEN} for the call")}
         self.assertEqual(found, {"possible-token"})
         self.assertEqual(dlp.audit_text("mysql -h db -u root -pWinter2026 app")[0][0], "possible-password")
         for harmless in ("max_tokens=640000", "password = getPassword();", "token: self.token",
                          "toolu_01ABCdefGHI234jklMNO567pq", "id 123e4567-e89b-12d3-a456-426614174000",
                          "commit 3f9a1b2c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a", "password: [REDACTED:x:3f9a]",
-                         "the user_password_hint field", "token_count: 1234567"):
+                         "the user_password_hint field", "token_count: 1234567", 'api_key=os.environ["KEY"]',
+                         "secret: ${DB_SECRET}", "auth_token: ${{ secrets.TOKEN }}", "mkdir -p src/lib"):
             self.assertEqual(dlp.audit_text(harmless), [], harmless)
 
-    def test_a_miss_is_reported_without_its_value_and_kept_for_the_widget(self):
-        token = "Qx7vB2nLm9TzR4kWp8Yc3HdJ6sFgUe5"
-        ev = self.send(f"here it is {token} ok")
-        self.assertEqual([s["rule"] for s in ev["suspects"]], ["possible-token"])
-        self.assertNotIn(token, EVENTS.read_text())
-        rec = json.loads((self.dir / f"{ev['id']}.json").read_text())
-        self.assertEqual(rec["suspects"][0]["value"], token)
+    def test_possible_misses_are_redacted_before_they_leave(self):
+        pw = "Tq" + rnd(8) + "5w"
+        ev = self.send(f"here it is {self.TOKEN} ok", f"curl -H 'x-token={pw}' https://h", f"token={pw}")
+        text = " ".join(c["text"] for c in self.sent)
+        self.assertNotIn(self.TOKEN, text)
+        self.assertNotIn(pw, text)
+        self.assertEqual(ev["rules"], {"possible-token": 1, "possible-password": 2})
+        self.assertNotIn("suspects", ev)
+        self.assertNotIn(self.TOKEN, EVENTS.read_text())
 
-    def test_resent_history_is_not_reported_again(self):
-        token = "Wm4cN8rTq2XyL6vBz9KpD3hGs7JfA1"
-        self.assertTrue(self.send(f"x {token}")["suspects"])
-        self.assertNotIn("suspects", self.send(f"x {token}", "next turn"))
+    def test_a_value_a_rule_finds_keeps_the_rule_name(self):
+        v = rnd(14) + "2m"
+        self.send(f"PGPASSWORD='{v}' psql")
+        self.assertIn("[REDACTED:password-assignment]", self.sent[0]["text"])
 
-    def test_redacted_and_allowed_values_are_not_reported(self):
-        v = "Hk2pV9mXc4RtB7nLq3ZwY8sD6gJfE5"
-        (TMP / "allow.txt").write_text(dlp.fingerprint(v) + "\n")
+    def test_a_possible_miss_is_learned(self):
+        short = "Hw4Ns8" + "Jd2F"  # too short for a possible-token: only learning catches it bare
+        self.send(f"token={short}")
+        self.send(f"no keyword here: {short}")
+        self.assertEqual(self.sent[0]["text"], "no keyword here: [REDACTED:possible-password]")
+
+    def test_not_a_secret_is_sent_and_not_reported(self):
+        (TMP / "allow.txt").write_text(dlp.fingerprint(self.TOKEN) + "\n")
         try:
-            self.assertNotIn("suspects", self.send(f"value {v}"))
+            ev = self.send(f"value {self.TOKEN}")
+            self.assertIn(self.TOKEN, self.sent[0]["text"])
+            self.assertNotIn("suspects", ev)
+            self.assertNotIn("rules", ev)
         finally:
             (TMP / "allow.txt").unlink()
+
+    def test_misses_after_redaction_are_still_reported(self):
+        self.assertEqual([s["rule"] for s in
+                          [{"rule": r} for r, _, _ in self.addon._audit(body_of(f"x {self.TOKEN}"), "application/json", set())]],
+                         ["possible-token"])
 
     def test_redactions_are_listed_with_fingerprints_in_the_stored_copy(self):
         v = rnd(14) + "2m"
