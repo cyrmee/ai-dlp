@@ -18,13 +18,12 @@ Item {
   readonly property bool showAllowedSetting: setting("showAllowed", true) !== false
   readonly property bool notifyRedacted: setting("notifyRedacted", true) !== false
   readonly property bool notifyAttachments: setting("notifyAttachments", true) !== false
-  readonly property bool notifySuspects: setting("notifySuspects", true) !== false
   readonly property bool checkUpdates: setting("checkUpdates", true) !== false
 
   property bool installed: true
   property string proxy: "unknown"
   property string firewall: "unknown"
-  property var counts: ({ allowed: 0, redacted: 0, suspects: 0, attachments: 0 })
+  property var counts: ({ allowed: 0, redacted: 0, attachments: 0 })
   // Health and version: what is installed, the latest release, whether the CA is trusted.
   property string version: ""
   property string latest: ""
@@ -32,7 +31,7 @@ Item {
   property bool reveal: false
   property string widgetVersion: ""
   readonly property bool updateAvailable: latest !== "" && version !== "" && newer(latest, version)
-  // 7-day summary: { days: [{ date, allowed, redacted, suspects }], rules, hosts }, or null.
+  // 7-day summary: { days: [{ date, allowed, redacted }], rules, hosts }, or null.
   property var history: null
   readonly property bool historyLoading: historyProcess.running
   // Result of the last fix action (redact from now on / not a secret).
@@ -55,7 +54,7 @@ Item {
   }
   readonly property bool routingOn: firewall === "active"
   readonly property bool busy: toggleProcess.running
-  // "redacted", "suspect" or "attachment" for a few seconds after one happens, for the bar icon.
+  // "redacted" or "attachment" for a few seconds after one happens, for the bar icon.
   property string flash: ""
 
   // The request opened in the detail view: { method, host, path, stored, changes:
@@ -66,7 +65,7 @@ Item {
   function loadDetail(id) {
     actionMessage = ""
     if (!/^\d{13}-[0-9a-f]{8}$/.test(String(id || ""))) {
-      detail = { error: t("detail.notStored"), changes: [], suspects: [], stored: false }
+      detail = { error: t("detail.notStored"), changes: [], stored: false }
       return
     }
     detail = null
@@ -84,12 +83,9 @@ Item {
                before: bounded(c.before, 400), after: bounded(c.after, 400),
                count: Math.max(1, parseInt(c.count, 10) || 1) }
     }) : []
-    var suspects = Array.isArray(d.suspects) ? d.suspects.slice(0, 20).map(function(x) {
-      return { rule: bounded(x.rule, 40), hint: bounded(x.hint, 80) }
-    }) : []
     detail = {
       method: bounded(d.method, 10), host: bounded(d.host, 253), path: bounded(d.path, 2000),
-      stored: d.stored === true, changes: changes, suspects: suspects,
+      stored: d.stored === true, changes: changes,
       total: Math.max(0, parseInt(d.total, 10) || 0), distinct: Math.max(0, parseInt(d.distinct, 10) || 0),
       file: bounded(d.file, 300), error: bounded(d.error, 200)
     }
@@ -118,7 +114,7 @@ Item {
     }
     history = {
       days: h.days.slice(0, 7).map(function(d) {
-        return { date: bounded(d.date, 10), allowed: num(d.allowed), redacted: num(d.redacted), suspects: num(d.suspects) }
+        return { date: bounded(d.date, 10), allowed: num(d.allowed), redacted: num(d.redacted) }
       }),
       rules: top(h.rules), hosts: top(h.hosts)
     }
@@ -126,14 +122,6 @@ Item {
 
   // Fix actions. The helper reads the value from the stored copy and hands it to
   // ai-dlp's root helper (pkexec asks for authentication); no value reaches QML.
-  function suspectAction(id, index, what) {
-    if (actionProcess.running || !/^\d{13}-[0-9a-f]{8}$/.test(String(id || ""))) return
-    actionMessage = ""
-    actionProcess.command = [helperPath, "suspect", String(id), String(Math.max(0, parseInt(index, 10) || 0)),
-                             what === "allow" ? "allow" : "redact"]
-    actionProcess.running = true
-  }
-
   function allowMarker(id, marker) {
     if (actionProcess.running || !/^\d{13}-[0-9a-f]{8}$/.test(String(id || ""))) return
     if (!/^\[REDACTED:[A-Za-z0-9_.\-]{1,64}:[0-9a-f]{4}\]$/.test(String(marker || ""))) return
@@ -205,9 +193,6 @@ Item {
       id: /^\d{13}-[0-9a-f]{8}$/.test(String(e.id || "")) ? String(e.id) : "",
       notes: Array.isArray(e.notes) ? e.notes.slice(0, 20).map(function(n) { return bounded(n, 200) }) : [],
       app: bounded(e.app, 40),
-      suspects: Array.isArray(e.suspects) ? e.suspects.slice(0, 20).map(function(x) {
-        return { rule: bounded(x.rule, 40), hint: bounded(x.hint, 80) }
-      }) : [],
       attachments: attachments
     }
   }
@@ -228,7 +213,6 @@ Item {
     counts = {
       allowed: Math.max(0, parseInt(c.allowed, 10) || 0),
       redacted: Math.max(0, parseInt(c.redacted, 10) || 0),
-      suspects: Math.max(0, parseInt(c.suspects, 10) || 0),
       attachments: Math.max(0, parseInt(c.attachments, 10) || 0)
     }
     version = bounded(parsed.version, 20)
@@ -250,18 +234,11 @@ Item {
     var fresh = list.filter(function(e) { return e.time > root._lastSeen })
     if (newest > _lastSeen) _lastSeen = newest
     var redacted = fresh.filter(function(e) { return e.action === "redacted" && !e.test })
-    var suspects = fresh.filter(function(e) { return e.suspects.length > 0 && !e.test })
     var files = []
     fresh.forEach(function(e) { if (!e.test) files = files.concat(e.attachments) })
     if (files.length > 0 && notifyAttachments && !panelOpen)
       notify("normal", t("notify.attachments"), attachmentsSummary(files))
-    if (suspects.length > 0) {
-      flash = "suspect"
-      flashTimer.restart()
-      if (notifySuspects && !panelOpen)
-        notify("critical", t("notify.suspects"), t("notify.suspectsBody")
-          .arg(suspects[0].suspects[0].hint).arg(suspects[0].host))
-    } else if (redacted.length > 0 || files.length > 0) {
+    if (redacted.length > 0 || files.length > 0) {
       flash = redacted.length > 0 ? "redacted" : "attachment"
       flashTimer.restart()
       var now = Date.now()

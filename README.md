@@ -46,9 +46,9 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
 4. **Redaction.** Each match is replaced with `[REDACTED:<rule>:<id>]` and the request continues. The id is the same for the same value every time (a keyed hash; the key never leaves the machine), so the model can tell one password from another, and resent conversation history stays identical.
 5. **Nothing is blocked.** If a secret cannot be replaced in place, the request is rebuilt (JSON re-encoded, forms re-encoded, upload parts replaced) with it redacted. If gitleaks fails, ai-dlp's built-in patterns redact the request instead.
 6. **Attachments.** An image or PDF that holds a secret or ID (found by OCR or in its text) is replaced by a short note, and the rest of the request is sent. Files ai-dlp cannot read (zip, docx and the like, or images and PDFs over the OCR limits) are sent unchanged and marked in the widget as sent without being scanned. Each image or PDF is recorded the first time it is sent.
-7. **Possible misses.** Looser patterns run before a request leaves, beside the rules: `password`, `token` or `key` settings (`token=`, `x-token:`), `-p`/`--password`/`PGPASSWORD=` on command lines, `user:password` in `curl -u`, and long random-looking strings. What they find is redacted (`possible-password`, `possible-token`) and learned like any other finding; a false positive is let through by marking it as not a secret. After the request has left, what was sent is checked once more with the same patterns as a safety net, and anything still found there is reported in the log and the widget.
+7. **Loose patterns.** Beside the rules, looser patterns run before a request leaves: `password`, `token` or `key` settings (`token=`, `x-token:`), `-p`/`--password`/`PGPASSWORD=` on command lines, `user:password` in `curl -u`, and long random-looking strings. Variable references, template placeholders, code and file paths are skipped. What they find is redacted (`password-like`, `token-like`) and learned like any other finding. Anything that looks like a secret is redacted, never just reported. A false positive is let through by marking it as not a secret. Each value they catch is logged for tuning the patterns later (rule, key, shape, fingerprint and the redacted text around it, never the value), and the bar widget copies that log to `~/ai-dlp-logs/loose-hits.jsonl`.
 8. **Not a secret.** A false positive (a test ID, a sample key) can be marked as not secret from the widget, or with `... | ai-dlp allow`. Its keyed fingerprint is added to `allow.txt` and it is no longer redacted or reported. Values on your own secret lists are always redacted.
-9. **Event log.** `events.jsonl` gets one line per inspected request: outcome, host, path, rule names, possible misses (rule and where, never the value), notes and attachments. It never contains secret values.
+9. **Event log.** `events.jsonl` gets one line per inspected request: outcome, host, path, rule names, notes and attachments. It never contains secret values.
 
 ### Reveal (optional, off by default)
 
@@ -157,18 +157,18 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
   - random fake keys sent through the proxy come back redacted (answered locally, never sent);
   - an unlisted site keeps its real certificate;
   - with `--claude`, a new Claude Code session connects.
-- `ai-dlp log`: redactions, possible misses, attachments, and notes such as files removed or sent unscanned.
+- `ai-dlp log`: redactions, attachments, and notes such as files removed or sent unscanned.
 - `ai-dlp add-secrets FILE...`: add your own secret values to the exact-match list.
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - On Linux, `--pass` also reads your `pass` store.
 
 ## Omarchy bar widget (Linux)
 
-`omarchy/ai-dlp.widget` is a bar widget for [Omarchy](https://omarchy.org). Its shield shows the state and lights up on redactions, attachments and possible misses. The panel has today's counts (click one to filter), a searchable live request list showing which app sent each request, what was redacted in each one, buttons to fix a possible miss or a false positive, a 7-day history, version and health warnings, and an on/off switch. See [omarchy/README.md](omarchy/README.md).
+`omarchy/ai-dlp.widget` is a bar widget for [Omarchy](https://omarchy.org). Its shield shows the state and lights up on redactions and attachments. The panel has today's counts (click one to filter), a searchable live request list showing which app sent each request, what was redacted in each one, a button to fix a false positive, a 7-day history, version and health warnings, and an on/off switch. See [omarchy/README.md](omarchy/README.md).
 
 ## Limits
 
-- **Pattern-based detection.** Unusual passwords, secrets that are encoded, split or disguised, and values not on your lists can get through. Harvesting and the possible-miss check narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
+- **Pattern-based detection.** Unusual passwords, secrets that are encoded, split or disguised, and values not on your lists can get through. Harvesting and the loose patterns narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
 - **Images and PDFs:** OCR (Linux) reads printed and screenshot text well, but handwriting, tiny or distorted text, and text in other scripts can be missed. Scanned PDFs are OCR'd up to 20 pages; beyond that they are sent unscanned (noted in the widget).
 - **The domain name must be visible, or the address known.**
   - Connections without a name, or with Encrypted Client Hello, are forced through inspection when they go to an address a listed service uses; the proxy learns these from DNS and from its own connections.

@@ -7,8 +7,7 @@ import qs.Ui
 
 // Bar widget for the ai-dlp proxy. The shield shows whether traffic to
 // AI services is being inspected and lights up for a moment (accent) whenever
-// secrets are redacted or an image/PDF is sent; it turns urgent when something that
-// looks like a secret was sent unredacted (a possible miss) or the proxy is down.
+// secrets are redacted or an image/PDF is sent; it turns urgent when the proxy is down.
 // Left click opens the live request list, right click switches inspection on
 // or off, middle click re-reads the state.
 Panel {
@@ -26,8 +25,8 @@ Panel {
   property bool cursorActive: false
   // The version of this file; the shell keeps loaded QML until it restarts, so a newer
   // manifest on disk means the panel is out of date (see the banner).
-  readonly property string builtVersion: "1.2.0"
-  // "all", "flagged", "notes", or one category: "allowed", "redacted", "suspects", "attachments".
+  readonly property string builtVersion: "1.3.0"
+  // "all", "flagged", "notes", or one category: "allowed", "redacted", "attachments".
   property string filter: dlp.showAllowedSetting ? "all" : "flagged"
   property string query: ""
   property bool showHistory: false
@@ -59,8 +58,7 @@ Panel {
   function matches(e) {
     var q = query.trim().toLowerCase()
     if (q === "") return true
-    var hay = [e.host, e.path, e.app, Object.keys(e.rules || {}).join(" "), (e.notes || []).join(" "),
-               (e.suspects || []).map(function(x) { return x.rule + " " + x.hint }).join(" ")].join(" ").toLowerCase()
+    var hay = [e.host, e.path, e.app, Object.keys(e.rules || {}).join(" "), (e.notes || []).join(" ")].join(" ").toLowerCase()
     return hay.indexOf(q) >= 0
   }
 
@@ -86,10 +84,9 @@ Panel {
   readonly property var visibleRecent: dlp.recent.filter(function(e) {
     if (!matches(e)) return false
     if (filter === "all") return true
-    if (filter === "flagged") return e.action !== "allowed" || e.attachments.length > 0 || e.suspects.length > 0
+    if (filter === "flagged") return e.action !== "allowed" || e.attachments.length > 0
     if (filter === "notes") return e.notes.length > 0
     if (filter === "attachments") return e.attachments.length > 0
-    if (filter === "suspects") return e.suspects.length > 0
     return e.action === filter
   }).slice(0, 25)
 
@@ -110,7 +107,6 @@ Panel {
   }
 
   function toneFor(action) {
-    if (action === "suspects") return root.urgent
     if (action === "redacted" || action === "attachments") return root.accent
     return root.dim
   }
@@ -173,7 +169,7 @@ Panel {
     text: root.glyph
     tooltipText: strings.t("title") + " · " + root.stateText
     active: dlp.flash !== "" || dlp.status === "proxyDown"
-    activeColor: dlp.flash !== "" && dlp.flash !== "suspect" ? root.accent : root.urgent
+    activeColor: dlp.flash !== "" ? root.accent : root.urgent
     opacity: dlp.busy ? pulse.value : (dlp.status === "on" || dlp.status === "proxyDown" ? 1.0 : 0.45)
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) dlp.toggle()
@@ -372,13 +368,12 @@ Panel {
             Grid {
               id: stats
               width: parent.width
-              columns: 4
+              columns: 3
               spacing: Style.spacing.xs
               readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
 
               StatTile { width: stats.cellWidth; action: "allowed"; value: dlp.counts.allowed }
               StatTile { width: stats.cellWidth; action: "redacted"; value: dlp.counts.redacted }
-              StatTile { width: stats.cellWidth; action: "suspects"; value: dlp.counts.suspects }
               StatTile { width: stats.cellWidth; action: "attachments"; value: dlp.counts.attachments }
             }
           }
@@ -535,74 +530,6 @@ Panel {
       color: dlp.actionBusy ? root.dim : (dlp.actionOk ? root.accent : root.urgent)
     }
 
-    // Possible misses: text that still looks like a secret was sent unredacted. Only the
-    // rule and where it was found are shown; the value stays in the stored copy.
-    Column {
-      visible: dv.d !== null && !dv.d.error && dv.d.suspects && dv.d.suspects.length > 0
-      width: parent.width
-      spacing: Style.space(8)
-
-      PanelSectionHeader {
-        text: strings.t("detail.suspectsTitle")
-        foreground: root.urgent
-        fontFamily: root.fontFamily
-      }
-
-      Caption {
-        text: strings.t("detail.suspectsHelp")
-        color: root.dim
-      }
-
-      Repeater {
-        model: dv.d && dv.d.suspects ? dv.d.suspects : []
-        BorderSurface {
-          required property var modelData
-          required property int index
-          width: parent.width
-          implicitHeight: suspectColumn.implicitHeight + Style.space(14)
-          color: Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.06)
-          radius: Style.cornerRadius
-          borderSpec: Border.controlSpec("normal", root.urgent, Commons.Color.accent)
-
-          Column {
-            id: suspectColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.margins: Style.space(8)
-            spacing: Style.space(6)
-
-            Text {
-              width: parent.width
-              textFormat: Text.PlainText
-              text: "󰀦  " + strings.t("rule." + modelData.rule) + " · " + modelData.hint
-              color: root.urgent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              wrapMode: Text.WrapAnywhere
-            }
-
-            Row {
-              spacing: Style.space(14)
-              LinkText {
-                text: strings.t("action.redact")
-                hint: strings.t("action.redactHint")
-                enabled: !dlp.actionBusy
-                onClicked: dlp.suspectAction(dv.entry.id, index, "redact")
-              }
-              LinkText {
-                text: strings.t("action.allow")
-                hint: strings.t("action.allowSuspectHint")
-                enabled: !dlp.actionBusy
-                onClicked: dlp.suspectAction(dv.entry.id, index, "allow")
-              }
-            }
-          }
-        }
-      }
-    }
-
     // What was redacted: each change with a little of the text around it. The copy is
     // stored after redaction, so the secret itself never appears here.
     Column {
@@ -619,7 +546,7 @@ Panel {
       }
 
       Caption {
-        visible: dv.d !== null && dv.d.changes.length === 0 && !(dv.d.suspects && dv.d.suspects.length > 0)
+        visible: dv.d !== null && dv.d.changes.length === 0
         text: !dv.d ? "" : (!dv.d.stored ? strings.t("detail.bodyNotStored")
           : (dv.entry.action === "allowed" ? strings.t("detail.nothingRedacted") : strings.t("detail.noPreview")))
         color: root.dim
@@ -860,22 +787,6 @@ Panel {
           elide: Text.ElideRight
         }
 
-        // Possible misses: still looked like a secret after redaction.
-        Repeater {
-          model: row.entry.suspects || []
-          Text {
-            required property var modelData
-            Layout.fillWidth: true
-            textFormat: Text.PlainText
-            text: "󰀦  " + strings.t("rule." + modelData.rule) + " · " + modelData.hint
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            elide: Text.ElideRight
-          }
-        }
-
         // What ai-dlp did beyond plain redaction: files removed, content sent unscanned, ...
         Repeater {
           model: row.entry.notes || []
@@ -974,14 +885,14 @@ Panel {
     }
   }
 
-  // The last 7 days: a bar per day (redacted, possible misses), then the rules that
+  // The last 7 days: a bar per day (redacted requests), then the rules that
   // fired most and the services they were sent to.
   component HistoryView: Column {
     id: hv
     readonly property var h: dlp.history
     readonly property int peak: {
       var m = 1
-      if (h) h.days.forEach(function(d) { m = Math.max(m, d.redacted + d.suspects) })
+      if (h) h.days.forEach(function(d) { m = Math.max(m, d.redacted) })
       return m
     }
     spacing: Style.space(10)
@@ -1034,19 +945,11 @@ Panel {
               radius: 2
               color: root.accent
             }
-            Rectangle {
-              anchors.bottom: parent.bottom
-              anchors.bottomMargin: parent.height * modelData.redacted / hv.peak
-              width: parent.width
-              height: Math.max(modelData.suspects > 0 ? 2 : 0, parent.height * modelData.suspects / hv.peak)
-              radius: 2
-              color: root.urgent
-            }
             MouseArea { id: dayMouse; anchors.fill: parent; hoverEnabled: true }
             PanelToolTip {
               visible: dayMouse.containsMouse
               text: strings.t("history.dayHint").arg(modelData.date).arg(modelData.redacted)
-                .arg(modelData.suspects).arg(modelData.allowed)
+                .arg(modelData.allowed)
               fontFamily: root.fontFamily
             }
           }

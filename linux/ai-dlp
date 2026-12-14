@@ -19,7 +19,7 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp off               stop routing (AI traffic goes out unscanned!)
   ai-dlp test [--claude]   send fake secrets through the proxy and check they are redacted;
                            --claude also checks a new Claude Code session can connect
-  ai-dlp log [-f]          proxy log: redactions, possible misses, notes (never values)
+  ai-dlp log [-f]          proxy log: redactions and notes (never values)
   ai-dlp add-secrets ...   add secret values to the exact-match list (see --help)
   ai-dlp harvest           folders scanned for secret values, and the last result
   ai-dlp harvest add DIR   scan DIR (.env files, configs) every 15 minutes

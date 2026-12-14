@@ -138,6 +138,38 @@ else
 fi
 
 step "Starting the proxy"
+# 0.4.0: nothing is reported after a request leaves any more; drop the possible-miss
+# reports of 0.3.x from the event log (and from stored requests, which held their values).
+if [[ -f /var/log/ai-dlp/events.jsonl ]] && grep -q '"suspects"' /var/log/ai-dlp/events.jsonl /var/log/ai-dlp/events.jsonl.1 2>/dev/null; then
+  systemctl stop ai-dlp-proxy 2>/dev/null || true
+  /usr/bin/python3 -I - <<'PY'
+import json, os, pathlib
+logs = [pathlib.Path("/var/log/ai-dlp/events.jsonl"), pathlib.Path("/var/log/ai-dlp/events.jsonl.1")]
+logs += pathlib.Path("/var/log/ai-dlp/requests").glob("*.json")
+for path in logs:
+    if not path.is_file():
+        continue
+    if path.suffix == ".json":
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if record.pop("suspects", None) is not None:
+            path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        continue
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            out.append(line)
+            continue
+        event.pop("suspects", None)
+        out.append(json.dumps(event))
+    path.write_text("".join(x + "\n" for x in out), encoding="utf-8")
+PY
+  echo "Removed the possible-miss reports of earlier versions from the event log"
+fi
 systemctl daemon-reload
 systemctl enable ai-dlp-proxy
 systemctl enable --now ai-dlp-harvest.timer

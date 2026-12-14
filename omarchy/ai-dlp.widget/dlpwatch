@@ -5,15 +5,14 @@
   dlpwatch status       print the current state once
   dlpwatch detail ID    print what was redacted in one stored request:
                         {method, host, path, changes: [{rule, marker, allowable, before, after, count}],
-                         suspects: [{rule, hint}], total, file}
-  dlpwatch history      7 days: {days: [{date, allowed, redacted, suspects}], rules, hosts}
-  dlpwatch suspect ID N redact|allow
-                        act on possible miss N of a stored request: redact that value from
-                        now on, or mark it as not secret (asks for authentication)
+                         total, file}
+  dlpwatch history      7 days: {days: [{date, allowed, redacted}], rules, hosts}
   dlpwatch allowfp ID MARKER
                         mark the value behind a redaction marker as not secret
+  dlpwatch sync-logs    copy new lines of the proxy's loose-pattern log to
+                        ~/ai-dlp-logs/loose-hits.jsonl (watch does this every few seconds)
 
-State: {installed, proxy, firewall, counts: {allowed, redacted, suspects, attachments} (today),
+State: {installed, proxy, firewall, counts: {allowed, redacted, attachments} (today),
         recent: [newest-first events, at most RECENT], error, version, latest, caTrusted,
         reveal, widgetVersion}
 
@@ -45,6 +44,10 @@ POLL = 0.5
 STATUS_EVERY = 5.0
 HEALTH_EVERY = 60.0
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ai-dlp-widget"
+# What the proxy's loose patterns redacted (rule, key, shape, context; never the value),
+# copied to the home folder to analyse later.
+LOOSE_LOG = REQUESTS / "loose.jsonl"
+HOME_LOGS = Path(os.environ.get("AI_DLP_HOME_LOGS", Path.home() / "ai-dlp-logs"))
 REPO = "cyrmee/ai-dlp"
 LATEST_EVERY = 6 * 3600
 CA = Path("/etc/ai-dlp/ca.pem")
@@ -52,7 +55,6 @@ CA_BUNDLE = Path("/etc/ca-certificates/extracted/tls-ca-bundle.pem")
 ADDON = Path("/etc/ai-dlp/ai_dlp.py")
 OPTIONS = Path("/etc/ai-dlp/options.conf")
 MANIFEST = Path(__file__).resolve().parent / "manifest.json"
-SECRETS_CMD = "/usr/local/bin/ai-dlp-secrets"
 ALLOW_CMD = "/usr/local/lib/ai-dlp/allow-values"
 # Friendly names for the apps that talk to AI services (process name -> label).
 APP_NAMES = {"claude": "Claude Code", "chrome": "Chrome", "chromium": "Chromium", "brave": "Brave",
@@ -86,8 +88,6 @@ def clean(event):
         "id": event["id"] if isinstance(event.get("id"), str) and REQUEST_ID.match(event["id"]) else "",
         "notes": [bounded(n, 200) for n in (event.get("notes") or [])[:20] if isinstance(n, str)],
         "port": int(event["port"]) if isinstance(event.get("port"), int) and 0 < event["port"] < 65536 else 0,
-        "suspects": [{"rule": bounded(x.get("rule"), 40), "hint": bounded(x.get("hint"), 80)}
-                     for x in (event.get("suspects") or [])[:20] if isinstance(x, dict)],
         "app": "",
         "attachments": [
             {"kind": bounded(a.get("kind"), 16), "media": bounded(a.get("media"), 80),
@@ -269,7 +269,7 @@ def widget_version():
 class Feed:
     def __init__(self):
         self.recent = []
-        self.counts = {**dict.fromkeys(ACTIONS, 0), "suspects": 0, "attachments": 0}
+        self.counts = {**dict.fromkeys(ACTIONS, 0), "attachments": 0}
         self.apps = AppNames()
         self.check_updates = os.environ.get("AI_DLP_CHECK_UPDATES", "1") != "0"
         self.health = {}
@@ -288,7 +288,6 @@ class Feed:
             self.counts[event["action"]] += 1
             if not event["test"]:
                 self.counts["attachments"] += len(event["attachments"])
-                self.counts["suspects"] += len(event["suspects"])
         self.recent.insert(0, event)
         del self.recent[RECENT:]
 
@@ -337,7 +336,7 @@ class Feed:
                         changed = True
                 self.apps.save()
         if date.today() != self.day:
-            self.day, self.counts = date.today(), {**dict.fromkeys(ACTIONS, 0), "suspects": 0, "attachments": 0}
+            self.day, self.counts = date.today(), {**dict.fromkeys(ACTIONS, 0), "attachments": 0}
             changed = True
         return changed
 
@@ -397,9 +396,6 @@ def detail(rid):
         "path": bounded(record.get("path"), 2000),
         "stored": isinstance(body, str),
         **result,
-        # rule and where it was found; never the value
-        "suspects": [{"rule": bounded(x.get("rule"), 40), "hint": bounded(x.get("hint"), 80)}
-                     for x in (record.get("suspects") or [])[:20] if isinstance(x, dict)],
         "file": str(REQUESTS / f"{rid}.json"),
     }
 
@@ -413,24 +409,6 @@ def _run_with_values(command, values):
         return {"ok": False, "message": f"could not run {Path(command[-1]).name}: {e}"[:200]}
     text = (out.stdout or out.stderr).decode("utf-8", "replace").strip().splitlines()
     return {"ok": out.returncode == 0, "message": (text[-1] if text else "")[:200]}
-
-
-def act_on_suspect(rid, index, what):
-    record, error = read_record(rid)
-    if record is None:
-        return {"ok": False, "message": error}
-    suspects = [x for x in record.get("suspects") or [] if isinstance(x, dict)]
-    try:
-        value = suspects[int(index)]["value"]
-    except (ValueError, IndexError, KeyError):
-        return {"ok": False, "message": "no such possible miss"}
-    if not isinstance(value, str) or not value or "\n" in value:
-        return {"ok": False, "message": "unusable value"}
-    if what == "redact":
-        return _run_with_values([SECRETS_CMD], [value])
-    if what == "allow":
-        return _run_with_values(["pkexec", ALLOW_CMD], [value])
-    return {"ok": False, "message": "unknown action"}
 
 
 def allow_marker(rid, marker):
@@ -448,7 +426,7 @@ def history(days=7):
     """Daily counts and the top rules and services over the last `days` days."""
     first = date.fromordinal(date.today().toordinal() - days + 1)
     since_ms = datetime.combine(first, datetime.min.time()).timestamp() * 1000
-    per_day = {date.fromordinal(first.toordinal() + i).isoformat(): {"allowed": 0, "redacted": 0, "suspects": 0}
+    per_day = {date.fromordinal(first.toordinal() + i).isoformat(): {"allowed": 0, "redacted": 0}
                for i in range(days)}
     rules, hosts = {}, {}
     for path in (ROTATED, EVENTS):
@@ -464,10 +442,9 @@ def history(days=7):
             if day not in per_day:
                 continue
             per_day[day][e["action"]] += 1
-            per_day[day]["suspects"] += len(e["suspects"])
             for rule, n in e["rules"].items():
                 rules[rule] = rules.get(rule, 0) + n
-            if e["action"] == "redacted" or e["suspects"]:
+            if e["action"] == "redacted":
                 hosts[e["host"]] = hosts.get(e["host"], 0) + 1
     top = lambda d: [{"name": k, "count": v} for k, v in sorted(d.items(), key=lambda kv: -kv[1])[:8]]
     return {"days": [{"date": k, **v} for k, v in per_day.items()], "rules": top(rules), "hosts": top(hosts)}
@@ -516,6 +493,41 @@ def changes(body):
     return {"changes": items[:MAX_CHANGES], "total": sum(found.values()), "distinct": len(items)}
 
 
+def sync_loose_log():
+    """Append lines of the proxy's loose-pattern log not copied yet to HOME_LOGS. The
+    position read so far (inode, offset) is kept in HOME_LOGS/.loose-offset."""
+    try:
+        st = LOOSE_LOG.stat()
+    except OSError:
+        return 0
+    mark = HOME_LOGS / ".loose-offset"
+    try:
+        inode, offset = (int(x) for x in mark.read_text().split())
+    except (OSError, ValueError):
+        inode, offset = st.st_ino, 0
+    if inode != st.st_ino or offset > st.st_size:  # rotated: the new file from its start
+        inode, offset = st.st_ino, 0
+    if offset == st.st_size:
+        return 0
+    try:
+        with LOOSE_LOG.open("rb") as f:
+            f.seek(offset)
+            chunk = f.read(5_000_000)
+    except OSError:
+        return 0
+    chunk = chunk[:chunk.rfind(b"\n") + 1]  # whole lines only
+    if not chunk:
+        return 0
+    HOME_LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(HOME_LOGS / "loose-hits.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "ab") as out:
+        out.write(chunk)
+    tmp = mark.with_suffix(".tmp")
+    tmp.write_text(f"{inode} {offset + len(chunk)}\n")
+    os.replace(tmp, mark)
+    return chunk.count(b"\n")
+
+
 def main(argv):
     mode = argv[0] if argv else "status"
     if mode == "detail":
@@ -524,11 +536,11 @@ def main(argv):
     if mode == "history":
         print(json.dumps(history()))
         return 0
-    if mode == "suspect" and len(argv) == 4 and argv[3] in ("redact", "allow"):
-        print(json.dumps(act_on_suspect(argv[1], argv[2], argv[3])))
-        return 0
     if mode == "allowfp" and len(argv) == 3:
         print(json.dumps(allow_marker(argv[1], argv[2])))
+        return 0
+    if mode == "sync-logs":
+        print(json.dumps({"copied": sync_loose_log(), "file": str(HOME_LOGS / "loose-hits.jsonl")}))
         return 0
     feed = Feed()
     feed.load_history()
@@ -550,6 +562,10 @@ def main(argv):
             if time.monotonic() - last_status >= STATUS_EVERY:
                 last_status = time.monotonic()
                 changed |= feed.poll_status()
+                try:
+                    sync_loose_log()
+                except OSError:
+                    pass
             if time.monotonic() - last_health >= HEALTH_EVERY:
                 last_health = time.monotonic()
                 changed |= feed.poll_health()

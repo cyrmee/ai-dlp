@@ -1310,7 +1310,7 @@ class SecretsCliTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------
-# 0.3.0: marker ids, check digits, allow list, learned secrets, possible misses, reveal,
+# 0.3.0: marker ids, check digits, allow list, learned secrets, loose patterns, reveal,
 # harvesting, and the widget's helper.
 
 def with_valid_check_digit(prefix):
@@ -1478,22 +1478,22 @@ class PossibleMissTests(unittest.TestCase):
 
     def test_audit_patterns(self):
         found = {r for r, _, _ in dlp.audit_text(f"use {self.TOKEN} for the call")}
-        self.assertEqual(found, {"possible-token"})
-        self.assertEqual(dlp.audit_text("mysql -h db -u root -pWinter2026 app")[0][0], "possible-password")
+        self.assertEqual(found, {"token-like"})
+        self.assertEqual(dlp.audit_text("mysql -h db -u root -pWinter2026 app")[0][0], "password-like")
         for harmless in ("max_tokens=640000", "password = getPassword();", "token: self.token",
                          "toolu_01ABCdefGHI234jklMNO567pq", "id 123e4567-e89b-12d3-a456-426614174000",
                          "commit 3f9a1b2c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a", "password: [REDACTED:x:3f9a]",
                          "the user_password_hint field", "token_count: 1234567", 'api_key=os.environ["KEY"]',
-                         "secret: ${DB_SECRET}", "auth_token: ${{ secrets.TOKEN }}", "mkdir -p src/lib"):
+                         "secret: ${DB_SECRET}", "auth_token: ${{ secrets.TOKEN }}", "mkdir -p src/lib", "token={self.TOKEN}", "api_key={0}"):
             self.assertEqual(dlp.audit_text(harmless), [], harmless)
 
     def test_possible_misses_are_redacted_before_they_leave(self):
-        pw = "Tq" + rnd(8) + "5w"
+        pw = "hunter2hunter2"  # too plain for gitleaks: only the loose patterns catch it
         ev = self.send(f"here it is {self.TOKEN} ok", f"curl -H 'x-token={pw}' https://h", f"token={pw}")
         text = " ".join(c["text"] for c in self.sent)
         self.assertNotIn(self.TOKEN, text)
         self.assertNotIn(pw, text)
-        self.assertEqual(ev["rules"], {"possible-token": 1, "possible-password": 2})
+        self.assertEqual(ev["rules"], {"token-like": 1, "password-like": 2})
         self.assertNotIn("suspects", ev)
         self.assertNotIn(self.TOKEN, EVENTS.read_text())
 
@@ -1506,7 +1506,7 @@ class PossibleMissTests(unittest.TestCase):
         short = "Hw4Ns8" + "Jd2F"  # too short for a possible-token: only learning catches it bare
         self.send(f"token={short}")
         self.send(f"no keyword here: {short}")
-        self.assertEqual(self.sent[0]["text"], "no keyword here: [REDACTED:possible-password]")
+        self.assertEqual(self.sent[0]["text"], "no keyword here: [REDACTED:password-like]")
 
     def test_not_a_secret_is_sent_and_not_reported(self):
         (TMP / "allow.txt").write_text(dlp.fingerprint(self.TOKEN) + "\n")
@@ -1518,10 +1518,26 @@ class PossibleMissTests(unittest.TestCase):
         finally:
             (TMP / "allow.txt").unlink()
 
-    def test_misses_after_redaction_are_still_reported(self):
-        self.assertEqual([s["rule"] for s in
-                          [{"rule": r} for r, _, _ in self.addon._audit(body_of(f"x {self.TOKEN}"), "application/json", set())]],
-                         ["possible-token"])
+    def test_file_paths_are_not_passwords(self):
+        for path in ("--password-file /usr/lib/ai-dlp/merge-secrets", "-p ~/.config/ai-dlp/x",
+                     "token=./scripts/get-token.sh"):
+            self.assertEqual(dlp.audit_text(path), [], path)
+
+    def test_loose_finds_are_logged_for_analysis_without_values(self):
+        pw = "abc123abc123"  # too plain for gitleaks: only the loose patterns catch it
+        self.send(f"run it with token={pw} now")
+        lines = [json.loads(x) for x in (self.dir / "loose.jsonl").read_text().splitlines()]
+        line = next(x for x in lines if x["fp"] == dlp.fingerprint(pw))
+        self.assertEqual((line["rule"], line["hint"]), ("password-like", "token= …"))
+        self.assertEqual(line["before"], "run it with token=")
+        self.assertEqual(line["after"], " now")
+        self.assertEqual(line["shape"]["length"], len(pw))
+        self.assertNotIn(pw, (self.dir / "loose.jsonl").read_text())
+
+    def test_nothing_is_reported_after_sending(self):
+        ev = self.send(f"x {self.TOKEN}")
+        self.assertNotIn("suspects", ev)
+        self.assertFalse(hasattr(self.addon, "_audit"))
 
     def test_redactions_are_listed_with_fingerprints_in_the_stored_copy(self):
         v = rnd(14) + "2m"
@@ -1668,38 +1684,37 @@ class WidgetHelperTests(unittest.TestCase):
         self.w.REQUESTS.mkdir(exist_ok=True)
         self.w.CACHE = TMP / "widget-cache"
 
-    def test_detail_lists_markers_suspects_and_never_values(self):
+    def test_detail_lists_markers_and_never_values(self):
         rid = "1796000000000-0a1b2c3d"
         mark = "[REDACTED:password-assignment:3f9a]"
         (self.w.REQUESTS / f"{rid}.json").write_text(json.dumps({
             "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
             "body": json.dumps({"messages": [{"content": f"password={mark} done"}]}),
             "redactions": [{"rule": "password-assignment", "marker": mark, "fp": "b" * 64}],
-            "suspects": [{"rule": "possible-token", "hint": "random-looking string", "value": "SeCrEtVaLuE123"}]}))
+            "suspects": [{"rule": "token-like", "hint": "random-looking string", "value": "SeCrEtVaLuE123"}]}))  # 0.3.x copy
         d = self.w.detail(rid)
         self.assertEqual(d["changes"][0]["marker"], mark)
         self.assertTrue(d["changes"][0]["allowable"])
-        self.assertEqual(d["suspects"], [{"rule": "possible-token", "hint": "random-looking string"}])
+        self.assertNotIn("suspects", d)
         self.assertNotIn("SeCrEtVaLuE123", json.dumps(d))
 
-    def test_suspect_action_hands_the_value_to_the_helper_on_stdin(self):
-        rid = "1796000000001-0a1b2c3d"
-        (self.w.REQUESTS / f"{rid}.json").write_text(json.dumps({
-            "body": "{}", "suspects": [{"rule": "possible-password", "hint": "h", "value": "HandMeOver9"}]}))
-        sink = TMP / "helper-stdin.txt"
-        script = TMP / "fake-helper.py"
-        script.write_text(f"import sys; open({str(sink)!r}, 'w').write(sys.stdin.read()); print('added 1')\n")
-        self.w.SECRETS_CMD = None
-        saved = self.w._run_with_values
-        self.w._run_with_values = lambda cmd, values: saved([sys.executable, str(script)], values)
-        try:
-            r = self.w.act_on_suspect(rid, "0", "redact")
-        finally:
-            self.w._run_with_values = saved
-        self.assertTrue(r["ok"], r)
-        self.assertEqual(sink.read_text(), "HandMeOver9\n")
-        self.assertFalse(self.w.act_on_suspect(rid, "5", "redact")["ok"])
-        self.assertFalse(self.w.act_on_suspect("../../etc/passwd", "0", "redact")["ok"])
+    def test_loose_log_is_copied_home_once_and_follows_rotation(self):
+        import shutil
+        home = TMP / "home-logs"
+        shutil.rmtree(home, ignore_errors=True)
+        self.w.HOME_LOGS, self.w.LOOSE_LOG = home, self.w.REQUESTS / "loose.jsonl"
+        self.w.LOOSE_LOG.write_text('{"n": 1}\n{"n": 2}\n{"n": 3')  # last line still being written
+        self.assertEqual(self.w.sync_loose_log(), 2)
+        self.assertEqual(self.w.sync_loose_log(), 0)
+        with self.w.LOOSE_LOG.open("a") as f:
+            f.write('}\n')
+        self.assertEqual(self.w.sync_loose_log(), 1)
+        self.w.LOOSE_LOG.replace(self.w.LOOSE_LOG.with_name("loose.jsonl.1"))
+        self.w.LOOSE_LOG.write_text('{"n": 4}\n')
+        self.assertEqual(self.w.sync_loose_log(), 1)
+        out = [json.loads(x)["n"] for x in (home / "loose-hits.jsonl").read_text().splitlines()]
+        self.assertEqual(out, [1, 2, 3, 4])
+        self.assertEqual((home / "loose-hits.jsonl").stat().st_mode & 0o777, 0o600)
 
     def test_history_counts_days_rules_and_hosts(self):
         import time as _t
@@ -1708,14 +1723,14 @@ class WidgetHelperTests(unittest.TestCase):
         self.w.ROTATED = TMP / "widget-events.jsonl.1"
         self.w.EVENTS.write_text("\n".join(json.dumps(e) for e in [
             {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"password-assignment": 2}},
-            {"time": now, "action": "allowed", "host": "chatgpt.com", "suspects": [{"rule": "possible-token", "hint": "x"}]},
+            {"time": now, "action": "allowed", "host": "chatgpt.com", "suspects": [{"rule": "token-like", "hint": "x"}]},  # 0.3.x
             {"time": now - 30 * 86400_000, "action": "redacted", "host": "old.example", "rules": {"x": 1}},
         ]))
         h = self.w.history()
         self.assertEqual(len(h["days"]), 7)
-        self.assertEqual(h["days"][-1], {"date": h["days"][-1]["date"], "allowed": 1, "redacted": 1, "suspects": 1})
+        self.assertEqual(h["days"][-1], {"date": h["days"][-1]["date"], "allowed": 1, "redacted": 1})
         self.assertEqual(h["rules"], [{"name": "password-assignment", "count": 2}])
-        self.assertEqual({x["name"] for x in h["hosts"]}, {"api.anthropic.com", "chatgpt.com"})
+        self.assertEqual({x["name"] for x in h["hosts"]}, {"api.anthropic.com"})
 
 
 if __name__ == "__main__":
