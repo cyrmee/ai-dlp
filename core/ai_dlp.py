@@ -50,7 +50,7 @@ import time
 from collections import Counter, OrderedDict
 from pathlib import Path
 import socket
-from urllib.parse import quote, quote_plus, unquote_plus, urlsplit
+from urllib.parse import unquote, quote, quote_plus, unquote_plus, urlsplit
 
 import re
 
@@ -72,7 +72,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 
 
 def _default_state_dir() -> Path:
@@ -1265,7 +1265,9 @@ _AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|
 _AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
 # 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
 # that long have known formats gitleaks already finds (JWTs, keys).
-_AUDIT_TOKEN = re.compile(r"(?<![A-Za-z0-9+/=_\-.~])([A-Za-z0-9+_\-~]{24,100}={0,2})(?![A-Za-z0-9+/=_\-.~])")
+# "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
+# is a name or more data.
+_AUDIT_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-.~])([A-Za-z0-9+_\-~]{24,100}={0,2})(?![A-Za-z0-9+/=_\-.~])")
 _WORDISH = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}")
 # A token stands on its own: the run of text around it, up to whitespace, quotes or
 # brackets, is the token itself (or name=token / name: token). A random-looking piece of
@@ -1380,9 +1382,10 @@ def audit_texts(body: bytes, content_type: str = "") -> list[str]:
         pass
     ctype = (content_type or "").lower()
     if "x-www-form-urlencoded" in ctype:
-        # Each field on its own, decoded ("+" is a space only here).
+        # Each field decoded on its own, keeping its name (password=...); "+" is a space
+        # only here.
         text = body.decode("utf-8", errors="replace")
-        return [unquote_plus(part) for field in text.split("&") for part in field.split("=", 1)]
+        return [unquote_plus(field) for field in text.split("&")]
     if ctype.startswith("multipart/"):
         token = _MEDIA.set(None)
         try:
@@ -1391,9 +1394,24 @@ def audit_texts(body: bytes, content_type: str = "") -> list[str]:
             pass
         finally:
             _MEDIA.reset(token)
-    # Anything else as it is: decoding it as a form would turn every "+" of encoded data
-    # (a Cloudflare challenge) into a space and its pieces into stand-alone "tokens".
-    return [body.decode("utf-8", errors="replace")]
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:  # binary: the readable views the rules scan as well
+        token = _MEDIA.set(None)
+        try:
+            return texts_of(body, content_type)
+        except Exception:
+            return [body.decode("utf-8", errors="replace")]
+        finally:
+            _MEDIA.reset(token)
+    # Anything else as it is, plus its %XX-decoded view. "+" stays: decoding it as a space
+    # would split encoded data (a Cloudflare challenge) into stand-alone "tokens".
+    views = [text]
+    if "%" in text:
+        decoded = unquote(text)
+        if decoded != text:
+            views.append(decoded)
+    return views
 
 
 # audit_text results by text hash: a conversation's history is resent with every turn.

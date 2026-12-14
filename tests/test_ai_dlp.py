@@ -1529,8 +1529,13 @@ class PossibleMissTests(unittest.TestCase):
             self.assertNotIn("token-like", counts, ctype)
         form = f"a=1&key={t}&b=x+y".encode()
         self.assertEqual(set(dlp.audit_hits(form, "application/x-www-form-urlencoded")), {("token-like", t)})
+        pw = "hunter2hunter2"
+        form = f"user=me&password={pw}&api%5Fkey=abc%2B123abc".encode()  # names stay with values
+        self.assertEqual({v for _, v in dlp.audit_hits(form, "application/x-www-form-urlencoded")},
+                         {pw, "abc+123abc"})
+        self.assertIn(("password-like", pw), dlp.audit_hits(f"q=1&password%3D{pw}".encode(), "text/plain"))  # %XX view
         self.assertEqual(dlp.audit_text(f"https://x.io/v/{t}/a"), [])   # a path segment
-        for alone in (t, f"use {t} now", f'"{t}"', f"key: {t}", f"({t}).", f"Bearer {t}"):
+        for alone in (t, f"use {t} now", f'"{t}"', f"KEY={t}", f"key: {t}", f"({t}).", f"Bearer {t}"):
             self.assertEqual([r for r, _, _ in dlp.audit_text(alone)], ["token-like"], alone)
 
     def test_file_paths_are_not_passwords(self):
