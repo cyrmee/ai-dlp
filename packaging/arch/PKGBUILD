@@ -2,7 +2,7 @@
 # Build:   cd packaging/arch && makepkg -si
 # Updates: rebuild with a new pkgver (or `ai-dlp version` shows when one is out).
 pkgname=ai-dlp
-pkgver=0.4.3
+pkgver=0.4.4
 pkgrel=1
 pkgdesc="Local proxy that redacts secrets and personal IDs from traffic to AI services"
 arch=('any')

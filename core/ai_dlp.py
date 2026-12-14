@@ -72,7 +72,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 
 
 def _default_state_dir() -> Path:
@@ -1382,10 +1382,12 @@ def audit_texts(body: bytes, content_type: str = "") -> list[str]:
         pass
     ctype = (content_type or "").lower()
     if "x-www-form-urlencoded" in ctype:
-        # Each field decoded on its own, keeping its name (password=...); "+" is a space
-        # only here.
-        text = body.decode("utf-8", errors="replace")
-        return [unquote_plus(field) for field in text.split("&")]
+        # Each field decoded with its name (password=...) for the key=value patterns, and
+        # each value on its own, so a token does not depend on its field name's shape
+        # (data[key]=...). "+" is a space only here.
+        fields = body.decode("utf-8", errors="replace").split("&")
+        return ([unquote_plus(f) for f in fields]
+                + [unquote_plus(v) for f in fields for v in f.split("=", 1)[1:]])
     if ctype.startswith("multipart/"):
         token = _MEDIA.set(None)
         try:

@@ -1529,6 +1529,8 @@ class PossibleMissTests(unittest.TestCase):
             self.assertNotIn("token-like", counts, ctype)
         form = f"a=1&key={t}&b=x+y".encode()
         self.assertEqual(set(dlp.audit_hits(form, "application/x-www-form-urlencoded")), {("token-like", t)})
+        odd = f"data%5Bkey%5D={t}".encode()                                # data[key]=...
+        self.assertIn(("token-like", t), dlp.audit_hits(odd, "application/x-www-form-urlencoded"))
         pw = "hunter2hunter2"
         form = f"user=me&password={pw}&api%5Fkey=abc%2B123abc".encode()  # names stay with values
         self.assertEqual({v for _, v in dlp.audit_hits(form, "application/x-www-form-urlencoded")},
