@@ -140,11 +140,12 @@ fi
 step "Starting the proxy"
 # 0.4.2: 0.4.0 and 0.4.1 learned pieces of Cloudflare challenge data as token-like
 # values. Forget what the loose patterns learned before then (once); real secrets among
-# them are found again the next time they are sent.
+# them are found again the next time they are sent. Run as ai-dlp, never as root: the
+# folder belongs to the service account, so root must not follow links planted in it.
 learned=/var/lib/ai-dlp/learned.json
 if [[ -f $learned && ! -e /var/lib/ai-dlp/.learned-0.4.2 ]]; then
   systemctl stop ai-dlp-proxy 2>/dev/null || true
-  /usr/bin/python3 -I - "$learned" <<'PY'
+  runuser -u ai-dlp -- /usr/bin/python3 -I - "$learned" <<'PY'
 import json, os, sys
 path = sys.argv[1]
 try:
@@ -155,19 +156,24 @@ loose = {"token-like", "password-like", "possible-token", "possible-password"}
 kept = {uid: [i for i in items if not (isinstance(i, list) and i and i[0] in loose)]
         for uid, items in data.items()} if isinstance(data, dict) else data
 tmp = path + ".tmp"
-with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", errors="surrogateescape") as f:
+try:
+    os.unlink(tmp)
+except FileNotFoundError:
+    pass
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with open(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
     json.dump(kept, f)
 os.replace(tmp, path)
 PY
-  chown ai-dlp:ai-dlp "$learned"
-  touch /var/lib/ai-dlp/.learned-0.4.2
+  runuser -u ai-dlp -- touch /var/lib/ai-dlp/.learned-0.4.2
   echo "Forgot the values the loose patterns learned before 0.4.2"
 fi
 # 0.4.0: nothing is reported after a request leaves any more; drop the possible-miss
 # reports of 0.3.x from the event log (and from stored requests, which held their values).
+# Run as ai-dlp, which owns these files: root must not follow links planted among them.
 if [[ -f /var/log/ai-dlp/events.jsonl ]] && grep -q '"suspects"' /var/log/ai-dlp/events.jsonl /var/log/ai-dlp/events.jsonl.1 2>/dev/null; then
   systemctl stop ai-dlp-proxy 2>/dev/null || true
-  /usr/bin/python3 -I - <<'PY'
+  runuser -u ai-dlp -- /usr/bin/python3 -I - <<'PY'
 import json, os, pathlib
 logs = [pathlib.Path("/var/log/ai-dlp/events.jsonl"), pathlib.Path("/var/log/ai-dlp/events.jsonl.1")]
 logs += pathlib.Path("/var/log/ai-dlp/requests").glob("*.json")
