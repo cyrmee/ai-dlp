@@ -72,7 +72,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 
 def _default_state_dir() -> Path:
@@ -1377,13 +1377,23 @@ def audit_texts(body: bytes, content_type: str = "") -> list[str]:
         audit_strings(doc, texts)
         return texts
     except ValueError:
+        pass
+    ctype = (content_type or "").lower()
+    if "x-www-form-urlencoded" in ctype:
+        # Each field on its own, decoded ("+" is a space only here).
+        text = body.decode("utf-8", errors="replace")
+        return [unquote_plus(part) for field in text.split("&") for part in field.split("=", 1)]
+    if ctype.startswith("multipart/"):
         token = _MEDIA.set(None)
         try:
             return texts_of(body, content_type)
         except Exception:
-            return [body.decode("utf-8", errors="replace")]
+            pass
         finally:
             _MEDIA.reset(token)
+    # Anything else as it is: decoding it as a form would turn every "+" of encoded data
+    # (a Cloudflare challenge) into a space and its pieces into stand-alone "tokens".
+    return [body.decode("utf-8", errors="replace")]
 
 
 # audit_text results by text hash: a conversation's history is resent with every turn.

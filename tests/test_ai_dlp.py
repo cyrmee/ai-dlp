@@ -1522,6 +1522,13 @@ class PossibleMissTests(unittest.TestCase):
         t = self.TOKEN
         blob = "$".join([t, "PI3AAnEUFd2hwr0GTFeHPjj5pZT6h6wUn9FCGevm", t[::-1], "Z1tmXL"]) + "+" + t + "+8jPU"
         self.assertEqual(dlp.audit_text(blob), [])                      # a Cloudflare challenge body
+        for ctype in ("text/plain;charset=UTF-8", "application/octet-stream", ""):
+            self.assertEqual(dlp.audit_hits(blob.encode(), ctype), {}, ctype)  # not split at "+"
+            body = blob.encode()
+            out, counts = run(dlp.redact(body, [], dlp.Gitleaks(), ctype))
+            self.assertNotIn("token-like", counts, ctype)
+        form = f"a=1&key={t}&b=x+y".encode()
+        self.assertEqual(set(dlp.audit_hits(form, "application/x-www-form-urlencoded")), {("token-like", t)})
         self.assertEqual(dlp.audit_text(f"https://x.io/v/{t}/a"), [])   # a path segment
         for alone in (t, f"use {t} now", f'"{t}"', f"key: {t}", f"({t}).", f"Bearer {t}"):
             self.assertEqual([r for r, _, _ in dlp.audit_text(alone)], ["token-like"], alone)
