@@ -1518,6 +1518,14 @@ class PossibleMissTests(unittest.TestCase):
         finally:
             (TMP / "allow.txt").unlink()
 
+    def test_pieces_of_encoded_data_are_not_tokens(self):
+        t = self.TOKEN
+        blob = "$".join([t, "PI3AAnEUFd2hwr0GTFeHPjj5pZT6h6wUn9FCGevm", t[::-1], "Z1tmXL"]) + "+" + t + "+8jPU"
+        self.assertEqual(dlp.audit_text(blob), [])                      # a Cloudflare challenge body
+        self.assertEqual(dlp.audit_text(f"https://x.io/v/{t}/a"), [])   # a path segment
+        for alone in (t, f"use {t} now", f'"{t}"', f"key: {t}", f"({t}).", f"Bearer {t}"):
+            self.assertEqual([r for r, _, _ in dlp.audit_text(alone)], ["token-like"], alone)
+
     def test_file_paths_are_not_passwords(self):
         for path in ("--password-file /usr/lib/ai-dlp/merge-secrets", "-p ~/.config/ai-dlp/x",
                      "token=./scripts/get-token.sh"):

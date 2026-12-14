@@ -72,7 +72,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 
 def _default_state_dir() -> Path:
@@ -1267,6 +1267,12 @@ _AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[^\s:'\"@]{1,64}:([^\s'
 # that long have known formats gitleaks already finds (JWTs, keys).
 _AUDIT_TOKEN = re.compile(r"(?<![A-Za-z0-9+/=_\-.~])([A-Za-z0-9+_\-~]{24,100}={0,2})(?![A-Za-z0-9+/=_\-.~])")
 _WORDISH = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}")
+# A token stands on its own: the run of text around it, up to whitespace, quotes or
+# brackets, is the token itself (or name=token / name: token). A random-looking piece of
+# a longer run is part of encoded data (a Cloudflare challenge, a signed blob), not a key:
+# cutting it out breaks the request and protects nothing.
+_AUDIT_RUN_END = " \t\r\n\"'`<>()[]{},;|"
+_AUDIT_NAME_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}[=:]")
 _AUDIT_TOKEN_SKIP = re.compile(r"(?i)^(toolu_|srvtoolu_|msg_|req_|call_|chatcmpl-|file_|sha\d+-|run_|resp_|thread_"
                                r"|asst_|org-|user_|sess_|evt_|[0-9a-f-]+$)")
 _AUDIT_UUIDISH = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
@@ -1305,6 +1311,16 @@ def _token_like(value: str) -> bool:
     return sum(len(w) for w in _WORDISH.findall(value)) <= len(value) * 0.3
 
 
+def _stands_alone(text: str, start: int, end: int) -> bool:
+    a, b = start, end
+    while a > 0 and text[a - 1] not in _AUDIT_RUN_END:
+        a -= 1
+    while b < len(text) and text[b] not in _AUDIT_RUN_END:
+        b += 1
+    before, after = text[a:start], text[end:b]
+    return (before == "" or bool(_AUDIT_NAME_PREFIX.fullmatch(before))) and after in ("", ".", ":")
+
+
 def _audit_value_ok(value: str) -> bool:
     """Is this assignment value worth reporting (not a placeholder, reference or code)?"""
     if "[REDACTED" in value or MARKER_RX.search(value):
@@ -1321,6 +1337,8 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
     out = []
     for m in _AUDIT_ASSIGN.finditer(text):
         raw = m.group(2)
+        if text.endswith("[REDACTED:", 0, m.start(1)):
+            continue  # the rule name inside one of ai-dlp's own markers
         key, value = m.group(1), raw.rstrip(",;)]}")
         if _FALLBACK_VARREF.match(raw.rstrip(",;")) or _AUDIT_TEMPLATE.match(raw.rstrip(",;")):
             continue  # ${DB_SECRET}, {self.token}, {{ .Values.key }}: the brace is part of it
@@ -1333,7 +1351,7 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
         if _audit_value_ok(m.group(1)):
             out.append(("password-like", m.group(1), "--user name: …"))
     for m in _AUDIT_TOKEN.finditer(text):
-        if _token_like(m.group(1)):
+        if _token_like(m.group(1)) and _stands_alone(text, m.start(1), m.end(1)):
             out.append(("token-like", m.group(1), f"random-looking string of {len(m.group(1))} characters"))
     return out
 
