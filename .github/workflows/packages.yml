@@ -5,7 +5,7 @@ name: packages
 #   macOS    .pkg (arm64, x86_64)
 #   Windows  .msi (x64)
 # Each package carries its own Python, mitmproxy and gitleaks (packaging/runtime.env).
-# Called by ci.yml (main and pull requests) and release.yml (tags); can be run by hand.
+# Called by ci.yml (pull requests, main, and tags through release.yml); can be run by hand.
 #
 # Signing, all optional (unsigned packages are built without them):
 #   macOS:   MACOS_CERTS_P12 (base64 .p12 with the Developer ID Application and Installer

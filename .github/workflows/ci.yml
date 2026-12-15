@@ -1,8 +1,11 @@
 name: ci
 
+# One run per change: pull requests, and main once merged. (Not every branch push as
+# well: that would run everything twice for an open pull request.) Tags run this
+# through release.yml.
 on:
   push:
-    branches: ["**"]   # tags run this through release.yml instead
+    branches: [main]
   pull_request:
   workflow_call:
 
@@ -175,8 +178,8 @@ jobs:
           .\windows\uninstall.ps1
           if (Test-Path "$env:ProgramFiles\ai-dlp") { throw 'not removed' }
 
-  # Build and install-test every package (packaging/), on main and for pull requests;
-  # release.yml runs it for tags. Not on other branches: it takes a while.
+  # Build and install-test every package (packaging/). For a tag, release.yml attaches
+  # the packages built here to the release.
   packages:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     uses: ./.github/workflows/packages.yml
+    secrets: inherit   # optional signing secrets, listed in packages.yml
