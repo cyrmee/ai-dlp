@@ -1113,12 +1113,12 @@ def basic_auth_hits(texts: list[str]) -> list[tuple[str, str]]:
         for run, decoded, cred in decoded_pairs(t):
             if not cred:
                 continue
-            password = _B64_CRED.match(decoded).group(2)
-            if _FALLBACK_PW_PLACEHOLDERS.match(password) or _FALLBACK_VARREF.match(password):
+            pw = _B64_CRED.match(decoded).group(2)
+            if _FALLBACK_PW_PLACEHOLDERS.match(pw) or _FALLBACK_VARREF.match(pw):
                 continue
             out.add(("basic-auth", run))
-            if len(password) >= MIN_LEN:
-                out.add(("basic-auth", password))
+            if len(pw) >= MIN_LEN:
+                out.add(("basic-auth", pw))
     return sorted(out)
 
 

@@ -68,6 +68,13 @@ class Fakes:
         body = prefix + self.s(n - len(prefix) - 1, DIGITS)
         return next(body + c for c in DIGITS if dlp.luhn_ok(body + c))
 
+    def failing(self, make, check):
+        """A value from make() for which check() is false."""
+        while True:
+            v = make()
+            if not check(v):
+                return v
+
     def iban(self):
         bban = "37040044" + self.s(10, DIGITS)
         n = int("".join(str(int(c, 36)) for c in bban + "DE00"))
@@ -107,15 +114,21 @@ class Fakes:
             "tin": lambda: "0" + self.s(9, DIGITS),
             "bank_account": lambda: "1000" + self.s(9, DIGITS),
             "passport": lambda: "EP" + self.s(7, DIGITS),
+            # Look-alikes that must NOT be redacted: a 12-digit build number with a wrong
+            # Fayda check digit, and a card-shaped number failing both Luhn and Verhoeff.
+            "build_number": lambda: self.failing(lambda: "2026" + self.s(8, DIGITS),
+                                                 lambda d: dlp.verhoeff_ok(d)),
+            "not_a_card": lambda: (lambda d: " ".join(d[i:i + 4] for i in range(0, 16, 4)))(
+                self.failing(lambda: "4" + self.s(15, DIGITS), lambda d: dlp.verhoeff_ok(d) or dlp.luhn_ok(d))),
         }.get(kind)
         if gen is None:
-            raise KeyError(f"unknown placeholder <<{name}>>")
+            raise KeyError(f"unknown placeholder <fake:{name}>")
         self.cache[name] = gen()
         return self.cache[name]
 
     def fill(self, text):
         import re
-        return re.sub(r"<<([a-z_]+[0-9]*)>>", lambda m: self.value(m.group(1)), text)
+        return re.sub(r"<fake:([a-z][a-z0-9_]*)>", lambda m: self.value(m.group(1)), text)
 
 
 def score(cases, gitleaks) -> dict:
@@ -123,6 +136,13 @@ def score(cases, gitleaks) -> dict:
     for case in cases:
         fakes = Fakes(case["id"])
         text = fakes.fill(case["text"])
+        # A case that cannot fail is a broken case: every placeholder filled, every
+        # expected value really in the text.
+        if "<fake:" in text or "<<" in text:
+            raise ValueError(f"{case['id']}: a placeholder was not filled")
+        missing = [n for n in case.get("expect", []) if fakes.value(n) not in text]
+        if missing:
+            raise ValueError(f"{case['id']}: expected {', '.join(missing)} but the text does not contain it")
         body = json.dumps({"model": "x", "messages": [{"role": "user", "content": text}]}).encode()
         out, counts = asyncio.run(dlp.redact(body, [], gitleaks))
         sent = json.loads(out)["messages"][0]["content"]

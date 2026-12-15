@@ -254,7 +254,7 @@ The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitle
 python -I tests/corpus_score.py --gitleaks $(command -v gitleaks) --baseline tests/corpus/baseline.json
 ```
 
-`tests/corpus/cases.toml` holds labelled cases: text that must be redacted, and text that must pass unchanged. Values are written as placeholders (`<<aws_key>>`, `<<fin>>`) and filled with generated fakes; never put a real value in it. The script prints recall and the share of clean cases sent unchanged. CI fails when a case that passes in `tests/corpus/baseline.json` fails, or a rate drops. After an improvement, record it with `--write-baseline`. Add a case for every miss or false positive you fix.
+`tests/corpus/cases.toml` holds labelled cases: text that must be redacted, and text that must pass unchanged. Values are written as placeholders (`<fake:aws_key>`, `<fake:fin>`) and filled with generated fakes; never put a real value in it. The script prints recall and the share of clean cases sent unchanged. CI fails when a case that passes in `tests/corpus/baseline.json` fails, or a rate drops. After an improvement, record it with `--write-baseline`. Add a case for every miss or false positive you fix.
 
 ### Releasing
 
