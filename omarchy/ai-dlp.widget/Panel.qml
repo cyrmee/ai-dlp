@@ -107,12 +107,14 @@ Panel {
   }
 
   function toneFor(action) {
+    if (action === "rejected") return root.urgent
     if (action === "redacted" || action === "attachments") return root.accent
     return root.dim
   }
 
   function actionGlyph(action) {
     if (action === "redacted") return "󰈉"  // eye-off
+    if (action === "rejected") return "\uf071"  // warning: an app refused the certificate
     return "󰄬"                             // check
   }
 
@@ -368,13 +370,15 @@ Panel {
             Grid {
               id: stats
               width: parent.width
-              columns: 3
+              // A fourth tile appears only when an app refused the certificate today.
+              columns: dlp.counts.rejected > 0 ? 4 : 3
               spacing: Style.spacing.xs
               readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
 
               StatTile { width: stats.cellWidth; action: "allowed"; value: dlp.counts.allowed }
               StatTile { width: stats.cellWidth; action: "redacted"; value: dlp.counts.redacted }
               StatTile { width: stats.cellWidth; action: "attachments"; value: dlp.counts.attachments }
+              StatTile { width: stats.cellWidth; action: "rejected"; value: dlp.counts.rejected; visible: value > 0 }
             }
           }
 

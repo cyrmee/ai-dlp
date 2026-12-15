@@ -47,6 +47,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 from collections import Counter, OrderedDict
 from pathlib import Path
 import socket
@@ -2459,6 +2460,7 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
 
 
 VAULT_MAX = 2_000            # markers remembered per account for reveal
+REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
 
 
 class AiDLP:
@@ -2477,6 +2479,7 @@ class AiDLP:
         # from connections it intercepted. Used to catch connections that hide the name.
         self.ai_addresses: set[str] = set()
         self._resolver = None
+        self._rejected: dict[str, float] = {}  # host -> when a refused certificate was last recorded
 
     def _learn(self, ip: str | None) -> None:
         if ip and len(self.ai_addresses) < AI_ADDRESSES_MAX:
@@ -2533,6 +2536,34 @@ class AiDLP:
             log.warning("ai-dlp: forcing inspection of a connection to AI address %s (%s)", ip, why)
             return
         data.ignore_connection = True
+
+    def tls_failed_client(self, data) -> None:
+        """An app refused the proxy's certificate for a listed domain: it pins certificates,
+        or does not trust ai-dlp's CA. Its requests did not leave (nothing was sent
+        unscanned), but the app is broken until it trusts the CA or the domain is unlisted:
+        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it."""
+        client = getattr(getattr(data, "context", None), "client", None)
+        host = (getattr(client, "sni", None) or "").lower().rstrip(".")
+        if not host or not self.domains.matches(host):
+            return
+        now = time.monotonic()
+        if now - self._rejected.get(host, -REJECTED_EVERY) < REJECTED_EVERY:
+            return  # apps retry in a loop: one event per host per REJECTED_EVERY
+        self._rejected[host] = now
+        while len(self._rejected) > 1_000:
+            self._rejected.pop(next(iter(self._rejected)))
+        error = str(getattr(getattr(data, "conn", None), "error", "") or "")[:160]
+        log.warning("ai-dlp: an app refused the certificate for %s (%s): it pins certificates or does "
+                    "not trust the ai-dlp CA", host, error or "no reason given")
+        peer = getattr(client, "peername", None)
+        port = peer[1] if isinstance(peer, tuple) and len(peer) >= 2 else None
+        # The port lets the widget name the app, for the installer's own account only.
+        conn = types.SimpleNamespace(client_conn=client, server_conn=getattr(data.context, "server", None))
+        own = port is not None and REQUESTS_UID >= 0 and client_uid(conn) == REQUESTS_UID
+        record_event("rejected", host, "", "TLS", reason=error,
+                     notes=["the app refused ai-dlp's certificate (it pins certificates or does not trust the "
+                            "CA); nothing was sent"],
+                     client_port=port if own else None)
 
     def _may_store(self, flow, uid: int | None = None) -> bool:
         """Keep a copy only of requests from the account the installer gave access to."""

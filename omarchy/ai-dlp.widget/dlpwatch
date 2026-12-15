@@ -62,7 +62,8 @@ APP_NAMES = {"claude": "Claude Code", "chrome": "Chrome", "chromium": "Chromium"
              "python3": "Python", "python": "Python", "curl": "curl", "gemini": "Gemini CLI",
              "codex": "Codex", "zed": "Zed", "windsurf": "Windsurf", "node": "Node"}
 # Older versions also logged "blocked"; nothing is blocked any more, so those lines are skipped.
-ACTIONS = ("allowed", "redacted")
+# "rejected": an app refused ai-dlp's certificate for a listed domain (pinning, or no trust).
+ACTIONS = ("allowed", "redacted", "rejected")
 
 
 def bounded(value, limit):
@@ -441,7 +442,8 @@ def history(days=7):
             day = datetime.fromtimestamp(e["time"] / 1000).date().isoformat()
             if day not in per_day:
                 continue
-            per_day[day][e["action"]] += 1
+            if e["action"] in per_day[day]:
+                per_day[day][e["action"]] += 1
             for rule, n in e["rules"].items():
                 rules[rule] = rules.get(rule, 0) + n
             if e["action"] == "redacted":

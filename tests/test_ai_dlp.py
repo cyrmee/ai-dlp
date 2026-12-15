@@ -493,6 +493,24 @@ class AddonHookTests(unittest.TestCase):
     def events(self):
         return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
 
+    def tls_failure(self, sni):
+        from types import SimpleNamespace as NS
+        client = NS(sni=sni, peername=("127.0.0.1", 50123))
+        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))),
+                  conn=NS(error="client does not trust the proxy's certificate"))
+
+    def test_refused_certificate_is_recorded_once_per_host(self):
+        DOMAINS.write_text("anthropic.com\n")
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com"))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com"))  # the app retries
+        self.addon.tls_failed_client(self.tls_failure("example.org"))        # not listed: not ours
+        events = self.events()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["action"], "rejected")
+        self.assertEqual(events[0]["host"], "api.anthropic.com")
+        self.assertIn("does not trust", events[0]["reason"])
+        self.assertNotIn("port", events[0])  # not this account's (no socket to match): app not named
+
     def test_events_record_action_rules_and_never_values(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello")))))
@@ -1747,6 +1765,7 @@ class WidgetHelperTests(unittest.TestCase):
         self.w.EVENTS.write_text("\n".join(json.dumps(e) for e in [
             {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"password-assignment": 2}},
             {"time": now, "action": "allowed", "host": "chatgpt.com", "suspects": [{"rule": "token-like", "hint": "x"}]},  # 0.3.x
+            {"time": now, "action": "rejected", "host": "api.anthropic.com", "method": "TLS"},
             {"time": now - 30 * 86400_000, "action": "redacted", "host": "old.example", "rules": {"x": 1}},
         ]))
         h = self.w.history()
