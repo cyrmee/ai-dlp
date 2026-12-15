@@ -1841,6 +1841,9 @@ class PiiTests(unittest.TestCase):
         # After ':' or '/' outside a URL's user:password@ part it is still an address.
         self.assertEqual(self.redact(f"email:{person}")[0], "email:[REDACTED:email-address]")
         self.assertEqual(self.redact(f"to/{person}")[0], "to/[REDACTED:email-address]")
+        for url in (f"https://x.et/?to={person}", f"https://x.et?to={person}", f"https://x.et#{person}",
+                    f"https://x.et/a;b={person}"):
+            self.assertIn("[REDACTED:email-address]", self.redact(url)[0], url)
         for kept in ("git@github.com:org/repo.git", "Co-Authored-By: x <noreply@anthropic.com>",
                      "you@example.com", "1234+bot@users.noreply.github.com", "pkg@1.2.3",
                      "postgres://app:" + rnd(10) + "@db.internal/app", "ssh root@build.corp.et"):  # ggignore: made-up test URL

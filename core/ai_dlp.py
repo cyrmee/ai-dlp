@@ -1510,8 +1510,10 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
-# Right after "scheme://" or "scheme://user:", inside a URL's authority (no space, '/' or '@').
-_URL_AUTHORITY_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s/@]*$")
+# Exactly "scheme://user:" before it: the "address" is a URL's password@host, which the
+# url-password rule redacts. Nothing else counts (an address in a query string or a fragment
+# is an address).
+_URL_AUTHORITY_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s:/@?#&=;,]{1,64}:$")
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
