@@ -713,6 +713,13 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
         yield "PASS", "personal data redacted: " + (", ".join(names) or "none")
     except Exception:
         pass
+    if linux:
+        engine = shutil.which("docker") or shutil.which("podman")
+        if Options(conf / "options.conf").on("containers"):
+            yield "PASS", "container networks inspected (Docker/Podman; containers must trust the CA)"
+        elif engine:
+            yield "SKIP", f"container networks not inspected ({Path(engine).name} is installed; optional: "\
+                          "ai-dlp containers on)"
     # The last day of events.
     s = summarize(read_events(events, int(time.time() * 1000) - 86400_000))
     if s["rejected"]:

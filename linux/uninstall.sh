@@ -7,6 +7,7 @@ set -uo pipefail
 
 systemctl disable --now ai-dlp-firewall ai-dlp-proxy ai-dlp-harvest.timer 2>/dev/null
 nft delete table inet ai_dlp 2>/dev/null
+nft delete table inet ai_dlp_guard 2>/dev/null
 if [[ -f /etc/ai-dlp/ca.pem ]] && command -v trust >/dev/null && command -v update-ca-trust >/dev/null; then
   trust anchor --remove /etc/ai-dlp/ca.pem 2>/dev/null
   update-ca-trust

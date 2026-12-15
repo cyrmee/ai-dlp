@@ -7,7 +7,8 @@ Before=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/nft -f /etc/ai-dlp/ai-dlp.nft
+# The routing rules, plus the container rules when "containers = on" (options.conf).
+ExecStart=/usr/local/lib/ai-dlp/firewall-up
 ExecStop=/usr/bin/nft delete table inet ai_dlp
 
 [Install]

@@ -25,3 +25,7 @@ else
 fi
 chmod 644 "$f"
 echo "$key = $value"
+# Container routing lives in the firewall rules: reload them if routing is on.
+if [[ $key == containers ]]; then
+  systemctl try-restart ai-dlp-firewall.service
+fi

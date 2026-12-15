@@ -57,7 +57,11 @@ step "routing on, and the self-test as an ordinary user (root bypasses the proxy
 run_in 'set -ex
 systemctl enable --now ai-dlp-firewall
 useradd -m tester
-[ "'"${SKIP_SELFTEST:-0}"'" = 1 ] && echo "SKIP_SELFTEST=1: not running ai-dlp test" || runuser -u tester -- ai-dlp test'
+[ "'"${SKIP_SELFTEST:-0}"'" = 1 ] && echo "SKIP_SELFTEST=1: not running ai-dlp test" || runuser -u tester -- ai-dlp test
+runuser -u tester -- ai-dlp check-config
+nft list table inet ai_dlp_guard >/dev/null
+/usr/local/lib/ai-dlp/set-option containers on && nft list chain inet ai_dlp prerouting_nat >/dev/null
+/usr/local/lib/ai-dlp/set-option containers off && ! nft list chain inet ai_dlp prerouting_nat >/dev/null 2>&1'
 step "reinstall keeps the CA"
 run_in "systemctl disable --now ai-dlp-firewall; sha256sum /etc/ai-dlp/ca.pem > /root/ca.sum; $reinstall$file && sha256sum -c /root/ca.sum"
 step "remove"
@@ -67,6 +71,7 @@ left=$(ls -d /opt/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /usr/local/bin/ai-dlp /etc/
              /usr/local/share/ca-certificates/ai-dlp.crt 2>/dev/null)
 test -z "$left" || { echo "left behind: $left"; exit 1; }
 if id ai-dlp 2>/dev/null; then echo "user ai-dlp left behind"; exit 1; fi
-if grep -q "ai-dlp" /etc/environment; then echo "/etc/environment still names ai-dlp"; exit 1; fi'
+if grep -q "ai-dlp" /etc/environment; then echo "/etc/environment still names ai-dlp"; exit 1; fi
+if nft list table inet ai_dlp_guard >/dev/null 2>&1; then echo "the guard table was left behind"; exit 1; fi'
 echo
 echo "OK: $file on $IMAGE"

@@ -1,0 +1,27 @@
+# ai-dlp: container networks (ai-dlp containers on). Loaded after ai-dlp.nft, in the same
+# transaction, into its table: HTTPS from Docker and rootful Podman bridge networks goes
+# to the proxy's container listener (18444), and the paths that would skip it are
+# refused, as for the host's own apps. Rootless Podman needs nothing: its traffic leaves
+# from your own processes, which ai-dlp.nft already covers.
+
+table inet ai_dlp {
+	chain prerouting_nat {
+		type nat hook prerouting priority -100; policy accept;
+		iifname "docker0" ip daddr != @local_v4 tcp dport 443 redirect to :18444
+		iifname "br-*" ip daddr != @local_v4 tcp dport 443 redirect to :18444
+		iifname "podman*" ip daddr != @local_v4 tcp dport 443 redirect to :18444
+		iifname "cni-podman*" ip daddr != @local_v4 tcp dport 443 redirect to :18444
+	}
+
+	chain forward_filter {
+		type filter hook forward priority 0; policy accept;
+		iifname "docker0" udp dport 443 reject
+		iifname "br-*" udp dport 443 reject
+		iifname "podman*" udp dport 443 reject
+		iifname "cni-podman*" udp dport 443 reject
+		iifname "docker0" meta nfproto ipv6 tcp dport 443 ip6 daddr != @local_v6 reject with tcp reset
+		iifname "br-*" meta nfproto ipv6 tcp dport 443 ip6 daddr != @local_v6 reject with tcp reset
+		iifname "podman*" meta nfproto ipv6 tcp dport 443 ip6 daddr != @local_v6 reject with tcp reset
+		iifname "cni-podman*" meta nfproto ipv6 tcp dport 443 ip6 daddr != @local_v6 reject with tcp reset
+	}
+}

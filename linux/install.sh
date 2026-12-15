@@ -76,7 +76,8 @@ systemd-sysusers /etc/sysusers.d/ai-dlp.conf
 
 step "Installing files"
 install -dm755 "$ETC"
-install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" "$ETC/"
+install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
+  "$SRC/ai-dlp-guard.nft" "$SRC/ai-dlp-containers.nft" "$ETC/"
 [[ -f $ETC/domains.txt ]] || install -m644 "$CORE/domains.txt" "$ETC/domains.txt"   # keep your edits
 # Upgrade from versions without relay entries: add the new default sections once.
 if ! grep -qE '^\s*relay ' "$ETC/domains.txt"; then
@@ -90,7 +91,7 @@ fi
   | install -m644 -o root -g root /dev/stdin "$ETC/allow.txt"
 [[ -f $ETC/options.conf ]] || printf '# ai-dlp options. reveal = on fills redacted values back into tool calls\n# the model writes (see the README). Change with: ai-dlp reveal on|off\nreveal = off\n' \
   | install -m644 -o root -g root /dev/stdin "$ETC/options.conf"
-for helper in merge-secrets harvest allow-values set-option; do
+for helper in merge-secrets harvest allow-values set-option firewall-up; do
   install_with_paths 755 "$SRC/$helper" "/usr/local/lib/ai-dlp/$helper"
 done
 install_with_paths 755 "$SRC/ai-dlp" /usr/local/bin/ai-dlp

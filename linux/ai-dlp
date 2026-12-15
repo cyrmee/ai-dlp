@@ -34,6 +34,9 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp pii               personal data redacted (phone, email, card, ...), per category
   ai-dlp pii CATEGORY on|off
   ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
+  ai-dlp containers        whether Docker/Podman containers are inspected, and how to
+                           make a container trust the CA
+  ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
 USAGE
 }
 
@@ -107,6 +110,36 @@ cmd_pii() {
   esac
 }
 
+cmd_containers() {
+  case ${1:-} in
+    on|off) elevate /usr/local/lib/ai-dlp/set-option containers "$1" ;;
+    "")
+      if grep -qE '^\s*containers\s*=\s*on' /etc/ai-dlp/options.conf 2>/dev/null; then
+        echo "containers: inspected (HTTPS from Docker/Podman networks goes through the proxy)"
+      else
+        echo "containers: NOT inspected (turn on with: ai-dlp containers on)"
+      fi
+      cat <<EOF
+
+A container must trust the ai-dlp CA to reach the listed AI services while this is on
+(other sites are not affected). Mount the CA and point the runtime at it:
+
+  docker run -v $CA:/etc/ai-dlp/ca.pem:ro -e NODE_EXTRA_CA_CERTS=/etc/ai-dlp/ca.pem ...
+
+or, in compose.yaml:
+  volumes: ["$CA:/etc/ai-dlp/ca.pem:ro"]
+  environment: {NODE_EXTRA_CA_CERTS: /etc/ai-dlp/ca.pem}
+
+For curl, Python and other OpenSSL clients, add it to the image's trust store
+(Debian/Ubuntu images: mount it as /usr/local/share/ca-certificates/ai-dlp.crt and run
+update-ca-certificates). Without that, the container cannot reach the listed AI
+services, which also means nothing leaves unscanned.
+EOF
+      ;;
+    *) echo "usage: ai-dlp containers [on|off]" >&2; return 2 ;;
+  esac
+}
+
 cmd_reveal() {
   case ${1:-} in
     on|off) elevate /usr/local/lib/ai-dlp/set-option reveal "$1" ;;
@@ -135,5 +168,6 @@ case ${1:-} in
   stats)   shift; /usr/bin/python3 -I "$TOOL" stats /var/log/ai-dlp/events.jsonl "$@" ;;
   check-config) /usr/bin/python3 -I "$TOOL" check-config /etc/ai-dlp --harvest "$HARVEST_CONF" ;;
   pii)     shift; cmd_pii "$@" ;;
+  containers) shift; cmd_containers "$@" ;;
   *)       usage ;;
 esac

@@ -21,6 +21,6 @@ package() {
   cd "$srcdir/$pkgname-$pkgver"
   install -d "$pkgdir/usr/share/ai-dlp"
   cp -r core linux omarchy README.md LICENSE "$pkgdir/usr/share/ai-dlp/"
-  chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option}
+  chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option,firewall-up}
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
