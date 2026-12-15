@@ -1,14 +1,19 @@
 #!/bin/bash
 # Remove ai-dlp completely: routing, proxy, CA trust, CA key, secret list, user.
-# mitmproxy and gitleaks packages are left installed (remove with: pacman -Rs mitmproxy gitleaks).
+# On Arch, the mitmproxy and gitleaks packages are left installed (pacman -Rs mitmproxy gitleaks).
+# The .deb and .rpm remove their bundled runtime (/opt/ai-dlp) themselves.
 set -uo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 
 systemctl disable --now ai-dlp-firewall ai-dlp-proxy ai-dlp-harvest.timer 2>/dev/null
 nft delete table inet ai_dlp 2>/dev/null
-if [[ -f /etc/ai-dlp/ca.pem ]]; then
+if [[ -f /etc/ai-dlp/ca.pem ]] && command -v trust >/dev/null && command -v update-ca-trust >/dev/null; then
   trust anchor --remove /etc/ai-dlp/ca.pem 2>/dev/null
   update-ca-trust
+fi
+if [[ -f /usr/local/share/ca-certificates/ai-dlp.crt ]]; then   # Debian, Ubuntu
+  rm -f /usr/local/share/ca-certificates/ai-dlp.crt
+  update-ca-certificates --fresh >/dev/null
 fi
 sed -i '\|^NODE_EXTRA_CA_CERTS=/etc/ai-dlp/ca.pem$|d' /etc/environment
 rm -f /etc/systemd/system/ai-dlp-proxy.service /etc/systemd/system/ai-dlp-firewall.service \

@@ -2,7 +2,8 @@
 <#
   ai-dlp installer for Windows (EXPERIMENTAL: not yet tested on Windows).
 
-  Prerequisite: Python 3.12 installed for all users, e.g.
+  The MSI runs this for you (with -Bundled), with Python, mitmproxy and gitleaks inside it.
+  From a checkout, the prerequisite is Python 3.12 installed for all users, e.g.
       winget install -e --id Python.Python.3.12 --scope machine
   Run from an Administrator PowerShell in the repository folder:
       powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
@@ -13,7 +14,9 @@
 param(
     # Use this python.exe instead of `py -3.12` (it must be an all-users install that
     # ordinary users cannot modify; the installer checks).
-    [string]$Python = ''
+    [string]$Python = '',
+    # Use the Python, mitmproxy and gitleaks the MSI put in Program Files\ai-dlp.
+    [switch]$Bundled
 )
 $ErrorActionPreference = 'Stop'
 $MitmproxyVersion = '12.2.3'
@@ -33,18 +36,6 @@ $CodeDir = Join-Path $Prefix 'core'   # code runs as SYSTEM: keep it where only 
 
 function Step($Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
 
-Step 'Checking for Python 3.12'
-if ($Python) {
-    $BasePy = @($Python)
-} else {
-    if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
-        throw 'The Python launcher (py) was not found. Install Python first: winget install -e --id Python.Python.3.12 --scope machine'
-    }
-    $BasePy = @('py', '-3.12')
-}
-& $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; assert sys.version_info[:2] == (3, 12)' 2>$null
-if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 not found. Install it: winget install -e --id Python.Python.3.12 --scope machine' }
-
 # The proxy runs as SYSTEM and loads Python's runtime from the base installation, so
 # that installation must be one ordinary users cannot modify: an all-users install
 # (Program Files), not a per-user one under C:\Users.
@@ -63,33 +54,54 @@ function Assert-AdminOnlyWritable([string]$Path) {
         }
     }
 }
-$basePython = (& $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; print(sys.base_prefix)').Trim()
-Assert-AdminOnlyWritable $basePython
-
-Step "Python environment with mitmproxy $MitmproxyVersion (in $Prefix)"
-New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 $Py = Join-Path $Prefix 'venv\Scripts\python.exe'
-if (-not (Test-Path $Py)) { & $BasePy[0] @($BasePy | Select-Object -Skip 1) -m venv (Join-Path $Prefix 'venv') }
-Assert-AdminOnlyWritable ((& $Py -c 'import sys; print(sys.base_prefix)').Trim())   # an older venv may point elsewhere
-& $Py -m pip install --quiet --disable-pip-version-check "mitmproxy==$MitmproxyVersion"
-if ($LASTEXITCODE -ne 0) { throw 'Installing mitmproxy failed.' }
+if ($Bundled) {
+    Step "Using the bundled runtime: $((Get-Content (Join-Path $Prefix 'bundled.txt') -ErrorAction SilentlyContinue) -join ' ')"
+    foreach ($f in $Py, (Join-Path $Prefix 'venv\Scripts\mitmdump.exe'), (Join-Path $Prefix 'gitleaks\gitleaks.exe')) {
+        if (-not (Test-Path $f)) { throw "$f is missing: repair or reinstall the ai-dlp MSI." }
+    }
+    Assert-AdminOnlyWritable $Prefix
+    Assert-AdminOnlyWritable ((& $Py -I -c 'import sys; print(sys.base_prefix)').Trim())
+} else {
+    Step 'Checking for Python 3.12'
+    if ($Python) {
+        $BasePy = @($Python)
+    } else {
+        if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
+            throw 'The Python launcher (py) was not found. Install Python first: winget install -e --id Python.Python.3.12 --scope machine'
+        }
+        $BasePy = @('py', '-3.12')
+    }
+    & $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; assert sys.version_info[:2] == (3, 12)' 2>$null
+    if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 not found. Install it: winget install -e --id Python.Python.3.12 --scope machine' }
 
-Step "gitleaks $GitleaksVersion (checksum verified)"
-$zip  = "gitleaks_${GitleaksVersion}_windows_x64.zip"
-$base = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion"
-$tmp  = Join-Path $env:TEMP ("ai-dlp-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $tmp | Out-Null
-try {
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/$zip" -OutFile (Join-Path $tmp $zip)
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/gitleaks_${GitleaksVersion}_checksums.txt" -OutFile (Join-Path $tmp 'sums.txt')
-    $line = Select-String -Path (Join-Path $tmp 'sums.txt') -Pattern ([regex]::Escape($zip)) | Select-Object -First 1
-    if (-not $line) { throw "No checksum listed for $zip" }
-    $want = ($line.Line -split '\s+')[0]
-    $have = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $zip)).Hash
-    if ($have -ne $want) { throw "gitleaks checksum mismatch (expected $want, got $have)" }
-    Expand-Archive -Path (Join-Path $tmp $zip) -DestinationPath (Join-Path $Prefix 'gitleaks') -Force
-} finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    $basePython = (& $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; print(sys.base_prefix)').Trim()
+    Assert-AdminOnlyWritable $basePython
+
+    Step "Python environment with mitmproxy $MitmproxyVersion (in $Prefix)"
+    New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
+    if (-not (Test-Path $Py)) { & $BasePy[0] @($BasePy | Select-Object -Skip 1) -m venv (Join-Path $Prefix 'venv') }
+    Assert-AdminOnlyWritable ((& $Py -c 'import sys; print(sys.base_prefix)').Trim())   # an older venv may point elsewhere
+    & $Py -m pip install --quiet --disable-pip-version-check "mitmproxy==$MitmproxyVersion"
+    if ($LASTEXITCODE -ne 0) { throw 'Installing mitmproxy failed.' }
+
+    Step "gitleaks $GitleaksVersion (checksum verified)"
+    $zip  = "gitleaks_${GitleaksVersion}_windows_x64.zip"
+    $base = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion"
+    $tmp  = Join-Path $env:TEMP ("ai-dlp-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$zip" -OutFile (Join-Path $tmp $zip)
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/gitleaks_${GitleaksVersion}_checksums.txt" -OutFile (Join-Path $tmp 'sums.txt')
+        $line = Select-String -Path (Join-Path $tmp 'sums.txt') -Pattern ([regex]::Escape($zip)) | Select-Object -First 1
+        if (-not $line) { throw "No checksum listed for $zip" }
+        $want = ($line.Line -split '\s+')[0]
+        $have = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $zip)).Hash
+        if ($have -ne $want) { throw "gitleaks checksum mismatch (expected $want, got $have)" }
+        Expand-Archive -Path (Join-Path $tmp $zip) -DestinationPath (Join-Path $Prefix 'gitleaks') -Force
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
 }
 
 Step 'Installing files'
@@ -205,5 +217,6 @@ Installed. Open a NEW terminal (for the updated PATH), then:
   4. Claude Code: add  "env": {"NODE_EXTRA_CA_CERTS": "$($ca -replace '\\','\\')"}  to %USERPROFILE%\.claude\settings.json
 
 Unlike Linux, if the proxy is stopped, traffic flows normally (unscanned): keep it on.
-Undo everything with: powershell -ExecutionPolicy Bypass -File .\windows\uninstall.ps1  (as Administrator)
+Undo everything with: powershell -ExecutionPolicy Bypass -File .\windows\uninstall.ps1  (as Administrator),
+or uninstall ai-dlp in Settings > Apps if it was installed from the MSI.
 "@

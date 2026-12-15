@@ -2,6 +2,7 @@
 # ai-dlp installer for macOS (EXPERIMENTAL: not yet tested on a Mac).
 #
 # No prerequisites. Run:   sudo ./macos/install.sh
+# The .pkg runs this for you, with Python, mitmproxy and gitleaks already in /Library/ai-dlp.
 #
 # Traffic capture uses mitmproxy's local capture mode. The first time the proxy
 # starts, macOS asks you to allow the "Mitmproxy Redirector" network extension in
@@ -52,6 +53,17 @@ case $(uname -m) in
 esac
 install -d -m 755 -o root -g wheel "$PREFIX" "$PREFIX/bin"
 assert_root_only "$PREFIX"
+PY="$PREFIX/venv/bin/python"
+
+# The .pkg brings the runtime with it ($PREFIX/bundled says which); from a checkout it
+# is downloaded here. AI_DLP_RUNTIME_ONLY=1 only prepares the runtime (to build the .pkg).
+if [[ -f $PREFIX/bundled && ${AI_DLP_RUNTIME_ONLY:-} != 1 ]]; then
+  step "Using the bundled runtime: $(cat "$PREFIX/bundled")"
+  [[ -x $PY && -x $PREFIX/venv/bin/mitmdump && -x $PREFIX/bin/gitleaks ]] \
+    || { echo "The bundled runtime in $PREFIX is incomplete: reinstall the ai-dlp package." >&2; exit 1; }
+  chown -R root:wheel "$PREFIX"
+  chmod -R go-w "$PREFIX"
+else
 dl=$(mktemp -d); trap 'rm -rf "$dl"' EXIT
 
 step "uv $UV_VERSION (checksum verified, into $PREFIX/bin)"
@@ -67,14 +79,9 @@ step "Python 3.12 and mitmproxy $MITMPROXY_VERSION (uv-managed, inside $PREFIX o
 export UV_PYTHON_INSTALL_DIR="$PREFIX/python" UV_CACHE_DIR="$PREFIX/cache" UV_NO_CONFIG=1
 "$UV" python install --quiet --managed-python --install-dir "$PREFIX/python" 3.12
 "$UV" venv --quiet --allow-existing --managed-python --python 3.12 "$PREFIX/venv"
-"$UV" pip install --quiet --python "$PREFIX/venv/bin/python" "mitmproxy==$MITMPROXY_VERSION"
-PY="$PREFIX/venv/bin/python"
+"$UV" pip install --quiet --compile-bytecode --python "$PY" "mitmproxy==$MITMPROXY_VERSION"
 chown -R root:wheel "$PREFIX"
 chmod -R go-w "$PREFIX"
-for p in "$(realpath "$PY")" "$("$PY" -I -c 'import os, sys; print(os.path.realpath(sys.base_prefix))')"; do
-  [[ $p == "$PREFIX"/* ]] || { echo "Refusing: the proxy's Python resolves to $p, outside $PREFIX." >&2; exit 1; }
-  assert_root_only "$p"
-done
 
 step "gitleaks $GITLEAKS_VERSION (checksum verified, into $PREFIX/bin)"
 gl_tar="gitleaks_${GITLEAKS_VERSION}_darwin_${gl_arch}.tar.gz"
@@ -84,6 +91,16 @@ fetch_verified "$gl_url/$gl_tar" "$(awk -v f="$gl_tar" '$2 == f {print $1}' "$dl
 tar -xzf "$dl/$gl_tar" -C "$dl" gitleaks
 install -m 755 -o root -g wheel "$dl/gitleaks" "$PREFIX/bin/gitleaks"
 rm -rf "$dl"; trap - EXIT
+fi
+
+for p in "$(realpath "$PY")" "$("$PY" -I -c 'import os, sys; print(os.path.realpath(sys.base_prefix))')"; do
+  [[ $p == "$PREFIX"/* ]] || { echo "Refusing: the proxy's Python resolves to $p, outside $PREFIX." >&2; exit 1; }
+  assert_root_only "$p"
+done
+if [[ ${AI_DLP_RUNTIME_ONLY:-} == 1 ]]; then
+  echo "Runtime ready in $PREFIX (AI_DLP_RUNTIME_ONLY=1: nothing else was installed)."
+  exit 0
+fi
 
 step "Installing files"
 install -d -m 755 "$CONF" "$LOGS"
@@ -91,6 +108,7 @@ install -d -m 700 "$STATE"
 for f in ai_dlp.py make_ca.py aidlp_tool.py gitleaks.toml; do install -m 644 "$CORE/$f" "$CONF/"; done
 [[ -f $CONF/domains.txt ]] || install -m 644 "$CORE/domains.txt" "$CONF/domains.txt"   # keep your edits
 [[ -f $CONF/secrets.txt ]] || install -m 600 /dev/null "$CONF/secrets.txt"
+install -d -m 755 /usr/local/bin   # missing on a Mac without Homebrew
 install -m 755 "$SRC/ai-dlp" /usr/local/bin/ai-dlp
 
 step "Certificate authority limited to the listed domains"
@@ -112,6 +130,10 @@ step "Trusting the CA in the System keychain"
 # for CI runners, which cannot answer that prompt (without trust, nothing is inspected).
 if [[ ${AI_DLP_SKIP_TRUST:-} == 1 ]]; then
   echo "AI_DLP_SKIP_TRUST=1: not trusting the CA (CI only)."
+elif [[ ${AI_DLP_PACKAGED:-} == 1 ]]; then
+  # The .pkg installer cannot show that confirmation (it could wait for it forever):
+  # `ai-dlp on`, run in Terminal, asks for it instead.
+  echo "Not trusted yet: \`ai-dlp on\` asks you to confirm it."
 else
   security add-trusted-cert -d -r trustRoot -k "$KEYCHAIN" "$CONF/ca.pem"
 fi

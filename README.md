@@ -10,9 +10,9 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 ## Platforms
 
-- **Linux:** used daily on Arch (Omarchy). Packages come from pacman, routing from nftables, services from systemd.
+- **Linux:** used daily on Arch (Omarchy); the `.deb` and `.rpm` are tested on Ubuntu 24.04, Debian 12 and Fedora 43. Routing comes from nftables, services from systemd.
 - **macOS:** experimental. CI runs the installer on GitHub's macOS runners, but capture itself has not been tested on a Mac. Uses mitmproxy's local capture mode, a launchd daemon and the System keychain. Everything the root daemon runs lives in root-owned `/Library/ai-dlp`: pinned, checksum-verified downloads of uv, Python and gitleaks.
-- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. It requires an all-users Python, because the proxy runs as SYSTEM.
+- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. The MSI brings its own Python; installing from a checkout requires an all-users Python instead, because the proxy runs as SYSTEM.
 
 The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and Windows. Reports from macOS and Windows users are very welcome.
 
@@ -67,7 +67,19 @@ A listed domain is only intercepted once the CA covers it, so editing the list n
 
 ## Install
 
-### Linux (Arch-based)
+Each [release](https://github.com/cyrmee/ai-dlp/releases/latest) has a package for every platform. The `.deb`, `.rpm`, `.pkg` and `.msi` carry their own Python, mitmproxy and gitleaks, so nothing else needs installing first. Installing a package runs the installer described below; upgrading keeps your domain list, secret lists and settings; removing it undoes everything.
+
+- **Arch:** `yay -S ai-dlp` (AUR; see [Arch package](#arch-package)).
+- **Debian, Ubuntu:** `sudo apt install ./ai-dlp_<version>-1_amd64.deb` (or `_arm64`).
+- **Fedora, RHEL:** `sudo dnf install ./ai-dlp-<version>-1.x86_64.rpm` (or `.aarch64`).
+- **macOS:** open `ai-dlp-<version>-macos-arm64.pkg` (Apple silicon) or `-x86_64.pkg` (Intel), then run `ai-dlp on` in Terminal: it asks you to trust the CA and to allow the network extension.
+- **Windows:** run `ai-dlp-<version>-windows-x64.msi`, then open a new terminal and run `ai-dlp on`.
+
+Then check it works with `ai-dlp test --claude`. `SHA256SUMS` lists every file's checksum, and `gh attestation verify <file> -R cyrmee/ai-dlp` shows it was built by this repository's release workflow. The packages are not code-signed unless the release notes say so: macOS Gatekeeper and Windows SmartScreen warn about unsigned installers.
+
+To install from a checkout instead:
+
+### Linux
 
 ```sh
 git clone https://github.com/cyrmee/ai-dlp && cd ai-dlp
@@ -76,9 +88,11 @@ ai-dlp on                      # start routing HTTPS through the proxy
 ai-dlp test --claude           # check redaction, passthrough, and Claude Code
 ```
 
+From a checkout, the installer gets its dependencies from pacman, so it needs an Arch-based system; elsewhere, use the `.deb` or `.rpm`.
+
 The installer also:
 - sets browser policies for Chrome, Chromium, Brave and Firefox: no QUIC/HTTP3 and no Encrypted Client Hello, plus no DNS-over-HTTPS for Firefox;
-- trusts the CA system-wide;
+- trusts the CA system-wide (p11-kit on Arch and Fedora, `update-ca-certificates` on Debian and Ubuntu);
 - sets `NODE_EXTRA_CA_CERTS` in `/etc/environment`. Restart your browser and AI apps afterwards.
 
 On Linux, if the proxy stops while routing is on, HTTPS from your apps cannot connect until it restarts (automatic) or you run `ai-dlp off`. Unlisted sites are only relayed, never decrypted.
@@ -142,7 +156,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 
 ### Arch package
 
-`packaging/arch/PKGBUILD` builds an `ai-dlp` package: `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
+ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a checkout instead: `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
 
 ## Commands
 
@@ -193,6 +207,21 @@ AI_DLP_TEST_GITLEAKS=$(command -v gitleaks) python -I tests/test_ai_dlp.py   # w
 ```
 
 The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitleaks is needed to run them. CI runs them with the stand-in on Linux, macOS and Windows, and with the real gitleaks binary (pinned, checksum verified) on Linux.
+
+### Releasing
+
+1. Set the new version in `core/ai_dlp.py` (`VERSION`) and `packaging/arch/PKGBUILD` (`pkgver`, with `pkgrel=1`), and commit.
+2. Tag and push: `git tag v0.4.5 && git push origin v0.4.5`.
+
+`.github/workflows/release.yml` then checks that the tag matches both versions and runs the full CI. It builds every package and install-tests each one on a fresh machine (`.github/workflows/packages.yml`). It then creates the GitHub release with the packages, the source tarball, `SHA256SUMS` and a build provenance attestation, and publishes the PKGBUILD to the AUR with the tarball's checksum. To check a downloaded file: `gh attestation verify ai-dlp-0.4.5.tar.gz -R cyrmee/ai-dlp`.
+
+The packages are built by `packaging/linux/build.sh` (`.deb` and `.rpm`, with nfpm), `packaging/macos/build-pkg.sh` and `packaging/windows/build-msi.ps1` (WiX). The bundled versions of Python, mitmproxy and gitleaks, and of the build tools, are pinned in `packaging/runtime.env`; `macos/install.sh` and `windows/install.ps1` carry the same pins for installs from a checkout, and CI fails if they differ. Each build script builds the runtime where it will be installed (`/opt/ai-dlp`, `/Library/ai-dlp`, `C:\Program Files\ai-dlp`) and replaces whatever is there, so run them on CI runners or in a container. `packaging/linux/test-package.sh ubuntu:24.04 dist/ai-dlp_*.deb` install-tests a Linux package in a container running systemd.
+
+Signing is optional. Without these repository secrets the packages are built unsigned:
+- macOS: `MACOS_CERTS_P12` (base64 of a `.p12` holding the Developer ID Application and Developer ID Installer identities) and `MACOS_CERTS_PASSWORD`; for notarization also `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` (an app-specific password).
+- Windows: `WINDOWS_CERT_PFX` (base64 of a `.pfx` code-signing certificate) and `WINDOWS_CERT_PASSWORD`.
+
+The AUR step needs the repository secret `AUR_SSH_PRIVATE_KEY`: the private half of an SSH key whose public half is added to the maintainer's AUR account (My Account, SSH Public Key). Without it, the release is still made and the AUR step is skipped with a notice.
 
 ## License
 

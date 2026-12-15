@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
+    branches: ["**"]   # tags run this through release.yml instead
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -65,14 +67,16 @@ jobs:
         run: |
           for f in linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
                    linux/allow-values linux/set-option \
-                   macos/install.sh macos/uninstall.sh macos/ai-dlp; do
+                   macos/install.sh macos/uninstall.sh macos/ai-dlp \
+                   packaging/linux/*.sh packaging/macos/*.sh; do
             bash -n "$f" && echo "ok  $f"
           done
       - name: shellcheck (errors only)
         run: |
           shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
                    linux/allow-values linux/set-option \
-                     macos/install.sh macos/uninstall.sh macos/ai-dlp
+                     macos/install.sh macos/uninstall.sh macos/ai-dlp \
+                     packaging/linux/*.sh packaging/macos/*.sh
 
   powershell:
     runs-on: windows-latest
@@ -82,7 +86,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          foreach ($f in Get-ChildItem windows -Filter *.ps1) {
+          foreach ($f in Get-ChildItem windows, packaging\windows -Filter *.ps1) {
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
             if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "$($f.Name): $($_.Message) (line $($_.Extent.StartLineNumber))" } }
@@ -170,3 +174,9 @@ jobs:
         run: |
           .\windows\uninstall.ps1
           if (Test-Path "$env:ProgramFiles\ai-dlp") { throw 'not removed' }
+
+  # Build and install-test every package (packaging/), on main and for pull requests;
+  # release.yml runs it for tags. Not on other branches: it takes a while.
+  packages:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/packages.yml

@@ -1,0 +1,71 @@
+# nfpm config for the .deb and .rpm (built by packaging/linux/build.sh, which sets the
+# environment variables below).
+name: ai-dlp
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: Mehretab Ayalew <cyrmee@gmail.com>
+description: |
+  Local proxy that redacts secrets and personal IDs from traffic to AI services.
+  Bundles Python, mitmproxy and gitleaks in /opt/ai-dlp. Installing it sets up the
+  proxy, its name-constrained CA and the services; turn routing on with `ai-dlp on`.
+vendor: ai-dlp
+homepage: https://github.com/cyrmee/ai-dlp
+license: MIT
+
+contents:
+  - src: ${STAGE}/share
+    dst: /usr/share/ai-dlp
+    type: tree
+  - src: /opt/ai-dlp
+    dst: /opt/ai-dlp
+    type: tree
+  - src: ${STAGE}/share/LICENSE
+    dst: /usr/share/doc/ai-dlp/copyright
+    packager: deb
+  - src: ${STAGE}/share/LICENSE
+    dst: /usr/share/licenses/ai-dlp/LICENSE
+    type: license
+    packager: rpm
+
+scripts:
+  postinstall: ${SCRIPTS}/postinstall.sh
+  preremove: ${SCRIPTS}/preremove.sh
+  postremove: ${SCRIPTS}/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - systemd
+      - nftables
+      - ca-certificates
+      - acl
+      - util-linux
+      - curl
+      - tesseract-ocr
+      - tesseract-ocr-eng
+      - poppler-utils
+      - pkexec | policykit-1
+  rpm:
+    depends:
+      - systemd
+      - nftables
+      - ca-certificates
+      - p11-kit-trust
+      - acl
+      - util-linux
+      - curl
+      - tesseract
+      - tesseract-langpack-eng
+      - poppler-utils
+      - polkit
+
+deb:
+  fields:
+    Bugs: https://github.com/cyrmee/ai-dlp/issues
+rpm:
+  summary: Local proxy that redacts secrets and personal IDs from traffic to AI services
+  group: Applications/Internet

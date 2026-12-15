@@ -42,7 +42,12 @@ latest_version() {
 ca_trusted() {
   [[ -r $CA ]] || return 1
   local body; body=$(sed '1d;$d' "$CA" | tr -d '\n')
-  tr -d '\n' < /etc/ca-certificates/extracted/tls-ca-bundle.pem 2>/dev/null | grep -qF "$body"
+  local bundle   # Arch, Fedora, Debian/Ubuntu
+  for bundle in /etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+                /etc/ssl/certs/ca-certificates.crt; do
+    [[ -r $bundle ]] && grep -qF "$body" < <(tr -d '\n' < "$bundle") && return 0
+  done
+  return 1
 }
 
 cmd_status() {

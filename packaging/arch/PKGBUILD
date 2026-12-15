@@ -1,6 +1,7 @@
 # Maintainer: Mehretab Ayalew <cyrmee@gmail.com>
-# Build:   cd packaging/arch && makepkg -si
-# Updates: rebuild with a new pkgver (or `ai-dlp version` shows when one is out).
+# Install: from the AUR (`yay -S ai-dlp`), or `cd packaging/arch && makepkg -si`.
+# Release: .github/workflows/release.yml publishes this file to the AUR on each vX.Y.Z tag,
+#          with sha256sums set to the release tarball's checksum.
 pkgname=ai-dlp
 pkgver=0.4.4
 pkgrel=1
@@ -8,12 +9,13 @@ pkgdesc="Local proxy that redacts secrets and personal IDs from traffic to AI se
 arch=('any')
 url="https://github.com/cyrmee/ai-dlp"
 license=('MIT')
-depends=('mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
+depends=('python' 'mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
          'nftables' 'p11-kit' 'acl' 'polkit')
 optdepends=('omarchy-shell: bar widget (copy /usr/share/ai-dlp/omarchy/ai-dlp.widget to ~/.config/omarchy/plugins)')
 install=ai-dlp.install
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')  # set with `updpkgsums` once the tag is published
+# The tarball the release workflow builds and attests (gh attestation verify ... -R cyrmee/ai-dlp).
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')  # the release workflow puts the real checksum in the AUR copy
 
 package() {
   cd "$srcdir/$pkgname-$pkgver"
