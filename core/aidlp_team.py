@@ -333,6 +333,7 @@ def sync_policy(conf_dir: Path, conf: dict, state: dict) -> None:
 
 
 MAX_EVENTS_BYTES = 64_000_000   # per file; the proxy rotates at about 20 MB
+MAX_EVENT_LINE = 100_000         # the proxy writes far shorter lines
 
 
 def _open_log(p: Path):
@@ -361,11 +362,21 @@ def read_events_nofollow(path: Path, since_ms: int, until_ms: int) -> list[dict]
             continue
         with f:
             read = 0
-            for line in f:
+            while True:
+                line = f.readline(MAX_EVENT_LINE + 1)   # each read is bounded
+                if not line:
+                    break
                 read += len(line)
                 if read > MAX_EVENTS_BYTES:
                     log(f"{p}: larger than {MAX_EVENTS_BYTES} bytes; the rest is not read")
                     break
+                if len(line) > MAX_EVENT_LINE:          # skip the rest of an oversized line
+                    while line and not line.endswith("\n"):
+                        line = f.readline(MAX_EVENT_LINE + 1)
+                        read += len(line)
+                        if read > MAX_EVENTS_BYTES:
+                            break
+                    continue
                 try:
                     e = json.loads(line)
                 except ValueError:

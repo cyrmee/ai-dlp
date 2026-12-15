@@ -1830,7 +1830,8 @@ class PiiTests(unittest.TestCase):
             self.assertEqual(self.redact(text)[0], want, text)
 
     def test_unlabelled_numbers_are_not_tin_or_accounts(self):
-        for text in (f"order {self.digits(10)}", f"account_id: {self.digits(10)}", f"tinker {self.digits(10)}",
+        # (Starting with 1: a random 09... or 07... number is a phone number.)
+        for text in (f"order 1{self.digits(9)}", f"account_id: 1{self.digits(9)}", f"tinker 1{self.digits(9)}",
                      "account no: 00000000", f"passportfoo {self.digits(7)}"):
             self.assertNotIn("[REDACTED:", self.redact(text)[0], text)
 
@@ -2093,6 +2094,10 @@ class TeamPolicyTests(unittest.TestCase):
         soft = self.dir / "soft.jsonl"
         soft.symlink_to(secret_file)
         self.assertEqual(self.team.read_events_nofollow(soft, 0, 100), [])
+        huge = self.dir / "huge.jsonl"
+        good = json.dumps({"time": 10, "action": "allowed", "host": "ok"})
+        huge.write_text("x" * (self.team.MAX_EVENT_LINE * 3) + "\n" + good + "\n")
+        self.assertEqual([e["host"] for e in self.team.read_events_nofollow(huge, 0, 100)], ["ok"])
         fifo = self.dir / "fifo.jsonl"
         os.mkfifo(fifo)
         self.assertEqual(self.team.read_events_nofollow(fifo, 0, 100), [])  # returns, never blocks
