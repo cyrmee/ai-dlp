@@ -61,6 +61,16 @@ jobs:
           set -o pipefail
           AI_DLP_TEST_GITLEAKS="$RUNNER_TEMP/gitleaks/gitleaks" python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
             || { python .github/annotate.py "unit tests (real gitleaks)" test.log 80; exit 1; }
+      # Recall and false positives on the labelled corpus (tests/corpus/cases.toml): fails
+      # when a case that passed in tests/corpus/baseline.json fails now, or a rate drops.
+      - name: detection corpus (real gitleaks)
+        shell: bash
+        run: |
+          set -o pipefail
+          python -I tests/corpus_score.py --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
+              --baseline tests/corpus/baseline.json --json corpus.json 2>&1 | tee corpus.log \
+            || { python .github/annotate.py "detection corpus" corpus.log 40; exit 1; }
+          python -c "import json; s=json.load(open('corpus.json'))['summary']; print(f\"### Detection corpus\\n- recall {s['recall']:.1%} of {s['secret_cases']} secret cases\\n- clean cases unchanged {s['clean_pass']:.1%} of {s['clean_cases']}\")" >> "$GITHUB_STEP_SUMMARY"
 
   shell-scripts:
     runs-on: ubuntu-latest
