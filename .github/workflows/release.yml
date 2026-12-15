@@ -3,7 +3,7 @@ name: release
 # Push a tag vX.Y.Z to publish a release:
 #   1. checks that the tag matches VERSION in core/ai_dlp.py and pkgver in the PKGBUILD;
 #   2. runs the full CI (tests on Linux/macOS/Windows, the installers);
-#   3. as part of that CI, builds the packages and install-tests each one: .deb and .rpm
+#   3. builds the packages, signed if the secrets are set, and install-tests each one: .deb and .rpm
 #      (amd64, arm64), macOS .pkg (arm64, x86_64), Windows .msi (x64);
 #   4. builds the source tarball (git archive, reproducible), and creates the GitHub
 #      release with it, the packages, SHA256SUMS and a build provenance attestation;
@@ -43,14 +43,20 @@ jobs:
           fi
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
-  # The full CI, including building and install-testing the packages (packages.yml).
+  # The full CI (its package jobs are left to the next job for tags).
   ci:
     needs: version
     uses: ./.github/workflows/ci.yml
+
+  # Build and install-test the packages, signed when the secrets are set. Only release
+  # runs get the signing secrets; pull requests and main build unsigned packages.
+  packages:
+    needs: version
+    uses: ./.github/workflows/packages.yml
     secrets: inherit   # optional signing secrets, listed in packages.yml
 
   github-release:
-    needs: [version, ci]
+    needs: [version, ci, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the release
