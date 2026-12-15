@@ -1756,5 +1756,189 @@ class WidgetHelperTests(unittest.TestCase):
         self.assertEqual({x["name"] for x in h["hosts"]}, {"api.anthropic.com"})
 
 
+def luhn_complete(prefix, length):
+    """A random card-shaped number with this prefix and a valid Luhn check digit (fake)."""
+    body = prefix + "".join(random.choice(string.digits) for _ in range(length - len(prefix) - 1))
+    for check in string.digits:
+        if dlp.luhn_ok(body + check):
+            return body + check
+
+
+def iban_complete(country, bban):
+    """A fake IBAN with correct check digits for this country code and account part."""
+    n = int("".join(str(int(c, 36)) for c in bban + country + "00"))
+    return f"{country}{98 - n % 97:02d}{bban}"
+
+
+class PiiTests(unittest.TestCase):
+    """Personal data: Ethiopian phone numbers, TIN, bank account and passport numbers,
+    emails, card numbers (Luhn), IBANs (mod 97) and, when turned on, names. Every value
+    is generated here, never real."""
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, pii=None):
+        out, counts = run(dlp.redact(body_of(text), [], self.gl, pii=pii))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    def digits(self, n):
+        return "".join(random.choice(string.digits) for _ in range(n))
+
+    def test_ethiopian_phone_numbers_in_every_common_format(self):
+        local = "9" + self.digits(8)
+        for written in ("0" + local, f"0{local[:3]} {local[3:6]} {local[6:]}", "+251" + local,
+                        f"+251 {local[:3]} {local[3:6]} {local[6:]}", "00251" + local,
+                        f"(+251) {local[:3]}-{local[3:5]}-{local[5:7]}-{local[7:]}", "07" + self.digits(8)):
+            text, counts = self.redact(f"call me on {written} tomorrow")
+            self.assertEqual(text, "call me on [REDACTED:et-phone] tomorrow", written)
+
+    def test_phone_look_alikes_are_left_alone(self):
+        for text in ("order 0" + "5" + self.digits(8), "ts 09" + self.digits(9), "v0.9" + self.digits(8),
+                     "uk 07" + self.digits(9)):
+            self.assertEqual(self.redact(text)[0], text)
+
+    def test_labelled_tin_bank_account_and_passport(self):
+        tin, acct, pp = self.digits(10), "1000" + self.digits(9), "EP" + self.digits(7)
+        cases = {f"TIN: {tin}": "TIN: [REDACTED:et-tin]",
+                 f"tax_id={tin}": "tax_id=[REDACTED:et-tin]",
+                 f"account number is {acct}": "account number is [REDACTED:bank-account]",
+                 f'"bank_account": "{acct}"': '"bank_account": "[REDACTED:bank-account]"',
+                 f"A/C No. {acct}": "A/C No. [REDACTED:bank-account]",
+                 f"passport no: {pp}": "passport no: [REDACTED:passport-number]"}
+        for text, want in cases.items():
+            self.assertEqual(self.redact(text)[0], want, text)
+
+    def test_unlabelled_numbers_are_not_tin_or_accounts(self):
+        for text in (f"order {self.digits(10)}", f"account_id: {self.digits(10)}", f"tinker {self.digits(10)}",
+                     "account no: 00000000", f"passportfoo {self.digits(7)}"):
+            self.assertNotIn("[REDACTED:", self.redact(text)[0], text)
+
+    def test_emails_are_redacted_except_system_and_example_addresses(self):
+        person = f"{rnd(6).lower()}.{rnd(5).lower()}@corp-{rnd(4).lower()}.et"
+        self.assertEqual(self.redact(f"mail {person} today")[0], "mail [REDACTED:email-address] today")
+        self.assertEqual(self.redact(f"<mailto:{person}>")[0], "<mailto:[REDACTED:email-address]>")
+        for kept in ("git@github.com:org/repo.git", "Co-Authored-By: x <noreply@anthropic.com>",
+                     "you@example.com", "1234+bot@users.noreply.github.com", "pkg@1.2.3",
+                     "postgres://app:" + rnd(10) + "@db.internal/app", "ssh root@build.corp.et"):  # ggignore: made-up test URL
+            self.assertNotIn("email-address", self.redact(kept)[0], kept)
+
+    def test_email_allow_domains_from_options(self):
+        addr = f"{rnd(6).lower()}@team.example-co.et"
+        enabled, allow = dlp.pii_settings(self._options("email-allow = example-co.et\n"))
+        self.assertIn("email-address", enabled)
+        self.assertEqual(self.redact(addr, (enabled, allow))[0], addr)
+
+    def test_card_numbers_need_luhn_and_a_network_prefix(self):
+        visa = luhn_complete("4", 16)
+        grouped = " ".join(visa[i:i + 4] for i in range(0, 16, 4))
+        amex = luhn_complete("37", 15)
+        for written in (visa, grouped, amex):
+            self.assertEqual(self.redact(f"card {written} exp 12/29")[0], "card [REDACTED:credit-card] exp 12/29")
+        wrong = visa[:-1] + str((int(visa[-1]) + 1) % 10)
+        self.assertNotIn("credit-card", self.redact(f"card {wrong}")[0])
+        not_a_network = luhn_complete("1", 16)  # e.g. a millisecond timestamp shape
+        self.assertNotIn("credit-card", self.redact(f"id {not_a_network}")[0])
+
+    def test_iban_needs_its_check_digits(self):
+        iban = iban_complete("DE", "37040044" + self.digits(10))
+        self.assertEqual(self.redact(f"IBAN {iban}.")[0], "IBAN [REDACTED:iban].")
+        spaced = " ".join(iban[i:i + 4] for i in range(0, len(iban), 4))
+        self.assertEqual(self.redact(f"to {spaced}")[0], "to [REDACTED:iban]")
+        broken = iban[:2] + f"{(int(iban[2:4]) + 1) % 100:02d}" + iban[4:]
+        self.assertNotIn("iban", self.redact(f"IBAN {broken}")[0])
+
+    def test_names_only_when_turned_on(self):
+        text = 'full_name: Abebe Kebede Tesfaye, father_name: "Kebede"'
+        self.assertEqual(self.redact(text)[0], text)  # off by default
+        enabled, allow = dlp.pii_settings(self._options("pii-names = on\n"))
+        out = self.redact(text, (enabled, allow))[0]
+        self.assertEqual(out, 'full_name: [REDACTED:person-name], father_name: "[REDACTED:person-name]"')
+        ethiopic = "first_name: አበበ"
+        self.assertEqual(self.redact(ethiopic, (enabled, allow))[0], "first_name: [REDACTED:person-name]")
+        for code in ("firstName: String", "last_name = Column(String)", "name: Build Docker Image"):
+            self.assertEqual(self.redact(code, (enabled, allow))[0], code)
+
+    def test_categories_can_be_turned_off(self):
+        enabled, _ = dlp.pii_settings(self._options("pii-phone = off\npii-email = off\n"))
+        self.assertNotIn("et-phone", enabled)
+        self.assertNotIn("email-address", enabled)
+        self.assertIn("credit-card", enabled)
+        text = "call 09" + self.digits(8)
+        self.assertEqual(self.redact(text, (enabled, ()))[0], text)
+
+    def _options(self, text):
+        path = TMP / f"pii-options-{rnd(6)}.conf"
+        path.write_text(text)
+        return dlp.Options(path)
+
+
+class EncodedSecretTests(unittest.TestCase):
+    """Base64 that decodes to readable text is scanned; the encoded form is redacted."""
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, known=()):
+        out, counts = run(dlp.redact(body_of(text), list(known), self.gl))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    @staticmethod
+    def b64(text, urlsafe=False):
+        import base64 as b64
+        raw = text.encode()
+        return (b64.urlsafe_b64encode(raw) if urlsafe else b64.b64encode(raw)).decode()
+
+    def test_basic_auth_header_in_a_command(self):
+        password = rnd(14) + "#7"
+        enc = self.b64(f"deploy:{password}")
+        text, counts = self.redact(f"curl -H 'Authorization: Basic {enc}' https://x.internal\nthen {password}")
+        self.assertNotIn(enc, text)
+        self.assertNotIn(password, text)
+        self.assertIn("Basic [REDACTED:basic-auth]", text)
+        self.assertGreaterEqual(counts["basic-auth"], 2)
+
+    def test_docker_config_auth(self):
+        enc = self.b64(f"robot:{rnd(20)}")
+        text, _ = self.redact('{"auths": {"registry.internal": {"auth": "' + enc + '"}}}')
+        self.assertEqual(text, '{"auths": {"registry.internal": {"auth": "[REDACTED:basic-auth]"}}}')
+
+    def test_placeholder_basic_auth_is_left_alone(self):
+        enc = self.b64("user:password")
+        text = f"Authorization: Basic {enc}"
+        self.assertEqual(self.redact(text)[0], text)
+
+    def test_encoded_file_holding_a_secret(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        for urlsafe in (False, True):
+            enc = self.b64(f"[default]\naws_access_key_id = {aws}\nregion = eu-west-1 ??>>\n", urlsafe)
+            text, counts = self.redact(f"kubectl data: {enc}")
+            self.assertEqual(text, "kubectl data: [REDACTED:aws-access-token]", urlsafe)
+
+    def test_encoded_listed_secret(self):
+        secret = rnd(18)
+        enc = self.b64(f"token={secret}")
+        text, _ = self.redact(f"value {enc} end", known=[secret])
+        self.assertEqual(text, "value [REDACTED:known-secret] end")
+
+    def test_binary_and_plain_identifiers_are_left_alone(self):
+        import base64 as b64
+        blob = b64.b64encode(os.urandom(48)).decode()
+        for text in (f"sig {blob}", "path /usr/local/lib/python3.12/site-packages/thing",
+                     "name getUserSettingsForAccountHolder", "hash " + "ab12" * 10):
+            self.assertEqual(self.redact(text)[0], text)
+
+    def test_whole_json_value_stays_valid_json(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        body = json.dumps({"messages": [{"role": "user", "content": "see file"}],
+                           "file": self.b64(f"AWS_KEY={aws}\n")}).encode()
+        out, counts = run(dlp.redact(body, [], self.gl))
+        doc = json.loads(out)
+        self.assertNotIn(aws, out.decode())
+        self.assertEqual(doc["file"], "[REDACTED:aws-access-token]")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
