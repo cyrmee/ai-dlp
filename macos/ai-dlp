@@ -44,8 +44,8 @@ set_option() {
     *) echo "unknown option: $key" >&2; return 2 ;;
   esac
   touch "$f"
-  if grep -qE "^[[:space:]]*$key[[:space:]]*=" "$f"; then
-    sed -i '' -E "s/^[[:space:]]*$key[[:space:]]*=.*/$key = $value/" "$f"
+  if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$f"; then
+    sed -i '' -E "s/^[[:space:]]*${key}[[:space:]]*=.*/$key = $value/" "$f"
   else
     printf '%s = %s\n' "$key" "$value" >> "$f"
   fi
