@@ -12,9 +12,13 @@ A policy is a JSON file signed with an SSH key:
 
 published next to it (URL + ".sig"). Every machine fetches both every hour, checks the
 signature against policy-signer and refuses anything unsigned, signed by another key or
-malformed (the previous policy stays in force). A policy may hold:
+malformed (the previous policy stays in force). It also refuses a policy whose serial is
+lower than the highest it has applied, or the same serial with different content (an
+older signed policy served again), and an expired one. A policy may hold:
 
   {"version": 1,
+   "serial": 7,                                      # raise it with every change
+   "expires": "2027-06-30",                          # optional: refused after this date
    "domains": ["ai.example.org"],                    # inspected too (the CA is renewed)
    "options": {"pii-email": "on", "email-allow": "corp.example", "reveal": "off"},
    "allow":   ["TEST-ID-0001"],                      # values that are never redacted
@@ -35,6 +39,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -122,7 +127,22 @@ def validate_policy(doc, base_rule_ids=frozenset()) -> tuple[dict, list[str]]:
     problems: list[str] = []
     if not isinstance(doc, dict) or doc.get("version") != 1:
         return {}, ["not an ai-dlp policy (needs \"version\": 1)"]
-    unknown = set(doc) - {"version", "domains", "options", "allow", "rules", "comment"}
+    unknown = set(doc) - {"version", "serial", "expires", "domains", "options", "allow", "rules", "comment"}
+    serial = doc.get("serial")
+    if not isinstance(serial, int) or isinstance(serial, bool) or not 0 < serial < 2 ** 53:
+        problems.append("serial: a positive whole number, raised with every change")
+        serial = 0
+    expires = doc.get("expires")
+    if expires is not None:
+        try:
+            import datetime as dt
+            until = dt.date.fromisoformat(expires) if isinstance(expires, str) else None
+        except ValueError:
+            until = None
+        if until is None:
+            problems.append("expires: a date, YYYY-MM-DD")
+        elif until < dt.date.today():
+            problems.append(f"expired on {until.isoformat()}")
     if unknown:
         problems.append(f"unknown fields: {', '.join(sorted(unknown))}")
     domains = doc.get("domains", [])
@@ -169,8 +189,8 @@ def validate_policy(doc, base_rule_ids=frozenset()) -> tuple[dict, list[str]]:
                     problems.append(f"rules: id {r['id']!r} is already one of ai-dlp's rules")
         except Exception as e:
             problems.append(f"rules: not valid TOML ({str(e)[:120]})")
-    return {"domains": sorted(set(clean_domains)), "options": options, "allow": list(dict.fromkeys(allow)),
-            "rules": rules}, problems
+    return {"serial": serial, "expires": expires, "domains": sorted(set(clean_domains)), "options": options,
+            "allow": list(dict.fromkeys(allow)), "rules": rules}, problems
 
 
 def base_rule_ids(conf_dir: Path) -> frozenset:
@@ -287,11 +307,17 @@ def sync_policy(conf_dir: Path, conf: dict, state: dict) -> None:
         doc = None
         state["policy_error"] = f"not JSON: {e}"
     policy, problems = validate_policy(doc, base_rule_ids(conf_dir)) if doc is not None else ({}, [state["policy_error"]])
+    highest = int(state.get("policy_serial") or 0)
+    if not problems and policy["serial"] < highest:
+        problems.append(f"serial {policy['serial']} is older than the applied {highest} (an old policy served again?)")
+    elif not problems and policy["serial"] == highest and state.get("policy_sha256") not in (None, digest):
+        problems.append(f"serial {highest} was already applied with different content (raise the serial)")
     if problems:
         state["policy_error"] = "; ".join(problems)[:500]
         log(f"policy REFUSED: {state['policy_error']} (the previous one stays)")
         return
     state.pop("policy_error", None)
+    state["policy_serial"] = policy["serial"]
     # Applied every time (nothing is rewritten when nothing changed), so a hand-edited
     # managed block or a removed policy file is put back.
     domains_changed = apply_policy(conf_dir, policy)
@@ -306,17 +332,40 @@ def sync_policy(conf_dir: Path, conf: dict, state: dict) -> None:
         renew_ca()
 
 
+MAX_EVENTS_BYTES = 64_000_000   # per file; the proxy rotates at about 20 MB
+
+
+def _open_log(p: Path):
+    """The log file open for reading, or None. Root reads a folder the proxy user owns, so
+    it never follows a link, never blocks on a FIFO or device, and refuses hard links
+    (which could point at a file only root may read)."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        log(f"{p}: not a plain file; not read")
+        return None
+    os.set_blocking(fd, True)
+    return os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+
+
 def read_events_nofollow(path: Path, since_ms: int, until_ms: int) -> list[dict]:
-    """Events in [since, until), read without following links (root reads a log the proxy
-    user owns)."""
+    """Events in [since, until) from the event log and its rotated copy (see _open_log)."""
     out = []
     for p in (path.with_name(path.name + ".1"), path):
-        try:
-            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError:
+        f = _open_log(p)
+        if f is None:
             continue
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+        with f:
+            read = 0
             for line in f:
+                read += len(line)
+                if read > MAX_EVENTS_BYTES:
+                    log(f"{p}: larger than {MAX_EVENTS_BYTES} bytes; the rest is not read")
+                    break
                 try:
                     e = json.loads(line)
                 except ValueError:
@@ -425,7 +474,8 @@ def status_lines(conf_dir: Path) -> list[tuple[str, str]]:
         if state.get("policy_error"):
             out.append(("WARN", f"team policy from {conf['policy-url']}: last attempt failed: {state['policy_error']}"))
         out.append(("PASS" if state.get("policy_sha256") else "WARN",
-                    f"team policy {str(state.get('policy_sha256', 'not applied yet'))[:12]} from {conf['policy-url']} "
+                    f"team policy serial {state.get('policy_serial', '-')} "
+                    f"({str(state.get('policy_sha256', 'not applied yet'))[:12]}) from {conf['policy-url']} "
                     f"(signer {fp}), applied {_ago(state.get('policy_applied'))}, "
                     f"last checked {_ago(state.get('policy_checked'))}"))
     if conf.get("report-url"):
@@ -446,7 +496,7 @@ def cmd_check_policy(path: Path, conf_dir: Path | None = None) -> int:
     for p in problems:
         print(f"  FAIL  {p}")
     if not problems:
-        print(f"  PASS  {len(policy['domains'])} domain(s), {len(policy['options'])} option(s), "
+        print(f"  PASS  serial {policy['serial']}: {len(policy['domains'])} domain(s), {len(policy['options'])} option(s), "
               f"{len(policy['allow'])} allowed value(s), {'extra rules' if policy['rules'] else 'no extra rules'}")
         print(f"        sign it with: ssh-keygen -Y sign -f KEY -n {NAMESPACE} {path}")
     return 1 if problems else 0

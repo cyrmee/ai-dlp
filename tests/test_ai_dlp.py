@@ -2018,8 +2018,8 @@ class TeamPolicyTests(unittest.TestCase):
         (self.conf / "team.conf").write_text("\n".join(lines) + "\n")
         return self.team.cmd_sync(self.conf, self.dir / "events.jsonl")
 
-    def good_policy(self):
-        return {"version": 1, "domains": ["ai.example.org"], "allow": ["TEST-ID-0001"],
+    def good_policy(self, serial=1):
+        return {"version": 1, "serial": serial, "domains": ["ai.example.org"], "allow": ["TEST-ID-0001"],
                 "options": {"pii-names": "on", "reveal": "off", "email-allow": "corp.example"},
                 "rules": self.RULES}
 
@@ -2050,15 +2050,57 @@ class TeamPolicyTests(unittest.TestCase):
     def test_tampered_policy_is_refused_and_the_previous_one_stays(self):
         self.publish(self.good_policy())
         self.sync()
-        doc = self.good_policy()
+        doc = self.good_policy(2)
         doc["options"]["pii-email"] = "off"
         self.policy.write_text(json.dumps(doc))        # changed after signing
         self.sync()
         self.assertNotIn("pii-email", (self.conf / "policy" / "options.conf").read_text())
         self.assertIn("signature", self.team.load_state()["policy_error"])
 
+    def test_older_or_reused_serial_and_expired_policies_are_refused(self):
+        self.publish(self.good_policy(5))
+        self.sync()
+        older = self.good_policy(4)
+        older["options"]["pii-email"] = "off"
+        self.publish(older)                             # an old, validly signed policy served again
+        self.sync()
+        self.assertIn("older", self.team.load_state()["policy_error"])
+        same = self.good_policy(5)
+        same["allow"] = ["OTHER"]
+        self.publish(same)                              # same serial, different content
+        self.sync()
+        self.assertIn("already applied", self.team.load_state()["policy_error"])
+        self.assertNotIn("pii-email", (self.conf / "policy" / "options.conf").read_text())
+        expired = self.good_policy(6)
+        expired["expires"] = "2020-01-01"
+        self.publish(expired)
+        self.sync()
+        self.assertIn("expired", self.team.load_state()["policy_error"])
+        newer = self.good_policy(6)
+        newer["expires"] = "2999-12-31"
+        newer["options"]["pii-email"] = "off"
+        self.publish(newer)
+        self.sync()
+        self.assertIsNone(self.team.load_state().get("policy_error"))
+        self.assertIn("pii-email = off", (self.conf / "policy" / "options.conf").read_text())
+
+    def test_event_log_that_is_a_link_or_hard_link_is_not_read(self):
+        secret_file = self.dir / "root-only.txt"
+        secret_file.write_text(json.dumps({"time": 10, "action": "redacted", "host": "leak"}) + "\n")
+        hard = self.dir / "hard.jsonl"
+        os.link(secret_file, hard)
+        self.assertEqual(self.team.read_events_nofollow(hard, 0, 100), [])
+        soft = self.dir / "soft.jsonl"
+        soft.symlink_to(secret_file)
+        self.assertEqual(self.team.read_events_nofollow(soft, 0, 100), [])
+        fifo = self.dir / "fifo.jsonl"
+        os.mkfifo(fifo)
+        self.assertEqual(self.team.read_events_nofollow(fifo, 0, 100), [])  # returns, never blocks
+
     def test_invalid_policies_are_refused(self):
         bad = [{"version": 2},
+               {"version": 1},                              # no serial
+               {"version": 1, "serial": 1, "expires": "soon"},
                {"version": 1, "options": {"reveal": "on"}},
                {"version": 1, "options": {"containers": "on"}},
                {"version": 1, "domains": ["not a domain"]},
