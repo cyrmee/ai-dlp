@@ -23,4 +23,5 @@ else:
 if len(text) > LIMIT:
     text = "...\n" + text[-LIMIT:]
 esc = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # Windows runners default to cp1252
 print(f"::error title={title}::{esc}")

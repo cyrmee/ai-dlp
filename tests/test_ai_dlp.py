@@ -1548,7 +1548,7 @@ class PossibleMissTests(unittest.TestCase):
     def test_loose_finds_are_logged_for_analysis_without_values(self):
         pw = "abc123abc123"  # too plain for gitleaks: only the loose patterns catch it
         self.send(f"run it with token={pw} now")
-        lines = [json.loads(x) for x in (self.dir / "loose.jsonl").read_text().splitlines()]
+        lines = [json.loads(x) for x in (self.dir / "loose.jsonl").read_text(encoding="utf-8").splitlines()]
         line = next(x for x in lines if x["fp"] == dlp.fingerprint(pw))
         self.assertEqual((line["rule"], line["hint"]), ("password-like", "token= …"))
         self.assertEqual(line["before"], "run it with token=")
@@ -1736,7 +1736,8 @@ class WidgetHelperTests(unittest.TestCase):
         self.assertEqual(self.w.sync_loose_log(), 1)
         out = [json.loads(x)["n"] for x in (home / "loose-hits.jsonl").read_text().splitlines()]
         self.assertEqual(out, [1, 2, 3, 4])
-        self.assertEqual((home / "loose-hits.jsonl").stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":  # Windows has no owner-only mode bits
+            self.assertEqual((home / "loose-hits.jsonl").stat().st_mode & 0o777, 0o600)
 
     def test_history_counts_days_rules_and_hosts(self):
         import time as _t
