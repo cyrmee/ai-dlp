@@ -1492,11 +1492,17 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     """(rule, value) for every personal-data match in text that passes its checks (email
     exemptions and category settings are applied later: they depend on options)."""
     out = []
+    url_passwords = None
     for rule, rx in _PII_RX.items():
         for m in rx.finditer(text):
             value = m.group(1)
-            if rule == "email-address" and _URL_AUTHORITY_BEFORE.search(text, max(0, m.start(1) - 300), m.start(1)):
-                continue  # scheme://user:password@host: the url-password rule's, not an address
+            if rule == "email-address" and "://" in text:
+                # scheme://user:password@host: skipped only where the url-password rule
+                # itself redacts exactly this "local part" (the password), never otherwise.
+                if url_passwords is None:
+                    url_passwords = _url_password_spans(text)
+                if (m.start(1), m.start(1) + value.rindex("@")) in url_passwords:
+                    continue
             digits = re.sub(r"[^0-9]", "", value)
             if rule == "credit-card" and not card_ok(digits):
                 continue
@@ -1510,10 +1516,16 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
-# Exactly "scheme://user:" before it: the "address" is a URL's password@host, which the
-# url-password rule redacts. Nothing else counts (an address in a query string or a fragment
-# is an address).
-_URL_AUTHORITY_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s:/@?#&=;,]{1,64}:$")
+def _url_password_spans(text: str) -> set[tuple[int, int]]:
+    """(start, end) of every password the url-password rule redacts in text (the same
+    pattern and placeholder checks as fallback_scan and gitleaks.toml)."""
+    rx = next(r for name, r, _ in _FALLBACK_RULES if name == "url-password")
+    spans = set()
+    for m in rx.finditer(text):
+        pw = m.group(1)
+        if not (_FALLBACK_PLACEHOLDERS.match(pw) or _FALLBACK_URLVAR.match(pw) or _FALLBACK_URL_PLACEHOLDERS.match(pw)):
+            spans.add((m.start(1), m.end(1)))
+    return spans
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
