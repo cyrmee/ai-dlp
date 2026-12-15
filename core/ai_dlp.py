@@ -433,10 +433,43 @@ class Options:
             except OSError:
                 pass
             self.values = values
+            for problem in option_problems(values):
+                log.warning("ai-dlp: %s: %s", self.path, problem)
         return self.values.get(key, default)
 
     def on(self, key: str) -> bool:
         return self.get(key) in ("on", "true", "yes", "1")
+
+    def problems(self) -> list[str]:
+        """Unknown keys and bad values, so a typo does not silently do nothing."""
+        self.get("")  # (re)load
+        return option_problems(self.values)
+
+
+_ON_OFF = ("on", "off", "true", "false", "yes", "no", "1", "0")
+_DOMAIN_LIST_RX = re.compile(r"^\s*(?:[a-z0-9.\-]+\s*(?:[,;]\s*[a-z0-9.\-]+\s*)*)?$")
+
+
+def _known_option(key: str) -> str | None:
+    """What a valid value of this option looks like, or None if the key is unknown."""
+    if key in ("reveal", "containers") or key.startswith("pii-") and key[4:] in PII_CATEGORIES:
+        return "on|off"
+    if key == "email-allow":
+        return "a comma-separated list of domains"
+    return None
+
+
+def option_problems(values: dict[str, str]) -> list[str]:
+    out = []
+    for key, value in values.items():
+        want = _known_option(key)
+        if want is None:
+            out.append(f"unknown option {key!r} (ignored)")
+        elif want == "on|off" and value not in _ON_OFF:
+            out.append(f"option {key} = {value!r}: expected on or off")
+        elif key == "email-allow" and not _DOMAIN_LIST_RX.match(value):
+            out.append(f"option email-allow = {value!r}: expected {want}")
+    return out
 
 
 LEARN_TTL = 7 * 86400      # a value found once is redacted everywhere for this long
@@ -979,7 +1012,8 @@ def texts_of(body: bytes, content_type: str = "") -> list[str]:
 # Base64 that decodes to readable text (an "Authorization: Basic ..." header in a curl
 # command, a docker config "auth", a Kubernetes Secret's data, a JWT's claims) is decoded
 # and scanned too; when the decoded text holds a secret, the encoded original is redacted.
-_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/_\-]{16,}={0,2})(?![A-Za-z0-9+/=_\-])")
+# A run may follow '=' (KEY=<base64>, auth=<base64>); not the middle of a longer run.
+_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])([A-Za-z0-9+/_\-]{16,}={0,2})(?![A-Za-z0-9+/=_\-])")
 # What makes a run a credential by position: "Basic <run>", or an "auth" setting.
 _B64_CRED_BEFORE = re.compile(r"(?i)(?:\bbasic[ \t]+|\bauth[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?)$")
 _B64_CRED = re.compile(r"^([^:\s]{1,256}):(\S{1,256})$")
@@ -1461,9 +1495,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     for rule, rx in _PII_RX.items():
         for m in rx.finditer(text):
             value = m.group(1)
-            if (rule == "email-address" and m.start(1) and text[m.start(1) - 1] in ":/"
-                    and not text.endswith("mailto:", 0, m.start(1))):
-                continue  # user:password@host in a URL (the url-password rule's), not an address
+            if rule == "email-address" and _URL_AUTHORITY_BEFORE.search(text, max(0, m.start(1) - 300), m.start(1)):
+                continue  # scheme://user:password@host: the url-password rule's, not an address
             digits = re.sub(r"[^0-9]", "", value)
             if rule == "credit-card" and not card_ok(digits):
                 continue
@@ -1477,6 +1510,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+# Right after "scheme://" or "scheme://user:", inside a URL's authority (no space, '/' or '@').
+_URL_AUTHORITY_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,20}://[^\s/@]*$")
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 

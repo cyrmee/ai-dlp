@@ -1838,6 +1838,9 @@ class PiiTests(unittest.TestCase):
         person = f"{rnd(6).lower()}.{rnd(5).lower()}@corp-{rnd(4).lower()}.et"
         self.assertEqual(self.redact(f"mail {person} today")[0], "mail [REDACTED:email-address] today")
         self.assertEqual(self.redact(f"<mailto:{person}>")[0], "<mailto:[REDACTED:email-address]>")
+        # After ':' or '/' outside a URL's user:password@ part it is still an address.
+        self.assertEqual(self.redact(f"email:{person}")[0], "email:[REDACTED:email-address]")
+        self.assertEqual(self.redact(f"to/{person}")[0], "to/[REDACTED:email-address]")
         for kept in ("git@github.com:org/repo.git", "Co-Authored-By: x <noreply@anthropic.com>",
                      "you@example.com", "1234+bot@users.noreply.github.com", "pkg@1.2.3",
                      "postgres://app:" + rnd(10) + "@db.internal/app", "ssh root@build.corp.et"):  # ggignore: made-up test URL
@@ -1924,6 +1927,13 @@ class EncodedSecretTests(unittest.TestCase):
         text, _ = self.redact('{"auths": {"registry.internal": {"auth": "' + enc + '"}}}')
         self.assertEqual(text, '{"auths": {"registry.internal": {"auth": "[REDACTED:basic-auth]"}}}')
 
+    def test_base64_right_after_an_equals_sign(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        enc = self.b64(f"aws_access_key_id = {aws}\n")
+        self.assertEqual(self.redact(f"CREDS={enc}")[0], "CREDS=[REDACTED:aws-access-token]")
+        cred = self.b64(f"robot:{rnd(20)}")
+        self.assertEqual(self.redact(f"auth={cred}")[0], "auth=[REDACTED:basic-auth]")
+
     def test_placeholder_basic_auth_is_left_alone(self):
         enc = self.b64("user:password")
         text = f"Authorization: Basic {enc}"
@@ -1944,7 +1954,7 @@ class EncodedSecretTests(unittest.TestCase):
 
     def test_binary_and_plain_identifiers_are_left_alone(self):
         import base64 as b64
-        blob = b64.b64encode(os.urandom(48)).decode()
+        blob = b64.b64encode(os.urandom(96)).decode()  # over 100 characters: not token-like either
         for text in (f"sig {blob}", "path /usr/local/lib/python3.12/site-packages/thing",
                      "name getUserSettingsForAccountHolder", "hash " + "ab12" * 10):
             self.assertEqual(self.redact(text)[0], text)
