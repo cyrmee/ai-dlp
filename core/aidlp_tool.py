@@ -34,6 +34,12 @@
       PASS/WARN/FAIL line per check, fit to paste into a bug report. Exit 1 on a FAIL.
   aidlp_tool.py pii OPTIONS_FILE
       the personal-data categories and whether each is redacted.
+  aidlp_tool.py team-sync CONFIG_DIR EVENTS_FILE      (root; ai-dlp-team.service)
+      fetches, checks and applies the signed team policy, and sends the anonymous report
+      (see aidlp_team.py).
+  aidlp_tool.py team-status CONFIG_DIR
+  aidlp_tool.py check-policy POLICY_FILE [CONFIG_DIR]
+      for admins: checks a policy file before it is signed and published.
 """
 
 from __future__ import annotations
@@ -730,6 +736,12 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
         yield "WARN", f"{n} request(s) in the last day: {what}"
     if events.exists() and not s["actions"] and routing:
         yield "WARN", "no AI requests inspected in the last day (is anything using the listed services?)"
+    if linux:
+        try:
+            from aidlp_team import status_lines
+            yield from status_lines(conf)
+        except Exception as e:
+            yield "WARN", f"team settings unreadable: {str(e)[:100]}"
     # Live: a request with fake secrets, answered by the proxy itself.
     if live:
         if not routing:
@@ -775,10 +787,37 @@ def cmd_pii(args: list[str]) -> int:
     return 0
 
 
+def cmd_team_sync(args: list[str]) -> int:
+    if len(args) != 2:
+        print(__doc__)
+        return 2
+    from aidlp_team import cmd_sync
+    return cmd_sync(Path(args[0]), Path(args[1]))
+
+
+def cmd_team_status(args: list[str]) -> int:
+    if len(args) != 1:
+        print(__doc__)
+        return 2
+    from aidlp_team import status_lines
+    for level, msg in status_lines(Path(args[0])):
+        print(f"  {level:<4}  {msg}")
+    return 0
+
+
+def cmd_check_policy(args: list[str]) -> int:
+    if not args:
+        print(__doc__)
+        return 2
+    from aidlp_team import cmd_check_policy
+    return cmd_check_policy(Path(args[0]), Path(args[1]) if len(args) > 1 else None)
+
+
 def main(argv: list[str]) -> int:
     commands = {"selftest": cmd_selftest, "domains": cmd_domains, "add-secrets": cmd_add_secrets,
                 "harvest-values": cmd_harvest_values, "write-list": cmd_write_list, "allow": cmd_allow,
-                "stats": cmd_stats, "check-config": cmd_check_config, "doctor": cmd_doctor, "pii": cmd_pii}
+                "stats": cmd_stats, "check-config": cmd_check_config, "doctor": cmd_doctor, "pii": cmd_pii,
+                "team-sync": cmd_team_sync, "team-status": cmd_team_status, "check-policy": cmd_check_policy}
     if not argv or argv[0] not in commands:
         print(__doc__)
         return 2

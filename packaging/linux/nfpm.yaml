@@ -49,6 +49,8 @@ overrides:
       - tesseract-ocr-eng
       - poppler-utils
       - pkexec | policykit-1
+    recommends:
+      - openssh-client   # ssh-keygen: checks team policy signatures (ai-dlp team)
   rpm:
     depends:
       - systemd
@@ -62,6 +64,8 @@ overrides:
       - tesseract-langpack-eng
       - poppler-utils
       - polkit
+    recommends:
+      - openssh-clients  # ssh-keygen: checks team policy signatures (ai-dlp team)
 
 deb:
   fields:

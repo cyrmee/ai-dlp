@@ -1,0 +1,44 @@
+#!/bin/bash
+# Root helper: issue (or keep) the CA for the domains in /etc/ai-dlp/domains.txt and trust
+# it system-wide. Run by the installer, and by `ai-dlp team sync` when a team policy
+# changes the domain list. Prints "domains: ..." and "ca: kept" or "ca: new".
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo "Run as root" >&2; exit 1; }
+PY=/usr/bin/python3
+ETC=/etc/ai-dlp
+STATE=/var/lib/ai-dlp
+
+# CA trust: p11-kit's trust store (Arch, Fedora), or update-ca-certificates (Debian, Ubuntu).
+DEB_CA=/usr/local/share/ca-certificates/ai-dlp.crt
+use_p11() { command -v update-ca-trust >/dev/null && command -v trust >/dev/null; }
+untrust_ca() {   # untrust_ca FILE
+  if use_p11; then trust anchor --remove "$1" 2>/dev/null || true; fi
+}
+trust_ca() {     # trust_ca FILE
+  if use_p11; then
+    trust anchor --remove "$1" 2>/dev/null || true
+    trust anchor --store "$1"
+    update-ca-trust
+  else
+    install -Dm644 "$1" "$DEB_CA"   # replaces the previous CA, if any
+    update-ca-certificates --fresh >/dev/null
+  fi
+}
+
+install -dm700 -o ai-dlp -g ai-dlp "$STATE"
+old_ca=$(mktemp); new_ca=$(mktemp); trap 'rm -f "$old_ca" "$new_ca"' EXIT
+[[ -f $ETC/ca.pem ]] && cp "$ETC/ca.pem" "$old_ca" || : > "$old_ca"
+# $STATE belongs to the proxy user, so the CA is made AS that user: root never creates,
+# follows or reads files there. The public certificate comes back on stdout.
+result=$(runuser -u ai-dlp -- "$PY" -I "$ETC/make_ca.py" "$ETC/domains.txt" "$STATE" -)
+sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' <<< "$result" > "$new_ca"
+# Never trust what the unprivileged side returned without checking it as root: exactly
+# one CA certificate whose critical name constraints are exactly the listed domains.
+"$PY" -I "$ETC/make_ca.py" --verify "$new_ca" "$ETC/domains.txt" \
+  || { echo "Refusing to trust the certificate returned for the proxy (see above)." >&2; exit 1; }
+grep -E '^(domains|ca): ' <<< "$result"
+install -m644 -o root -g root "$new_ca" "$ETC/ca.pem"
+if grep -qx 'ca: new' <<< "$result" && [[ -s $old_ca ]]; then
+  untrust_ca "$old_ca"
+fi
+trust_ca "$ETC/ca.pem"

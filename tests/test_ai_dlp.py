@@ -1974,6 +1974,147 @@ class OpsToolTests(unittest.TestCase):
         self.assertEqual(lines["phone"], "on")
 
 
+@unittest.skipUnless(__import__("shutil").which("ssh-keygen") and os.name != "nt", "needs ssh-keygen (POSIX)")
+class TeamPolicyTests(unittest.TestCase):
+    """Signed team policies and anonymous reports (aidlp_team.py), with real ssh-keygen."""
+
+    RULES = "[[rules]]\nid = \"corp-token\"\nregex = 'corp_[a-z0-9]{32}'\n"
+
+    def setUp(self):
+        import subprocess
+        import aidlp_team
+        self.team = aidlp_team
+        self.dir = TMP / f"team-{rnd(6)}"
+        self.conf = self.dir / "etc"
+        self.conf.mkdir(parents=True)
+        (self.conf / "domains.txt").write_text("anthropic.com\n")
+        (self.conf / "gitleaks.toml").write_text((ROOT / "gitleaks.toml").read_text())
+        os.environ["STATE_DIRECTORY"] = str(self.dir / "state")
+        self.key = self.dir / "admin"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
+        self.signer = " ".join((self.dir / "admin.pub").read_text().split()[:2])
+        self.renewed = []
+        self._renew = aidlp_team.renew_ca
+        aidlp_team.renew_ca = lambda: self.renewed.append(1)
+        self.policy = self.dir / "policy.json"
+
+    def tearDown(self):
+        self.team.renew_ca = self._renew
+        os.environ.pop("STATE_DIRECTORY", None)
+
+    def publish(self, doc, key=None):
+        import subprocess
+        self.policy.write_text(json.dumps(doc))
+        (self.dir / "policy.json.sig").unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key or self.key), "-n", "ai-dlp-policy",
+                        str(self.policy)], check=True, capture_output=True)
+
+    def sync(self, report_url=None, policy=True):
+        lines = []
+        if policy:
+            lines += [f"policy-url = file://{self.policy}", f"policy-signer = {self.signer}"]
+        if report_url:
+            lines.append(f"report-url = {report_url}")
+        (self.conf / "team.conf").write_text("\n".join(lines) + "\n")
+        return self.team.cmd_sync(self.conf, self.dir / "events.jsonl")
+
+    def good_policy(self):
+        return {"version": 1, "domains": ["ai.example.org"], "allow": ["TEST-ID-0001"],
+                "options": {"pii-names": "on", "reveal": "off", "email-allow": "corp.example"},
+                "rules": self.RULES}
+
+    def test_signed_policy_is_applied(self):
+        self.publish(self.good_policy())
+        self.assertEqual(self.sync(), 0)
+        pdir = self.conf / "policy"
+        self.assertIn("pii-names = on", (pdir / "options.conf").read_text())
+        self.assertEqual((pdir / "allow-values.txt").read_text(), "TEST-ID-0001\n")
+        self.assertIn("corp-token", (pdir / "rules.toml").read_text())
+        domains = (self.conf / "domains.txt").read_text()
+        self.assertIn("anthropic.com\n", domains)
+        self.assertIn(self.team.BLOCK_START + "\nai.example.org\n" + self.team.BLOCK_END, domains)
+        self.assertEqual(self.renewed, [1])          # new domains: the CA is renewed
+        self.sync()
+        self.assertEqual(self.renewed, [1])          # unchanged: not renewed again
+        self.assertIsNone(self.team.load_state().get("policy_error"))
+
+    def test_policy_signed_by_another_key_is_refused(self):
+        import subprocess
+        other = self.dir / "other"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+        self.publish(self.good_policy(), key=other)
+        self.sync()
+        self.assertFalse((self.conf / "policy" / "options.conf").exists())
+        self.assertIn("signature", self.team.load_state()["policy_error"])
+
+    def test_tampered_policy_is_refused_and_the_previous_one_stays(self):
+        self.publish(self.good_policy())
+        self.sync()
+        doc = self.good_policy()
+        doc["options"]["pii-email"] = "off"
+        self.policy.write_text(json.dumps(doc))        # changed after signing
+        self.sync()
+        self.assertNotIn("pii-email", (self.conf / "policy" / "options.conf").read_text())
+        self.assertIn("signature", self.team.load_state()["policy_error"])
+
+    def test_invalid_policies_are_refused(self):
+        bad = [{"version": 2},
+               {"version": 1, "options": {"reveal": "on"}},
+               {"version": 1, "options": {"containers": "on"}},
+               {"version": 1, "domains": ["not a domain"]},
+               {"version": 1, "rules": "[extend]\nuseDefault = false\n"},
+               {"version": 1, "rules": "[[rules]]\nid = \"url-password\"\nregex = 'x'\n"},
+               {"version": 1, "allow": ["two\nlines"]}]
+        for doc in bad:
+            policy, problems = self.team.validate_policy(doc, self.team.base_rule_ids(self.conf))
+            self.assertTrue(problems, doc)
+
+    def test_turning_the_policy_off_removes_it(self):
+        self.publish(self.good_policy())
+        self.sync()
+        self.sync(policy=False, report_url="file:///dev/null")
+        self.assertFalse((self.conf / "policy" / "options.conf").exists())
+        self.assertNotIn("ai.example.org", (self.conf / "domains.txt").read_text())
+        self.assertEqual(len(self.renewed), 2)
+
+    def test_proxy_reads_policy_options_allow_values_and_rules(self):
+        self.publish(self.good_policy())
+        self.sync()
+        pdir = self.conf / "policy"
+        local = self.dir / "options.conf"
+        local.write_text("pii-names = off\n")
+        self.assertTrue(dlp.Options(local, pdir / "options.conf").on("pii-names"))  # the policy wins
+        allow = dlp.AllowList(self.dir / "allow.txt", pdir / "allow-values.txt")
+        self.assertIn(dlp.fingerprint("TEST-ID-0001"), allow.current())
+        old = dlp.POLICY_DIR
+        dlp.POLICY_DIR = pdir
+        try:
+            token = "corp_" + rnd(32, string.ascii_lowercase + string.digits)
+            out, counts = run(dlp.redact(body_of(f"use {token} now"), [], dlp.Gitleaks()))
+            self.assertIn(b"[REDACTED:corp-token]", out)
+        finally:
+            dlp.POLICY_DIR = old
+
+    def test_report_holds_counts_only_and_is_sent_once_a_day(self):
+        import time as _t
+        now = int(_t.time() * 1000)
+        (self.dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in [
+            {"time": now - 1000, "action": "redacted", "host": "api.anthropic.com", "path": "/v1/messages",
+             "rules": {"et-phone": 1}, "notes": ["removed an image/PDF holding et-phone"]},
+            {"time": now - 2000, "action": "allowed", "host": "claude.ai", "path": "/api/x"},
+        ]) + "\n")
+        out = self.dir / "reports.jsonl"
+        state = {"report_until": now - 90_000_000}
+        self.team.send_report({"report-url": f"file://{out}"}, state, self.dir / "events.jsonl", now)
+        report = json.loads(out.read_text().splitlines()[0])
+        self.assertEqual(report["requests"], 2)
+        self.assertEqual(report["rules"], {"et-phone": 1})
+        self.assertNotIn("/v1/messages", out.read_text())   # no paths, notes or values
+        self.assertNotIn("image/PDF", out.read_text())
+        self.team.send_report({"report-url": f"file://{out}"}, state, self.dir / "events.jsonl", now + 1000)
+        self.assertEqual(len(out.read_text().splitlines()), 1)  # not again within a day
+
+
 class EncodedSecretTests(unittest.TestCase):
     """Base64 that decodes to readable text is scanned; the encoded form is redacted."""
 

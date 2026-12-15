@@ -11,7 +11,8 @@ url="https://github.com/cyrmee/ai-dlp"
 license=('MIT')
 depends=('python' 'mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
          'nftables' 'p11-kit' 'acl' 'polkit')
-optdepends=('omarchy-shell: bar widget (copy /usr/share/ai-dlp/omarchy/ai-dlp.widget to ~/.config/omarchy/plugins)')
+optdepends=('omarchy-shell: bar widget (copy /usr/share/ai-dlp/omarchy/ai-dlp.widget to ~/.config/omarchy/plugins)'
+            'openssh: checks team policy signatures (ai-dlp team)')
 install=ai-dlp.install
 # The tarball the release workflow builds and attests (gh attestation verify ... -R cyrmee/ai-dlp).
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
@@ -21,6 +22,6 @@ package() {
   cd "$srcdir/$pkgname-$pkgver"
   install -d "$pkgdir/usr/share/ai-dlp"
   cp -r core linux omarchy README.md LICENSE "$pkgdir/usr/share/ai-dlp/"
-  chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option,firewall-up}
+  chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option,firewall-up,renew-ca,team-set}
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

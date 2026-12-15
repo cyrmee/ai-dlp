@@ -97,6 +97,10 @@ ALLOW_FILE = Path(os.environ.get("AI_DLP_ALLOW", CONFIG_DIR / "allow.txt"))
 # key = value settings, e.g. "reveal = on" (see Options).
 OPTIONS_FILE = Path(os.environ.get("AI_DLP_OPTIONS", CONFIG_DIR / "options.conf"))
 GITLEAKS_CONFIG = Path(os.environ.get("AI_DLP_GITLEAKS_CONFIG", CONFIG_DIR / "gitleaks.toml"))
+# A team policy (ai-dlp team, Linux), applied by the team sync after its signature is
+# checked: options that override options.conf, values marked not secret, extra gitleaks
+# rules. Domains go into a managed block of domains.txt instead (the CA must cover them).
+POLICY_DIR = Path(os.environ.get("AI_DLP_POLICY_DIR", CONFIG_DIR / "policy"))
 # The gitleaks command (a list, so tests can run a script through the interpreter).
 GITLEAKS_CMD = [os.environ.get("AI_DLP_GITLEAKS") or shutil.which("gitleaks") or "gitleaks"]
 GITLEAKS_TIMEOUT = 120
@@ -380,27 +384,37 @@ class SecretList:
 
 class AllowList:
     """Fingerprints (see fingerprint()) of values marked as not secret: one per line, a
-    64-character hex fingerprint optionally followed by a comment. Reloaded on change."""
+    64-character hex fingerprint optionally followed by a comment. Reloaded on change.
+    plain: an optional file of values (one per line, a team policy's), fingerprinted here."""
 
-    def __init__(self, path: Path):
-        self.path = path
-        self._mtime: float | None = None
+    def __init__(self, path: Path, plain: Path | None = None):
+        self.path, self.plain = path, plain
+        self._mtime: tuple | None = None
         self.values: frozenset[str] = frozenset()
 
-    def current(self) -> frozenset[str]:
+    @staticmethod
+    def _stamp(path: Path | None) -> float | None:
         try:
-            mtime = self.path.stat().st_mtime
+            return path.stat().st_mtime if path else None
         except OSError:
-            self._mtime, self.values = None, frozenset()
-            return self.values
+            return None
+
+    def current(self) -> frozenset[str]:
+        mtime = (self._stamp(self.path), self._stamp(self.plain))
         if mtime != self._mtime:
             self._mtime = mtime
             try:
                 lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 lines = []
-            self.values = frozenset(l.split()[0].lower() for l in lines
-                                    if l.split() and re.fullmatch(r"[0-9a-fA-F]{64}", l.split()[0]))
+            values = {l.split()[0].lower() for l in lines
+                      if l.split() and re.fullmatch(r"[0-9a-fA-F]{64}", l.split()[0])}
+            try:
+                plain = self.plain.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if self.plain else []
+            except OSError:
+                plain = []
+            values |= {fingerprint(v) for v in plain if v}
+            self.values = frozenset(values)
         return self.values
 
 
@@ -410,40 +424,45 @@ class Options:
       reveal = on    put redacted values back into tool calls the model writes (see
                      RevealStream). Off by default."""
 
-    def __init__(self, path: Path):
-        self.path = path
-        self._mtime: float | None = None
+    def __init__(self, path: Path, policy: Path | None = None):
+        self.path, self.policy = path, policy   # policy: a team policy's options, which win
+        self._mtime: tuple | None = None
         self.values: dict[str, str] = {}
 
-    def get(self, key: str, default: str = "") -> str:
+    @staticmethod
+    def _read(path: Path | None) -> dict[str, str]:
+        values = {}
         try:
-            mtime = self.path.stat().st_mtime
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if path else []:
+                line = line.split("#", 1)[0]
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    values[k.strip().lower()] = v.strip().lower()
         except OSError:
-            self._mtime, self.values = None, {}
-            return default
-        if mtime != self._mtime:
-            self._mtime = mtime
-            values = {}
+            pass
+        return values
+
+    def get(self, key: str, default: str = "") -> str:
+        stamps = []
+        for path in (self.path, self.policy):
             try:
-                for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.split("#", 1)[0]
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        values[k.strip().lower()] = v.strip().lower()
+                stamps.append(path.stat().st_mtime if path else None)
             except OSError:
-                pass
-            self.values = values
-            for problem in option_problems(values):
+                stamps.append(None)
+        if tuple(stamps) != self._mtime:
+            self._mtime = tuple(stamps)
+            own = self._read(self.path)
+            for problem in option_problems(own):
                 log.warning("ai-dlp: %s: %s", self.path, problem)
+            self.values = {**own, **self._read(self.policy)}
         return self.values.get(key, default)
 
     def on(self, key: str) -> bool:
         return self.get(key) in ("on", "true", "yes", "1")
 
     def problems(self) -> list[str]:
-        """Unknown keys and bad values, so a typo does not silently do nothing."""
-        self.get("")  # (re)load
-        return option_problems(self.values)
+        """Unknown keys and bad values in the local file, so a typo does not silently do nothing."""
+        return option_problems(self._read(self.path))
 
 
 _ON_OFF = ("on", "off", "true", "false", "yes", "no", "1", "0")
@@ -570,13 +589,35 @@ class Gitleaks:
         self.config = config or GITLEAKS_CONFIG
         self.cache: OrderedDict[bytes, list[tuple[str, str]]] = OrderedDict()
         self._limit: asyncio.Semaphore | None = None
-        self._config_mtime: float | None = None
+        self._config_mtime: tuple | None = None
+        self._effective: Path | None = None   # rules + a team policy's rules
 
     def _check_config(self) -> None:
-        mtime = self.config.stat().st_mtime if self.config.exists() else None
+        extra = POLICY_DIR / "rules.toml"
+        mtime = (self.config.stat().st_mtime if self.config.exists() else None,
+                 extra.stat().st_mtime if extra.exists() else None)
         if mtime != self._config_mtime:  # rules changed: old results are stale
             self._config_mtime = mtime
             self.cache.clear()
+            self._effective = self._combine(extra) if mtime[1] is not None else None
+
+    def _combine(self, extra: Path) -> Path | None:
+        """The rules plus a team policy's extra rules, as one file in the proxy's private
+        state folder (gitleaks reads a single config). None: use the rules alone."""
+        try:
+            text = self.config.read_text(encoding="utf-8") + "\n\n# --- team policy ---\n" + extra.read_text(encoding="utf-8")
+            out = STATE_DIR / "gitleaks-effective.toml"
+            tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+            tmp.unlink(missing_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, out)
+            log.info("ai-dlp: added the team policy's gitleaks rules")
+            return out
+        except OSError as e:
+            log.warning("ai-dlp: could not add the team policy's rules: %s", e)
+            return None
 
     async def run(self, data: str) -> list[tuple[str, str, str]]:
         """Return (rule id, secret, match) for every finding in data."""
@@ -584,8 +625,9 @@ class Gitleaks:
             report = Path(tmp) / "report.json"
             cmd = [*self.cmd, "stdin", "--no-banner", "--log-level", "error", "--exit-code", "0",
                    "--report-format", "json", "--report-path", str(report)]
-            if self.config.exists():
-                cmd += ["--config", str(self.config)]
+            config = self._effective or self.config
+            if config.exists():
+                cmd += ["--config", str(config)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE)
@@ -2515,8 +2557,8 @@ REJECTED_EVERY = 600         # seconds between "certificate refused" events for 
 class AiDLP:
     def __init__(self) -> None:
         self.secrets = SecretList(SECRETS_FILE, HARVESTED_FILE)
-        self.allow = AllowList(ALLOW_FILE)
-        self.options = Options(OPTIONS_FILE)
+        self.allow = AllowList(ALLOW_FILE, POLICY_DIR / "allow-values.txt")
+        self.options = Options(OPTIONS_FILE, POLICY_DIR / "options.conf")
         self.learned = LearnedSecrets(STATE_DIR / "learned.json")
         # marker -> value, per account, for reveal (memory only)
         self.vault: dict[int, OrderedDict] = {}

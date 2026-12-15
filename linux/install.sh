@@ -53,30 +53,13 @@ install_with_paths() {   # install_with_paths MODE SRC DEST
     | install -Dm"$1" /dev/stdin "$3"
 }
 
-# CA trust: p11-kit's trust store (Arch, Fedora), or update-ca-certificates (Debian, Ubuntu).
-DEB_CA=/usr/local/share/ca-certificates/ai-dlp.crt
-use_p11() { command -v update-ca-trust >/dev/null && command -v trust >/dev/null; }
-untrust_ca() {   # untrust_ca FILE
-  if use_p11; then trust anchor --remove "$1" 2>/dev/null || true; fi
-}
-trust_ca() {     # trust_ca FILE
-  if use_p11; then
-    trust anchor --remove "$1" 2>/dev/null || true
-    trust anchor --store "$1"
-    update-ca-trust
-  else
-    install -Dm644 "$1" "$DEB_CA"   # replaces the previous CA, if any
-    update-ca-certificates --fresh >/dev/null
-  fi
-}
-
 step "Creating system user ai-dlp"
 install -Dm644 "$SRC/ai-dlp.sysusers" /etc/sysusers.d/ai-dlp.conf
 systemd-sysusers /etc/sysusers.d/ai-dlp.conf
 
 step "Installing files"
 install -dm755 "$ETC"
-install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
+install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/aidlp_team.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
   "$SRC/ai-dlp-guard.nft" "$SRC/ai-dlp-containers.nft" "$ETC/"
 [[ -f $ETC/domains.txt ]] || install -m644 "$CORE/domains.txt" "$ETC/domains.txt"   # keep your edits
 # Upgrade from versions without relay entries: add the new default sections once.
@@ -91,12 +74,13 @@ fi
   | install -m644 -o root -g root /dev/stdin "$ETC/allow.txt"
 [[ -f $ETC/options.conf ]] || printf '# ai-dlp options. reveal = on fills redacted values back into tool calls\n# the model writes (see the README). Change with: ai-dlp reveal on|off\nreveal = off\n' \
   | install -m644 -o root -g root /dev/stdin "$ETC/options.conf"
-for helper in merge-secrets harvest allow-values set-option firewall-up; do
+for helper in merge-secrets harvest allow-values set-option firewall-up renew-ca team-set; do
   install_with_paths 755 "$SRC/$helper" "/usr/local/lib/ai-dlp/$helper"
 done
 install_with_paths 755 "$SRC/ai-dlp" /usr/local/bin/ai-dlp
 install_with_paths 755 "$SRC/ai-dlp-secrets" /usr/local/bin/ai-dlp-secrets
-for unit in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.service ai-dlp-harvest.timer; do
+for unit in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.service ai-dlp-harvest.timer \
+            ai-dlp-team.service ai-dlp-team.timer; do
   install_with_paths 644 "$SRC/$unit" "/etc/systemd/system/$unit"
 done
 if [[ -n $GITLEAKS ]]; then
@@ -118,28 +102,13 @@ else
   echo "NOTE: $ff already exists; merge $CORE/firefox-policies.json into it by hand (turns off ECH)." >&2
 fi
 
-step "Certificate authority limited to the listed domains"
-install -dm700 -o ai-dlp -g ai-dlp "$STATE"
-old_ca=$(mktemp); new_ca=$(mktemp); trap 'rm -f "$old_ca" "$new_ca"' EXIT
-[[ -f $ETC/ca.pem ]] && cp "$ETC/ca.pem" "$old_ca" || : > "$old_ca"
-# $STATE belongs to the proxy user, so the CA is made AS that user: root never creates,
-# follows or reads files there. The public certificate comes back on stdout.
-result=$(runuser -u ai-dlp -- "$PY" -I "$ETC/make_ca.py" "$ETC/domains.txt" "$STATE" -)
-sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p' <<< "$result" > "$new_ca"
-# Never trust what the unprivileged side returned without checking it as root: exactly
-# one CA certificate whose critical name constraints are exactly the listed domains.
-"$PY" -I "$ETC/make_ca.py" --verify "$new_ca" "$ETC/domains.txt" \
-  || { echo "Refusing to trust the certificate returned for the proxy (see above)." >&2; exit 1; }
-grep -E '^(domains|ca): ' <<< "$result"
-install -m644 -o root -g root "$new_ca" "$ETC/ca.pem"
+step "Certificate authority limited to the listed domains, trusted system-wide"
+# renew-ca makes the CA as the proxy's user, checks it as root, then trusts it
+# (browsers, Electron apps, curl).
+result=$(/usr/local/lib/ai-dlp/renew-ca)
+echo "$result"
 NEW_CA=0
-if grep -qx 'ca: new' <<< "$result"; then
-  NEW_CA=1
-  [[ -s $old_ca ]] && untrust_ca "$old_ca"
-fi
-
-step "Trusting the CA system-wide (browsers, Electron apps, curl)"
-trust_ca "$ETC/ca.pem"
+grep -qx 'ca: new' <<< "$result" && NEW_CA=1
 
 step "Setting NODE_EXTRA_CA_CERTS for Node/Bun apps (/etc/environment)"
 if grep -q '^NODE_EXTRA_CA_CERTS=' /etc/environment; then
@@ -254,6 +223,8 @@ fi
 systemctl daemon-reload
 systemctl enable ai-dlp-proxy
 systemctl enable --now ai-dlp-harvest.timer
+# The team policy and reports are checked hourly once `ai-dlp team` configured them.
+if [[ -f $ETC/team.conf ]]; then systemctl enable --now ai-dlp-team.timer; fi
 systemctl restart ai-dlp-proxy   # also picks up an updated addon/unit on re-install
 sleep 2
 if ! systemctl is-active -q ai-dlp-proxy; then

@@ -37,6 +37,13 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp containers        whether Docker/Podman containers are inspected, and how to
                            make a container trust the CA
   ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
+  ai-dlp team              team policy and anonymous reports: settings and last results
+  ai-dlp team policy URL KEY   apply the policy at URL, signed by KEY (an SSH public key,
+                           "ssh-ed25519 AAAA..." or a .pub file); checked every hour
+  ai-dlp team policy off
+  ai-dlp team report URL|off   send daily counts (never values) to URL
+  ai-dlp team sync         check the policy and send the report now
+  ai-dlp team check-policy FILE   (admins) check a policy file before signing it
 USAGE
 }
 
@@ -140,6 +147,25 @@ EOF
   esac
 }
 
+cmd_team() {
+  local helper=/usr/local/lib/ai-dlp/team-set
+  case ${1:-} in
+    "")     /usr/bin/python3 -I "$TOOL" team-status /etc/ai-dlp ;;
+    policy) if [[ ${2:-} == off ]]; then elevate "$helper" policy off; return; fi
+            local url=${2:-} key=${3:-} type b64 rest
+            [[ -n $url && -n $key ]] || { echo "usage: ai-dlp team policy URL KEY|KEY.pub" >&2; return 2; }
+            [[ -f $key ]] && key=$(head -1 "$key")
+            read -r type b64 rest <<< "$key"
+            elevate "$helper" policy "$url" "$type" "${b64:-}" ;;
+    report) elevate "$helper" report "${2:-}" ;;
+    sync)   elevate systemctl start ai-dlp-team.service
+            journalctl -u ai-dlp-team -o cat --no-pager -n 8 | grep 'ai-dlp team' ;;
+    check-policy) /usr/bin/python3 -I "$TOOL" check-policy "${2:-}" /etc/ai-dlp ;;
+    *)      echo "usage: ai-dlp team [policy URL KEY|policy off|report URL|report off|sync|check-policy FILE]" >&2
+            return 2 ;;
+  esac
+}
+
 cmd_reveal() {
   case ${1:-} in
     on|off) elevate /usr/local/lib/ai-dlp/set-option reveal "$1" ;;
@@ -169,5 +195,6 @@ case ${1:-} in
   check-config) /usr/bin/python3 -I "$TOOL" check-config /etc/ai-dlp --harvest "$HARVEST_CONF" ;;
   pii)     shift; cmd_pii "$@" ;;
   containers) shift; cmd_containers "$@" ;;
+  team)    shift; cmd_team "$@" ;;
   *)       usage ;;
 esac
