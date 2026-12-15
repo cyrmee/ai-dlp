@@ -36,6 +36,10 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
 
    **Fayda FIN/UIN and VID check digits.** These numbers end in a Verhoeff check digit. A 12- or 16-digit number is redacted when its check digit is right, or when an ID label (`uin`, `fin`, `vid`, `fan`, `individualId`...) stands just before it. Order numbers and other numbers of the same length are left alone. RIDs have no check digit and are always redacted.
 
+   **Other personal data.** Ethiopian mobile numbers (`09...`, `07...`, `+251 ...`), email addresses, card numbers (only with a valid Luhn check digit and a card network's prefix) and IBANs (only with valid check digits) are redacted wherever they appear. TINs, bank account numbers and passport numbers are redacted only after a label (`TIN:`, `account number`, `passport no.`), because without one they look like any other number. Names are redacted only after a name label (`full_name:`, `father's name:`), Latin or Ethiopic script, and only if you turn it on. System addresses (`git@github.com`, `noreply@...`) and the reserved example domains are left alone. See and change each category with `ai-dlp pii` (for example `ai-dlp pii email off`, `ai-dlp pii names on`), and exempt your own email domains with `ai-dlp pii email-allow corp.example`.
+
+   **Encoded secrets.** Base64 that decodes to readable text is decoded and scanned too: a Kubernetes Secret's data, a file pasted as base64, a JWT's claims. When the decoded text holds a secret, the encoded text is redacted. `Authorization: Basic ...` values and docker config `auth` values are credentials themselves: they are redacted, and so is the password inside them wherever it appears in plain text.
+
    **Your secrets, collected for you (Linux).** `ai-dlp harvest add ~/source` makes ai-dlp read the `.env` files, `application.yml`/`.properties`, compose files, `.tfvars`, `.pgpass` and `.netrc` in that folder every 15 minutes, and redact the values of every password, secret, token and key setting, plus passwords in connection URLs, wherever they appear, whatever they look like. Example and template files, dependencies (`node_modules`, `vendor`...) and links are skipped; placeholders and `${VARIABLE}` references are ignored. The files are read as you, by a root service that writes only the values (never shown) to a list only the proxy can read.
 
    **A secret found once is redacted everywhere.** When a rule finds a value (`PGPASSWORD='...'` in a command), the value is remembered for your account for 7 days and redacted wherever it appears later, even where no rule would see it. Each account's values are kept apart.
@@ -49,12 +53,43 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
 7. **Loose patterns.** Beside the rules, looser patterns run before a request leaves: `password`, `token` or `key` settings (`token=`, `x-token:`), `-p`/`--password`/`PGPASSWORD=` on command lines, `user:password` in `curl -u`, and long random-looking strings. Variable references, template placeholders, code and file paths are skipped. What they find is redacted (`password-like`, `token-like`) and learned like any other finding. Anything that looks like a secret is redacted, never just reported. A false positive is let through by marking it as not a secret. Each value they catch is logged for tuning the patterns later (rule, key, shape, fingerprint and the redacted text around it, never the value), and the bar widget copies that log to `~/ai-dlp-logs/loose-hits.jsonl`.
 8. **Not a secret.** A false positive (a test ID, a sample key) can be marked as not secret from the widget, or with `... | ai-dlp allow`. Its keyed fingerprint is added to `allow.txt` and it is no longer redacted or reported. Values on your own secret lists are always redacted.
 9. **Event log.** `events.jsonl` gets one line per inspected request: outcome, host, path, rule names, notes and attachments. It never contains secret values.
+10. **Apps that refuse the certificate.** When an app aborts the connection to a listed domain because it does not accept ai-dlp's certificate (it pins certificates, or does not trust the CA), nothing was sent, but the app is broken. ai-dlp records this (at most once per domain every 10 minutes); `ai-dlp doctor`, `ai-dlp stats` and the widget's "Cert refused" tile show it.
 
 ### Reveal (optional, off by default)
 
 With reveal on, the model can use a secret without ever seeing it. When the model writes a marker into a tool call (`PGPASSWORD='[REDACTED:password-assignment:3f9a]' psql ...`), ai-dlp puts the real value back into that tool call on its way to your agent, so the command works. Only markers from your own account's requests are filled in, only inside tool-call input (never in the text you read), and only for the account that ran the installer.
 
 The risk: a model that follows instructions injected into its context (from a web page, a file, a tool result) could write the marker into a command that sends the value somewhere. ai-dlp cannot tell such a command from a legitimate one. Turn it on only if your agent asks before running commands, and read them: `ai-dlp reveal on`, `ai-dlp reveal off`.
+
+### Containers (Linux, optional, off by default)
+
+`ai-dlp containers on` also inspects HTTPS from Docker and rootful Podman containers (the `docker0`, `br-*`, `podman*` and `cni-podman*` networks); QUIC and IPv6 HTTPS from them are refused, as for your own apps. Rootless Podman needs nothing: its traffic already leaves through your own processes. A container must trust the ai-dlp CA to reach the listed AI services while this is on; `ai-dlp containers` shows how to mount it. Until it does, it cannot reach them at all, so nothing leaves unscanned. Other sites are not affected.
+
+### Team policy and reports (Linux, optional)
+
+An admin can manage many machines from one signed file:
+
+```sh
+# admin: write policy.json, check it, sign it, publish both files
+ai-dlp team check-policy policy.json
+ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ai-dlp-policy policy.json    # writes policy.json.sig
+
+# each machine: follow the policy, trusting only that key
+ai-dlp team policy https://intranet.example/ai-dlp/policy.json ~/.ssh/admin_ed25519.pub
+```
+
+```json
+{"version": 1, "serial": 3, "expires": "2027-06-30",
+ "domains": ["ai.example.org"],
+ "options": {"pii-email": "on", "email-allow": "corp.example", "reveal": "off"},
+ "allow": ["TEST-ID-0001"],
+ "rules": "[[rules]]\nid = \"corp-token\"\nregex = 'corp_[a-z0-9]{32}'\n"}
+```
+
+- Machines check the policy every hour. A policy that is unsigned, signed by another key, changed after signing, expired, malformed, or older than the one applied (a lower `serial`, or the same `serial` with different content) is refused, and the previous one stays.
+- A policy can add inspected domains (the CA is renewed to cover them), set the personal-data options, forbid reveal (never turn it on), mark values as not secret, and add gitleaks rules. Its options win over the machine's own.
+- `ai-dlp team report URL` sends one JSON report a day: requests inspected and with redactions, counts per rule, per AI service and per day, refused certificates, and requests not fully scanned, with a random id. Never values, paths, user or machine names, or the text around a redaction.
+- `ai-dlp team` shows the settings and the last results; `ai-dlp team policy off` and `ai-dlp team report off` stop them.
 
 ### The certificate authority
 
@@ -172,6 +207,11 @@ ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a ch
   - an unlisted site keeps its real certificate;
   - with `--claude`, a new Claude Code session connects.
 - `ai-dlp log`: redactions, attachments, and notes such as files removed or sent unscanned.
+- `ai-dlp doctor`: checks everything ai-dlp needs and runs the live redaction test, one PASS/WARN/FAIL line each: the service, routing, the CA (valid and trusted), the Node CA setting, gitleaks, the OCR tools, your settings, the team policy, and the last day's refused certificates and requests not fully scanned. Paste its output into a bug report.
+- `ai-dlp stats [--days N]`: requests inspected and redacted, per rule, per AI service and per day, from the event log (default: the last 7 days).
+- `ai-dlp check-config`: finds unknown settings and typos in `options.conf`, invalid lines in `domains.txt` and `allow.txt`, domains the CA does not cover yet, and errors in `gitleaks.toml`. The proxy also logs unknown settings when it loads them.
+- `ai-dlp pii [CATEGORY on|off | email-allow DOMAIN,...]`: see Other personal data above.
+- `ai-dlp containers [on|off]` and `ai-dlp team ...` (Linux): see Containers and Team policy above.
 - `ai-dlp add-secrets FILE...`: add your own secret values to the exact-match list.
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - On Linux, `--pass` also reads your `pass` store.
@@ -182,12 +222,12 @@ ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a ch
 
 ## Limits
 
-- **Pattern-based detection.** Unusual passwords, secrets that are encoded, split or disguised, and values not on your lists can get through. Harvesting and the loose patterns narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
+- **Pattern-based detection.** Unusual passwords, secrets that are split, disguised or encoded other than as base64, and values not on your lists can get through. Names are found only after a name label, and the other personal data only in the formats above. Harvesting and the loose patterns narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
 - **Images and PDFs:** OCR (Linux) reads printed and screenshot text well, but handwriting, tiny or distorted text, and text in other scripts can be missed. Scanned PDFs are OCR'd up to 20 pages; beyond that they are sent unscanned (noted in the widget).
 - **The domain name must be visible, or the address known.**
   - Connections without a name, or with Encrypted Client Hello, are forced through inspection when they go to an address a listed service uses; the proxy learns these from DNS and from its own connections.
   - A client that deliberately sends a different, unlisted name to a shared CDN address (domain fronting) is not caught. That is deliberate evasion, which ai-dlp does not try to stop.
-- **Not covered:** root processes on Linux, containers and VMs, and apps that pin certificates.
+- **Not covered:** root processes on Linux, VMs, containers unless `ai-dlp containers on` (Linux only), and apps that pin certificates (they cannot connect; `ai-dlp doctor` names them).
 - **Responses are not inspected**, only what is sent.
 
 ## Uninstall
@@ -207,6 +247,14 @@ AI_DLP_TEST_GITLEAKS=$(command -v gitleaks) python -I tests/test_ai_dlp.py   # w
 ```
 
 The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitleaks is needed to run them. CI runs them with the stand-in on Linux, macOS and Windows, and with the real gitleaks binary (pinned, checksum verified) on Linux.
+
+### Detection corpus
+
+```sh
+python -I tests/corpus_score.py --gitleaks $(command -v gitleaks) --baseline tests/corpus/baseline.json
+```
+
+`tests/corpus/cases.toml` holds labelled cases: text that must be redacted, and text that must pass unchanged. Values are written as placeholders (`<<aws_key>>`, `<<fin>>`) and filled with generated fakes; never put a real value in it. The script prints recall and the share of clean cases sent unchanged. CI fails when a case that passes in `tests/corpus/baseline.json` fails, or a rate drops. After an improvement, record it with `--write-baseline`. Add a case for every miss or false positive you fix.
 
 ### Releasing
 
