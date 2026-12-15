@@ -34,13 +34,20 @@ function Get-Verified([string]$Url, [string]$Sha256, [string]$Dest) {
     $have = (Get-FileHash -Algorithm SHA256 -Path $Dest).Hash
     if (-not $Sha256 -or $have -ne $Sha256.ToUpper()) { throw "Checksum mismatch for $Url" }
 }
+# A small text file (checksums). Read from disk: PowerShell 7 hands back .Content of an
+# application/octet-stream download as bytes, not text.
+function Get-Text([string]$Url) {
+    $f = Join-Path $work ([guid]::NewGuid())
+    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $f
+    Get-Content -Raw -Path $f
+}
 function Assert-Ok([string]$What) { if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)" } }
 
 try {
     Step "uv $($pins.UV_VERSION)"
     $uvZip = 'uv-x86_64-pc-windows-msvc.zip'
     $uvUrl = "https://github.com/astral-sh/uv/releases/download/$($pins.UV_VERSION)"
-    $uvSum = ((Invoke-WebRequest -UseBasicParsing -Uri "$uvUrl/$uvZip.sha256").Content -split '\s+')[0]
+    $uvSum = ((Get-Text "$uvUrl/$uvZip.sha256").Trim() -split '\s+')[0]
     Get-Verified "$uvUrl/$uvZip" $uvSum (Join-Path $work $uvZip)
     Expand-Archive -Path (Join-Path $work $uvZip) -DestinationPath (Join-Path $work 'uv')
     $uv = Join-Path $work 'uv\uv.exe'
@@ -83,7 +90,7 @@ try {
     Step "gitleaks $($pins.GITLEAKS_VERSION)"
     $glZip = "gitleaks_$($pins.GITLEAKS_VERSION)_windows_x64.zip"
     $glUrl = "https://github.com/gitleaks/gitleaks/releases/download/v$($pins.GITLEAKS_VERSION)"
-    $sums  = (Invoke-WebRequest -UseBasicParsing -Uri "$glUrl/gitleaks_$($pins.GITLEAKS_VERSION)_checksums.txt").Content
+    $sums  = Get-Text "$glUrl/gitleaks_$($pins.GITLEAKS_VERSION)_checksums.txt"
     $line  = ($sums -split "`n") | Where-Object { $_ -match ([regex]::Escape($glZip) + '\s*$') } | Select-Object -First 1
     if (-not $line) { throw "No checksum listed for $glZip" }
     Get-Verified "$glUrl/$glZip" (($line -split '\s+')[0]) (Join-Path $work $glZip)
