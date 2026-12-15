@@ -1844,6 +1844,9 @@ class PiiTests(unittest.TestCase):
         for url in (f"https://x.et/?to={person}", f"https://x.et?to={person}", f"https://x.et#{person}",
                     f"https://x.et/a;b={person}"):
             self.assertIn("[REDACTED:email-address]", self.redact(url)[0], url)
+        # scheme://user:<local part>@host is a URL password: redacted by url-password instead.
+        for url in (f"smtp://mailer:{person}", f"https://x.et:{person}"):
+            self.assertNotIn(person.split("@")[0], self.redact(url)[0], url)
         for kept in ("git@github.com:org/repo.git", "Co-Authored-By: x <noreply@anthropic.com>",
                      "you@example.com", "1234+bot@users.noreply.github.com", "pkg@1.2.3",
                      "postgres://app:" + rnd(10) + "@db.internal/app", "ssh root@build.corp.et"):  # ggignore: made-up test URL
@@ -1897,6 +1900,78 @@ class PiiTests(unittest.TestCase):
         path = TMP / f"pii-options-{rnd(6)}.conf"
         path.write_text(text)
         return dlp.Options(path)
+
+
+class OpsToolTests(unittest.TestCase):
+    """ai-dlp stats, check-config, doctor and pii (aidlp_tool.py)."""
+
+    def setUp(self):
+        import aidlp_tool
+        self.t = aidlp_tool
+        self.conf = TMP / f"conf-{rnd(6)}"
+        self.conf.mkdir()
+
+    def test_option_problems_name_typos_and_bad_values(self):
+        problems = dlp.option_problems({"reveal": "on", "pii-email": "maybe", "revaal": "on",
+                                        "email-allow": "corp.et, other.org", "pii-names": "off"})
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("revaal" in p for p in problems))
+        self.assertTrue(any("pii-email" in p for p in problems))
+        self.assertEqual(dlp.option_problems({"email-allow": "bad domain!"})[0][:19], "option email-allow ")
+
+    def test_check_config_flags_settings_files(self):
+        (self.conf / "options.conf").write_text("reveal = off\npii-phon = off\n")
+        (self.conf / "domains.txt").write_text("anthropic.com\nnot a domain\n")
+        (self.conf / "allow.txt").write_text("# comment\n" + "ab" * 32 + "  # 2026-01-01\nhunter2\n")
+        (self.conf / "gitleaks.toml").write_text("[[rules]]\nid = 'x'\n")
+        harvest = self.conf / "harvest.conf"
+        harvest.write_text(f"# folders\n{self.conf}\n{self.conf}/missing\n")
+        found = self.t.config_problems(self.conf, harvest)
+        text = "\n".join(f"{l} {m}" for l, m in found)
+        self.assertIn("pii-phon", text)
+        self.assertIn("'not a domain'", text)
+        self.assertIn("allow.txt:3", text)
+        self.assertIn("FAIL", text)              # the rule without a regex
+        self.assertIn("missing is not a folder", text)
+        self.assertNotIn("hunter2", text)        # a line's content is never echoed
+
+    def test_check_config_passes_a_clean_folder(self):
+        (self.conf / "options.conf").write_text("reveal = off\npii-names = on\nemail-allow = corp.et\n")
+        (self.conf / "domains.txt").write_text("anthropic.com\n")
+        self.assertEqual(self.t.config_problems(self.conf), [])
+
+    def test_stats_summary_counts_rules_hosts_and_refusals(self):
+        import time as _t
+        now = int(_t.time() * 1000)
+        events = self.conf / "events.jsonl"
+        events.write_text("\n".join(json.dumps(e) for e in [
+            {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"et-phone": 2}},
+            {"time": now, "action": "allowed", "host": "api.anthropic.com",
+             "notes": ["image/PDF sent without OCR: too large"]},
+            {"time": now, "action": "rejected", "host": "api.githubcopilot.com", "method": "TLS"},
+            {"time": now, "action": "redacted", "host": "x", "rules": {"y": 1}, "test": True},
+            {"time": now - 30 * 86400_000, "action": "redacted", "host": "old", "rules": {"z": 9}},
+            "not json",
+        ]))
+        s = self.t.summarize(self.t.read_events(events, now - 7 * 86400_000))
+        self.assertEqual(s["actions"]["redacted"], 1)
+        self.assertEqual(s["actions"]["allowed"], 1)
+        self.assertEqual(dict(s["rules"]), {"et-phone": 2})
+        self.assertEqual(dict(s["rejected"]), {"api.githubcopilot.com": 1})
+        self.assertEqual(sum(s["degraded"].values()), 1)
+
+    def test_pii_listing_follows_options(self):
+        import contextlib
+        import io
+        (self.conf / "options.conf").write_text("pii-email = off\npii-names = on\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.t.cmd_pii([str(self.conf / "options.conf")])
+        lines = {l.split()[0]: l.split()[1] for l in buf.getvalue().splitlines()
+                 if len(l.split()) > 1 and l.split()[1] in ("on", "off")}
+        self.assertEqual(lines["email"], "off")
+        self.assertEqual(lines["names"], "on")
+        self.assertEqual(lines["phone"], "on")
 
 
 class EncodedSecretTests(unittest.TestCase):

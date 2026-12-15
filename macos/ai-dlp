@@ -22,10 +22,36 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp test [--claude]     check redaction, passthrough of other sites, and Claude Code
   ai-dlp log                 follow redaction and attachment events
   ai-dlp add-secrets FILE…   add secret values (.env files; --pgpass FILE; or stdin)
+  ai-dlp doctor              check everything ai-dlp needs, with a live test (for bug reports)
+  ai-dlp stats [--days N]    what was inspected and redacted (default: the last 7 days)
+  ai-dlp check-config        check the settings files for typos and unknown settings
+  ai-dlp pii                 personal data redacted (phone, email, card, ...), per category
+  ai-dlp pii CATEGORY on|off
+  ai-dlp pii email-allow DOMAIN,...
 EOF
 }
 
 as_root() { if [[ $EUID -ne 0 ]]; then exec sudo "$0" "$@"; fi; }
+# Set one option in options.conf (known keys and well-formed values only). Root.
+set_option() {
+  local key=$1 value=$2 f="$CONF/options.conf"
+  case $key in
+    pii-phone|pii-email|pii-card|pii-iban|pii-tin|pii-bank-account|pii-passport|pii-names)
+      [[ $value =~ ^(on|off)$ ]] || { echo "usage: ai-dlp pii CATEGORY on|off" >&2; return 2; } ;;
+    email-allow)
+      value=$(tr '[:upper:]' '[:lower:]' <<< "$value")
+      [[ $value =~ ^[a-z0-9.-]*(,[a-z0-9.-]+)*$ ]] || { echo "usage: ai-dlp pii email-allow DOMAIN,..." >&2; return 2; } ;;
+    *) echo "unknown option: $key" >&2; return 2 ;;
+  esac
+  touch "$f"
+  if grep -qE "^[[:space:]]*$key[[:space:]]*=" "$f"; then
+    sed -i '' -E "s/^[[:space:]]*$key[[:space:]]*=.*/$key = $value/" "$f"
+  else
+    printf '%s = %s\n' "$key" "$value" >> "$f"
+  fi
+  chmod 644 "$f"
+  echo "$key = $value"
+}
 ca_trusted() { grep -q 'ai-dlp local inspection CA' < <(security dump-trust-settings -d 2>/dev/null); }
 
 case ${1:-} in
@@ -54,5 +80,12 @@ case ${1:-} in
   add-secrets)
     as_root "$@"
     shift; "$PY" -I "$TOOL" add-secrets "$CONF/secrets.txt" "$@" ;;
+  doctor)  "$PY" -I "$TOOL" doctor "$CONF" "$LOGS/events.jsonl" ;;
+  stats)   shift; "$PY" -I "$TOOL" stats "$LOGS/events.jsonl" "$@" ;;
+  check-config) "$PY" -I "$TOOL" check-config "$CONF" ;;
+  pii)
+    if [[ -z ${2:-} ]]; then "$PY" -I "$TOOL" pii "$CONF/options.conf"; exit; fi
+    as_root "$@"
+    if [[ $2 == email-allow ]]; then set_option email-allow "${3:-}"; else set_option "pii-$2" "${3:-}"; fi ;;
   *) usage ;;
 esac

@@ -1,8 +1,21 @@
 #!/bin/bash
-# Root helper: set one option in /etc/ai-dlp/options.conf (ai-dlp reveal on|off).
+# Root helper: set one option in /etc/ai-dlp/options.conf (ai-dlp reveal, ai-dlp pii,
+# ai-dlp containers). Only known keys and well-formed values are written.
 set -euo pipefail
 key=${1:-}; value=${2:-}
-[[ $key =~ ^(reveal)$ && $value =~ ^(on|off)$ ]] || { echo "usage: set-option reveal on|off" >&2; exit 2; }
+usage() {
+  echo "usage: set-option reveal|containers|pii-<category> on|off" >&2
+  echo "       set-option email-allow DOMAIN[,DOMAIN...]   (empty to clear)" >&2
+  exit 2
+}
+case $key in
+  reveal|containers|pii-phone|pii-email|pii-card|pii-iban|pii-tin|pii-bank-account|pii-passport|pii-names)
+    [[ $value =~ ^(on|off)$ ]] || usage ;;
+  email-allow)
+    value=${value,,}
+    [[ $value =~ ^[a-z0-9.-]*(,[a-z0-9.-]+)*$ ]] || usage ;;
+  *) usage ;;
+esac
 f=/etc/ai-dlp/options.conf
 touch "$f"
 if grep -qE "^\s*$key\s*=" "$f"; then

@@ -22,6 +22,18 @@
   aidlp_tool.py allow DEST KEYFILE [--fp HEX ...]
       adds the fingerprints of values on stdin (and/or --fp fingerprints) to the
       not-secret list DEST. KEYFILE is the proxy's marker key. Prints counts only.
+  aidlp_tool.py stats EVENTS_FILE [--days N]
+      what was inspected and redacted over the last N days (default 7), from the event
+      log: per rule, per service and per day. Never values.
+  aidlp_tool.py check-config CONFIG_DIR [--harvest FILE]
+      checks options.conf, domains.txt, allow.txt, gitleaks.toml (and the harvest list):
+      unknown settings, typos and domains the CA does not cover. Exit 1 on a problem.
+  aidlp_tool.py doctor CONFIG_DIR EVENTS_FILE [--harvest FILE]
+      checks everything ai-dlp needs (service, routing, CA trust, gitleaks, OCR, settings,
+      recent errors and refused certificates) and runs a live redaction test. Prints one
+      PASS/WARN/FAIL line per check, fit to paste into a bug report. Exit 1 on a FAIL.
+  aidlp_tool.py pii OPTIONS_FILE
+      the personal-data categories and whether each is redacted.
 """
 
 from __future__ import annotations
@@ -41,7 +53,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ai_dlp import ECHO_HEADER, DomainList, MIN_LEN  # noqa: E402
+from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
+                    ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -429,9 +442,336 @@ def cmd_allow(args: list[str]) -> int:
     return 0
 
 
+# --- stats -------------------------------------------------------------------------
+
+def read_events(path: Path, since_ms: int) -> list[dict]:
+    """Events since since_ms from the event log and its rotated copy (test events skipped)."""
+    out = []
+    for p in (path.with_name(path.name + ".1"), path):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and not e.get("test") and isinstance(e.get("time"), int) and e["time"] >= since_ms:
+                out.append(e)
+    return out
+
+
+def summarize(events: list[dict]) -> dict:
+    from collections import Counter
+    actions, rules, hosts, redacted_hosts, rejected = Counter(), Counter(), Counter(), Counter(), Counter()
+    days: dict[str, Counter] = {}
+    degraded = Counter()
+    for e in events:
+        action = e.get("action")
+        if action not in ("allowed", "redacted", "rejected"):
+            continue
+        host = str(e.get("host", ""))[:253]
+        day = time.strftime("%Y-%m-%d", time.localtime(e["time"] / 1000))
+        days.setdefault(day, Counter())[action] += 1
+        if action == "rejected":
+            rejected[host] += 1
+            continue
+        if e.get("method") == "REVEAL":
+            continue
+        actions[action] += 1
+        hosts[host] += 1
+        if action == "redacted":
+            redacted_hosts[host] += 1
+        for rule, n in (e.get("rules") or {}).items():
+            if isinstance(n, int):
+                rules[str(rule)[:64]] += n
+        for note in e.get("notes") or []:
+            note = str(note)
+            if "scanner error" in note or "gitleaks failed" in note:
+                degraded["scanned with the built-in rules only (scanner error)"] += 1
+            elif "without OCR" in note or "only its readable text" in note or "unscanned" in note:
+                degraded["content sent without a full scan (OCR limit, unreadable file)"] += 1
+    return {"actions": actions, "rules": rules, "hosts": hosts, "redacted_hosts": redacted_hosts,
+            "rejected": rejected, "days": days, "degraded": degraded}
+
+
+def cmd_stats(args: list[str]) -> int:
+    if not args:
+        print(__doc__)
+        return 2
+    days = 7
+    if "--days" in args:
+        try:
+            days = max(1, min(365, int(args[args.index("--days") + 1])))
+        except (IndexError, ValueError):
+            print("--days needs a number", file=sys.stderr)
+            return 2
+    since = int(time.time() * 1000) - days * 86400_000
+    s = summarize(read_events(Path(args[0]), since))
+    total = s["actions"]["allowed"] + s["actions"]["redacted"]
+    print(f"ai-dlp, last {days} day(s) (since {time.strftime('%Y-%m-%d %H:%M', time.localtime(since / 1000))})")
+    print(f"  requests inspected      {total}")
+    share = f"  ({100 * s['actions']['redacted'] / total:.1f}%)" if total else ""
+    print(f"  with redactions         {s['actions']['redacted']}{share}")
+    print(f"  values redacted         {sum(s['rules'].values())}")
+    print(f"  certificates refused    {sum(s['rejected'].values())}")
+    if s["rules"]:
+        print("\nRedactions by rule:")
+        for rule, n in s["rules"].most_common(20):
+            print(f"  {rule:<32} {n}")
+    if s["hosts"]:
+        print("\nBy service (requests, with redactions):")
+        for host, n in s["hosts"].most_common(15):
+            print(f"  {host:<40} {n:>6}  {s['redacted_hosts'][host]:>5}")
+    if s["rejected"]:
+        print("\nApps refused the certificate for (pinning, or the CA is not trusted):")
+        for host, n in s["rejected"].most_common(10):
+            print(f"  {host:<40} {n}")
+    if s["degraded"]:
+        print("\nRequests not fully scanned:")
+        for what, n in s["degraded"].most_common():
+            print(f"  {n:>6}  {what}")
+    if s["days"]:
+        print("\nPer day (inspected, with redactions, certificates refused):")
+        for day in sorted(s["days"]):
+            c = s["days"][day]
+            print(f"  {day}  {c['allowed'] + c['redacted']:>6}  {c['redacted']:>5}  {c['rejected']:>4}")
+    return 0
+
+
+# --- check-config ------------------------------------------------------------------
+
+def config_problems(conf: Path, harvest: Path | None = None) -> list[tuple[str, str]]:
+    """(level, message) for every problem in the settings files; level is FAIL or WARN."""
+    out: list[tuple[str, str]] = []
+    options = conf / "options.conf"
+    if options.exists():
+        out += [("WARN", f"{options}: {p}") for p in Options(options).problems()]
+    domains = conf / "domains.txt"
+    if domains.exists():
+        text = domains.read_text(encoding="utf-8", errors="replace")
+        bad: list[str] = []
+        listed = parse_domains(text, bad.append) + parse_relay(text, bad.append)
+        out += [("WARN", f"{domains}: not a domain name, ignored: {b[:80]!r}") for b in dict.fromkeys(bad)]
+        if not listed:
+            out.append(("FAIL", f"{domains}: no domains listed: nothing is inspected"))
+        permitted = ca_permitted_names(conf / "ca.pem") if (conf / "ca.pem").exists() else None
+        if permitted is not None:
+            missing = [d for d in listed if not any(d == p or d.endswith("." + p) for p in permitted)]
+            if missing:
+                out.append(("WARN", f"the CA does not cover {', '.join(missing[:8])}: not inspected until the "
+                                    "installer is run again"))
+    else:
+        out.append(("WARN", f"{domains} is missing: only the built-in Anthropic domains are inspected"))
+    allow = conf / "allow.txt"
+    if allow.exists():
+        for n, line in enumerate(allow.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            first = line.split("#", 1)[0].split()
+            if first and not re.fullmatch(r"[0-9a-fA-F]{64}", first[0]):
+                out.append(("WARN", f"{allow}:{n}: not a fingerprint (add values with ai-dlp allow), ignored"))
+    rules = conf / "gitleaks.toml"
+    if rules.exists():
+        try:
+            import tomllib
+            doc = tomllib.loads(rules.read_text(encoding="utf-8"))
+            ids = [r.get("id") for r in doc.get("rules", [])]
+            for r in doc.get("rules", []):
+                if not r.get("id") or not (r.get("regex") or r.get("path")):
+                    out.append(("FAIL", f"{rules}: a rule without an id or a regex: gitleaks will refuse the file"))
+            for dup in {i for i in ids if ids.count(i) > 1}:
+                out.append(("WARN", f"{rules}: rule id {dup!r} is defined twice"))
+        except ImportError:
+            pass
+        except Exception as e:
+            out.append(("FAIL", f"{rules}: not valid TOML ({str(e)[:120]}): gitleaks fails and only "
+                                "ai-dlp's built-in rules run"))
+    if harvest and harvest.exists():
+        for line in harvest.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and not Path(line).expanduser().is_dir():
+                out.append(("WARN", f"{harvest}: {line} is not a folder (skipped when harvesting)"))
+    return out
+
+
+def cmd_check_config(args: list[str]) -> int:
+    if not args:
+        print(__doc__)
+        return 2
+    harvest = Path(args[args.index("--harvest") + 1]) if "--harvest" in args[1:-1] else None
+    problems = config_problems(Path(args[0]), harvest)
+    for level, msg in problems:
+        print(f"  {level}  {msg}")
+    if not problems:
+        print("  PASS  settings are valid")
+    return 1 if problems else 0
+
+
+# --- doctor --------------------------------------------------------------------------
+
+def _run(cmd: list[str], timeout: int = 10) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def _unit_active(unit: str) -> bool:
+    return _run(["systemctl", "is-active", "--quiet", unit])[0] == 0
+
+
+def _linux_gitleaks() -> str | None:
+    dropin = Path("/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf")
+    try:
+        m = re.search(r"AI_DLP_GITLEAKS=(\S+)", dropin.read_text())
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return shutil.which("gitleaks")
+
+
+def _ca_in_bundles(ca: Path) -> bool | None:
+    try:
+        body = "".join(ca.read_text().split("\n")[1:-2])
+    except OSError:
+        return None
+    for bundle in ("/etc/ca-certificates/extracted/tls-ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+                   "/etc/ssl/certs/ca-certificates.crt"):
+        try:
+            if body and body in Path(bundle).read_text(errors="replace").replace("\n", ""):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: bool = True):
+    """Yield (level, message): PASS, WARN, FAIL or SKIP."""
+    linux = sys.platform.startswith("linux")
+    ca = conf / "ca.pem"
+    yield "PASS", f"ai-dlp {VERSION} on {sys.platform}, Python {sys.version.split()[0]}"
+    routing = True
+    if linux and shutil.which("systemctl"):
+        proxy = _unit_active("ai-dlp-proxy")
+        routing = _unit_active("ai-dlp-firewall")
+        yield ("PASS" if proxy else "FAIL"), "proxy service " + ("running" if proxy else
+                                                                 "NOT running (sudo systemctl start ai-dlp-proxy)")
+        yield ("PASS" if routing else "FAIL"), "routing " + ("on" if routing else "OFF: AI traffic is not scanned (ai-dlp on)")
+        harvest_timer = _unit_active("ai-dlp-harvest.timer")
+        yield ("PASS" if harvest_timer else "WARN"), "harvest timer " + ("active" if harvest_timer else "inactive")
+        code, out = _run(["systemctl", "show", "ai-dlp-harvest.service", "-p", "Result", "--value"])
+        if code == 0 and out and out != "success":
+            yield "WARN", f"the last harvest run failed ({out}): journalctl -u ai-dlp-harvest"
+    # The CA: present, valid for long enough, trusted.
+    try:
+        from cryptography import x509
+        cert = x509.load_pem_x509_certificate(ca.read_bytes())
+        left = (cert.not_valid_after_utc.timestamp() - time.time()) / 86400
+        level = "PASS" if left > 30 else ("WARN" if left > 0 else "FAIL")
+        yield level, f"CA {ca} valid for {int(left)} more day(s)" + ("" if left > 30 else ": run the installer again")
+    except FileNotFoundError:
+        yield "FAIL", f"no CA at {ca}: run the installer"
+    except Exception as e:
+        yield "FAIL", f"CA {ca} unreadable: {str(e)[:100]}"
+    if linux:
+        trusted = _ca_in_bundles(ca)
+        if trusted is not None:
+            yield ("PASS" if trusted else "FAIL"), "CA " + ("trusted system-wide" if trusted
+                                                           else "NOT trusted system-wide: run the installer again")
+        try:
+            env = Path("/etc/environment").read_text(errors="replace")
+            ok = f"NODE_EXTRA_CA_CERTS={ca}" in env
+            yield ("PASS" if ok else "WARN"), "NODE_EXTRA_CA_CERTS " + ("set in /etc/environment" if ok else
+                                                                         "not set in /etc/environment (Node apps)")
+        except OSError:
+            pass
+    current = os.environ.get("NODE_EXTRA_CA_CERTS")
+    if current and Path(current) != ca:
+        yield "WARN", f"NODE_EXTRA_CA_CERTS in this shell points to {current}, not {ca}"
+    # gitleaks and OCR.
+    gitleaks = _linux_gitleaks() if linux else shutil.which("gitleaks")
+    if gitleaks:
+        code, out = _run([gitleaks, "version"])
+        yield ("PASS" if code == 0 else "FAIL"), f"gitleaks {out.splitlines()[0] if out else '?'} ({gitleaks})"
+    elif linux:
+        yield "FAIL", "gitleaks not found: only ai-dlp's built-in rules run"
+    else:
+        yield "SKIP", "gitleaks: bundled with the proxy (not checked from here)"
+    if linux:
+        missing = [t for t in ("tesseract", "pdftotext", "pdftoppm") if not shutil.which(t)]
+        yield ("WARN" if missing else "PASS"), ("OCR tools present" if not missing else
+                                                 f"OCR tools missing ({', '.join(missing)}): images and PDFs get "
+                                                 "the readable-text scan only")
+    # Settings.
+    problems = config_problems(conf, harvest)
+    yield from problems or [("PASS", "settings are valid")]
+    try:
+        enabled, allow = pii_settings(Options(conf / "options.conf"))
+        names = [c for c, (rule, _) in PII_CATEGORIES.items() if rule in enabled]
+        yield "PASS", "personal data redacted: " + (", ".join(names) or "none")
+    except Exception:
+        pass
+    # The last day of events.
+    s = summarize(read_events(events, int(time.time() * 1000) - 86400_000))
+    if s["rejected"]:
+        hosts = ", ".join(h for h, _ in s["rejected"].most_common(5))
+        yield "WARN", (f"apps refused the certificate for {hosts} in the last day: they pin certificates or do "
+                       "not trust the CA (restart them; NODE_EXTRA_CA_CERTS for Node apps)")
+    for what, n in s["degraded"].items():
+        yield "WARN", f"{n} request(s) in the last day: {what}"
+    if events.exists() and not s["actions"] and routing:
+        yield "WARN", "no AI requests inspected in the last day (is anything using the listed services?)"
+    # Live: a request with fake secrets, answered by the proxy itself.
+    if live:
+        if not routing:
+            yield "SKIP", "live redaction test (routing is off)"
+        else:
+            import contextlib
+            import io
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ok = check_redaction(str(ca))
+            yield ("PASS" if ok else "FAIL"), ("live test: fake secrets sent to api.anthropic.com came back redacted"
+                                               if ok else "live test failed: " + " / ".join(
+                                                   l.strip() for l in buf.getvalue().splitlines() if "FAIL" in l)[:300])
+
+
+def cmd_doctor(args: list[str]) -> int:
+    if len(args) < 2:
+        print(__doc__)
+        return 2
+    harvest = Path(args[args.index("--harvest") + 1]) if "--harvest" in args[2:-1] else None
+    failed = False
+    for level, msg in doctor_checks(Path(args[0]), Path(args[1]), harvest, live="--no-live" not in args):
+        print(f"  {level:<4}  {msg}")
+        failed |= level == "FAIL"
+    print("Problems found (FAIL lines above)." if failed else "No problems found.")
+    return 1 if failed else 0
+
+
+def cmd_pii(args: list[str]) -> int:
+    if len(args) != 1:
+        print(__doc__)
+        return 2
+    enabled, allow = pii_settings(Options(Path(args[0])))
+    what = {"phone": "Ethiopian mobile numbers (09.., 07.., +251)", "email": "email addresses",
+            "card": "card numbers (Luhn-checked)", "iban": "IBANs (check digits)",
+            "tin": "TIN after a TIN label", "bank-account": "account numbers after an account label",
+            "passport": "passport numbers after a passport label",
+            "names": "names after a person-name label (full_name: ...)"}
+    for category, (rule, default) in PII_CATEGORIES.items():
+        state = "on " if rule in enabled else "off"
+        print(f"  {category:<13} {state}  {what.get(category, '')}{'' if default else '  (off by default)'}")
+    print(f"  email addresses never redacted at: {', '.join(allow) or '(none; ai-dlp pii email-allow DOMAIN,...)'}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     commands = {"selftest": cmd_selftest, "domains": cmd_domains, "add-secrets": cmd_add_secrets,
-                "harvest-values": cmd_harvest_values, "write-list": cmd_write_list, "allow": cmd_allow}
+                "harvest-values": cmd_harvest_values, "write-list": cmd_write_list, "allow": cmd_allow,
+                "stats": cmd_stats, "check-config": cmd_check_config, "doctor": cmd_doctor, "pii": cmd_pii}
     if not argv or argv[0] not in commands:
         print(__doc__)
         return 2

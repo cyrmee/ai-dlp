@@ -28,6 +28,12 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp allow             mark values (one per line on stdin) as not secret
   ai-dlp reveal on|off     fill redacted values back into tool calls the model writes
                            (off by default; see the README before turning it on)
+  ai-dlp doctor            check everything ai-dlp needs, with a live test (for bug reports)
+  ai-dlp stats [--days N]  what was inspected and redacted (default: the last 7 days)
+  ai-dlp check-config      check the settings files for typos and unknown settings
+  ai-dlp pii               personal data redacted (phone, email, card, ...), per category
+  ai-dlp pii CATEGORY on|off
+  ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
 USAGE
 }
 
@@ -92,6 +98,15 @@ cmd_harvest() {
   esac
 }
 
+cmd_pii() {
+  case ${1:-} in
+    "")          /usr/bin/python3 -I "$TOOL" pii /etc/ai-dlp/options.conf ;;
+    email-allow) elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
+    *)           [[ ${2:-} =~ ^(on|off)$ ]] || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
+                 elevate /usr/local/lib/ai-dlp/set-option "pii-$1" "$2" ;;
+  esac
+}
+
 cmd_reveal() {
   case ${1:-} in
     on|off) elevate /usr/local/lib/ai-dlp/set-option reveal "$1" ;;
@@ -116,5 +131,9 @@ case ${1:-} in
   allow)   shift; [[ -t 0 ]] && { echo "Pipe the values in, one per line: ... | ai-dlp allow" >&2; exit 2; }
            elevate /usr/local/lib/ai-dlp/allow-values "$@" ;;
   reveal)  shift; cmd_reveal "$@" ;;
+  doctor)  /usr/bin/python3 -I "$TOOL" doctor /etc/ai-dlp /var/log/ai-dlp/events.jsonl --harvest "$HARVEST_CONF" ;;
+  stats)   shift; /usr/bin/python3 -I "$TOOL" stats /var/log/ai-dlp/events.jsonl "$@" ;;
+  check-config) /usr/bin/python3 -I "$TOOL" check-config /etc/ai-dlp --harvest "$HARVEST_CONF" ;;
+  pii)     shift; cmd_pii "$@" ;;
   *)       usage ;;
 esac
