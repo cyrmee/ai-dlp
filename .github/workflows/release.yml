@@ -7,7 +7,9 @@ name: release
 #      (amd64, arm64), macOS .pkg (arm64, x86_64), Windows .msi (x64);
 #   4. builds the source tarball (git archive, reproducible), and creates the GitHub
 #      release with it, the packages, SHA256SUMS and a build provenance attestation;
-#   5. publishes the PKGBUILD to the AUR, with the tarball's real checksum. Skipped
+#   5. publishes the same files to GitHub Packages (ghcr.io/<owner>/ai-dlp), one OCI
+#      artifact per package, which the repository page lists under Packages;
+#   6. publishes the PKGBUILD to the AUR, with the tarball's real checksum. Skipped
 #      when the AUR_SSH_PRIVATE_KEY secret is not set.
 
 on:
@@ -89,12 +91,58 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Hand-written highlights, if any, come before the generated list of changes.
+          notes=()
+          if [ -f ".github/release-notes/v$VERSION.md" ]; then notes=(--notes-file ".github/release-notes/v$VERSION.md"); fi
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --verify-tag --title "ai-dlp $VERSION" --generate-notes
+            --verify-tag --title "ai-dlp $VERSION" --generate-notes "${notes[@]}"
       - uses: actions/upload-artifact@v4   # for the AUR job
         with:
           name: checksums
           path: dist/SHA256SUMS
+
+  # The release's packages on GitHub Packages (ghcr.io), listed on the repository page:
+  # ghcr.io/<owner>/ai-dlp:<version>-<kind>, e.g. 0.5.0-deb-amd64 (packaging/publish-oci.sh).
+  # Pushed after the release exists, and only files whose checksums match its SHA256SUMS.
+  ghcr:
+    needs: [version, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{linux,macos,windows}-*"
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: dist
+      - name: the release's files, checked against its SHA256SUMS
+        run: |
+          # The same reproducible tarball as the release job's (git archive, gzip -n).
+          git archive --format=tar --prefix="ai-dlp-$VERSION/" "$GITHUB_REF_NAME" | gzip -9n > "dist/ai-dlp-$VERSION.tar.gz"
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: ORAS (pinned, checksum verified)
+        run: packaging/get-oras.sh "$RUNNER_TEMP/oras"
+      - name: push to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          oras=$RUNNER_TEMP/oras/oras
+          printf '%s' "$GH_TOKEN" | "$oras" login ghcr.io -u "${{ github.actor }}" --password-stdin
+          packaging/publish-oci.sh "$oras" "ghcr.io/${GITHUB_REPOSITORY,,}" "$VERSION" dist
+          {
+            echo "### GitHub Packages"
+            echo "Pull one package with: \`oras pull ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION-deb-amd64\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   aur:
     needs: [version, github-release]

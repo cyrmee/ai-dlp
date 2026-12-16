@@ -112,6 +112,8 @@ Each [release](https://github.com/cyrmee/ai-dlp/releases/latest) has a package f
 
 Then check it works with `ai-dlp test --claude`. `SHA256SUMS` lists every file's checksum, and `gh attestation verify <file> -R cyrmee/ai-dlp` shows it was built by this repository's release workflow. The packages are not code-signed unless the release notes say so: macOS Gatekeeper and Windows SmartScreen warn about unsigned installers.
 
+The same packages are on [GitHub Packages](https://github.com/cyrmee/ai-dlp/pkgs/container/ai-dlp), one tag per package: `<version>-deb-amd64`, `-deb-arm64`, `-rpm-x86_64`, `-rpm-aarch64`, `-macos-arm64`, `-macos-x86_64`, `-windows-x64` and `-source`, plus `latest-<kind>` for the newest. Download one with [ORAS](https://oras.land): `oras pull ghcr.io/cyrmee/ai-dlp:latest-deb-amd64`. The file is byte for byte the release's, so `gh attestation verify` checks it the same way.
+
 To install from a checkout instead:
 
 ### Linux
@@ -259,9 +261,10 @@ python -I tests/corpus_score.py --gitleaks $(command -v gitleaks) --baseline tes
 ### Releasing
 
 1. Set the new version in `core/ai_dlp.py` (`VERSION`) and `packaging/arch/PKGBUILD` (`pkgver`, with `pkgrel=1`), and commit.
-2. Tag and push: `git tag v0.4.5 && git push origin v0.4.5`.
+2. Optionally, write the release's highlights in `.github/release-notes/vX.Y.Z.md`: they come before GitHub's generated list of changes.
+3. Tag and push: `git tag v0.5.1 && git push origin v0.5.1`.
 
-`.github/workflows/release.yml` then checks that the tag matches both versions and runs the full CI. It builds every package and install-tests each one on a fresh machine (`.github/workflows/packages.yml`). It then creates the GitHub release with the packages, the source tarball, `SHA256SUMS` and a build provenance attestation, and publishes the PKGBUILD to the AUR with the tarball's checksum. To check a downloaded file: `gh attestation verify ai-dlp-0.4.5.tar.gz -R cyrmee/ai-dlp`.
+`.github/workflows/release.yml` then checks that the tag matches both versions and runs the full CI. It builds every package and install-tests each one on a fresh machine (`.github/workflows/packages.yml`). It then creates the GitHub release with the packages, the source tarball, `SHA256SUMS` and a build provenance attestation, publishes the same files to GitHub Packages (`ghcr.io/cyrmee/ai-dlp`, one OCI artifact per package, with `packaging/publish-oci.sh`; only files matching the release's `SHA256SUMS`), and publishes the PKGBUILD to the AUR with the tarball's checksum. To check a downloaded file: `gh attestation verify ai-dlp-0.5.1.tar.gz -R cyrmee/ai-dlp`.
 
 The packages are built by `packaging/linux/build.sh` (`.deb` and `.rpm`, with nfpm), `packaging/macos/build-pkg.sh` and `packaging/windows/build-msi.ps1` (WiX). The bundled versions of Python, mitmproxy and gitleaks, and of the build tools, are pinned in `packaging/runtime.env`; `macos/install.sh` and `windows/install.ps1` carry the same pins for installs from a checkout, and CI fails if they differ. Each build script builds the runtime where it will be installed (`/opt/ai-dlp`, `/Library/ai-dlp`, `C:\Program Files\ai-dlp`) and replaces whatever is there, so run them on CI runners or in a container. `packaging/linux/test-package.sh ubuntu:24.04 dist/ai-dlp_*.deb` install-tests a Linux package in a container running systemd.
 
