@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import threading
 import hashlib
 import hmac
 import json
@@ -2550,6 +2551,49 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         log.warning("ai-dlp: could not write event log: %s", e)
 
 
+class Scanner:
+    """Runs the scans on a thread of their own, with its own event loop.
+
+    mitmproxy relays every HTTPS connection on the machine through one event loop, the
+    sites it never decrypts included. Scanning a big request (a long conversation an agent
+    resends every turn) is seconds of Python work; done on that loop, it froze every
+    other connection on the machine for as long. Here the relay loop only waits for the
+    result, and keeps moving everyone else's traffic in the meantime (Python switches
+    threads every few milliseconds).
+
+    One thread runs every scan, so the scan caches (gitleaks, OCR, loose patterns,
+    personal data) are only ever used from it."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+
+    def _start(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None or self._loop.is_closed():
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+
+                def serve():
+                    asyncio.set_event_loop(loop)
+                    loop.call_soon(ready.set)
+                    loop.run_forever()
+                threading.Thread(target=serve, name="ai-dlp-scanner", daemon=True).start()
+                ready.wait()
+                self._loop = loop
+        return self._loop
+
+    async def run(self, coro):
+        """Await coro on the scanner thread."""
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self._start()))
+
+    async def call(self, fn, *args):
+        """Run the plain function fn(*args) on the scanner thread."""
+        async def wrapped():
+            return fn(*args)
+        return await self.run(wrapped())
+
+
 VAULT_MAX = 2_000            # markers remembered per account for reveal
 REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
 
@@ -2563,6 +2607,7 @@ class AiDLP:
         # marker -> value, per account, for reveal (memory only)
         self.vault: dict[int, OrderedDict] = {}
         self.gitleaks = Gitleaks()
+        self.scanner = Scanner()
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -2711,15 +2756,15 @@ class AiDLP:
         found: list[tuple[str, str]] = []
         loose: list[tuple[str, str, str]] = []
         try:
-            cleaned, counts = await redact(content, self.secrets.current(), self.gitleaks,
-                                           req.headers.get("content-type", ""), self.ocr, notes,
-                                           learned=self.learned.current(uid), allow=self.allow.current(),
-                                           found=found, loose=loose, pii=pii_settings(self.options))
+            cleaned, counts = await self.scanner.run(redact(
+                content, self.secrets.current(), self.gitleaks, req.headers.get("content-type", ""), self.ocr, notes,
+                learned=self.learned.current(uid), allow=self.allow.current(),
+                found=found, loose=loose, pii=pii_settings(self.options)))
         except Exception as e:
             # Never refuse a request: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: %s: scanner error (%s); redacted with the built-in rules", where, type(e).__name__)
             notes.append(f"scanner error ({type(e).__name__}): redacted with ai-dlp's built-in rules only")
-            cleaned, counts = _fallback_redact(content, self.secrets.current())
+            cleaned, counts = await self.scanner.call(_fallback_redact, content, self.secrets.current())
         if cleaned != content:
             req.set_content(cleaned)
         self._remember(uid, found)
@@ -2840,14 +2885,15 @@ class AiDLP:
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
             uid = client_uid(flow)
             found: list[tuple[str, str]] = []
-            cleaned, counts = await redact(msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
-                                           learned=self.learned.current(uid), allow=self.allow.current(),
-                                           found=found, pii=pii_settings(self.options))
+            cleaned, counts = await self.scanner.run(redact(
+                msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
+                learned=self.learned.current(uid), allow=self.allow.current(),
+                found=found, pii=pii_settings(self.options)))
             self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: websocket scanner error; redacted with the built-in rules")
-            cleaned, counts = _fallback_redact(msg.content, self.secrets.current())
+            cleaned, counts = await self.scanner.call(_fallback_redact, msg.content, self.secrets.current())
         if counts:
             msg.content = cleaned
             log.warning("ai-dlp: redacted %s in websocket %s", _summary(counts), flow.request.pretty_host)

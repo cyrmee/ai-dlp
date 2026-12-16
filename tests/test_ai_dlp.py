@@ -511,6 +511,43 @@ class AddonHookTests(unittest.TestCase):
         self.assertIn("does not trust", events[0]["reason"])
         self.assertNotIn("port", events[0])  # not this account's (no socket to match): app not named
 
+    def test_slow_scan_does_not_stall_other_connections(self):
+        """The proxy relays every HTTPS connection on the machine through one event loop:
+        a long scan of one AI request must not freeze it."""
+        import time as _t
+        original = dlp.replace_all
+
+        def slow_replace_all(*args, **kwargs):  # a scan that takes a while (big body, many findings)
+            end = _t.perf_counter() + 1.0
+            while _t.perf_counter() < end:
+                pass
+            return original(*args, **kwargs)
+        dlp.replace_all = slow_replace_all
+        try:
+            async def main():
+                worst, stop = [0.0], [False]
+
+                async def other_connection():  # what every other app's traffic needs: loop turns
+                    last = _t.perf_counter()
+                    while not stop[0]:
+                        await asyncio.sleep(0.01)
+                        now = _t.perf_counter()
+                        worst[0] = max(worst[0], now - last - 0.01)
+                        last = now
+                tick = asyncio.create_task(other_connection())
+                start = _t.perf_counter()
+                await self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello"))))
+                took = _t.perf_counter() - start
+                await asyncio.sleep(0.05)
+                stop[0] = True
+                await tick
+                return took, worst[0]
+            took, worst = run(main())
+        finally:
+            dlp.replace_all = original
+        self.assertGreater(took, 1.0)       # the scan really was slow...
+        self.assertLess(worst, 0.2, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
+
     def test_events_record_action_rules_and_never_values(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello")))))
