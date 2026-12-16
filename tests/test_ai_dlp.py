@@ -546,7 +546,7 @@ class AddonHookTests(unittest.TestCase):
         finally:
             dlp.replace_all = original
         self.assertGreater(took, 1.0)       # the scan really was slow...
-        self.assertLess(worst, 0.2, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
+        self.assertLess(worst, 0.1, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
 
     def test_events_record_action_rules_and_never_values(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
@@ -1161,6 +1161,48 @@ class ManyValuesTests(unittest.TestCase):
         for text, values in cases:
             want = {v for v in values if dlp.contains_secret(text, v)}
             self.assertEqual(dlp.present_values([text], values), want, text)
+
+    def test_body_pieces_are_exactly_the_json_string_literals(self):
+        for _ in range(3000):
+            body = b"{" + bytes(random.choice(b'"\\ab 12:,{}[]\n') for _ in range(random.randint(0, 50)))
+            starts = [a for a, b, lit in dlp._segments(body) if lit]
+            self.assertEqual(starts, [a for a, _ in dlp._json_string_spans(body)], body)
+            self.assertEqual(b"".join(body[a:b] for a, b, _ in dlp._segments(body)), body)
+
+    def test_value_learned_later_is_redacted_in_cached_history(self):
+        history = [f"tool output {i}: " + "x = 1\n" * 200 for i in range(30)]
+        value = rnd(16)
+        history[7] += f"\nconnect with {value}\n"
+        turn1 = body_of(*history)
+        out, counts = run(dlp.redact(turn1, [], dlp.Gitleaks()))       # nothing known: pieces cached clean
+        self.assertIn(value.encode(), out)
+        turn2 = body_of(*history, "next question")
+        out, counts = run(dlp.redact(turn2, [], dlp.Gitleaks(), learned=[("password-like", value)]))
+        self.assertNotIn(value.encode(), out)                         # found in an old, cached piece
+        self.assertEqual(counts["password-like"], 1)
+        out, counts = run(dlp.redact(turn2, [], dlp.Gitleaks()))       # and no longer once forgotten
+        self.assertIn(value.encode(), out)
+
+    def test_resent_turn_reuses_cached_pieces_with_the_same_result(self):
+        fin, value = fake_fin(), rnd(18)
+        texts = [f"msg {i} " + "y" * 500 for i in range(50)] + [f"uin {fin} and {value}"]
+        first = run(dlp.redact(body_of(*texts), [value], dlp.Gitleaks()))
+        again = run(dlp.redact(body_of(*texts), [value], dlp.Gitleaks()))
+        self.assertEqual(first, again)
+        self.assertNotIn(fin.encode(), again[0])
+        self.assertEqual(again[1]["known-secret"], 1)
+        self.assertEqual(again[1]["fayda-fin-uin"], 1)
+
+    def test_bare_json_numbers_in_pieces_stay_valid_json(self):
+        fin = fake_fin()
+        body = ('{"model":"x","fin":' + fin + ',"messages":[{"role":"user","content":"uin ' + fin + '"}],'
+                '"tools":[{"input_schema":{"maximum":' + fin + '}}]}').encode()
+        for _ in range(2):   # the second time from the caches
+            out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+            doc = json.loads(out)
+            self.assertEqual(doc["fin"], "[REDACTED:fayda-fin-uin]")
+            self.assertEqual(doc["messages"][0]["content"], "uin [REDACTED:fayda-fin-uin]")
+            self.assertEqual(doc["tools"][0]["input_schema"]["maximum"], int(fin))   # a schema limit
 
     def test_many_learned_values_are_checked_in_one_pass(self):
         import time as _t

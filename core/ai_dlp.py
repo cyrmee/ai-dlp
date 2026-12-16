@@ -1456,59 +1456,239 @@ def present_values(texts, values) -> set[str]:
     return found
 
 
+# --- Per piece, cached --------------------------------------------------------------
+# An agent resends the whole conversation every turn: only the newest message is new.
+# So the body is handled in pieces (each JSON string literal, and the bytes between
+# them), and what is found in a piece is cached by its content. A resent turn then only
+# looks at the new pieces, and no single regex call runs over the whole body (Python
+# keeps one thread running at a time, and a long regex call holds it: the proxy's other
+# connections would wait for it).
+
+# A JSON string literal (an unterminated one runs to the end, as _json_string_spans reads it).
+_STR_LITERAL = re.compile(rb'"[^"\\]*(?:\\(?:.|\Z)[^"\\]*)*(?:"|\Z)', re.DOTALL)
+_LAST_SEGMENTS: list = []   # [(digest of the body, its segments)]: the same body is split once
+
+
+def _segments(body: bytes) -> list[tuple[int, int, bool]] | None:
+    """(start, end, is_string_literal) covering a JSON-shaped body: every string literal,
+    quotes included, and the bytes between them. None if the body is not JSON-shaped.
+    A value that does not contain '"' never spans two pieces."""
+    if body.lstrip()[:1] not in (b"{", b"["):
+        return None
+    key = _digest(body)
+    if _LAST_SEGMENTS and _LAST_SEGMENTS[0][0] == key:
+        return _LAST_SEGMENTS[0][1]
+    out, pos = [], 0
+    for m in _STR_LITERAL.finditer(body):
+        if m.start() > pos:
+            out.append((pos, m.start(), False))
+        out.append((m.start(), m.end(), True))
+        pos = m.end()
+    if pos < len(body):
+        out.append((pos, len(body), False))
+    _LAST_SEGMENTS[:] = [(key, out)]
+    return out
+
+
+_PRESENCE: OrderedDict = OrderedDict()   # (kind, digest of a text) -> (forms checked, forms present)
+PRESENCE_CACHE_SIZE = 200_000
+_FORM_SETS: dict = {}                    # one object per distinct set of forms (cheap identity checks)
+
+
+def _canonical(forms: frozenset) -> frozenset:
+    hit = _FORM_SETS.get(forms)
+    if hit is None:
+        if len(_FORM_SETS) >= 64:
+            _FORM_SETS.clear()
+        _FORM_SETS[forms] = hit = forms
+    return hit
+
+
+def _digest(text) -> bytes:
+    data = text if isinstance(text, bytes) else text.encode("utf-8", errors="surrogateescape")
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _substrings_in(text, forms) -> set:
+    """The forms (all str, or all bytes, as text) that occur in text as plain substrings."""
+    if not forms:
+        return set()
+    if len(forms) <= 24:
+        return {f for f in forms if f in text}
+    as_bytes = isinstance(text, bytes)
+    values = [f.decode("utf-8", errors="surrogateescape") for f in forms] if as_bytes else list(forms)
+    rx = _matcher((), (), sorted(values), as_bytes=as_bytes, find_all=True)
+    found = {m.group(1) for m in rx.finditer(text) if m.group(1) is not None}
+    if found:  # forms inside a longer form found at the same position: checked one by one
+        found |= {f for f in forms if f not in found and any(f in g for g in found) and f in text}
+    return found
+
+
+def _present_each(texts, forms, kind: str) -> list[frozenset]:
+    """For each text, the forms that occur in it as substrings. Cached per text: a text
+    seen before is only checked for the forms it was not checked for yet."""
+    forms = _canonical(frozenset(forms))
+    out: list[frozenset] = []
+    need_from: dict[int, tuple] = {}   # id(forms checked before) -> (that set, forms still to check)
+    for text in texts:
+        key = (kind, _digest(text))
+        hit = _PRESENCE.get(key)
+        if hit is not None and hit[0] is forms:
+            _PRESENCE.move_to_end(key)
+            out.append(hit[1])
+            continue
+        checked, present = hit if hit is not None else (frozenset(), frozenset())
+        entry = need_from.get(id(checked))
+        if entry is None:
+            entry = need_from[id(checked)] = (checked, forms - checked)
+        found = frozenset((present & forms) | _substrings_in(text, entry[1]))
+        _PRESENCE[key] = (forms, found)
+        _PRESENCE.move_to_end(key)
+        out.append(found)
+    while len(_PRESENCE) > PRESENCE_CACHE_SIZE:
+        _PRESENCE.popitem(last=False)
+    return out
+
+
+def present_in_body(body: bytes, forms) -> set[bytes]:
+    """The forms (bytes) that occur anywhere in a raw body, piece by piece, cached."""
+    forms = set(forms)
+    quoted = {f for f in forms if b'"' in f}   # may span two pieces: checked on the whole body
+    segs = _segments(body)
+    pieces = [body[a:b] for a, b, _ in segs] if segs is not None else [body]
+    found = set().union(*_present_each(pieces, forms - quoted, "listed")) if pieces else set()
+    return found | {f for f in quoted if f in body}
+
+
+def present_in_views(views: list[str], values) -> set[str]:
+    """The values contains_secret finds in any of views (with ai-dlp's markers blanked
+    out): a cached substring check per view, then the exact check where one occurs."""
+    values = set(values)
+    found: set[str] = set()
+    if not values:
+        return found
+    for view, there in zip(views, _present_each(views, values, "view")):
+        if there - found:
+            blank = _without_markers(view, MARKER_LABELS)
+            found |= {v for v in there - found if contains_secret(blank, v)}
+    return found
+
+
+_SEG_DONE: OrderedDict = OrderedDict()   # key -> (rewritten piece, counts per rule)
+SEG_CACHE_SIZE = 50_000
+
+
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
     """Replace every encoding of each secret in the raw body (short ones as whole words,
-    numbers where they stand alone), in one pass over the body. A bare JSON number becomes
-    a quoted marker so the request stays valid JSON; a JSON-schema limit inside the
-    top-level "tools" is left alone."""
+    numbers where they stand alone). A bare JSON number becomes a quoted marker so the
+    request stays valid JSON; a JSON-schema limit inside the top-level "tools" is left
+    alone. Done piece by piece (see _segments), and only in the pieces that hold one of
+    the values; a piece seen before with the same values is not done again."""
     if not hits:
         return body
     marks: dict[bytes, tuple[str, bytes]] = {}   # encoded form -> (rule, marker)
-    numbers, short, long = [], [], []
+    kind: dict[bytes, str] = {}                  # encoded form -> numbers / short / long
     for rule, secret in hits:  # longest first: a form two values share goes to the longer
         mark = placeholder(rule, secret)
         if _is_number(secret):
-            forms = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}
-            bucket = numbers
+            forms, k = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}, "numbers"
         else:
             forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
-            bucket = long if len(secret) >= SHORT_LEN else short
+            k = "long" if len(secret) >= SHORT_LEN else "short"
         for form in forms:
             key = form.encode("utf-8", errors="surrogateescape")
             if key not in marks:
-                marks[key] = (rule, mark)
-                bucket.append(form)
-    # Values written back to back ("abc123<long value>") only get their boundaries once a
-    # neighbour has been replaced, as when values were replaced one at a time: the pass
-    # is repeated while it still changes something (rarely more than twice).
+                marks[key], kind[key] = (rule, mark), k
+    quoted = {f for f in marks if b'"' in f}
+    if quoted and any(f in body for f in quoted):
+        # Rare: a value holding '"' can span two pieces, and its neighbours' boundaries
+        # depend on it: everything is done on the whole body at once, as one piece.
+        return _replace_whole(body, marks, kind, counts)
+    segs = _segments(body)
+    pieces = [(a, b, lit) for a, b, lit in segs] if segs is not None else [(0, len(body), None)]
+    present = _present_each([body[a:b] for a, b, _ in pieces], set(marks) - quoted, "raw")
+    labels = frozenset(MARKER_LABELS)
+    tools: list = []   # the top-level "tools" range, found only if a bare number needs it
+
+    def limit_at(pos: int) -> bool:
+        if not tools:
+            tools.append(_tools_span(body))
+        return _schema_limit(body, pos, tools[0])
+    out = []
+    for (a, b, lit), there in zip(pieces, present):
+        piece = body[a:b]
+        if there:
+            piece = _replace_piece(piece, {f: marks[f] for f in there}, kind, counts, labels,
+                                   bare=lit is False, limit_at=lambda pos, a=a: limit_at(a + pos))
+        out.append(piece)
+    return b"".join(out)
+
+
+def _replace_piece(piece, marks, kind, counts, labels, bare, limit_at) -> bytes:
+    key = (_digest(piece), tuple(sorted((f, m) for f, (_, m) in marks.items())), labels, bare)
+    hit = _SEG_DONE.get(key)
+    if hit is None or bare:   # (a bare number's result depends on where it sits: not cached)
+        done: Counter = Counter()
+        numbers, short, long = [], [], []
+        for f in marks:
+            {"numbers": numbers, "short": short, "long": long}[kind[f]].append(
+                f.decode("utf-8", errors="surrogateescape"))
+        out = piece
+        for n_pass in range(MAX_REPLACE_PASSES):
+            before = out
+            rx = _matcher(numbers, short, long, as_bytes=True, markers_first=n_pass > 0)
+            out = _sub_pass(rx, out, marks, done, lambda pos: bare, limit_at)
+            if out == before:
+                break
+        hit = (out, tuple(done.items()))
+        if not bare:
+            _SEG_DONE[key] = hit
+            while len(_SEG_DONE) > SEG_CACHE_SIZE:
+                _SEG_DONE.popitem(last=False)
+    else:
+        _SEG_DONE.move_to_end(key)
+    for rule, n in hit[1]:
+        counts[rule] += n
+    return hit[0]
+
+
+def _replace_whole(body, marks, kind, counts) -> bytes:
+    """The same replacement on a whole body, string literals located by _json_string_spans."""
+    numbers, short, long = [], [], []
+    for f in marks:
+        {"numbers": numbers, "short": short, "long": long}[kind[f]].append(f.decode("utf-8", errors="surrogateescape"))
     for n_pass in range(MAX_REPLACE_PASSES):
         before = body
-        body = _replace_pass(body, marks, numbers, short, long, counts, markers_first=n_pass > 0)
+        spans = _json_string_spans(body) if numbers else None
+        tools = _tools_span(body) if spans is not None else None
+        rx = _matcher(numbers, short, long, as_bytes=True, markers_first=n_pass > 0)
+        body = _sub_pass(rx, body, marks, counts,
+                         lambda pos, spans=spans: spans is not None and not _inside(spans, pos),
+                         lambda pos, body=body, tools=tools: _schema_limit(body, pos, tools))
         if body == before:
             break
     return body
 
 
+# Values written back to back ("[REDACTED:known-secret:9078]<long value>") only get their boundaries once a
+# neighbour has been replaced, as when values were replaced one at a time: the pass is
+# repeated while it still changes something (rarely more than twice).
 MAX_REPLACE_PASSES = 4
 
 
-def _replace_pass(body, marks, numbers, short, long, counts, markers_first):
-    rx = _matcher(numbers, short, long, as_bytes=True, markers_first=markers_first)
-    spans = _json_string_spans(body) if numbers else None
-    tools = _tools_span(body) if spans is not None else None
-
+def _sub_pass(rx, data: bytes, marks, counts, bare_at, limit_at) -> bytes:
     def repl(m: re.Match[bytes]) -> bytes:
         if m.group(2) is not None:
             return m.group(2)  # one of ai-dlp's markers: never rewritten
         value = m.group(1) or m.group(3) or m.group(4)
         rule, mark = marks[value]
-        if m.group(4) is not None and spans is not None and not _inside(spans, m.start()):
-            if _schema_limit(body, m.start(), tools):
+        if m.group(4) is not None and bare_at(m.start()):
+            if limit_at(m.start()):
                 return value  # a JSON-schema limit, not data
             mark = b'"' + mark + b'"'   # a bare JSON number: keep the JSON valid
         counts[rule] += 1
         return mark
-    return rx.sub(repl, body)
+    return rx.sub(repl, data)
 
 
 # Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
@@ -1566,6 +1746,26 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                                                       or _FALLBACK_CODE.search(m.group(0))):
                     continue
                 found.add((rule, secret))
+    return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
+
+
+_PASSWORD_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
+
+
+def password_rules_cached(texts: list[str]) -> list[tuple[str, str]]:
+    """fallback_scan(texts, PASSWORD_RULES), cached per text (resent history is not
+    scanned again)."""
+    found = set()
+    for text in texts:
+        key = _digest(text)
+        hit = _PASSWORD_CACHE.get(key)
+        if hit is None:
+            hit = _PASSWORD_CACHE[key] = tuple(fallback_scan([text], PASSWORD_RULES))
+            while len(_PASSWORD_CACHE) > AUDIT_CACHE_MAX:
+                _PASSWORD_CACHE.popitem(last=False)
+        else:
+            _PASSWORD_CACHE.move_to_end(key)
+        found.update(hit)
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
 
 
@@ -2198,10 +2398,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     known_set = set(known)
     known_hits = [("known-secret", s) for s in known] + [
         (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
-    # Which listed or learned values are in the body at all: one pass for all of them.
-    forms_of = {h: [f.decode("utf-8", errors="surrogateescape") for f in encodings(h[1])] for h in known_hits}
-    raw = body.decode("utf-8", errors="surrogateescape")
-    there = _present_anywhere(raw, {f for fs in forms_of.values() for f in fs})
+    # Which listed or learned values are in the body at all (cached per piece of the body).
+    forms_of = {h: encodings(h[1]) for h in known_hits}
+    there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
     present_known = [h for h in known_hits if any(f in there for f in forms_of[h])]
     body = replace_all(body, present_known, counts)
     media: list[bytes] = []
@@ -2244,7 +2443,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         hits = fallback_scan(scanned)
     # gitleaks' built-in global allowlist skips values shaped like $name (e.g. "$uperman1"),
     # and no config can turn that off: ai-dlp's own password rules always run as well.
-    hits = list(set(hits) | set(fallback_scan(scanned, PASSWORD_RULES)))
+    hits = list(set(hits) | set(password_rules_cached(scanned)))
     # Personal data (phone numbers, emails, cards, ...): ai-dlp's own rules, per settings.
     enabled, email_allow = pii if pii is not None else (PII_DEFAULT, ())
     hits = list(set(hits) | set(pii_scan(scanned, enabled, email_allow)))
@@ -2305,7 +2504,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
             views = [_without_markers(t, MARKER_LABELS) for t in texts_of(b, content_type)]
         finally:
             _MEDIA.reset(token)
-        there = present_values(views, [sec for _, sec in secrets])
+        there = present_in_views(views, [sec for _, sec in secrets])
         return [rule for rule, sec in secrets if sec in there]
 
     # Fast path: replace in place (keeps the request byte-for-byte otherwise).
@@ -2716,6 +2915,9 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         log.warning("ai-dlp: could not write event log: %s", e)
 
 
+SWITCH_INTERVAL = 0.001
+
+
 class Scanner:
     """Runs the scans on a thread of their own, with its own event loop.
 
@@ -2736,6 +2938,11 @@ class Scanner:
     def _start(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._loop is None or self._loop.is_closed():
+                # Python hands the running thread over every SWITCH_INTERVAL seconds at most;
+                # at the default 5 ms, a scan doing many short steps kept taking it back
+                # before the relay thread woke, and other connections waited 150-300 ms.
+                # At 1 ms they wait under 10 ms, and a scan takes no longer.
+                sys.setswitchinterval(SWITCH_INTERVAL)
                 loop = asyncio.new_event_loop()
                 ready = threading.Event()
 
@@ -2938,31 +3145,38 @@ class AiDLP:
         for n in notes:
             log.warning("ai-dlp: %s: %s", where, n)
         echo = req.headers.get(ECHO_HEADER) == "1"
-        try:
-            attachments = self.attachments.find(content, req.headers.get("content-type", ""))
-        except Exception as e:  # flagging is best effort; never break the request over it
-            log.warning("ai-dlp: attachment check failed for %s: %s", where, e)
-            attachments = []
-        if attachments:
-            kinds = Counter(a["kind"] for a in attachments)
-            log.warning("ai-dlp: flagged %s sent to %s", _summary(kinds), where)
-        rid = None
         may_store = self._may_store(flow, uid)
-        if may_store:
-            try:  # what actually left the machine: the redacted body
-                text, truncated = displayable_body(cleaned, req.headers.get("content-type", ""))
-                redactions = [{"rule": r, "marker": placeholder(r, v).decode(), "fp": fingerprint(v)}
-                              for r, v in found if r != "known-secret"][:200]
-                rid = store_request(req.method, req.pretty_host, req.path,
-                                    safe_headers(req.headers.fields, self.secrets.current()), text, truncated,
-                                    redactions)
-            except Exception as e:
-                log.warning("ai-dlp: could not store request details: %s", e)
+        ctype, method, host, path = req.headers.get("content-type", ""), req.method, req.pretty_host, req.path
+        fields = list(req.headers.fields) if may_store else []
+
+        def after_scan() -> tuple[list, str | None]:
+            # Whole-body work after the scan (attachment check, the stored copy for the
+            # widget, the loose-pattern log): on the scanner thread too, so the relay
+            # loop never parses or re-encodes a big body itself.
             try:
-                write_loose_log(loose_log_lines(loose, cleaned, req.headers.get("content-type", ""),
-                                                req.pretty_host, req.path, rid))
-            except Exception as e:  # a log only; never break the request over it
-                log.warning("ai-dlp: loose-pattern log failed: %s", e)
+                attachments = self.attachments.find(content, ctype)
+            except Exception as e:  # flagging is best effort; never break the request over it
+                log.warning("ai-dlp: attachment check failed for %s: %s", where, e)
+                attachments = []
+            if attachments:
+                kinds = Counter(a["kind"] for a in attachments)
+                log.warning("ai-dlp: flagged %s sent to %s", _summary(kinds), where)
+            rid = None
+            if may_store:
+                try:  # what actually left the machine: the redacted body
+                    text, truncated = displayable_body(cleaned, ctype)
+                    redactions = [{"rule": r, "marker": placeholder(r, v).decode(), "fp": fingerprint(v)}
+                                  for r, v in found if r != "known-secret"][:200]
+                    rid = store_request(method, host, path, safe_headers(fields, self.secrets.current()),
+                                        text, truncated, redactions)
+                except Exception as e:
+                    log.warning("ai-dlp: could not store request details: %s", e)
+                try:
+                    write_loose_log(loose_log_lines(loose, cleaned, ctype, host, path, rid))
+                except Exception as e:  # a log only; never break the request over it
+                    log.warning("ai-dlp: loose-pattern log failed: %s", e)
+            return attachments, rid
+        attachments, rid = await self.scanner.call(after_scan)
         peer = getattr(getattr(flow, "client_conn", None), "peername", None)
         record_event("redacted" if counts else "allowed", req.pretty_host, req.path, req.method,
                      len(content), counts, test=echo, attachments=attachments, request_id=rid,
