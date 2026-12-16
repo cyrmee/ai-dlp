@@ -1897,11 +1897,14 @@ class WidgetHelperTests(unittest.TestCase):
 
 
 def luhn_complete(prefix, length):
-    """A random card-shaped number with this prefix and a valid Luhn check digit (fake)."""
-    body = prefix + "".join(random.choice(string.digits) for _ in range(length - len(prefix) - 1))
-    for check in string.digits:
-        if dlp.luhn_ok(body + check):
-            return body + check
+    """A random card-shaped number with this prefix and a valid Luhn check digit (fake).
+    Never one whose check digit also passes as a Fayda FAN/VID (Verhoeff): that number
+    is redacted as a Fayda ID, which would make a card test fail by chance."""
+    while True:
+        body = prefix + "".join(random.choice(string.digits) for _ in range(length - len(prefix) - 1))
+        card = next(body + c for c in string.digits if dlp.luhn_ok(body + c))
+        if not dlp.verhoeff_ok(card):
+            return card
 
 
 def iban_complete(country, bban):
