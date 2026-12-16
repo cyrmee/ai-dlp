@@ -31,6 +31,8 @@ os.environ["AI_DLP_ALLOW"] = str(TMP / "allow.txt")
 os.environ["AI_DLP_OPTIONS"] = str(TMP / "options.conf")
 # Most tests compare exact markers; MarkerIdTests switch the ids on.
 os.environ["AI_DLP_MARKER_IDS"] = "0"
+# Scans run in this process (tests patch functions in it); WorkerTests use worker processes.
+os.environ["AI_DLP_SCAN_WORKERS"] = "0"
 
 sys.path.insert(0, str(ROOT))
 import ai_dlp as dlp  # noqa: E402
@@ -493,11 +495,30 @@ class AddonHookTests(unittest.TestCase):
     def events(self):
         return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
 
-    def tls_failure(self, sni):
+    def tls_failure(self, sni, error="The client does not trust the proxy's certificate for x (unknown ca)"):
         from types import SimpleNamespace as NS
         client = NS(sni=sni, peername=("127.0.0.1", 50123))
-        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))),
-                  conn=NS(error="client does not trust the proxy's certificate"))
+        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))), conn=NS(error=error))
+
+    def test_giving_up_or_hanging_up_once_is_not_a_refused_certificate(self):
+        DOMAINS.write_text("anthropic.com\n")
+        hangup = ("The client disconnected during the handshake. If this happens consistently for "
+                  "api.anthropic.com, this may indicate that the client does not trust the proxy's certificate.")
+        for error in ("connection closed early", "Cannot parse ClientHello: x",
+                      "Client and mitmproxy cannot agree on a TLS version to use."):
+            self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", error))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.assertEqual(self.events(), [])
+        from types import SimpleNamespace as NS        # a handshake that works resets the count
+        self.addon.tls_established_client(NS(context=NS(client=NS(sni="api.anthropic.com"))))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.assertEqual(self.events(), [])
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))   # 3 in a row
+        events = self.events()
+        self.assertEqual([e["action"] for e in events], ["rejected"])
+        self.assertIn("3 times in a row", events[0]["reason"])
 
     def test_refused_certificate_is_recorded_once_per_host(self):
         DOMAINS.write_text("anthropic.com\n")
@@ -546,7 +567,7 @@ class AddonHookTests(unittest.TestCase):
         finally:
             dlp.replace_all = original
         self.assertGreater(took, 1.0)       # the scan really was slow...
-        self.assertLess(worst, 0.2, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
+        self.assertLess(worst, 0.1, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
 
     def test_events_record_action_rules_and_never_values(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
@@ -1161,6 +1182,48 @@ class ManyValuesTests(unittest.TestCase):
         for text, values in cases:
             want = {v for v in values if dlp.contains_secret(text, v)}
             self.assertEqual(dlp.present_values([text], values), want, text)
+
+    def test_body_pieces_are_exactly_the_json_string_literals(self):
+        for _ in range(3000):
+            body = b"{" + bytes(random.choice(b'"\\ab 12:,{}[]\n') for _ in range(random.randint(0, 50)))
+            starts = [a for a, b, lit in dlp._segments(body) if lit]
+            self.assertEqual(starts, [a for a, _ in dlp._json_string_spans(body)], body)
+            self.assertEqual(b"".join(body[a:b] for a, b, _ in dlp._segments(body)), body)
+
+    def test_value_learned_later_is_redacted_in_cached_history(self):
+        history = [f"tool output {i}: " + "x = 1\n" * 200 for i in range(30)]
+        value = rnd(16)
+        history[7] += f"\nconnect with {value}\n"
+        turn1 = body_of(*history)
+        out, counts = run(dlp.redact(turn1, [], dlp.Gitleaks()))       # nothing known: pieces cached clean
+        self.assertIn(value.encode(), out)
+        turn2 = body_of(*history, "next question")
+        out, counts = run(dlp.redact(turn2, [], dlp.Gitleaks(), learned=[("password-like", value)]))
+        self.assertNotIn(value.encode(), out)                         # found in an old, cached piece
+        self.assertEqual(counts["password-like"], 1)
+        out, counts = run(dlp.redact(turn2, [], dlp.Gitleaks()))       # and no longer once forgotten
+        self.assertIn(value.encode(), out)
+
+    def test_resent_turn_reuses_cached_pieces_with_the_same_result(self):
+        fin, value = fake_fin(), rnd(18)
+        texts = [f"msg {i} " + "y" * 500 for i in range(50)] + [f"uin {fin} and {value}"]
+        first = run(dlp.redact(body_of(*texts), [value], dlp.Gitleaks()))
+        again = run(dlp.redact(body_of(*texts), [value], dlp.Gitleaks()))
+        self.assertEqual(first, again)
+        self.assertNotIn(fin.encode(), again[0])
+        self.assertEqual(again[1]["known-secret"], 1)
+        self.assertEqual(again[1]["fayda-fin-uin"], 1)
+
+    def test_bare_json_numbers_in_pieces_stay_valid_json(self):
+        fin = fake_fin()
+        body = ('{"model":"x","fin":' + fin + ',"messages":[{"role":"user","content":"uin ' + fin + '"}],'
+                '"tools":[{"input_schema":{"maximum":' + fin + '}}]}').encode()
+        for _ in range(2):   # the second time from the caches
+            out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+            doc = json.loads(out)
+            self.assertEqual(doc["fin"], "[REDACTED:fayda-fin-uin]")
+            self.assertEqual(doc["messages"][0]["content"], "uin [REDACTED:fayda-fin-uin]")
+            self.assertEqual(doc["tools"][0]["input_schema"]["maximum"], int(fin))   # a schema limit
 
     def test_many_learned_values_are_checked_in_one_pass(self):
         import time as _t
@@ -2284,6 +2347,140 @@ class TeamPolicyTests(unittest.TestCase):
         self.assertNotIn("image/PDF", out.read_text())
         self.team.send_report({"report-url": f"file://{out}"}, state, self.dir / "events.jsonl", now + 1000)
         self.assertEqual(len(out.read_text().splitlines()), 1)  # not again within a day
+
+
+class WorkerTests(unittest.TestCase):
+    """Scans in worker processes (scan-workers): same results, parallel, sticky per
+    conversation, and a failing worker never lets a request through unscanned."""
+
+    def setUp(self):
+        SECRETS.write_text("")
+        EVENTS.unlink(missing_ok=True)
+        dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
+        dlp.SCAN_WORKERS = "2"
+        self.addon = dlp.AiDLP()
+
+    def tearDown(self):
+        self.addon.done()
+        dlp.SCAN_WORKERS = "0"
+
+    def send(self, body, host="api.anthropic.com"):
+        flow = AddonHookTests.Flow(AddonHookTests.Req(host, body))
+        run(self.addon.request(flow))
+        return flow.request._body
+
+    def test_worker_redacts_like_the_proxy_itself(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        fin, listed = fake_fin(), rnd(18)
+        SECRETS.write_text(listed + "\n")
+        body = body_of(f"key {aws} uin {fin} and {listed}", "DB_PASSWORD=" + rnd(12) + "x9")
+        out_worker = self.send(body)
+        in_process = run(dlp.redact(body, [listed], dlp.Gitleaks()))[0]
+        self.assertEqual(out_worker, in_process)
+        for value in (aws, fin, listed):
+            self.assertNotIn(value.encode(), out_worker)
+        self.assertEqual(len(self.addon.workers.workers), 2)
+        self.assertTrue(any(w.proc is not None for w in self.addon.workers.workers))
+
+    def test_a_conversation_always_goes_to_the_same_worker(self):
+        history = [f"turn {i}: " + rnd(200) for i in range(5)]
+        keys = {dlp.affinity("api.anthropic.com", body_of(*history[:n])) for n in range(1, 6)}
+        self.assertEqual(len(keys), 1)       # the same key on every turn
+        pool = dlp.WorkerPool()
+        pool.workers, pool.busy = [None] * 3, [0] * 3
+        conversations = [dlp.affinity("api.anthropic.com", body_of(rnd(200))) for _ in range(3)]
+        first = []
+        for key in conversations:            # new ones go to the least busy worker...
+            first.append(pool.place(key))
+            pool.busy[first[-1]] += 1
+        self.assertEqual(sorted(first), [0, 1, 2])
+        pool.busy = [0, 5, 5]
+        self.assertEqual([pool.place(k) for k in conversations], first)   # ...and stay there
+
+    def test_learned_values_and_findings_cross_the_process_boundary(self):
+        value = rnd(16)
+        out = self.send(body_of(f"PGPASSWORD='{value}' psql -c 'select 1'"))
+        self.assertNotIn(value.encode(), out)
+        out = self.send(body_of(f"later, on its own: {value}"))     # learned, sent to the worker
+        self.assertNotIn(value.encode(), out)
+
+    def test_a_crashed_worker_is_replaced_and_nothing_leaks(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        body = body_of(f"key {aws}")
+        self.send(body)
+        for w in self.addon.workers.workers:
+            if w.proc is not None:
+                w.proc.kill()
+                w.proc.wait()
+        out = self.send(body)                       # the dead worker is restarted
+        self.assertNotIn(aws.encode(), out)
+        old, dlp.sys.executable = dlp.sys.executable, "/nonexistent/python"   # cannot start at all
+        try:
+            for w in self.addon.workers.workers:
+                w.stop()
+            out = self.send(body)
+        finally:
+            dlp.sys.executable = old
+        self.assertNotIn(aws.encode(), out)         # scanned in the proxy itself instead
+        self.assertTrue(any("scan worker failed" in n for e in self.events() for n in e.get("notes", [])))
+
+    def test_parallel_scans_in_workers(self):
+        import time as _t
+        filler = "x = compute(y)  # line of code\n" * 9000
+        bodies = [body_of(f"conversation {i}: " + rnd(80), filler + rnd(20)) for i in range(4)]
+        dlp.SCAN_WORKERS = "4"
+
+        async def all_at_once():
+            start = _t.perf_counter()
+            await asyncio.gather(*(self.addon.request(AddonHookTests.Flow(AddonHookTests.Req("api.anthropic.com", b)))
+                                   for b in bodies))
+            return _t.perf_counter() - start
+        run(all_at_once())                         # starts the workers
+        bodies = [b.replace(b"conversation", b"Conversation") for b in bodies]   # new texts, cold caches
+        took = run(all_at_once())
+        self.assertEqual(len({p.proc.pid for p in self.addon.workers.workers if p.proc}), 4)
+        self.assertLess(took, 30)
+
+    def events(self):
+        return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
+
+    def test_a_hung_worker_is_killed_and_the_request_scanned_anyway(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        old_timeout = dlp.WORKER_TIMEOUT
+        dlp.WORKER_TIMEOUT = 1.0
+        try:
+            self.send(body_of("start"))
+            for w in self.addon.workers.workers:      # a worker that stops answering
+                if w.proc is not None:
+                    import signal
+                    if os.name != "nt":
+                        os.kill(w.proc.pid, signal.SIGSTOP)
+            import time as _t
+            start = _t.perf_counter()
+            out = self.send(body_of(f"key {aws}"))
+            self.assertLess(_t.perf_counter() - start, 10)
+        finally:
+            dlp.WORKER_TIMEOUT = old_timeout
+        self.assertNotIn(aws.encode(), out)
+
+    def test_workers_start_with_the_proxy(self):
+        self.addon.running = dlp.AiDLP.running.__get__(self.addon)
+        self.addon._resolver = object()   # (no DNS lookups in tests)
+        self.addon.running()
+        import time as _t
+        deadline = _t.time() + 10
+        while _t.time() < deadline and not all(w.proc for w in self.addon.workers.workers):
+            _t.sleep(0.05)
+        self.assertEqual(len(self.addon.workers.workers), 2)
+        self.assertTrue(all(w.proc and w.proc.poll() is None for w in self.addon.workers.workers))
+
+    def test_scan_workers_option_is_validated(self):
+        self.assertEqual(dlp.option_problems({"scan-workers": "auto"}), [])
+        self.assertEqual(dlp.option_problems({"scan-workers": "4"}), [])
+        self.assertTrue(dlp.option_problems({"scan-workers": "lots"}))
+        self.assertTrue(dlp.option_problems({"scan-workers": "99"}))
+        self.assertEqual(dlp.scan_worker_count("0"), 0)
+        self.assertTrue(1 <= dlp.scan_worker_count("auto") <= dlp.WORKER_MAX_AUTO)
 
 
 class EncodedSecretTests(unittest.TestCase):

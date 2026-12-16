@@ -56,9 +56,14 @@ from urllib.parse import unquote, quote, quote_plus, unquote_plus, urlsplit
 
 import re
 
+# A scan worker (this file run with --worker) never touches mitmproxy: importing it would
+# cost each worker about 30 MB for nothing.
+_IS_WORKER = __name__ == "__main__" and sys.argv[1:] == ["--worker"]
 try:
+    if _IS_WORKER:
+        raise ImportError
     from mitmproxy import http
-except ImportError:  # allows unit-testing without mitmproxy installed
+except ImportError:  # workers, and unit tests without mitmproxy installed
     http = None
 
 def _default_dirs() -> tuple[Path, Path]:
@@ -476,6 +481,8 @@ def _known_option(key: str) -> str | None:
         return "on|off"
     if key == "email-allow":
         return "a comma-separated list of domains"
+    if key == "scan-workers":
+        return "auto, or a number of worker processes from 0 to 16"
     return None
 
 
@@ -489,6 +496,8 @@ def option_problems(values: dict[str, str]) -> list[str]:
             out.append(f"option {key} = {value!r}: expected on or off")
         elif key == "email-allow" and not _DOMAIN_LIST_RX.match(value):
             out.append(f"option email-allow = {value!r}: expected {want}")
+        elif key == "scan-workers" and not (value == "auto" or value.isdigit() and int(value) <= 16):
+            out.append(f"option scan-workers = {value!r}: expected {want}")
     return out
 
 
@@ -1456,59 +1465,239 @@ def present_values(texts, values) -> set[str]:
     return found
 
 
+# --- Per piece, cached --------------------------------------------------------------
+# An agent resends the whole conversation every turn: only the newest message is new.
+# So the body is handled in pieces (each JSON string literal, and the bytes between
+# them), and what is found in a piece is cached by its content. A resent turn then only
+# looks at the new pieces, and no single regex call runs over the whole body (Python
+# keeps one thread running at a time, and a long regex call holds it: the proxy's other
+# connections would wait for it).
+
+# A JSON string literal (an unterminated one runs to the end, as _json_string_spans reads it).
+_STR_LITERAL = re.compile(rb'"[^"\\]*(?:\\(?:.|\Z)[^"\\]*)*(?:"|\Z)', re.DOTALL)
+_LAST_SEGMENTS: list = []   # [(digest of the body, its segments)]: the same body is split once
+
+
+def _segments(body: bytes) -> list[tuple[int, int, bool]] | None:
+    """(start, end, is_string_literal) covering a JSON-shaped body: every string literal,
+    quotes included, and the bytes between them. None if the body is not JSON-shaped.
+    A value that does not contain '"' never spans two pieces."""
+    if body.lstrip()[:1] not in (b"{", b"["):
+        return None
+    key = _digest(body)
+    if _LAST_SEGMENTS and _LAST_SEGMENTS[0][0] == key:
+        return _LAST_SEGMENTS[0][1]
+    out, pos = [], 0
+    for m in _STR_LITERAL.finditer(body):
+        if m.start() > pos:
+            out.append((pos, m.start(), False))
+        out.append((m.start(), m.end(), True))
+        pos = m.end()
+    if pos < len(body):
+        out.append((pos, len(body), False))
+    _LAST_SEGMENTS[:] = [(key, out)]
+    return out
+
+
+_PRESENCE: OrderedDict = OrderedDict()   # (kind, digest of a text) -> (forms checked, forms present)
+PRESENCE_CACHE_SIZE = 200_000
+_FORM_SETS: dict = {}                    # one object per distinct set of forms (cheap identity checks)
+
+
+def _canonical(forms: frozenset) -> frozenset:
+    hit = _FORM_SETS.get(forms)
+    if hit is None:
+        if len(_FORM_SETS) >= 64:
+            _FORM_SETS.clear()
+        _FORM_SETS[forms] = hit = forms
+    return hit
+
+
+def _digest(text) -> bytes:
+    data = text if isinstance(text, bytes) else text.encode("utf-8", errors="surrogateescape")
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _substrings_in(text, forms) -> set:
+    """The forms (all str, or all bytes, as text) that occur in text as plain substrings."""
+    if not forms:
+        return set()
+    if len(forms) <= 24:
+        return {f for f in forms if f in text}
+    as_bytes = isinstance(text, bytes)
+    values = [f.decode("utf-8", errors="surrogateescape") for f in forms] if as_bytes else list(forms)
+    rx = _matcher((), (), sorted(values), as_bytes=as_bytes, find_all=True)
+    found = {m.group(1) for m in rx.finditer(text) if m.group(1) is not None}
+    if found:  # forms inside a longer form found at the same position: checked one by one
+        found |= {f for f in forms if f not in found and any(f in g for g in found) and f in text}
+    return found
+
+
+def _present_each(texts, forms, kind: str) -> list[frozenset]:
+    """For each text, the forms that occur in it as substrings. Cached per text: a text
+    seen before is only checked for the forms it was not checked for yet."""
+    forms = _canonical(frozenset(forms))
+    out: list[frozenset] = []
+    need_from: dict[int, tuple] = {}   # id(forms checked before) -> (that set, forms still to check)
+    for text in texts:
+        key = (kind, _digest(text))
+        hit = _PRESENCE.get(key)
+        if hit is not None and hit[0] is forms:
+            _PRESENCE.move_to_end(key)
+            out.append(hit[1])
+            continue
+        checked, present = hit if hit is not None else (frozenset(), frozenset())
+        entry = need_from.get(id(checked))
+        if entry is None:
+            entry = need_from[id(checked)] = (checked, forms - checked)
+        found = frozenset((present & forms) | _substrings_in(text, entry[1]))
+        _PRESENCE[key] = (forms, found)
+        _PRESENCE.move_to_end(key)
+        out.append(found)
+    while len(_PRESENCE) > PRESENCE_CACHE_SIZE:
+        _PRESENCE.popitem(last=False)
+    return out
+
+
+def present_in_body(body: bytes, forms) -> set[bytes]:
+    """The forms (bytes) that occur anywhere in a raw body, piece by piece, cached."""
+    forms = set(forms)
+    quoted = {f for f in forms if b'"' in f}   # may span two pieces: checked on the whole body
+    segs = _segments(body)
+    pieces = [body[a:b] for a, b, _ in segs] if segs is not None else [body]
+    found = set().union(*_present_each(pieces, forms - quoted, "listed")) if pieces else set()
+    return found | {f for f in quoted if f in body}
+
+
+def present_in_views(views: list[str], values) -> set[str]:
+    """The values contains_secret finds in any of views (with ai-dlp's markers blanked
+    out): a cached substring check per view, then the exact check where one occurs."""
+    values = set(values)
+    found: set[str] = set()
+    if not values:
+        return found
+    for view, there in zip(views, _present_each(views, values, "view")):
+        if there - found:
+            blank = _without_markers(view, MARKER_LABELS)
+            found |= {v for v in there - found if contains_secret(blank, v)}
+    return found
+
+
+_SEG_DONE: OrderedDict = OrderedDict()   # key -> (rewritten piece, counts per rule)
+SEG_CACHE_SIZE = 50_000
+
+
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
     """Replace every encoding of each secret in the raw body (short ones as whole words,
-    numbers where they stand alone), in one pass over the body. A bare JSON number becomes
-    a quoted marker so the request stays valid JSON; a JSON-schema limit inside the
-    top-level "tools" is left alone."""
+    numbers where they stand alone). A bare JSON number becomes a quoted marker so the
+    request stays valid JSON; a JSON-schema limit inside the top-level "tools" is left
+    alone. Done piece by piece (see _segments), and only in the pieces that hold one of
+    the values; a piece seen before with the same values is not done again."""
     if not hits:
         return body
     marks: dict[bytes, tuple[str, bytes]] = {}   # encoded form -> (rule, marker)
-    numbers, short, long = [], [], []
+    kind: dict[bytes, str] = {}                  # encoded form -> numbers / short / long
     for rule, secret in hits:  # longest first: a form two values share goes to the longer
         mark = placeholder(rule, secret)
         if _is_number(secret):
-            forms = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}
-            bucket = numbers
+            forms, k = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}, "numbers"
         else:
             forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
-            bucket = long if len(secret) >= SHORT_LEN else short
+            k = "long" if len(secret) >= SHORT_LEN else "short"
         for form in forms:
             key = form.encode("utf-8", errors="surrogateescape")
             if key not in marks:
-                marks[key] = (rule, mark)
-                bucket.append(form)
-    # Values written back to back ("abc123<long value>") only get their boundaries once a
-    # neighbour has been replaced, as when values were replaced one at a time: the pass
-    # is repeated while it still changes something (rarely more than twice).
+                marks[key], kind[key] = (rule, mark), k
+    quoted = {f for f in marks if b'"' in f}
+    if quoted and any(f in body for f in quoted):
+        # Rare: a value holding '"' can span two pieces, and its neighbours' boundaries
+        # depend on it: everything is done on the whole body at once, as one piece.
+        return _replace_whole(body, marks, kind, counts)
+    segs = _segments(body)
+    pieces = [(a, b, lit) for a, b, lit in segs] if segs is not None else [(0, len(body), None)]
+    present = _present_each([body[a:b] for a, b, _ in pieces], set(marks) - quoted, "raw")
+    labels = frozenset(MARKER_LABELS)
+    tools: list = []   # the top-level "tools" range, found only if a bare number needs it
+
+    def limit_at(pos: int) -> bool:
+        if not tools:
+            tools.append(_tools_span(body))
+        return _schema_limit(body, pos, tools[0])
+    out = []
+    for (a, b, lit), there in zip(pieces, present):
+        piece = body[a:b]
+        if there:
+            piece = _replace_piece(piece, {f: marks[f] for f in there}, kind, counts, labels,
+                                   bare=lit is False, limit_at=lambda pos, a=a: limit_at(a + pos))
+        out.append(piece)
+    return b"".join(out)
+
+
+def _replace_piece(piece, marks, kind, counts, labels, bare, limit_at) -> bytes:
+    key = (_digest(piece), tuple(sorted((f, m) for f, (_, m) in marks.items())), labels, bare)
+    hit = _SEG_DONE.get(key)
+    if hit is None or bare:   # (a bare number's result depends on where it sits: not cached)
+        done: Counter = Counter()
+        numbers, short, long = [], [], []
+        for f in marks:
+            {"numbers": numbers, "short": short, "long": long}[kind[f]].append(
+                f.decode("utf-8", errors="surrogateescape"))
+        out = piece
+        for n_pass in range(MAX_REPLACE_PASSES):
+            before = out
+            rx = _matcher(numbers, short, long, as_bytes=True, markers_first=n_pass > 0)
+            out = _sub_pass(rx, out, marks, done, lambda pos: bare, limit_at)
+            if out == before:
+                break
+        hit = (out, tuple(done.items()))
+        if not bare:
+            _SEG_DONE[key] = hit
+            while len(_SEG_DONE) > SEG_CACHE_SIZE:
+                _SEG_DONE.popitem(last=False)
+    else:
+        _SEG_DONE.move_to_end(key)
+    for rule, n in hit[1]:
+        counts[rule] += n
+    return hit[0]
+
+
+def _replace_whole(body, marks, kind, counts) -> bytes:
+    """The same replacement on a whole body, string literals located by _json_string_spans."""
+    numbers, short, long = [], [], []
+    for f in marks:
+        {"numbers": numbers, "short": short, "long": long}[kind[f]].append(f.decode("utf-8", errors="surrogateescape"))
     for n_pass in range(MAX_REPLACE_PASSES):
         before = body
-        body = _replace_pass(body, marks, numbers, short, long, counts, markers_first=n_pass > 0)
+        spans = _json_string_spans(body) if numbers else None
+        tools = _tools_span(body) if spans is not None else None
+        rx = _matcher(numbers, short, long, as_bytes=True, markers_first=n_pass > 0)
+        body = _sub_pass(rx, body, marks, counts,
+                         lambda pos, spans=spans: spans is not None and not _inside(spans, pos),
+                         lambda pos, body=body, tools=tools: _schema_limit(body, pos, tools))
         if body == before:
             break
     return body
 
 
+# Values written back to back ("[REDACTED:known-secret:9078]<long value>") only get their boundaries once a
+# neighbour has been replaced, as when values were replaced one at a time: the pass is
+# repeated while it still changes something (rarely more than twice).
 MAX_REPLACE_PASSES = 4
 
 
-def _replace_pass(body, marks, numbers, short, long, counts, markers_first):
-    rx = _matcher(numbers, short, long, as_bytes=True, markers_first=markers_first)
-    spans = _json_string_spans(body) if numbers else None
-    tools = _tools_span(body) if spans is not None else None
-
+def _sub_pass(rx, data: bytes, marks, counts, bare_at, limit_at) -> bytes:
     def repl(m: re.Match[bytes]) -> bytes:
         if m.group(2) is not None:
             return m.group(2)  # one of ai-dlp's markers: never rewritten
         value = m.group(1) or m.group(3) or m.group(4)
         rule, mark = marks[value]
-        if m.group(4) is not None and spans is not None and not _inside(spans, m.start()):
-            if _schema_limit(body, m.start(), tools):
+        if m.group(4) is not None and bare_at(m.start()):
+            if limit_at(m.start()):
                 return value  # a JSON-schema limit, not data
             mark = b'"' + mark + b'"'   # a bare JSON number: keep the JSON valid
         counts[rule] += 1
         return mark
-    return rx.sub(repl, body)
+    return rx.sub(repl, data)
 
 
 # Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
@@ -1566,6 +1755,26 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                                                       or _FALLBACK_CODE.search(m.group(0))):
                     continue
                 found.add((rule, secret))
+    return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
+
+
+_PASSWORD_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
+
+
+def password_rules_cached(texts: list[str]) -> list[tuple[str, str]]:
+    """fallback_scan(texts, PASSWORD_RULES), cached per text (resent history is not
+    scanned again)."""
+    found = set()
+    for text in texts:
+        key = _digest(text)
+        hit = _PASSWORD_CACHE.get(key)
+        if hit is None:
+            hit = _PASSWORD_CACHE[key] = tuple(fallback_scan([text], PASSWORD_RULES))
+            while len(_PASSWORD_CACHE) > AUDIT_CACHE_MAX:
+                _PASSWORD_CACHE.popitem(last=False)
+        else:
+            _PASSWORD_CACHE.move_to_end(key)
+        found.update(hit)
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
 
 
@@ -2198,10 +2407,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     known_set = set(known)
     known_hits = [("known-secret", s) for s in known] + [
         (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
-    # Which listed or learned values are in the body at all: one pass for all of them.
-    forms_of = {h: [f.decode("utf-8", errors="surrogateescape") for f in encodings(h[1])] for h in known_hits}
-    raw = body.decode("utf-8", errors="surrogateescape")
-    there = _present_anywhere(raw, {f for fs in forms_of.values() for f in fs})
+    # Which listed or learned values are in the body at all (cached per piece of the body).
+    forms_of = {h: encodings(h[1]) for h in known_hits}
+    there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
     present_known = [h for h in known_hits if any(f in there for f in forms_of[h])]
     body = replace_all(body, present_known, counts)
     media: list[bytes] = []
@@ -2244,7 +2452,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         hits = fallback_scan(scanned)
     # gitleaks' built-in global allowlist skips values shaped like $name (e.g. "$uperman1"),
     # and no config can turn that off: ai-dlp's own password rules always run as well.
-    hits = list(set(hits) | set(fallback_scan(scanned, PASSWORD_RULES)))
+    hits = list(set(hits) | set(password_rules_cached(scanned)))
     # Personal data (phone numbers, emails, cards, ...): ai-dlp's own rules, per settings.
     enabled, email_allow = pii if pii is not None else (PII_DEFAULT, ())
     hits = list(set(hits) | set(pii_scan(scanned, enabled, email_allow)))
@@ -2305,7 +2513,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
             views = [_without_markers(t, MARKER_LABELS) for t in texts_of(b, content_type)]
         finally:
             _MEDIA.reset(token)
-        there = present_values(views, [sec for _, sec in secrets])
+        there = present_in_views(views, [sec for _, sec in secrets])
         return [rule for rule, sec in secrets if sec in there]
 
     # Fast path: replace in place (keeps the request byte-for-byte otherwise).
@@ -2716,6 +2924,9 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         log.warning("ai-dlp: could not write event log: %s", e)
 
 
+SWITCH_INTERVAL = 0.001
+
+
 class Scanner:
     """Runs the scans on a thread of their own, with its own event loop.
 
@@ -2736,6 +2947,11 @@ class Scanner:
     def _start(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._loop is None or self._loop.is_closed():
+                # Python hands the running thread over every SWITCH_INTERVAL seconds at most;
+                # at the default 5 ms, a scan doing many short steps kept taking it back
+                # before the relay thread woke, and other connections waited 150-300 ms.
+                # At 1 ms they wait under 10 ms, and a scan takes no longer.
+                sys.setswitchinterval(SWITCH_INTERVAL)
                 loop = asyncio.new_event_loop()
                 ready = threading.Event()
 
@@ -2759,8 +2975,243 @@ class Scanner:
         return await self.run(wrapped())
 
 
+# --- Worker processes ---------------------------------------------------------------
+# One Python process runs one thread at a time, so on the scanner thread several
+# sessions' big requests were scanned one after another. With scan workers, each request
+# is scanned in one of several worker processes, in parallel. A conversation always goes
+# to the same worker (chosen from the start of its message list), so its caches stay warm
+# from turn to turn. A worker that fails to start, crashes or hangs is replaced, and the
+# request is scanned on the scanner thread instead: nothing is ever sent unscanned.
+#
+# Workers are this file run with --worker, talking over their stdin and stdout (pickled
+# frames; both ends are this proxy). They log to stderr, so to the proxy's own log.
+SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the option (tests)
+WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
+WORKER_MAX_AUTO = 6
+PLACED_MAX = 10_000          # conversations whose worker is remembered
+_AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
+
+
+def scan_worker_count(setting: str) -> int:
+    """How many workers the scan-workers option asks for ("auto": half the cores, 1-6)."""
+    if setting.isdigit():
+        return min(int(setting), 16)
+    return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
+
+
+def affinity(host: str, body: bytes) -> int:
+    """A stable number for a conversation: from the first string of 64 bytes or more in
+    its message list (the first message's text, which an agent resends unchanged every
+    turn and which later turns never move), else the start of the body."""
+    m = _AFFINITY_KEY.search(body, 0, 65_536)
+    start, key = (m.end() if m else 0), None
+    if m:
+        for lit in _STR_LITERAL.finditer(body, start, start + 1_000_000):
+            if lit.end() - lit.start() >= 64:
+                key = body[lit.start():min(lit.end(), lit.start() + 4096)]
+                break
+    if key is None:
+        key = body[start:start + 256]
+    return int.from_bytes(_digest(host.encode() + b"|" + key)[:8], "big")
+
+
+def _send_frame(stream, obj) -> None:
+    import pickle
+    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(len(data).to_bytes(8, "big") + data)
+    stream.flush()
+
+
+def _recv_frame(stream):
+    import pickle
+    head = stream.read(8)
+    if len(head) < 8:
+        raise EOFError("worker pipe closed")
+    n = int.from_bytes(head, "big")
+    data = stream.read(n)
+    if len(data) < n:
+        raise EOFError("worker pipe closed")
+    return pickle.loads(data)
+
+
+class ScanWorker:
+    """One worker process, used from one dispatcher thread at a time."""
+
+    def __init__(self, index: int):
+        self.index = index
+        self.proc = None
+
+    def _start(self) -> None:
+        import subprocess
+        self.proc = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--worker"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
+                                     env=os.environ.copy(), close_fds=True)
+        _send_frame(self.proc.stdin, {"gitleaks_cmd": GITLEAKS_CMD, "gitleaks_config": str(GITLEAKS_CONFIG),
+                                      "policy_dir": str(POLICY_DIR), "marker_ids": MARKER_IDS})
+        log.info("ai-dlp: scan worker %d started (pid %d)", self.index, self.proc.pid)
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.close()   # a worker exits when its stdin closes
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
+    def ensure_started(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+
+    def scan(self, job: dict):
+        """Run one job; raises if the worker cannot (it is then stopped and restarted next time)."""
+        timer = None
+        try:
+            self.ensure_started()
+            # A hung worker is killed, which ends the read below (on every platform).
+            timer = threading.Timer(WORKER_TIMEOUT, self.proc.kill)
+            timer.daemon = True
+            timer.start()
+            _send_frame(self.proc.stdin, job)
+            reply = _recv_frame(self.proc.stdout)
+        except BaseException:
+            if self.proc is not None:
+                self.proc.kill()
+            self.proc = None
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+        if reply.get("error"):
+            raise RuntimeError(reply["error"])
+        return reply
+
+
+class WorkerPool:
+    """Scan workers, each fed by its own dispatcher thread (one job at a time per worker)."""
+
+    def __init__(self) -> None:
+        self.workers: list[ScanWorker] = []
+        self.dispatchers: list = []
+        self.busy: list[int] = []                      # scans in progress or queued, per worker
+        self.placed: OrderedDict[int, int] = OrderedDict()   # conversation -> its worker
+
+    def resize(self, n: int) -> None:
+        if n == len(self.workers):
+            return
+        import concurrent.futures as cf
+        self.stop()
+        self.workers = [ScanWorker(i) for i in range(n)]
+        self.busy, self.placed = [0] * n, OrderedDict()
+        self.dispatchers = [cf.ThreadPoolExecutor(1, thread_name_prefix=f"ai-dlp-worker-{i}") for i in range(n)]
+        if n:
+            marker_key()   # created once here, before the workers read it
+            log.info("ai-dlp: scanning with %d worker process(es)", n)
+            for w, d in zip(self.workers, self.dispatchers):   # started now, in the background
+                d.submit(self._start_quietly, w)
+
+    @staticmethod
+    def _start_quietly(worker) -> None:
+        try:
+            worker.ensure_started()
+        except Exception as e:   # retried at its first scan, which falls back if it fails again
+            log.warning("ai-dlp: scan worker %d did not start: %s", worker.index, e)
+
+    def stop(self) -> None:
+        for w, d in zip(self.workers, self.dispatchers):
+            d.submit(w.stop)
+            d.shutdown(wait=False)
+        self.workers, self.dispatchers = [], []
+
+    def place(self, key: int) -> int:
+        """The worker for a conversation: the one it used before (its caches are there),
+        else the one with the fewest scans in progress."""
+        i = self.placed.get(key)
+        if i is None:
+            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], w))
+            self.placed[key] = i
+            while len(self.placed) > PLACED_MAX:
+                self.placed.popitem(last=False)
+        self.placed.move_to_end(key)
+        return i
+
+    async def scan(self, key: int, job: dict) -> dict:
+        i = self.place(key)
+        loop = asyncio.get_running_loop()
+        self.busy[i] += 1
+        try:
+            return await loop.run_in_executor(self.dispatchers[i], self.workers[i].scan, job)
+        finally:
+            self.busy[i] -= 1
+
+
+def _release_memory() -> None:
+    """Give the memory a big request needed back to the system after it is done (glibc
+    keeps freed memory for reuse otherwise, so a worker stays at its largest request's
+    size). Linux with glibc only; elsewhere nothing happens."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _worker_main() -> int:
+    """The scan worker loop (ai_dlp.py --worker)."""
+    global GITLEAKS_CMD, GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(message)s")
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    sys.stdout = sys.stderr   # nothing else may write to the frame pipe
+    try:
+        init = _recv_frame(stdin)
+    except EOFError:   # the proxy stopped before this worker was used
+        return 0
+    GITLEAKS_CMD = list(init["gitleaks_cmd"])
+    GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS = Path(init["gitleaks_config"]), Path(init["policy_dir"]), init["marker_ids"]
+    gitleaks, ocr = Gitleaks(), OCR()
+    loop = asyncio.new_event_loop()
+    while True:
+        try:
+            job = _recv_frame(stdin)
+        except EOFError:
+            return 0
+        try:
+            MARKER_LABELS.update(job["labels"])
+            notes, found, loose = [], [], []
+            cleaned, counts = loop.run_until_complete(redact(
+                job["body"], job["known"], gitleaks, job["content_type"], ocr, notes,
+                learned=job["learned"], allow=job["allow"], found=found, loose=loose, pii=job["pii"]))
+            reply = {"cleaned": cleaned, "counts": counts, "notes": notes, "found": found, "loose": loose,
+                     "labels": sorted(MARKER_LABELS)}
+        except Exception as e:
+            log.exception("ai-dlp: scan worker error")
+            reply = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        del job
+        _send_frame(stdout, reply)
+        del reply
+        _release_memory()
+
+
 VAULT_MAX = 2_000            # markers remembered per account for reveal
 REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
+HANGUPS_TO_REPORT = 3        # hang-ups in a row during the handshake that count as a refusal
+HANGUP_WINDOW = 120          # seconds within which they must happen
+
+
+def refusal_kind(error: str) -> str | None:
+    """What a failed client handshake says about ai-dlp's certificate (mitmproxy's error
+    text): "refused" when the app said it does not trust it, "hangup" when it closed the
+    connection during the handshake, None when it left before seeing the certificate or
+    the failure has nothing to do with it (a TLS version mismatch, a malformed hello)."""
+    e = error.lower()
+    if not e or e == "connection closed early" or "cannot parse clienthello" in e or "agree on a tls version" in e:
+        return None
+    # (Checked first: mitmproxy's hang-up message also mentions "does not trust".)
+    if "disconnected during the handshake" in e or e == "connection closed":
+        return "hangup"
+    if any(k in e for k in ("unknown ca", "bad certificate", "certificate unknown", "does not trust")):
+        return "refused"
+    return "refused" if "may not trust" in e else None
 
 
 class AiDLP:
@@ -2773,6 +3224,7 @@ class AiDLP:
         self.vault: dict[int, OrderedDict] = {}
         self.gitleaks = Gitleaks()
         self.scanner = Scanner()
+        self.workers = WorkerPool()
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -2781,6 +3233,7 @@ class AiDLP:
         self.ai_addresses: set[str] = set()
         self._resolver = None
         self._rejected: dict[str, float] = {}  # host -> when a refused certificate was last recorded
+        self._hangups: dict[str, list[float]] = {}  # host -> recent hang-ups during the handshake
 
     def _learn(self, ip: str | None) -> None:
         if ip and len(self.ai_addresses) < AI_ADDRESSES_MAX:
@@ -2806,9 +3259,36 @@ class AiDLP:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
         log.info("ai-dlp %s running", VERSION)
+        self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
 
     def done(self) -> None:
         self.learned.save(force=True)
+        self.workers.stop()
+
+    async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
+                    loose: list | None, uid) -> tuple[bytes, Counter]:
+        """redact() in a worker process when there are workers, else on the scanner thread.
+        A worker that fails is replaced, and the request is scanned on the thread instead."""
+        known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
+        pii = pii_settings(self.options)
+        self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+        if self.workers.workers:
+            job = {"body": content, "known": known, "content_type": content_type, "learned": learned,
+                   "allow": allow, "pii": pii, "labels": sorted(MARKER_LABELS)}
+            try:
+                reply = await self.workers.scan(affinity(host, content), job)
+            except Exception as e:
+                log.warning("ai-dlp: scan worker failed (%s); scanning in the proxy itself", e)
+                notes.append(f"scan worker failed ({type(e).__name__}); scanned in the proxy itself")
+            else:
+                MARKER_LABELS.update(reply["labels"])
+                notes.extend(n for n in reply["notes"] if n not in notes)
+                found.extend(reply["found"])
+                if loose is not None:
+                    loose.extend(reply["loose"])
+                return reply["cleaned"], reply["counts"]
+        return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
+                                             learned=learned, allow=allow, found=found, loose=loose, pii=pii))
 
     def tls_clienthello(self, data) -> None:
         """Decide per connection, from the TLS ClientHello.
@@ -2838,22 +3318,47 @@ class AiDLP:
             return
         data.ignore_connection = True
 
+    def tls_established_client(self, data) -> None:
+        """A handshake for this host worked: earlier hang-ups were not a refused certificate."""
+        client = getattr(getattr(data, "context", None), "client", None)
+        host = (getattr(client, "sni", None) or "").lower().rstrip(".")
+        self._hangups.pop(host, None)
+
     def tls_failed_client(self, data) -> None:
         """An app refused the proxy's certificate for a listed domain: it pins certificates,
         or does not trust ai-dlp's CA. Its requests did not leave (nothing was sent
         unscanned), but the app is broken until it trusts the CA or the domain is unlisted:
-        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it."""
+        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it.
+
+        Only real refusals are recorded. An app that gives up before the handshake (it
+        timed out, or no longer needed the connection: "connection closed early") never saw
+        the certificate. An app that hangs up during the handshake might have refused it,
+        or just gone away: only when it keeps doing so for a host, with no handshake for
+        that host working in between, is it recorded."""
         client = getattr(getattr(data, "context", None), "client", None)
         host = (getattr(client, "sni", None) or "").lower().rstrip(".")
         if not host or not self.domains.matches(host):
             return
+        error = str(getattr(getattr(data, "conn", None), "error", "") or "")
+        kind = refusal_kind(error)
         now = time.monotonic()
+        if kind is None:
+            return
+        if kind == "hangup":
+            recent = [t for t in self._hangups.get(host, []) if now - t < HANGUP_WINDOW] + [now]
+            self._hangups[host] = recent
+            while len(self._hangups) > 1_000:
+                self._hangups.pop(next(iter(self._hangups)))
+            if len(recent) < HANGUPS_TO_REPORT:
+                return
+            self._hangups.pop(host, None)
+            error = f"the app hung up during the handshake {len(recent)} times in a row"
         if now - self._rejected.get(host, -REJECTED_EVERY) < REJECTED_EVERY:
             return  # apps retry in a loop: one event per host per REJECTED_EVERY
         self._rejected[host] = now
         while len(self._rejected) > 1_000:
             self._rejected.pop(next(iter(self._rejected)))
-        error = str(getattr(getattr(data, "conn", None), "error", "") or "")[:160]
+        error = error[:160]
         log.warning("ai-dlp: an app refused the certificate for %s (%s): it pins certificates or does "
                     "not trust the ai-dlp CA", host, error or "no reason given")
         peer = getattr(client, "peername", None)
@@ -2921,10 +3426,8 @@ class AiDLP:
         found: list[tuple[str, str]] = []
         loose: list[tuple[str, str, str]] = []
         try:
-            cleaned, counts = await self.scanner.run(redact(
-                content, self.secrets.current(), self.gitleaks, req.headers.get("content-type", ""), self.ocr, notes,
-                learned=self.learned.current(uid), allow=self.allow.current(),
-                found=found, loose=loose, pii=pii_settings(self.options)))
+            cleaned, counts = await self._scan(req.pretty_host, content, req.headers.get("content-type", ""),
+                                               notes, found, loose, uid)
         except Exception as e:
             # Never refuse a request: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: %s: scanner error (%s); redacted with the built-in rules", where, type(e).__name__)
@@ -2938,31 +3441,38 @@ class AiDLP:
         for n in notes:
             log.warning("ai-dlp: %s: %s", where, n)
         echo = req.headers.get(ECHO_HEADER) == "1"
-        try:
-            attachments = self.attachments.find(content, req.headers.get("content-type", ""))
-        except Exception as e:  # flagging is best effort; never break the request over it
-            log.warning("ai-dlp: attachment check failed for %s: %s", where, e)
-            attachments = []
-        if attachments:
-            kinds = Counter(a["kind"] for a in attachments)
-            log.warning("ai-dlp: flagged %s sent to %s", _summary(kinds), where)
-        rid = None
         may_store = self._may_store(flow, uid)
-        if may_store:
-            try:  # what actually left the machine: the redacted body
-                text, truncated = displayable_body(cleaned, req.headers.get("content-type", ""))
-                redactions = [{"rule": r, "marker": placeholder(r, v).decode(), "fp": fingerprint(v)}
-                              for r, v in found if r != "known-secret"][:200]
-                rid = store_request(req.method, req.pretty_host, req.path,
-                                    safe_headers(req.headers.fields, self.secrets.current()), text, truncated,
-                                    redactions)
-            except Exception as e:
-                log.warning("ai-dlp: could not store request details: %s", e)
+        ctype, method, host, path = req.headers.get("content-type", ""), req.method, req.pretty_host, req.path
+        fields = list(req.headers.fields) if may_store else []
+
+        def after_scan() -> tuple[list, str | None]:
+            # Whole-body work after the scan (attachment check, the stored copy for the
+            # widget, the loose-pattern log): on the scanner thread too, so the relay
+            # loop never parses or re-encodes a big body itself.
             try:
-                write_loose_log(loose_log_lines(loose, cleaned, req.headers.get("content-type", ""),
-                                                req.pretty_host, req.path, rid))
-            except Exception as e:  # a log only; never break the request over it
-                log.warning("ai-dlp: loose-pattern log failed: %s", e)
+                attachments = self.attachments.find(content, ctype)
+            except Exception as e:  # flagging is best effort; never break the request over it
+                log.warning("ai-dlp: attachment check failed for %s: %s", where, e)
+                attachments = []
+            if attachments:
+                kinds = Counter(a["kind"] for a in attachments)
+                log.warning("ai-dlp: flagged %s sent to %s", _summary(kinds), where)
+            rid = None
+            if may_store:
+                try:  # what actually left the machine: the redacted body
+                    text, truncated = displayable_body(cleaned, ctype)
+                    redactions = [{"rule": r, "marker": placeholder(r, v).decode(), "fp": fingerprint(v)}
+                                  for r, v in found if r != "known-secret"][:200]
+                    rid = store_request(method, host, path, safe_headers(fields, self.secrets.current()),
+                                        text, truncated, redactions)
+                except Exception as e:
+                    log.warning("ai-dlp: could not store request details: %s", e)
+                try:
+                    write_loose_log(loose_log_lines(loose, cleaned, ctype, host, path, rid))
+                except Exception as e:  # a log only; never break the request over it
+                    log.warning("ai-dlp: loose-pattern log failed: %s", e)
+            return attachments, rid
+        attachments, rid = await self.scanner.call(after_scan)
         peer = getattr(getattr(flow, "client_conn", None), "peername", None)
         record_event("redacted" if counts else "allowed", req.pretty_host, req.path, req.method,
                      len(content), counts, test=echo, attachments=attachments, request_id=rid,
@@ -3050,10 +3560,7 @@ class AiDLP:
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
             uid = client_uid(flow)
             found: list[tuple[str, str]] = []
-            cleaned, counts = await self.scanner.run(redact(
-                msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
-                learned=self.learned.current(uid), allow=self.allow.current(),
-                found=found, pii=pii_settings(self.options)))
+            cleaned, counts = await self._scan(flow.request.pretty_host, msg.content, kind, [], found, None, uid)
             self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
@@ -3065,4 +3572,6 @@ class AiDLP:
             record_event("redacted", flow.request.pretty_host, flow.request.path, "WS", len(msg.content), counts)
 
 
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    sys.exit(_worker_main())
 addons = [AiDLP()]

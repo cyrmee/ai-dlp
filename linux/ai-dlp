@@ -34,6 +34,8 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp pii               personal data redacted (phone, email, card, ...), per category
   ai-dlp pii CATEGORY on|off
   ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
+  ai-dlp workers [auto|N]  processes that scan requests in parallel (auto: half the cores,
+                           at most 6; 0: scan in the proxy itself)
   ai-dlp containers        whether Docker/Podman containers are inspected, and how to
                            make a container trust the CA
   ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
@@ -196,5 +198,12 @@ case ${1:-} in
   pii)     shift; cmd_pii "$@" ;;
   containers) shift; cmd_containers "$@" ;;
   team)    shift; cmd_team "$@" ;;
+  workers) shift
+           if [[ -z ${1:-} ]]; then
+             v=$(sed -n 's/^[[:space:]]*scan-workers[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/ai-dlp/options.conf 2>/dev/null | tail -1)
+             echo "scan-workers = ${v:-auto}  (change with: ai-dlp workers auto|N; takes effect at the next request)"
+           else
+             elevate /usr/local/lib/ai-dlp/set-option scan-workers "$1"
+           fi ;;
   *)       usage ;;
 esac
