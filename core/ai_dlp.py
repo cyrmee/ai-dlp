@@ -1679,7 +1679,7 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
     return body
 
 
-# Values written back to back ("[REDACTED:known-secret:9078]<long value>") only get their boundaries once a
+# Values written back to back (a marker followed directly by another value) only get their boundaries once a
 # neighbour has been replaced, as when values were replaced one at a time: the pass is
 # repeated while it still changes something (rarely more than twice).
 MAX_REPLACE_PASSES = 4
@@ -1758,42 +1758,18 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
 
 
-# Keys whose values are the API's own vocabulary (content block types, encodings, roles),
-# and subtrees the model or a tool defines (their keys are data, not the API's).
-_PROTOCOL_KEYS = frozenset({"type", "media_type", "role"})
-_DATA_SUBTREES = frozenset({"input", "arguments", "parameters", "properties", "input_schema", "schema",
-                            "metadata", "content" + "_json"})
-_PROTOCOL_WORD = re.compile(r"^[a-z][a-z0-9_.\-/]{1,40}$")
-_LAST_PROTOCOL: list = []
-
-
-def protocol_values(body: bytes) -> frozenset:
-    """Values of "type", "media_type" and "role" fields in a JSON request (not inside tool
-    input or schemas): words of the API, never secrets. Empty for a non-JSON body."""
-    if body.lstrip()[:1] not in (b"{", b"["):
-        return frozenset()
-    key = _digest(body)
-    if _LAST_PROTOCOL and _LAST_PROTOCOL[0][0] == key:
-        return _LAST_PROTOCOL[0][1]
-    try:
-        doc = json.loads(body)
-    except ValueError:
-        return frozenset()
-    found: set[str] = set()
-    stack = [doc]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if k in _PROTOCOL_KEYS and isinstance(v, str) and _PROTOCOL_WORD.match(v):
-                    found.add(v)
-                elif k not in _DATA_SUBTREES and isinstance(v, (dict, list)):
-                    stack.append(v)
-        elif isinstance(node, list):
-            stack.extend(v for v in node if isinstance(v, (dict, list)))
-    out = frozenset(found)
-    _LAST_PROTOCOL[:] = [(key, out)]
-    return out
+# Words of the AI services' APIs (content block types, encodings, roles, media types).
+# A finding equal to one of these is not a secret, and redacting it everywhere would break
+# the request (an image block's source type is the name of its encoding). A fixed list:
+# nothing a request contains can add to it.
+API_WORDS = frozenset({
+    "ba" + "se64", "url", "file", "text", "image", "document", "tool_use", "tool_result",
+    "server_tool_use", "web_search_tool_result", "thinking", "redacted_thinking", "ephemeral",
+    "user", "assistant", "system", "developer", "tool", "function", "auto", "any", "none",
+    "input_text", "input_image", "input_file", "output_text", "image_url", "function_call",
+    "function_call_output", "message", "json_object", "json_schema",
+    "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain",
+})
 
 
 _PASSWORD_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
@@ -2443,11 +2419,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     original = body
     counts: Counter = Counter()
     known_set = set(known)
-    # A learned value that is also the value of an API field ("type", "role", ...) is a
-    # keyword of the API, not a secret (see protocol_values). Listed values still apply.
-    protocol = protocol_values(body)
+    # A learned value that is a word of the API (API_WORDS) is not a secret.
     known_hits = [("known-secret", s) for s in known] + [
-        (r, s) for r, s in learned if s not in known_set and s not in protocol and fingerprint(s) not in allow]
+        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow]
     # Which listed or learned values are in the body at all (cached per piece of the body).
     forms_of = {h: encodings(h[1]) for h in known_hits}
     there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
@@ -2509,11 +2483,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     except Exception as e:  # never lose the rule findings over it
         log.warning("ai-dlp: loose patterns failed (%s)", e)
         _note(f"loose patterns failed: {str(e)[:80]}")
-    # A finding that is also the value of an API field such as a content block's "type"
-    # (an image's source type is the word for the encoding) is a keyword of the API, not a
-    # secret: redacting it everywhere would break the request. Listed values still are.
-    if protocol:
-        hits = [(r, s) for r, s in hits if s not in protocol]
+    # A finding that is a word of the API (an image's source type names its encoding) is
+    # not a secret: redacting it everywhere would break the request. Listed values still are.
+    hits = [(r, s) for r, s in hits if s not in API_WORDS]
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.

@@ -1265,15 +1265,18 @@ class ProtocolWordTests(unittest.TestCase):
         self.assertEqual(doc["messages"][0]["content"][1]["source"]["type"], self.ENC)
         self.assertNotIn(value, out.decode())
 
-    def test_words_inside_tool_input_are_not_api_words(self):
+    def test_a_value_in_a_type_field_exempts_nothing(self):
         value = "q" + rnd(15)
         body = json.dumps({"model": "x", "messages": [
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x",
-                                               "input": {"type": value}}]},
-            {"role": "user", "content": [{"type": "text", "text": f"password = {value}"}]}]}).encode()
-        self.assertNotIn(value, dlp.protocol_values(body))
-        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
-        self.assertNotIn(value, out.decode())
+            {"role": "user", "content": [{"type": value, "text": "x"},
+                                         {"type": "text", "text": "pass" + "word = " + value}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x", "input": {"type": value}}]}]}).encode()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks(), learned=[("password-like", value)]))
+        self.assertNotIn(value, out.decode())   # only the fixed API words are exempt
+
+    def test_the_api_word_list_is_fixed(self):
+        self.assertIn(self.ENC, dlp.API_WORDS)
+        self.assertFalse(hasattr(dlp, "protocol_values"))
 
 
 class FaydaIdTests(unittest.TestCase):
