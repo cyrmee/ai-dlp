@@ -2285,6 +2285,22 @@ _AUDIT_XML_ATTR = re.compile(r"(?i)\b(?:key|name)=[\"']([^\"'<>]{0,60}(?:" + _AU
 _AUDIT_PROSE = re.compile(r"(?i)\b(pass(?:word|phrase|code)|pwd|secret|token|api[ _\-]?key)[ \t]+(?:is|was)[ \t]+[\"'`]?([^\s\"'`]{6,200})")
 
 
+# In a sentence, what follows "is" is usually a description ("the token is HASH-signed",
+# "is 128-bit", "is 200000 characters"). Only a value shaped like a password counts: 8+
+# characters of at least two kinds, and not a compound with a plain word in it.
+_PROSE_WORD_PART = re.compile(r"(?:^|[-_/.])[A-Za-z]{3,}(?:$|[-_/.])")
+
+
+def _prose_value_ok(value: str) -> bool:
+    kinds = sum(any(f(c) for c in value) for f in (str.islower, str.isupper, str.isdigit))
+    kinds += any(not c.isalnum() for c in value)
+    if len(value) < 8 or kinds < 2:
+        return False
+    if any(c in value for c in "-_/.") and _PROSE_WORD_PART.search(value):
+        return False
+    return _named_value_ok(value)
+
+
 def _named_value_ok(value: str) -> bool:
     return not _AUDIT_TEMPLATE.match(value) and _audit_value_ok(value)
 
@@ -2360,7 +2376,7 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
                 out.append(("password-like", m.group(2), f"<{m.group(1)[-40:]}> …"))
     for m in _AUDIT_PROSE.finditer(text):
         value = m.group(2).rstrip(".,;:!?)")
-        if len(value) >= 6 and _named_value_ok(value):
+        if _prose_value_ok(value):
             out.append(("password-like", value, f"the {m.group(1).lower()} is …"))
     for m in _AUDIT_PHRASE.finditer(text):
         key, phrase = m.group(1), m.group(3)

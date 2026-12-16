@@ -2,8 +2,8 @@
   "summary": {
     "recall": 1.0,
     "clean_pass": 1.0,
-    "secret_cases": 46,
-    "clean_cases": 37
+    "secret_cases": 47,
+    "clean_cases": 38
   },
   "passing": [
     "anthropic-key-python",
@@ -69,6 +69,8 @@
     "private-key",
     "prose",
     "prose-about-credentials",
+    "prose-credential-with-symbols",
+    "prose-descriptions-after-is",
     "prose-the-credential-is",
     "readme-url-placeholder",
     "redis-url-with-user",

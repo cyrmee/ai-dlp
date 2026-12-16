@@ -531,3 +531,14 @@ id = "dotted-key-references"
 kind = "clean"
 text = "api.key=${API_KEY}\napi.key.header=X-API-KEY-V2\nsigning.key.path=/etc/keys/jwt2.pem\nthis.api.key = options.apiKey2;"
 
+[[case]]
+id = "prose-descriptions-after-is"
+kind = "clean"
+text = "the token is base64-encoded; the token is sha256-signed; the token is oauth2-based; the token is 32-bytes; the token is 200000 characters; the token is RS256-signed and short-lived; the token is utf8-safe; the token is 128-bit; the token is x509-backed; the token is ISO8601-dated; the token is e2e-tested; the password is 8-characters minimum; the password is bcrypt2-hashed; the password is md5-hashed; the password is user-defined9; the secret is v2-compatible"
+
+[[case]]
+id = "prose-credential-with-symbols"
+kind = "secret"
+text = "fyi the admin password is <fake:symbol_password> for now."
+expect = ["symbol_password"]
+

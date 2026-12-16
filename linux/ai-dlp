@@ -124,8 +124,10 @@ cmd_harvest() {
 cmd_pii() {
   case ${1:-} in
     "")          /usr/bin/python3 -I "$TOOL" pii /etc/ai-dlp/options.conf ;;
-    email-allow) elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
-    *)           [[ ${2:-} =~ ^(on|off)$ ]] || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
+    email-allow) [[ ${2:-} =~ ^[A-Za-z0-9.-]*(,[A-Za-z0-9.-]+)*$ ]] || { echo "usage: ai-dlp pii email-allow DOMAIN,..." >&2; return 2; }
+                 elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
+    *)           [[ $1 =~ ^(phone|email|card|iban|tin|bank-account|passport|names)$ && ${2:-} =~ ^(on|off)$ ]] \
+                   || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
                  elevate /usr/local/lib/ai-dlp/set-option "pii-$1" "$2" ;;
   esac
 }
@@ -213,6 +215,8 @@ case ${1:-} in
            if [[ -z ${1:-} ]]; then
              v=$(sed -n 's/^[[:space:]]*scan-workers[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/ai-dlp/options.conf 2>/dev/null | tail -1)
              echo "scan-workers = ${v:-auto}  (change with: ai-dlp workers auto|N; takes effect at the next request)"
+           elif [[ ! $1 =~ ^(auto|[0-9]|1[0-6])$ ]]; then
+             echo "usage: ai-dlp workers auto|N (N from 0 to 16)" >&2; exit 2
            else
              elevate /usr/local/lib/ai-dlp/set-option scan-workers "$1"
            fi ;;
