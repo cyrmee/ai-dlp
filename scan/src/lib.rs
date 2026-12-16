@@ -80,7 +80,7 @@ impl Engine {
         let mut media = Vec::new();
         let mut notes = extract::Notes::new();
         extract::texts_of(body, content_type, Some(&mut media), &mut notes)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.0))?;
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.message))?;
         PyList::new(py, media.iter().map(|m| PyBytes::new(py, m)))
     }
 }
@@ -98,6 +98,18 @@ mod parity {
     use std::path::Path;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
+
+    // A ScanError of kind Raises: Python itself raises at that point. It is a ValueError too,
+    // like every ScanError.
+    pyo3::create_exception!(aidlp_scan, PythonRaises, PyValueError);
+
+    fn scan_error(e: extract::ScanError) -> PyErr {
+        if e.is_raise() {
+            PythonRaises::new_err(e.message)
+        } else {
+            PyValueError::new_err(e.message)
+        }
+    }
 
     fn bytes<'py>(py: Python<'py>, b: &[u8]) -> Bound<'py, PyBytes> {
         PyBytes::new(py, b)
@@ -339,8 +351,8 @@ mod parity {
     fn texts_of<'py>(py: Python<'py>, body: &[u8], ctype: &[u8]) -> PyResult<Bound<'py, PyTuple>> {
         let mut media = Vec::new();
         let mut notes = extract::Notes::new();
-        let texts = extract::texts_of(body, ctype, Some(&mut media), &mut notes)
-            .map_err(|e| PyValueError::new_err(e.0))?;
+        let texts =
+            extract::texts_of(body, ctype, Some(&mut media), &mut notes).map_err(scan_error)?;
         let notes_py = PyList::empty(py);
         for n in notes.items() {
             notes_py.append(PyString::from_encoded_object(
@@ -361,7 +373,7 @@ mod parity {
 
     #[pyfunction]
     fn decoded_pairs<'py>(py: Python<'py>, text: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let pairs = extract::decoded_pairs(text).map_err(|e| PyValueError::new_err(e.0))?;
+        let pairs = extract::decoded_pairs(text).map_err(scan_error)?;
         PyList::new(
             py,
             pairs
@@ -387,13 +399,13 @@ mod parity {
 
     #[pyfunction]
     fn readable_runs<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-        let runs = extract::readable_runs(raw).map_err(|e| PyValueError::new_err(e.0))?;
+        let runs = extract::readable_runs(raw).map_err(|e| PyValueError::new_err(e.message))?;
         Ok(bytes(py, &runs))
     }
 
     #[pyfunction]
     fn is_base64(data: &[u8]) -> PyResult<bool> {
-        extract::is_base64(data).map_err(|e| PyValueError::new_err(e.0))
+        extract::is_base64(data).map_err(|e| PyValueError::new_err(e.message))
     }
 
     #[pyfunction]
@@ -502,10 +514,6 @@ mod parity {
         )
     }
 
-    fn scan_error(e: extract::ScanError) -> PyErr {
-        PyValueError::new_err(e.0)
-    }
-
     #[pyfunction]
     fn fallback_scan<'py>(
         py: Python<'py>,
@@ -579,6 +587,7 @@ mod parity {
 
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
+        m.add("PythonRaises", py.get_type::<PythonRaises>())?;
         m.add_function(wrap_pyfunction!(float_repr, &m)?)?;
         m.add_function(wrap_pyfunction!(json_roundtrip, &m)?)?;
         m.add_function(wrap_pyfunction!(fingerprint, &m)?)?;

@@ -643,6 +643,66 @@ class ExtractParity(unittest.TestCase):
         for case in multipart_header_fuzz_cases(41, 5000):
             self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES, may_refuse=True)
 
+    RAISING = ["multipart/mixed; boundary=b; a*=\"''\"", "multipart/mixed; a*=\"'\"", "multipart/form-data; boundary=b; name*=\"utf-8''\"",
+               "multipart/mixed;a*=\"x'\" ", "multipart/mixed; boundary=\"b\"; q*=\"'v'\"", "multipart/mixed; x=y; z*=\"a'b'\""]
+
+    def test_python_raising_headers_are_raise_errors(self):
+        """The header shapes that make Python's email parser raise IndexError are ScanError kind
+        Raises (a Python `except Exception` catches them); every other refusal is not."""
+        body = b"--b\r\n\r\nhi there\r\n--b--\r\n"
+        for ct in self.RAISING:
+            with self.assertRaises(IndexError, msg=ct):
+                dlp._multipart_views(body, ct)
+            with self.assertRaises(self.p.PythonRaises, msg=ct):
+                self.p.texts_of(body, wtf8(ct))
+        for ct in ["multipart/mixed; boundary=(c)b", "multipart/mixed; boundary=b; x=y\\z", "multipart/mixed; a*0*=utf-8''x",
+                   "multipart/mixed; boundary=b; a*=\"'x\"", "multipart/mixed; boundary=b; a*=\"''x\"", "multipart/mixed; a*=\"''\"; b=c",
+                   "multipart/mixed; a*=\"\u00e9''\"", "multipart/mixed; boundary=\"\"", "multipart/mixed; x==?utf-8?q?x?="]:
+            with self.assertRaises(ValueError, msg=ct) as got:
+                self.p.texts_of(body, wtf8(ct))
+            self.assertNotIsInstance(got.exception, self.p.PythonRaises, ct)
+        # a nested part's header counts the same, and the first problem decides
+        nested = b"--b\r\nContent-Type: text/plain; a*=\"''\"\r\n\r\nhi\r\n--b--\r\n"
+        with self.assertRaises(IndexError):
+            dlp._multipart_views(nested, "multipart/mixed; boundary=b")
+        with self.assertRaises(self.p.PythonRaises):
+            self.p.texts_of(nested, wtf8("multipart/mixed; boundary=b"))
+        odd_first = b"--b\r\nContent-Type: text/plain; x=(c\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; a*=\"''\"\r\n\r\nhi\r\n--b--\r\n"
+        with self.assertRaises(ValueError) as got:
+            self.p.texts_of(odd_first, wtf8("multipart/mixed; boundary=b"))
+        self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
+    def test_raise_detection_is_sound(self):
+        """Whenever Rust says Python raises, Python raises."""
+        rng = random.Random(5)
+        atoms = ["a", "x1", "-", "_", "'", "''", "\"", "*", "=", ";", " ", "\t", "%", "b", "utf-8", "0", ".", "\\", "(", ")", ",", "?"]
+        body = b"--b\r\n\r\nhi there\r\n--b--\r\n"
+        said = missed = 0
+        for _ in range(20000):
+            ct = "multipart/mixed" + rng.choice(["; ", ";", "; boundary=b; "]) + "".join(rng.choice(atoms) for _ in range(rng.randint(1, 8)))
+            if rng.random() < .5:
+                ct = "multipart/mixed; a*=\"" + "".join(rng.choice(["'", "a", "b", "-", "'", "_"]) for _ in range(rng.randint(0, 6))) + rng.choice(["\"", "\" ", "\";"])
+            try:
+                dlp._multipart_views(body, ct)
+                python_raised = False
+            except Exception:
+                python_raised = True
+            try:
+                self.p.texts_of(body, wtf8(ct))
+                rust = "ok"
+            except self.p.PythonRaises:
+                rust = "raises"
+            except ValueError:
+                rust = "refused"
+            if rust == "raises":
+                said += 1
+                self.assertTrue(python_raised, f"Rust says Python raises, Python does not: {ct!r}")
+            if rust == "ok":
+                self.assertFalse(python_raised, f"Python raises, Rust reads it: {ct!r}")
+            missed += python_raised and rust != "raises"
+        print(f"raise detection: Rust claims {said} headers (all raise in Python); {missed} more raise in Python and are refused")
+        self.assertGreater(said, 300)
+
     def test_half_surrogate_and_invalid_utf8_parity(self):
         marker = "[" + "REDACTED" + ":password-like:d28d]"
         for body, ctype in [(b'{"t":"key ' + b'\\ud83d' + b' AKIA"}', "application/json"),

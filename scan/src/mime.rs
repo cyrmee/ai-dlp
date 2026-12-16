@@ -299,7 +299,7 @@ impl<'a> Parser<'a> {
     /// `FeedParser._parsegen`.
     fn parsegen(&mut self, depth: usize) -> Result<(), ScanError> {
         if depth > MAX_MIME_DEPTH {
-            return Err(ScanError("multipart body nests too deeply".into()));
+            return Err(ScanError::refused("multipart body nests too deeply"));
         }
         let me = self.new_message();
         let mut headers = Vec::new();
@@ -458,7 +458,7 @@ impl<'a> Parser<'a> {
                     None => String::new(),
                 };
                 let decoded = pybin::decode_payload(raw, &cte)
-                    .map_err(|()| ScanError("a multipart part has no payload to decode".into()))?;
+                    .map_err(|()| ScanError::raises("a multipart part has no payload to decode"))?;
                 out.push(Leaf {
                     ctype: self.content_type(m).into_bytes(),
                     payload: decoded,
@@ -490,7 +490,7 @@ fn skip_ws(v: &[u8], mut i: usize) -> usize {
 }
 
 fn unsupported(what: &str) -> ScanError {
-    ScanError(format!(
+    ScanError::refused(format!(
         "a {what} that is not read here (Python's header parser is used instead)"
     ))
 }
@@ -502,6 +502,107 @@ fn unsupported(what: &str) -> ScanError {
 /// names (`*`), encoded words (`=?`), control and non-ASCII characters, backslashes, a
 /// repeated or empty boundary, junk between parameters. The proxy then scans with Python.
 fn parse_ctype(v: &[u8]) -> Result<CType, ScanError> {
+    parse_plain_ctype(v).map_err(|e| {
+        if python_raises_on_ctype(v) {
+            ScanError::raises("Python's header parser raises IndexError on this Content-Type")
+        } else {
+            e
+        }
+    })
+}
+
+/// The one header shape that makes Python's email parser raise `IndexError` (and that this
+/// reads exactly): `type/subtype`, plain parameters, then a last extended parameter whose
+/// value is a quoted string holding only the charset and language delimiters,
+/// `name*="A'B'"`, `name*="A'"` or `name*="'"` (A and B plain names, possibly empty). Python
+/// then builds an empty value and fails in `stripped_value`. Anything else is not claimed.
+fn python_raises_on_ctype(v: &[u8]) -> bool {
+    if !v.iter().all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+        || v.windows(2).any(|w| w == b"=?")
+    {
+        return false;
+    }
+    let token = |i: usize| -> usize {
+        let mut j = i;
+        while j < v.len() && is_token_char(v[j]) {
+            j += 1;
+        }
+        j
+    };
+    let name_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = skip_ws(v, 0);
+    let t_end = token(i);
+    if t_end == i || v.get(t_end) != Some(&b'/') {
+        return false;
+    }
+    let s_end = token(t_end + 1);
+    if s_end == t_end + 1 {
+        return false;
+    }
+    i = skip_ws(v, s_end);
+    while i < v.len() {
+        if v[i] != b';' {
+            return false;
+        }
+        i = skip_ws(v, i + 1);
+        let n_end = {
+            let mut j = i;
+            while j < v.len() && (v[j].is_ascii_alphanumeric() || b"._-".contains(&v[j])) {
+                j += 1;
+            }
+            j
+        };
+        if n_end == i {
+            return false;
+        }
+        if v.get(n_end) == Some(&b'*') {
+            // the extended parameter: name*="..." then the end of the header
+            if !v[i..n_end].iter().all(|&b| name_char(b))
+                || v.get(n_end + 1..n_end + 3) != Some(b"=\"")
+            {
+                return false;
+            }
+            let Some(close) = v[n_end + 3..].iter().position(|&b| b == b'"') else {
+                return false;
+            };
+            let inner = &v[n_end + 3..n_end + 3 + close];
+            if skip_ws(v, n_end + 4 + close) != v.len() {
+                return false;
+            }
+            // A ' [B ']
+            let Some(q1) = inner.iter().position(|&b| b == b'\'') else {
+                return false;
+            };
+            if !inner[..q1].iter().all(|&b| name_char(b)) {
+                return false;
+            }
+            let rest = &inner[q1 + 1..];
+            // "'" and "A'" end after one delimiter, "''", "'B'" and "A'B'" after two;
+            // "'B" is a HeaderParseError that Python handles
+            return rest.is_empty()
+                || (rest.ends_with(b"'") && rest[..rest.len() - 1].iter().all(|&b| name_char(b)));
+        }
+        if v.get(n_end) != Some(&b'=') {
+            return false;
+        }
+        i = n_end + 1;
+        if v.get(i) == Some(&b'"') {
+            let Some(close) = v[i + 1..].iter().position(|&b| b == b'"') else {
+                return false;
+            };
+            if v[i + 1..i + 1 + close].contains(&b'\\') {
+                return false;
+            }
+            i += close + 2;
+        } else {
+            i = token(i);
+        }
+        i = skip_ws(v, i);
+    }
+    false
+}
+
+fn parse_plain_ctype(v: &[u8]) -> Result<CType, ScanError> {
     let bad = || unsupported("Content-Type header");
     if !v.iter().all(|&b| b == b'\t' || (0x20..0x7f).contains(&b)) {
         return Err(bad());

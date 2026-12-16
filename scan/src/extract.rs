@@ -23,19 +23,55 @@ pub const B64_RUNS_PER_TEXT: usize = pp::B64_RUNS_PER_TEXT as usize;
 /// Byte cap of the decoded-base64 cache (the Python one counts entries only).
 pub const DECODED_CACHE_BYTES: usize = 128_000_000;
 
-/// Python's `ScanError`: the body cannot be scanned here; the proxy scans with Python.
+/// Why a body cannot be scanned here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// A Python exception would escape at this point (an `IndexError` from the email
+    /// parser, a failed decode). Code that mirrors a Python `except Exception` catches
+    /// exactly these.
+    Raises,
+    /// Rust cannot guarantee Python's answer (a header outside the grammar read here, a
+    /// regex engine error, a depth limit). Never caught: the proxy scans with Python.
+    Refused,
+}
+
+/// The body cannot be scanned here; the proxy scans with Python.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanError(pub String);
+pub struct ScanError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl ScanError {
+    pub fn refused(message: impl Into<String>) -> Self {
+        ScanError {
+            kind: ErrorKind::Refused,
+            message: message.into(),
+        }
+    }
+
+    pub fn raises(message: impl Into<String>) -> Self {
+        ScanError {
+            kind: ErrorKind::Raises,
+            message: message.into(),
+        }
+    }
+
+    /// Python raises an exception here (and a Python `except Exception` would catch it).
+    pub fn is_raise(&self) -> bool {
+        self.kind == ErrorKind::Raises
+    }
+}
 
 impl From<crate::pyre::Error> for ScanError {
     fn from(e: crate::pyre::Error) -> Self {
-        ScanError(format!("regular expression engine error: {}", e.0))
+        ScanError::refused(format!("regular expression engine error: {}", e.0))
     }
 }
 
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -377,7 +413,7 @@ fn json_strings(
                         let media = py_prefix(&py_lower(&media), 60).to_vec();
                         if is_base64(data)? {
                             let raw = pybin::a2b_base64(data, false)
-                                .map_err(|()| ScanError("base64 payload".into()))?;
+                                .map_err(|()| ScanError::raises("base64 payload"))?;
                             bytes_views(&raw, &media, ctx, out)?;
                             payload = Some(data);
                         }
@@ -421,8 +457,8 @@ fn plain_texts_of(body: &[u8], ctype: &[u8], ctx: &mut Ctx) -> Result<Vec<Vec<u8
             return Ok(out);
         }
         Err(JsonError::TooDeep) => {
-            return Err(ScanError(
-                "JSON nests too deeply to be scanned here".to_string(),
+            return Err(ScanError::refused(
+                "JSON nests too deeply to be scanned here",
             ))
         }
         Err(JsonError::NotJson) => {}
