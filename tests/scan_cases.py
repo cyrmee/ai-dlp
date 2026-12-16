@@ -122,6 +122,16 @@ def require_module():
     return mod
 
 
+def python_texts(case: Case) -> list[str]:
+    """The texts the Python scanner scans for a case (texts_of), each in the form the engine
+    sees it: _from_utf8 of its _utf8 bytes. Empty when texts_of raises ScanError."""
+    try:
+        texts = dlp.texts_of(case.body, case.content_type)
+    except dlp.ScanError:
+        return []
+    return [dlp._from_utf8(dlp._utf8(t)) for t in texts]
+
+
 # --- the unit-test suite --------------------------------------------------------------
 
 _suite_cases: list[Case] | None = None

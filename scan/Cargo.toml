@@ -16,6 +16,7 @@ parity = []
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 sha2 = "0.10"
 hmac = "0.12"
+pcre2 = "0.2.11"
 
 [build-dependencies]
 pyo3-build-config = "0.30"

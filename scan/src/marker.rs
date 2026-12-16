@@ -1,8 +1,15 @@
-//! Redaction markers: the keyed fingerprint of a value and the placeholder written in its
-//! place. Mirrors `fingerprint`, `marker_id` and `placeholder` in core/ai_dlp.py.
+//! Redaction markers: the keyed fingerprint of a value, the placeholder written in its
+//! place, and recognising markers ai-dlp wrote. Mirrors `fingerprint`, `marker_id`,
+//! `placeholder`, `is_own_marker` and `_without_markers` in core/ai_dlp.py.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+
+use crate::pypatterns;
+use crate::pyre::{escape, Error, Rx};
 
 /// Characters of the fingerprint that make a marker's id (`MARKER_ID_LEN` in ai_dlp.py).
 pub const MARKER_ID_LEN: usize = 4;
@@ -43,6 +50,97 @@ pub fn placeholder(key: &[u8], ids: bool, rule: &str, value: Option<&[u8]>) -> V
     out
 }
 
+/// The labels ai-dlp writes in markers (`MARKER_LABELS`): seeded with Python's initial set,
+/// extended as rules are seen. Keeps the compiled marker pattern of the current set.
+pub struct Labels {
+    set: RwLock<BTreeSet<String>>,
+    rx: Mutex<Option<(BTreeSet<String>, Arc<Rx>)>>,
+}
+
+impl Default for Labels {
+    fn default() -> Self {
+        Labels::new(pypatterns::MARKER_LABELS.iter().map(|s| s.to_string()))
+    }
+}
+
+impl Labels {
+    pub fn new(labels: impl IntoIterator<Item = String>) -> Labels {
+        Labels {
+            set: RwLock::new(labels.into_iter().collect()),
+            rx: Mutex::new(None),
+        }
+    }
+
+    pub fn insert(&self, label: &str) {
+        if !self.contains(label) {
+            self.set
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(label.to_string());
+        }
+    }
+
+    pub fn contains(&self, label: &str) -> bool {
+        self.set
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(label)
+    }
+
+    pub fn snapshot(&self) -> BTreeSet<String> {
+        self.set.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The pattern `_without_markers` builds: a marker with one of these exact labels.
+    fn marker_rx(&self) -> Result<Option<Arc<Rx>>, Error> {
+        let labels = self.snapshot();
+        if labels.is_empty() {
+            return Ok(None);
+        }
+        let mut cached = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((set, rx)) = cached.as_ref() {
+            if *set == labels {
+                return Ok(Some(rx.clone()));
+            }
+        }
+        let alts: Vec<String> = labels.iter().map(|l| escape(l)).collect();
+        let pattern = format!(
+            "{}(?:{})(?::[0-9a-f]{{{}}})?\\]",
+            concat!("\\[", "REDACTED", ":"),
+            alts.join("|"),
+            MARKER_ID_LEN
+        );
+        let rx = Arc::new(Rx::text(&pattern)?);
+        *cached = Some((labels, rx.clone()));
+        Ok(Some(rx))
+    }
+}
+
+fn marker_rx() -> &'static Rx {
+    static RX: OnceLock<Rx> = OnceLock::new();
+    RX.get_or_init(|| Rx::pat(&pypatterns::MARKER_RX).expect("MARKER_RX compiles"))
+}
+
+/// True if value is exactly a marker ai-dlp writes (`is_own_marker`): MARKER_RX matches all
+/// of it and its label is one of `labels`.
+pub fn is_own_marker(value: &[u8], labels: &Labels) -> Result<bool, Error> {
+    Ok(match marker_rx().fullmatch(value)? {
+        Some(m) => match m.get(1) {
+            Some((a, b)) => std::str::from_utf8(&value[a..b]).is_ok_and(|l| labels.contains(l)),
+            None => false,
+        },
+        None => false,
+    })
+}
+
+/// `_without_markers`: text with every marker carrying one of `labels` replaced by a space.
+pub fn without_markers(text: &[u8], labels: &Labels) -> Result<Vec<u8>, Error> {
+    match labels.marker_rx()? {
+        None => Ok(text.to_vec()),
+        Some(rx) => rx.replace_all_with(text, |_| b" ".to_vec()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +164,23 @@ mod tests {
         let start = format!("{PREFIX}x:").into_bytes();
         assert_eq!(with_id.len(), start.len() + MARKER_ID_LEN + 1);
         assert!(with_id.starts_with(&start) && with_id.ends_with(b"]"));
+    }
+
+    #[test]
+    fn own_markers() {
+        let labels = Labels::new(["known-secret".to_string(), "url-password".to_string()]);
+        let m = |rest: &str| format!("{PREFIX}{rest}").into_bytes();
+        assert!(is_own_marker(&m("known-secret]"), &labels).unwrap());
+        assert!(is_own_marker(&m("known-secret:3f9a]"), &labels).unwrap());
+        assert!(!is_own_marker(&m("other]"), &labels).unwrap());
+        assert!(!is_own_marker(&m("known-secret]x"), &labels).unwrap());
+        let text = [m("url-password:abcd]"), b"x".to_vec(), m("nope]")].concat();
+        assert_eq!(
+            without_markers(&text, &labels).unwrap(),
+            [b" x".to_vec(), m("nope]")].concat()
+        );
+        labels.insert("nope");
+        assert_eq!(without_markers(&text, &labels).unwrap(), b" x ".to_vec());
+        assert_eq!(without_markers(&text, &Labels::new([])).unwrap(), text);
     }
 }
