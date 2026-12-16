@@ -1088,6 +1088,59 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(make_ca.verify_ca_cert(out.read_bytes(), dlp.ca_domains(DOMAINS.read_text())), [])
 
 
+def fake_fin():
+    """A 12-digit number with a valid Verhoeff check digit (generated, never real)."""
+    while True:
+        body = str(random.randint(1, 9)) + "".join(random.choices(string.digits, k=10))
+        for c in string.digits:
+            if dlp.verhoeff_ok(body + c):
+                return body + c
+
+
+class ManyValuesTests(unittest.TestCase):
+    """Every value is replaced in one pass over the body (replace_all), not one pass per
+    value: a long conversation with many findings must stay fast."""
+
+    def test_many_ids_in_a_big_body_are_redacted_quickly(self):
+        import time as _t
+        ids = [fake_fin() for _ in range(300)]
+        filler = "def f(x):\n    return x * 2  # some code\n" * 150
+        texts = [filler + f"\nuin {ids[i]} and again {ids[(i * 7) % 300]}\n" for i in range(300)]
+        body = json.dumps({"model": "x", "messages": [{"role": "user", "content": t} for t in texts]}).encode()
+        self.assertGreater(len(body), 1_500_000)
+        start = _t.perf_counter()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        took = _t.perf_counter() - start
+        text = out.decode()
+        self.assertFalse([i for i in ids if i in text])
+        self.assertEqual(counts["fayda-fin-uin"], 600)
+        self.assertLess(took, 8.0, f"{took:.1f} s for 300 IDs in {len(body) // 1024} KB")  # was over 60 s
+
+    def test_values_written_back_to_back_are_all_replaced(self):
+        short, long = rnd(6), rnd(20)
+        fin = fake_fin()
+        counts = dlp.Counter()
+        out = dlp.replace_all(f"a {short}{long} b ={long}{fin}.".encode(),
+                              [("known-secret", long), ("fayda-fin-uin", fin), ("known-secret", short)], counts)
+        self.assertEqual(out, b"a [REDACTED:known-secret][REDACTED:known-secret] b "
+                              b"=[REDACTED:known-secret][REDACTED:fayda-fin-uin].")
+
+    def test_markers_already_in_the_body_are_never_rewritten(self):
+        body = b'{"t": "[REDACTED:password-like:8321] [REDACTED:known-secret] 8321 known"}'
+        out = dlp.replace_all(body, [("known-secret", "8321"), ("x", "known")], dlp.Counter())
+        self.assertEqual(out, b'{"t": "[REDACTED:password-like:8321] [REDACTED:known-secret] '
+                              b'[REDACTED:known-secret] [REDACTED:x]"}')
+
+    def test_many_learned_values_are_checked_in_one_pass(self):
+        import time as _t
+        learned = [("password-like", rnd(14)) for _ in range(5000)]
+        body = body_of("plain text " * 50_000, "and one learned value: " + learned[1234][1])
+        start = _t.perf_counter()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks(), learned=learned))
+        self.assertNotIn(learned[1234][1].encode(), out)
+        self.assertLess(_t.perf_counter() - start, 4.0)
+
+
 class FaydaIdTests(unittest.TestCase):
     def setUp(self):
         SECRETS.write_text("")

@@ -1332,27 +1332,180 @@ def _replace_number(body: bytes, secret: str, mark: bytes) -> tuple[bytes, int]:
     return body, total
 
 
+# --- Many values, one pass ----------------------------------------------------------
+# A request is checked for every listed, harvested and learned value, and rewritten for
+# every finding: thousands of values in a body of a megabyte or more. One pass per value
+# made that values x size (tens of seconds for a long conversation, resent every turn).
+# The values are built into one regex instead, shaped as a prefix tree so each position
+# costs little whatever the number of values, and the body is scanned once. Each kind
+# of value keeps its own boundaries: ID numbers stand alone, short values are whole
+# words, longer ones match anywhere. ai-dlp's own markers are matched first and left as
+# they are, and at each position the longest value wins.
+_MATCHER_CACHE: OrderedDict[tuple, "re.Pattern"] = OrderedDict()
+MATCHER_CACHE_SIZE = 64
+
+
+def _trie_rx(words) -> str:
+    """A regex (str) matching any of words, longest first, as a prefix tree."""
+    root: dict = {}
+    for w in words:
+        node = root
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def build(node) -> str:
+        # Collapse a single-child chain into one literal: keeps the nesting shallow.
+        lit = []
+        while len(node) == 1 and "" not in node:
+            ch, node = next(iter(node.items()))
+            lit.append(re.escape(ch))
+        end = "" in node
+        alts = [re.escape(ch) + build(child) for ch, child in sorted((k, v) for k, v in node.items() if k)]
+        if not alts:
+            return "".join(lit)
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return "".join(lit) + ("(?:" + body + ")?" if end else body)
+    return build(root) if root else "(?!)"
+
+
+# Boundaries, as in _number_rx and _word_rx (the bytes forms also accept a JSON escape
+# such as \n right before a value, as a boundary).
+_NUM_BEFORE = r"(?<![0-9A-Za-z_.\-])"
+_NUM_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
+_WORD_BEFORE = r"(?<![A-Za-z0-9])"
+_WORD_AFTER = r"(?![A-Za-z0-9])"
+_ESC_BEFORE = r'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
+
+
+def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, markers_first: bool = False):
+    """One compiled regex for three sets of str values. Groups: 1 a long value, 2 a
+    marker (skipped: tried after long values, as before, so a fake marker such as
+    "[REDACTED:<password>]" that is itself a listed value is still replaced), 3 a short
+    value, 4 a number. find_all: a zero-width lookahead, so
+    every value is found even where matches overlap (for presence checks). markers_first:
+    markers are tried before long values too (the passes after the first, so nothing is
+    replaced inside a marker the first pass inserted)."""
+    key = (frozenset(numbers), frozenset(short), frozenset(long), as_bytes, find_all, markers_first)
+    hit = _MATCHER_CACHE.get(key)
+    if hit is not None:
+        _MATCHER_CACHE.move_to_end(key)
+        return hit
+    if as_bytes:
+        enc = lambda v: v.encode("utf-8", errors="surrogateescape").decode("latin-1")  # noqa: E731
+        numbers, short, long = map(lambda vs: [enc(v) for v in vs], (numbers, short, long))
+        num_b = f"(?:{_ESC_BEFORE}|{_NUM_BEFORE})"
+        word_b = f"(?:{_ESC_BEFORE}|{_WORD_BEFORE})"
+    else:
+        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE
+    parts = [f"({_trie_rx(long)})" if long else "((?!))",
+             r"(\[REDACTED:[A-Za-z0-9_.\-]{1,64}(?::[0-9a-f]{%d})?\])" % MARKER_ID_LEN,
+             f"{word_b}({_trie_rx(short)}){_WORD_AFTER}" if short else "((?!))",
+             f"{num_b}({_trie_rx(numbers)}){_NUM_AFTER}" if numbers else "((?!))"]
+    if markers_first and long:   # long values never start where a marker does
+        parts[0] = f"(?!{parts[1][1:-1]})" + parts[0]
+    rx = "|".join(parts)
+    if find_all:
+        rx = f"(?=(?:{rx}))"
+    flags = re.DOTALL
+    compiled = re.compile(rx.encode("latin-1") if as_bytes else rx, flags)
+    _MATCHER_CACHE[key] = compiled
+    while len(_MATCHER_CACHE) > MATCHER_CACHE_SIZE:
+        _MATCHER_CACHE.popitem(last=False)
+    return compiled
+
+
+def _split(values):
+    """(numbers, short, long) by how each value is matched (see contains_secret)."""
+    numbers, short, long = [], [], []
+    for v in values:
+        (numbers if _is_number(v) else long if len(v) >= SHORT_LEN else short).append(v)
+    return numbers, short, long
+
+
+def _present_anywhere(text: str, forms) -> set[str]:
+    """The forms that occur in text as plain substrings (no boundaries), in one pass."""
+    if not forms:
+        return set()
+    rx = _matcher((), (), sorted(forms), as_bytes=False, find_all=True)
+    found = {m.group(1) for m in rx.finditer(text) if m.group(1) is not None}
+    # Forms inside a longer form found at the same position are checked one by one.
+    if found:
+        found |= {f for f in forms if f not in found and any(f in g for g in found) and f in text}
+    return found
+
+
+def present_values(texts, values) -> set[str]:
+    """The values contains_secret would find in any of texts: one pass per text."""
+    values = set(values)
+    numbers, short, long = _split(values)
+    if not values or not texts:
+        return set()
+    rx = _matcher(numbers, short, long, as_bytes=False, find_all=True)
+    found: set[str] = set()
+    for text in texts:
+        hits = {g for m in rx.finditer(text) for g in (m.group(1), m.group(3), m.group(4)) if g is not None}
+        # A value may also sit inside a longer one found at the same position (a FIN
+        # inside a grouped FAN, a short value inside a long one): checked one by one.
+        if hits:
+            hits |= {v for v in values - hits if any(v in h for h in hits) and contains_secret(text, v)}
+        found |= hits
+    return found
+
+
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
-    """Replace every encoding of each secret in the raw body (short ones as whole words)."""
-    for rule, secret in hits:
-        found = 0
+    """Replace every encoding of each secret in the raw body (short ones as whole words,
+    numbers where they stand alone), in one pass over the body. A bare JSON number becomes
+    a quoted marker so the request stays valid JSON; a JSON-schema limit inside the
+    top-level "tools" is left alone."""
+    if not hits:
+        return body
+    marks: dict[bytes, tuple[str, bytes]] = {}   # encoded form -> (rule, marker)
+    numbers, short, long = [], [], []
+    for rule, secret in hits:  # longest first: a form two values share goes to the longer
+        mark = placeholder(rule, secret)
         if _is_number(secret):
-            body, n = _replace_number(body, secret, placeholder(rule, secret))
-            found += n
-            if found:
-                counts[rule] += found
-            continue
-        for form in encodings(secret):
-            if len(secret) >= SHORT_LEN:
-                n = body.count(form)
-                if n:
-                    body = body.replace(form, placeholder(rule, secret))
-            else:
-                body, n = _subn_outside_markers(_word_rx(form), placeholder(rule, secret), body)
-            found += n
-        if found:
-            counts[rule] += found
+            forms = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}
+            bucket = numbers
+        else:
+            forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
+            bucket = long if len(secret) >= SHORT_LEN else short
+        for form in forms:
+            key = form.encode("utf-8", errors="surrogateescape")
+            if key not in marks:
+                marks[key] = (rule, mark)
+                bucket.append(form)
+    # Values written back to back ("abc123<long value>") only get their boundaries once a
+    # neighbour has been replaced, as when values were replaced one at a time: the pass
+    # is repeated while it still changes something (rarely more than twice).
+    for n_pass in range(MAX_REPLACE_PASSES):
+        before = body
+        body = _replace_pass(body, marks, numbers, short, long, counts, markers_first=n_pass > 0)
+        if body == before:
+            break
     return body
+
+
+MAX_REPLACE_PASSES = 4
+
+
+def _replace_pass(body, marks, numbers, short, long, counts, markers_first):
+    rx = _matcher(numbers, short, long, as_bytes=True, markers_first=markers_first)
+    spans = _json_string_spans(body) if numbers else None
+    tools = _tools_span(body) if spans is not None else None
+
+    def repl(m: re.Match[bytes]) -> bytes:
+        if m.group(2) is not None:
+            return m.group(2)  # one of ai-dlp's markers: never rewritten
+        value = m.group(1) or m.group(3) or m.group(4)
+        rule, mark = marks[value]
+        if m.group(4) is not None and spans is not None and not _inside(spans, m.start()):
+            if _schema_limit(body, m.start(), tools):
+                return value  # a JSON-schema limit, not data
+            mark = b'"' + mark + b'"'   # a bare JSON number: keep the JSON valid
+        counts[rule] += 1
+        return mark
+    return rx.sub(repl, body)
 
 
 # Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
@@ -2042,7 +2195,11 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     known_set = set(known)
     known_hits = [("known-secret", s) for s in known] + [
         (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
-    present_known = [h for h in known_hits if any(f in body for f in encodings(h[1]))]
+    # Which listed or learned values are in the body at all: one pass for all of them.
+    forms_of = {h: [f.decode("utf-8", errors="surrogateescape") for f in encodings(h[1])] for h in known_hits}
+    raw = body.decode("utf-8", errors="surrogateescape")
+    there = _present_anywhere(raw, {f for fs in forms_of.values() for f in fs})
+    present_known = [h for h in known_hits if any(f in there for f in forms_of[h])]
     body = replace_all(body, present_known, counts)
     media: list[bytes] = []
     token = _MEDIA.set(media)
@@ -2141,7 +2298,8 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
             views = [_without_markers(t, MARKER_LABELS) for t in texts_of(b, content_type)]
         finally:
             _MEDIA.reset(token)
-        return [rule for rule, sec in secrets if any(contains_secret(v, sec) for v in views)]
+        there = present_values(views, [sec for _, sec in secrets])
+        return [rule for rule, sec in secrets if sec in there]
 
     # Fast path: replace in place (keeps the request byte-for-byte otherwise).
     if not removals:
