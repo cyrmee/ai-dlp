@@ -3007,6 +3007,7 @@ SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the optio
 WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
 WORKER_MAX_AUTO = 6
 PLACED_MAX = 10_000          # conversations whose worker is remembered
+PLACED_RECENT = 1800         # a conversation counts towards its worker's load this long (seconds)
 _AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
 
 
@@ -3017,20 +3018,45 @@ def scan_worker_count(setting: str) -> int:
     return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
 
 
+_JSON_TOKEN = re.compile(_STR_LITERAL.pattern + rb"|[{}\[\]]", re.DOTALL)
+AFFINITY_SCAN_MAX = 1_000_000   # bytes of the message list looked at for the key
+
+
 def affinity(host: str, body: bytes) -> int:
-    """A stable number for a conversation: from the first string of 64 bytes or more in
-    its message list (the first message's text, which an agent resends unchanged every
-    turn and which later turns never move), else the start of the body."""
+    """A stable number for a conversation: from the text of its messages up to and
+    including the first one from the user. Agents resend those unchanged every turn, and
+    they hold the user's own first prompt. (The first long string alone is not enough:
+    Claude Code starts every session with the same reminder text, and other APIs with the
+    same system message, so every session got the same key, and the same worker.)
+    Only "text" and "content" values count: cache marks and the like move between turns."""
+    h = hashlib.blake2b(host.encode() + b"|", digest_size=16)
     m = _AFFINITY_KEY.search(body, 0, 65_536)
-    start, key = (m.end() if m else 0), None
-    if m:
-        for lit in _STR_LITERAL.finditer(body, start, start + 1_000_000):
-            if lit.end() - lit.start() >= 64:
-                key = body[lit.start():min(lit.end(), lit.start() + 4096)]
-                break
-    if key is None:
-        key = body[start:start + 256]
-    return int.from_bytes(_digest(host.encode() + b"|" + key)[:8], "big")
+    if not m:
+        h.update(body[:256])
+        return int.from_bytes(h.digest()[:8], "big")
+    depth, last_key, from_user, got, n = 0, b"", False, False, len(body)
+    for t in _JSON_TOKEN.finditer(body, m.end(), m.end() + AFFINITY_SCAN_MAX):
+        tok = t.group()
+        if tok[:1] == b'"':
+            j = t.end()
+            while j < n and body[j] in b" \t\r\n":
+                j += 1
+            if j < n and body[j] == 0x3A:   # followed by ':': a key
+                last_key = tok
+            elif last_key in (b'"text"', b'"content"'):
+                h.update(tok)
+                got = True
+            elif last_key == b'"role"' and depth == 1 and tok == b'"user"':
+                from_user = True
+        elif tok in (b"{", b"["):
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0 or (depth == 0 and from_user):
+                break   # the end of the list, or of the first message from the user
+    if not got:
+        h.update(body[m.end():m.end() + 256])
+    return int.from_bytes(h.digest()[:8], "big")
 
 
 def _send_frame(stream, obj) -> None:
@@ -3112,7 +3138,7 @@ class WorkerPool:
         self.workers: list[ScanWorker] = []
         self.dispatchers: list = []
         self.busy: list[int] = []                      # scans in progress or queued, per worker
-        self.placed: OrderedDict[int, int] = OrderedDict()   # conversation -> its worker
+        self.placed: OrderedDict[int, tuple] = OrderedDict()   # conversation -> (its worker, last used)
 
     def resize(self, n: int) -> None:
         if n == len(self.workers):
@@ -3143,14 +3169,26 @@ class WorkerPool:
 
     def place(self, key: int) -> int:
         """The worker for a conversation: the one it used before (its caches are there),
-        else the one with the fewest scans in progress."""
-        i = self.placed.get(key)
-        if i is None:
-            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], w))
-            self.placed[key] = i
-            while len(self.placed) > PLACED_MAX:
-                self.placed.popitem(last=False)
+        else the one with the fewest scans in progress and, among those, the fewest
+        conversations in the last PLACED_RECENT seconds. (Sessions usually start one at a
+        time, with nothing in progress: by scans in progress alone they all went to
+        worker 0.)"""
+        now = time.monotonic()
+        hit = self.placed.get(key)
+        if hit is not None:
+            i = hit[0]
+        else:
+            recent = [0] * len(self.workers)
+            for k in reversed(self.placed):   # most recently used first
+                w, used = self.placed[k]
+                if now - used > PLACED_RECENT:
+                    break
+                recent[w] += 1
+            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], recent[w], w))
+        self.placed[key] = (i, now)
         self.placed.move_to_end(key)
+        while len(self.placed) > PLACED_MAX:
+            self.placed.popitem(last=False)
         return i
 
     async def scan(self, key: int, job: dict) -> dict:

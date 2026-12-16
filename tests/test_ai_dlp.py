@@ -2427,8 +2427,8 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(any(w.proc is not None for w in self.addon.workers.workers))
 
     def test_a_conversation_always_goes_to_the_same_worker(self):
-        history = [f"turn {i}: " + rnd(200) for i in range(5)]
-        keys = {dlp.affinity("api.anthropic.com", body_of(*history[:n])) for n in range(1, 6)}
+        prompt = "task " + rnd(40)
+        keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(prompt, turns)) for turns in range(1, 6)}
         self.assertEqual(len(keys), 1)       # the same key on every turn
         pool = dlp.WorkerPool()
         pool.workers, pool.busy = [None] * 3, [0] * 3
@@ -2440,6 +2440,46 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(sorted(first), [0, 1, 2])
         pool.busy = [0, 5, 5]
         self.assertEqual([pool.place(k) for k in conversations], first)   # ...and stay there
+
+    REMINDER = "<system-reminder>\nthe same rules in every session. " + "more of the same rules. " * 200
+
+    def claude_code_body(self, prompt, turns=1, cache_mark=False):
+        first = [{"type": "text", "text": self.REMINDER}, {"type": "text", "text": prompt}]
+        if cache_mark:   # agents mark the newest block for caching: the mark moves every turn
+            first[-1]["cache_control"] = {"type": "ephemeral"}
+        msgs = [{"role": "user", "content": first}]
+        for i in range(turns - 1):
+            msgs += [{"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]},
+                     {"role": "user", "content": f"follow-up {i}"}]
+        return json.dumps({"model": "x", "messages": msgs, "system": "you are an agent"}).encode()
+
+    def test_sessions_that_start_with_the_same_reminder_get_different_keys(self):
+        prompts = ["fix the login bug", "write the docs", "review PR 12", "debug the cron job", "add tests", "ok"]
+        keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(p)) for p in prompts}
+        self.assertEqual(len(keys), 6)
+        for p in prompts:   # and each keeps its key on later turns, cache marks or not
+            turn_keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(p, turns, mark))
+                         for turns in (1, 2, 5) for mark in (False, True)}
+            self.assertEqual(len(turn_keys), 1, p)
+
+    def test_a_shared_system_message_first_is_not_the_whole_key(self):
+        def openai_style(prompt, turns=1):
+            msgs = [{"role": "system", "content": "You are a helpful assistant. " * 20},
+                    {"role": "user", "content": prompt}]
+            for i in range(turns - 1):
+                msgs += [{"role": "assistant", "content": f"a{i}"}, {"role": "user", "content": f"q{i}"}]
+            return json.dumps({"model": "x", "messages": msgs}).encode()
+        a, b = (dlp.affinity("api.openai.com", openai_style(p)) for p in ("first question", "another one"))
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, dlp.affinity("api.openai.com", openai_style("first question", 4)))
+
+    def test_sessions_started_one_at_a_time_spread_over_the_workers(self):
+        pool = dlp.WorkerPool()
+        pool.workers, pool.busy = [None] * 6, [0] * 6
+        keys = [dlp.affinity("api.anthropic.com", self.claude_code_body(f"task {i}")) for i in range(6)]
+        placed = [pool.place(k) for k in keys]          # nothing is busy when each one starts
+        self.assertEqual(sorted(placed), [0, 1, 2, 3, 4, 5])
+        self.assertEqual([pool.place(k) for k in keys], placed)   # and they stay where they are
 
     def test_learned_values_and_findings_cross_the_process_boundary(self):
         value = rnd(16)
