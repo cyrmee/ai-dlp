@@ -79,7 +79,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 
 def _default_state_dir() -> Path:

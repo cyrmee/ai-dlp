@@ -3,7 +3,7 @@
 # Release: .github/workflows/release.yml publishes this file to the AUR on each vX.Y.Z tag,
 #          with sha256sums set to the release tarball's checksum.
 pkgname=ai-dlp
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc="Local proxy that redacts secrets and personal IDs from traffic to AI services"
 arch=('any')
