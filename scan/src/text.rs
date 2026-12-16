@@ -1,11 +1,14 @@
-//! Python `str` semantics over bytes in `_utf8` form (see `_utf8` and `_from_utf8` in
-//! core/ai_dlp.py).
+//! Python `str` semantics over text in its internal form: the bytes of
+//! `text.encode("utf-8", "surrogatepass")`, which is also how text crosses the Python/Rust
+//! boundary (Python decodes replies with `.decode("utf-8", "surrogatepass")`).
 //!
-//! The Python text a byte string stands for is `_from_utf8(bytes)`: when the bytes are
-//! UTF-8 except for lone surrogates in their 3-byte form, each such surrogate is one
-//! character (`PyChar::Surrogate`); otherwise every byte that is not part of valid UTF-8
-//! (including each byte of a surrogate's 3-byte form) is one character, U+DC80..U+DCFF in
-//! Python (`PyChar::Escaped`).
+//! Each 3-byte sequence of a lone surrogate (ED A0..BF xx) is one character
+//! (`PyChar::Surrogate`). A byte that is neither UTF-8 nor part of such a sequence, which
+//! a well-formed text never holds, is one character too (`PyChar::Escaped`).
+//!
+//! Python's two conversions on this form are here too: `decode_surrogateescape` (a raw
+//! body as Python views it, `raw.decode("utf-8", "surrogateescape")`) and `py_utf8`
+//! (`_utf8()` in core/ai_dlp.py: the bytes Python hashes and looks for in a raw body).
 
 use crate::pyre::in_ranges;
 use crate::pytables as t;
@@ -28,7 +31,7 @@ impl PyChar {
         }
     }
 
-    /// Its length in `_utf8` bytes.
+    /// Its length in bytes in the text.
     pub fn len_utf8(self) -> usize {
         match self {
             PyChar::Char(c) => c.len_utf8(),
@@ -124,35 +127,10 @@ fn decode_at(s: &[u8], i: usize, surrogates: bool) -> Option<(u32, usize)> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// Valid UTF-8.
-    Valid,
-    /// UTF-8 with lone surrogates in their 3-byte form.
-    Surrogates,
-    /// Anything else: every byte outside valid UTF-8 is a character of its own.
-    Escapes,
-}
-
-fn mode(s: &[u8]) -> Mode {
-    if std::str::from_utf8(s).is_ok() {
-        return Mode::Valid;
-    }
-    let mut i = 0;
-    while i < s.len() {
-        match decode_at(s, i, true) {
-            Some((_, n)) => i += n,
-            None => return Mode::Escapes,
-        }
-    }
-    Mode::Surrogates
-}
-
-/// The characters of the Python text, with their byte offsets.
+/// The characters of a text, with their byte offsets.
 pub struct PyChars<'a> {
     s: &'a [u8],
     i: usize,
-    mode: Mode,
 }
 
 impl Iterator for PyChars<'_> {
@@ -163,7 +141,7 @@ impl Iterator for PyChars<'_> {
         if i >= self.s.len() {
             return None;
         }
-        let c = match decode_at(self.s, i, self.mode == Mode::Surrogates) {
+        let c = match decode_at(self.s, i, true) {
             Some((cp, n)) => {
                 self.i += n;
                 match char::from_u32(cp) {
@@ -180,21 +158,73 @@ impl Iterator for PyChars<'_> {
     }
 }
 
-/// The characters of `_from_utf8(s)`, each with its byte offset in s.
+/// The characters of the text `s` (surrogatepass form), each with its byte offset.
 pub fn py_chars(s: &[u8]) -> PyChars<'_> {
-    PyChars {
-        s,
-        i: 0,
-        mode: mode(s),
-    }
+    PyChars { s, i: 0 }
 }
 
-/// `len(_from_utf8(s))`.
+/// The text's length in Python characters.
 pub fn py_len(s: &[u8]) -> usize {
     if std::str::from_utf8(s).is_ok() {
         return s.iter().filter(|&&b| b & 0xC0 != 0x80).count();
     }
     py_chars(s).count()
+}
+
+/// The 3-byte surrogatepass form of a lone surrogate.
+fn push_surrogate(out: &mut Vec<u8>, cp: u32) {
+    out.extend_from_slice(&[
+        0xED,
+        0x80 | ((cp >> 6) & 0x3F) as u8,
+        0x80 | (cp & 0x3F) as u8,
+    ]);
+}
+
+/// `raw.decode("utf-8", "surrogateescape")`, as a text: every byte that is not part of valid
+/// UTF-8 (by Python's rules: surrogate sequences, overlong forms, bytes F5..FF and truncated
+/// sequences are not) becomes the surrogate U+DC00+byte.
+pub fn decode_surrogateescape(raw: &[u8]) -> Vec<u8> {
+    if std::str::from_utf8(raw).is_ok() {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 2);
+    let mut i = 0;
+    while i < raw.len() {
+        match decode_at(raw, i, false) {
+            Some((_, n)) => {
+                out.extend_from_slice(&raw[i..i + n]);
+                i += n;
+            }
+            None => {
+                push_surrogate(&mut out, 0xDC00 + raw[i] as u32);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `_utf8(text)`: each U+DC80..U+DCFF back to the byte it stands for (surrogateescape),
+/// unless the text holds any other surrogate; then the text as it is (surrogatepass).
+pub fn py_utf8(text: &[u8]) -> Vec<u8> {
+    if std::str::from_utf8(text).is_ok() {
+        return text.to_vec();
+    }
+    let escapable = py_chars(text).all(|(_, c)| match c {
+        PyChar::Surrogate(u) => (0xDC80..=0xDCFF).contains(&u),
+        _ => true,
+    });
+    if !escapable {
+        return text.to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for (i, c) in py_chars(text) {
+        match c {
+            PyChar::Surrogate(u) => out.push((u - 0xDC00) as u8),
+            _ => out.extend_from_slice(&text[i..i + c.len_utf8()]),
+        }
+    }
+    out
 }
 
 // --- urllib.parse ------------------------------------------------------------------------
@@ -205,7 +235,7 @@ fn always_safe(b: u8) -> bool {
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// `quote(s, safe="")` of the bytes (what `quote` does to a str's UTF-8 bytes).
+/// `quote(s, safe="")` of bytes. ai_dlp quotes `_utf8(value)`: pass `py_utf8(text)`.
 pub fn quote(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3);
     for &b in s {
@@ -266,7 +296,7 @@ fn unquote_ascii(run: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `unquote(text)` (UTF-8, errors="replace") on a str's `_utf8` bytes, as `_utf8` bytes:
+/// `unquote(text)` (UTF-8, errors="replace") on a text:
 /// each ASCII run is percent-decoded and decoded as UTF-8 with U+FFFD for what is not;
 /// everything else (non-ASCII characters, escaped bytes, surrogates) is kept as it is.
 pub fn unquote(s: &[u8]) -> Vec<u8> {
@@ -309,17 +339,40 @@ mod tests {
     }
 
     #[test]
-    fn chars_like_from_utf8() {
+    fn chars_of_a_text() {
         assert_eq!(codes("aሰ😀".as_bytes()), vec![0x61, 0x1230, 0x1F600]);
+        // A surrogate's 3-byte form is one character, wherever it is.
         assert_eq!(codes(b"a\xed\xa0\x80b"), vec![0x61, 0xD800, 0x62]);
-        // Not UTF-8 even with surrogates: every bad byte is escaped, surrogate bytes too.
-        assert_eq!(
-            codes(b"\xed\xa0\x80\xff"),
-            vec![0xDCED, 0xDCA0, 0xDC80, 0xDCFF]
-        );
+        assert_eq!(codes(b"\xed\xa0\x80\xff"), vec![0xD800, 0xDCFF]);
+        // Malformed bytes (not a text's form) are one character each.
         assert_eq!(codes(b"\xe2\x82a"), vec![0xDCE2, 0xDC82, 0x61]);
         assert_eq!(py_len(b"\xe2\x82a"), 3);
         assert_eq!(py_len("ሰላም".as_bytes()), 3);
+    }
+
+    #[test]
+    fn conversions() {
+        // raw.decode("utf-8", "surrogateescape"): a surrogate's 3 bytes are 3 escapes.
+        assert_eq!(
+            decode_surrogateescape(b"a\xed\xb2\x80"),
+            b"a\xed\xb3\xad\xed\xb2\xb2\xed\xb2\x80"
+        );
+        assert_eq!(py_len(&decode_surrogateescape(b"a\xed\xb2\x80")), 4);
+        assert_eq!(
+            decode_surrogateescape(b"\xc0\x80"),
+            b"\xed\xb3\x80\xed\xb2\x80"
+        );
+        assert_eq!(decode_surrogateescape("ሰ".as_bytes()), "ሰ".as_bytes());
+        // _utf8: escapes back to bytes, unless another surrogate is there.
+        assert_eq!(
+            py_utf8(&decode_surrogateescape(b"a\xff\xed\xa0\x80")),
+            b"a\xff\xed\xa0\x80"
+        );
+        assert_eq!(
+            py_utf8(b"\xed\xb3\xbf\xed\xa0\x80"),
+            b"\xed\xb3\xbf\xed\xa0\x80"
+        );
+        assert_eq!(py_utf8(b"\xed\xb3\xbf"), b"\xff");
     }
 
     #[test]

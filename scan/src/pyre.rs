@@ -13,9 +13,9 @@
 //! - `.`, `^`, `$`, `\A`, `\Z`, `\b` and `\B` become explicit classes and assertions, so
 //!   MULTILINE and DOTALL are resolved here too, and VERBOSE is handled by the parser.
 //!
-//! Text patterns match bytes in `_utf8` form, as Python's `str`: when the subject is not
-//! valid UTF-8, each lone surrogate and each byte that is not UTF-8 is one character (see
-//! text.rs), matched by `.` and negated classes and by nothing else, as in Python. They are
+//! Text patterns match texts in their internal form (surrogatepass UTF-8, see text.rs), as
+//! Python's `str`: each lone surrogate (and each malformed byte) is one character, matched
+//! by `.` and negated classes and by nothing else, as in Python. They are
 //! matched by mapping each to a private-use code point (U+10F800 + its offset in the
 //! surrogate block) in a copy of the subject, and offsets are mapped back. A subject that
 //! holds both such a character and a real one from U+10F800..U+10FFFF may see the two
@@ -2002,10 +2002,12 @@ mod tests {
     fn invalid_utf8_text() {
         assert_eq!(spans("abc", b"\xff\xfeabc"), vec![(2, 5)]);
         // Each invalid byte, and a lone surrogate's 3 bytes, is one character.
-        assert_eq!(
-            spans(".", b"\xff\xed\xa0\x80"),
-            vec![(0, 1), (1, 2), (2, 3), (3, 4)]
-        );
+        assert_eq!(spans(".", b"\xff\xed\xa0\x80"), vec![(0, 1), (1, 4)]);
+        // A raw body as Python views it: each byte of a surrogate sequence is escaped.
+        let body = crate::text::decode_surrogateescape(b"ab\xed\xb2\x80cd");
+        assert_eq!(crate::text::py_len(&body), 7);
+        assert_eq!(spans("b.c", &body), vec![]);
+        assert_eq!(spans("b...c", &body), vec![(1, 12)]);
         assert_eq!(spans(".", b"a\xed\xa0\x80b"), vec![(0, 1), (1, 4), (4, 5)]);
         assert_eq!(spans(r"\w+", b"ab\xed\xa0\x80cd"), vec![(0, 2), (5, 7)]);
         assert_eq!(spans(r"[^a]", b"a\xffb"), vec![(1, 2), (2, 3)]);

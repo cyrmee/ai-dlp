@@ -122,14 +122,23 @@ def require_module():
     return mod
 
 
+def wtf8(text: str) -> bytes:
+    """A text as it crosses to the engine: its surrogatepass UTF-8 bytes (exact round trip)."""
+    return text.encode("utf-8", "surrogatepass")
+
+
+def from_wtf8(data: bytes) -> str:
+    """A text the engine returns (surrogatepass UTF-8)."""
+    return data.decode("utf-8", "surrogatepass")
+
+
 def python_texts(case: Case) -> list[str]:
-    """The texts the Python scanner scans for a case (texts_of), each in the form the engine
-    sees it: _from_utf8 of its _utf8 bytes. Empty when texts_of raises ScanError."""
+    """The texts the Python scanner scans for a case (texts_of), as Python holds them.
+    Empty when texts_of raises ScanError."""
     try:
-        texts = dlp.texts_of(case.body, case.content_type)
+        return dlp.texts_of(case.body, case.content_type)
     except dlp.ScanError:
         return []
-    return [dlp._from_utf8(dlp._utf8(t)) for t in texts]
 
 
 # --- the unit-test suite --------------------------------------------------------------

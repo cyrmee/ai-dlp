@@ -10,6 +10,7 @@ use sha2::Sha256;
 
 use crate::pypatterns;
 use crate::pyre::{escape, Error, Rx};
+use crate::text::py_utf8;
 
 /// Characters of the fingerprint that make a marker's id (`MARKER_ID_LEN` in ai_dlp.py).
 pub const MARKER_ID_LEN: usize = 4;
@@ -19,11 +20,13 @@ const PREFIX: &str = concat!("[", "REDACTED", ":");
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// HMAC-SHA256 of `value` under `key`, as lowercase hex.
+/// `fingerprint(value)`: HMAC-SHA256 under `key` of `_utf8(value)` (value is a text), as
+/// lowercase hex.
 pub fn fingerprint(key: &[u8], value: &[u8]) -> String {
+    let value = py_utf8(value);
     let mut mac =
         <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
-    mac.update(value);
+    mac.update(&value);
     let digest = mac.finalize().into_bytes();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -152,6 +155,21 @@ mod tests {
             fingerprint(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn fingerprint_hashes_python_utf8() {
+        let key = [3u8; 32];
+        // The text "\udcff" (a raw 0xFF byte as Python views it) hashes as the byte 0xFF.
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
+        mac.update(b"\xff");
+        let want: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(fingerprint(&key, b"\xed\xb3\xbf"), want);
     }
 
     #[test]

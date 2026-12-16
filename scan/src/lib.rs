@@ -1,6 +1,7 @@
 //! aidlp_scan: ai-dlp's scanner as a Python extension module.
 //!
-//! Text crosses the boundary as bytes in the form `_utf8()` in core/ai_dlp.py writes.
+//! Text crosses the boundary as bytes in surrogatepass form: `text.encode("utf-8",
+//! "surrogatepass")` (see text.rs).
 
 pub mod checks;
 pub mod marker;
@@ -104,6 +105,16 @@ mod parity {
     #[pyfunction]
     fn py_len(s: &[u8]) -> usize {
         text::py_len(s)
+    }
+
+    #[pyfunction]
+    fn decode_surrogateescape<'py>(py: Python<'py>, raw: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &text::decode_surrogateescape(raw))
+    }
+
+    #[pyfunction]
+    fn py_utf8<'py>(py: Python<'py>, text: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &text::py_utf8(text))
     }
 
     #[pyfunction]
@@ -277,6 +288,8 @@ mod parity {
         m.add_function(wrap_pyfunction!(char_table, &m)?)?;
         m.add_function(wrap_pyfunction!(py_chars, &m)?)?;
         m.add_function(wrap_pyfunction!(py_len, &m)?)?;
+        m.add_function(wrap_pyfunction!(decode_surrogateescape, &m)?)?;
+        m.add_function(wrap_pyfunction!(py_utf8, &m)?)?;
         m.add_function(wrap_pyfunction!(verhoeff_ok, &m)?)?;
         m.add_function(wrap_pyfunction!(luhn_ok, &m)?)?;
         m.add_function(wrap_pyfunction!(card_ok, &m)?)?;

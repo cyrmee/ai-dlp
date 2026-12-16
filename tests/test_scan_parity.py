@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
-                        corpus_cases, fuzz_cases, python_texts)
+                        corpus_cases, fuzz_cases, python_texts, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
@@ -34,13 +34,13 @@ class MarkerParity(unittest.TestCase):
 
     def test_fingerprint_parity(self):
         for v in ["Zebra7731", "ሰላም", "\ud83d", "a\udcffb", "x" * 5000]:
-            self.assertEqual(self.mod._parity.fingerprint(self.key, dlp._utf8(v)), dlp.fingerprint(v))
+            self.assertEqual(self.mod._parity.fingerprint(self.key, wtf8(v)), dlp.fingerprint(v))
 
     def test_placeholder_parity(self):
         for ids in (False, True):
             dlp.MARKER_IDS = ids
             for rule, v in [("known-secret", "Zebra7731"), ("aws-access-token", "AKIA" + "Q" * 16), ("x", None)]:
-                self.assertEqual(self.mod._parity.placeholder(self.key, ids, rule, None if v is None else dlp._utf8(v)),
+                self.assertEqual(self.mod._parity.placeholder(self.key, ids, rule, None if v is None else wtf8(v)),
                                  dlp.placeholder(rule, v))
 
     def test_engine_constructor(self):
@@ -48,30 +48,13 @@ class MarkerParity(unittest.TestCase):
         self.mod.Engine(self.key, False, ["gitleaks"], 1, 1 << 20, 5.0)
 
 
-def byte_offsets(text: str, b: bytes | None = None) -> list[int]:
-    """offs[i]: where character i of text starts in b, default _utf8(text) (len(text) + 1
-    entries). text must be _from_utf8(b): lone surrogates are 3 bytes when b decodes with
-    surrogatepass, otherwise every surrogate is an escaped byte (1 byte)."""
-    b = dlp._utf8(text) if b is None else b
-    if len(b) == len(text):
-        return list(range(len(text) + 1))
-    try:
-        b.decode("utf-8", "surrogatepass")
-        escaped = False
-    except UnicodeDecodeError:
-        escaped = True
-
+def byte_offsets(text: str) -> list[int]:
+    """offs[i]: where character i of text starts in wtf8(text) (len(text) + 1 entries)."""
     def size(c):
         o = ord(c)
-        if o < 0x80:
-            return 1
-        if o < 0x800:
-            return 2
-        if 0xD800 <= o <= 0xDFFF:
-            return 1 if escaped else 3
-        return 3 if o < 0x10000 else 4
+        return 1 if o < 0x80 else 2 if o < 0x800 else 3 if o < 0x10000 else 4
     offs = [0, *itertools.accumulate(map(size, text))]
-    assert offs[-1] == len(b), "text is not in _from_utf8 form"
+    assert offs[-1] == len(wtf8(text)), "a surrogate pair held as two characters"
     return offs
 
 
@@ -197,16 +180,49 @@ class TextParity(unittest.TestCase):
 
     def test_py_chars_match_python(self):
         rng = random.Random(11)
-        samples = [b"", b"abc", "ሰላም 😀".encode(), dlp._utf8("a\ud83db"), dlp._utf8("\udcff\ud800x"),
-                   b"\xed\xa0\x80", b"\xed\xa0\x80\xff", b"\xe2\x82a", b"\xf0\x9f\x98", b"\xc0\xaf"]
+        texts = ["", "abc", "ሰላም 😀", "a\ud83db", "\udcff\ud800x", "\udced\udcb2\udc80", "\udc80"]
         for _ in range(3000):
-            parts = [rng.choice((bytes([rng.randrange(256)]), "ሰ".encode(), b"a", "😀".encode(), b"\xed\xb0\x80",
-                                 "é".encode()[:1], b"\n")) for _ in range(rng.randint(0, 12))]
-            samples.append(b"".join(parts))
-        for b in samples:
-            want = [ord(c) for c in dlp._from_utf8(b)]
-            self.assertEqual(self.p.py_chars(b), want, b)
-            self.assertEqual(self.p.py_len(b), len(want), b)
+            texts.append("".join(rng.choice(("a", "ሰ", "😀", "\ud83d", "\udcff", "\udc80", "\n", "é"))
+                                 for _ in range(rng.randint(0, 12))))
+        for t in texts:
+            self.assertEqual(self.p.py_chars(wtf8(t)), [ord(c) for c in t], ascii(t))
+            self.assertEqual(self.p.py_len(wtf8(t)), len(t), ascii(t))
+
+    def raw_samples(self):
+        """Raw bodies: every case body, fuzz bodies, and hand-made invalid sequences."""
+        hand = [b"\xed\xa0\x80", b"\xed\xb2\x80", b"\xc0\x80", b"\xf5\x80\x80\x80", b"\xe2\x82", b"\x80", b"\xff",
+                b"a\xe2\x82a", b"\xf0\x9f\x98", b"\xf4\x90\x80\x80", b"\xe0\x80\x80", b"\xf8\x88\x80\x80\x80",
+                b"\xfc\x84\x80\x80\x80\x80", "ሰ".encode() + b"\xed\xb3\xbf" + "😀".encode()]
+        rng = random.Random(12)
+        rand = [bytes(rng.randrange(256) for _ in range(rng.randint(0, 40))) for _ in range(2000)]
+        cases = corpus_cases() + fuzz_cases(61, 300) + fuzz_cases(71, 500) + suite_cases()
+        return hand + rand + [c.body for c in cases]
+
+    def test_decode_surrogateescape(self):
+        for raw in self.raw_samples():
+            text = raw.decode("utf-8", "surrogateescape")
+            self.assertEqual(from_wtf8(self.p.decode_surrogateescape(raw)), text, raw[:60])
+            self.assertEqual(self.p.py_len(self.p.decode_surrogateescape(raw)), len(text), raw[:60])
+
+    def test_py_utf8(self):
+        texts = ["", "abc", "\udcff", "a\udc80b", "\ud83d", "\udcff\ud83d", "\udc7f", "ሰ\udced\udcb2\udc80"]
+        texts += [raw.decode("utf-8", "surrogateescape") for raw in self.raw_samples()[:2100]]
+        texts += [t for c in fuzz_cases(61, 300) for t in python_texts(c)]
+        for t in texts:
+            self.assertEqual(self.p.py_utf8(wtf8(t)), dlp._utf8(t), ascii(t[:60]))
+
+    def test_raw_body_view_like_python(self):
+        # The reviewer's probe: a body that is UTF-8 apart from a surrogate's 3-byte form.
+        # Python views it with surrogateescape: 3 characters, not 1.
+        body = b'{"k": "ab\xed\xb2\x80cd"}'
+        text = body.decode("utf-8", "surrogateescape")
+        view = self.p.decode_surrogateescape(body)
+        self.assertEqual(self.p.py_len(view), len(text))
+        self.assertEqual(len(text), 16)
+        offs = byte_offsets(text)
+        for pattern in (r'[^\s"]{7}', "b.c", "b...c", "."):
+            want = [py_groups(m, offs) for m in re.finditer(pattern, text)]
+            self.assertEqual(self.p.regex_finditer(pattern, 0, view), want, pattern)
 
     def test_check_digits(self):
         rng = random.Random(7)
@@ -233,10 +249,10 @@ class TextParity(unittest.TestCase):
         for t in [M + "known-secret]", M + "known-secret:3f9a]", M + "<pw>]",
                   M + "url-" + M + "password-like:23b3]zz]", M + "email-address:abcd]x" + M + "token-like]",
                   "no marker", M + "known-secret:3F9A]", "ሰ" + M + "basic-auth]\ud83d"]:
-            self.assertEqual(self.p.is_own_marker(dlp._utf8(t), labels), dlp.is_own_marker(t), t)
-            self.assertEqual(self.p.without_markers(dlp._utf8(t + " x"), labels),
-                             dlp._utf8(dlp._without_markers(t + " x", dlp.MARKER_LABELS)), t)
-            self.assertEqual(self.p.without_markers(dlp._utf8(t), []), dlp._utf8(t))
+            self.assertEqual(self.p.is_own_marker(wtf8(t), labels), dlp.is_own_marker(t), t)
+            self.assertEqual(self.p.without_markers(wtf8(t + " x"), labels),
+                             wtf8(dlp._without_markers(t + " x", dlp.MARKER_LABELS)), t)
+            self.assertEqual(self.p.without_markers(wtf8(t), []), wtf8(t))
 
     def test_quote_unquote(self):
         from urllib.parse import quote, quote_plus, unquote, unquote_plus
@@ -248,11 +264,11 @@ class TextParity(unittest.TestCase):
                                               "%a9", "%ED%A0", "%80", "~", "/", "é"))
                                  for _ in range(rng.randint(0, 12))))
         for t in texts:
-            b = dlp._utf8(t)
-            self.assertEqual(self.p.unquote(b), dlp._utf8(unquote(t)), t)
-            self.assertEqual(self.p.unquote_plus(b), dlp._utf8(unquote_plus(t)), t)
-            self.assertEqual(self.p.quote(b), quote(b, safe="").encode(), t)
-            self.assertEqual(self.p.quote_plus(b), quote_plus(b, safe="").encode(), t)
+            self.assertEqual(self.p.unquote(wtf8(t)), wtf8(unquote(t)), t)
+            self.assertEqual(self.p.unquote_plus(wtf8(t)), wtf8(unquote_plus(t)), t)
+            b = dlp._utf8(t)     # ai_dlp quotes _utf8(value): the engine quotes py_utf8(text)
+            self.assertEqual(self.p.quote(self.p.py_utf8(wtf8(t))), quote(b, safe="").encode(), t)
+            self.assertEqual(self.p.quote_plus(self.p.py_utf8(wtf8(t))), quote_plus(b, safe="").encode(), t)
 
     def test_every_pattern_compiles(self):
         names = [n for n, _ in iter_patterns(dlp)]
@@ -282,7 +298,7 @@ class TextParity(unittest.TestCase):
                 if ms and i not in offsets:
                     offsets[i] = byte_offsets(t)
                 want = [py_groups(m, offsets.get(i)) for m in ms]
-                got = self.p.pattern_finditer(name, dlp._utf8(t))
+                got = self.p.pattern_finditer(name, wtf8(t))
                 if got != want:
                     failures.append((name, t[:80], want[:3], got[:3]))
         self.assertEqual(failures[:10], [], f"{len(failures)} mismatches")
@@ -308,8 +324,7 @@ class TextParity(unittest.TestCase):
                     full = rx.fullmatch(b)
                     first = rx.match(b)
                 else:
-                    t = dlp._from_utf8(dlp._utf8(t))
-                    subject, offs = dlp._utf8(t), byte_offsets(t)
+                    subject, offs = wtf8(t), byte_offsets(t)
                     ms = list(rx.finditer(t))
                     want = [py_groups(m, offs) for m in ms]
                     full, first = rx.fullmatch(t), rx.match(t)
@@ -333,7 +348,7 @@ class TextParity(unittest.TestCase):
                 continue
             for t in texts:
                 offs = byte_offsets(t)
-                b = dlp._utf8(t)
+                b = wtf8(t)
                 starts = {0, len(t), len(t) // 3} | {m.start() for m in itertools.islice(rx.finditer(t), 5)}
                 for pos in sorted(starts):
                     m = rx.match(t, pos)
@@ -351,12 +366,11 @@ class TextParity(unittest.TestCase):
         """The engine's finditer gives Python's spans for pattern on every subject (str)."""
         rx = re.compile(pattern, flags)
         for t in subjects:
-            t = dlp._from_utf8(dlp._utf8(t))
             if isinstance(pattern, bytes):
                 b = t.encode("utf-8", "surrogateescape")
                 want = [py_groups(m) for m in rx.finditer(b)]
             else:
-                b = dlp._utf8(t)
+                b = wtf8(t)
                 offs = byte_offsets(t)
                 want = [py_groups(m, offs) for m in rx.finditer(t)]
             self.assertEqual(self.p.regex_finditer(pattern, flags, b), want, (pattern, flags, t))
@@ -372,7 +386,7 @@ class TextParity(unittest.TestCase):
             want = [m.span() for m in rx.finditer(subject)]
             offs = byte_offsets(subject)
             want = [[(offs[s], offs[e])] for s, e in want]
-            if self.p.regex_finditer(re.escape(c), re.I, dlp._utf8(subject)) != want:
+            if self.p.regex_finditer(re.escape(c), re.I, wtf8(subject)) != want:
                 failures.append(f"U+{ord(c):04X}")
         self.assertEqual(failures, [])
         everything = "".join(chr(c) for c in range(0x110000))
@@ -401,19 +415,21 @@ class TextParity(unittest.TestCase):
                 self.check_regex(pattern.encode("latin-1"), flags & ~re.A, bsubjects)
 
     def test_invalid_utf8_like_python(self):
-        # A lone surrogate (3-byte form) or a byte that is not UTF-8 is one character, like
-        # Python's: not \w, \d or \s, but matched by "." and negated classes.
+        # A lone surrogate is one character, like Python's: not \w, \d or \s, but matched
+        # by "." and negated classes. Raw bodies are viewed as Python views them
+        # (surrogateescape: each byte outside valid UTF-8 is one character).
         bodies = [b"ab\xed\xa0\x80cd", b"\xff\xfeabc", b"x\xed\xb3\xbfy z", b"\xe2\x82 a\xe2\x82\xac",
                   b"\xed\xa0\x80\xff", "ሰ".encode() + b"\xc3" + "ላ".encode()]
+        texts = ["ab\ud800cd", "x\udcffy z", "\ud83d", "a\udc80\ud800b"]
         for pattern in (".", "[^a]", "\\w+", "\\W", "\\b", "\\B", ".{2}", "a.c", "b.?c", "\\S+", "[^\\w]+", "(?<=.)x",
                         "[\\ud800-\\udbff]", "[\\udc80-\\udcff]+", "\\w\\b.", "$", "(?s).*"):
             rx = re.compile(pattern)
-            for b in bodies:
-                t = dlp._from_utf8(b)
-                offs = byte_offsets(t, b)
+            subjects = [(b.decode("utf-8", "surrogateescape"), self.p.decode_surrogateescape(b)) for b in bodies]
+            subjects += [(t, wtf8(t)) for t in texts]
+            for t, b in subjects:
+                offs = byte_offsets(t)
                 want = [py_groups(m, offs) for m in rx.finditer(t)]
-                self.assertEqual(self.p.regex_finditer(pattern, 0, b), want, (pattern, b))
-
+                self.assertEqual(self.p.regex_finditer(pattern, 0, b), want, (pattern, ascii(t)))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
