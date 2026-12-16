@@ -56,9 +56,14 @@ from urllib.parse import unquote, quote, quote_plus, unquote_plus, urlsplit
 
 import re
 
+# A scan worker (this file run with --worker) never touches mitmproxy: importing it would
+# cost each worker about 30 MB for nothing.
+_IS_WORKER = __name__ == "__main__" and sys.argv[1:] == ["--worker"]
 try:
+    if _IS_WORKER:
+        raise ImportError
     from mitmproxy import http
-except ImportError:  # allows unit-testing without mitmproxy installed
+except ImportError:  # workers, and unit tests without mitmproxy installed
     http = None
 
 def _default_dirs() -> tuple[Path, Path]:
@@ -3140,13 +3145,27 @@ class WorkerPool:
             self.busy[i] -= 1
 
 
+def _release_memory() -> None:
+    """Give the memory a big request needed back to the system after it is done (glibc
+    keeps freed memory for reuse otherwise, so a worker stays at its largest request's
+    size). Linux with glibc only; elsewhere nothing happens."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 def _worker_main() -> int:
     """The scan worker loop (ai_dlp.py --worker)."""
     global GITLEAKS_CMD, GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(message)s")
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr   # nothing else may write to the frame pipe
-    init = _recv_frame(stdin)
+    try:
+        init = _recv_frame(stdin)
+    except EOFError:   # the proxy stopped before this worker was used
+        return 0
     GITLEAKS_CMD = list(init["gitleaks_cmd"])
     GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS = Path(init["gitleaks_config"]), Path(init["policy_dir"]), init["marker_ids"]
     gitleaks, ocr = Gitleaks(), OCR()
@@ -3167,7 +3186,10 @@ def _worker_main() -> int:
         except Exception as e:
             log.exception("ai-dlp: scan worker error")
             reply = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        del job
         _send_frame(stdout, reply)
+        del reply
+        _release_memory()
 
 
 VAULT_MAX = 2_000            # markers remembered per account for reveal

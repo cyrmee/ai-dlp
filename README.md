@@ -214,7 +214,7 @@ ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a ch
 - `ai-dlp check-config`: finds unknown settings and typos in `options.conf`, invalid lines in `domains.txt` and `allow.txt`, domains the CA does not cover yet, and errors in `gitleaks.toml`. The proxy also logs unknown settings when it loads them.
 - `ai-dlp pii [CATEGORY on|off | email-allow DOMAIN,...]`: see Other personal data above.
 - `ai-dlp containers [on|off]` and `ai-dlp team ...` (Linux): see Containers and Team policy above.
-- `ai-dlp workers [auto|N]` (Linux; elsewhere `scan-workers = N` in `options.conf`): how many processes scan requests in parallel. The default, `auto`, is half the CPU cores, at most 6. Each conversation stays with one worker, so its earlier turns are not scanned again. Each worker uses roughly 40 MB more memory, and `0` scans in the proxy itself. A worker that crashes or hangs is replaced, and the request is scanned in the proxy instead.
+- `ai-dlp workers [auto|N]` (Linux; elsewhere `scan-workers = N` in `options.conf`): how many processes scan requests in parallel. The default, `auto`, is half the CPU cores, at most 6. Each conversation stays with one worker, so its earlier turns are not scanned again. Each worker uses about 35 MB when idle and about 50 MB after big requests, and `0` scans in the proxy itself. A worker that crashes or hangs is replaced, and the request is scanned in the proxy instead.
 - `ai-dlp add-secrets FILE...`: add your own secret values to the exact-match list.
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - On Linux, `--pass` also reads your `pass` store.
