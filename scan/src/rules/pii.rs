@@ -11,7 +11,7 @@ use crate::cache::Lru;
 use crate::checks::{card_ok, iban_ok};
 use crate::extract::{back_chars, ScanError};
 use crate::pypatterns as pp;
-use crate::pyre::Rx;
+use crate::pyre::{Prepared, Rx};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -98,13 +98,18 @@ pub fn email_exempt(address: &[u8], allow_domains: &[&str]) -> Result<bool, Scan
 }
 
 /// `_login_not_email(text, start, end)`: user@host is a login, not an email address.
-fn login_not_email(text: &[u8], start: usize, end: usize) -> Result<bool, ScanError> {
-    // this line only, and at most 300 characters
-    let line = text[..start]
+fn login_not_email(
+    text: &[u8],
+    prep: &Prepared,
+    start: usize,
+    end: usize,
+) -> Result<bool, ScanError> {
+    // this line only, and at most 300 characters: the newline is looked for in those only
+    let window = back_chars(text, start, 300);
+    let from = text[window..start]
         .iter()
         .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1);
-    let from = line.max(back_chars(text, start, 300));
+        .map_or(window, |i| window + i + 1);
     let before = &text[from..start];
     if url_user_before().search_at(before, 0)?.is_some()
         || ssh_before().search_at(before, 0)?.is_some()
@@ -112,7 +117,7 @@ fn login_not_email(text: &[u8], start: usize, end: usize) -> Result<bool, ScanEr
         return Ok(true);
     }
     // user@host:path, as an argument (after a space or a quote) of scp, rsync, git, ...
-    Ok(remote_path_after().match_at(&text[end..], 0)?.is_some()
+    Ok(remote_path_after().match_in(prep, end)?.is_some()
         && matches!(before.last(), Some(b' ' | b'\t' | b'"' | b'\''))
         && copy_command().search_at(before, 0)?.is_some())
 }
@@ -124,7 +129,7 @@ fn url_password_spans(text: &[u8]) -> Result<HashSet<(usize, usize)>, ScanError>
         .find(|r| r.name == "url-password")
         .expect("the url-password rule exists");
     let mut spans = HashSet::new();
-    for m in rule.rx.captures_iter(text)? {
+    for m in rule.rx.captures_iter_in(&Prepared::text(text))? {
         let Some((a, b)) = m.get(1) else { continue };
         let pw = &text[a..b];
         if !(placeholders().match_at(pw, 0)?.is_some()
@@ -143,16 +148,17 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// `_pii_candidates(text)`: (rule, value) for every match that passes its checks.
 fn pii_candidates(text: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, ScanError> {
+    let prep = Prepared::text(text);
     let mut out = Vec::new();
     let mut url_passwords: Option<HashSet<(usize, usize)>> = None;
     let has_scheme = contains(text, b"://");
     for (rule, rx) in pii_rx() {
         let rule: &'static str = rule;
-        for m in rx.captures_iter(text)? {
+        for m in rx.captures_iter_in(&prep)? {
             let (a, b) = m.get(1).expect("every personal-data pattern has a group 1");
             let value = &text[a..b];
             if rule == "email-address" {
-                if login_not_email(text, a, b)? {
+                if login_not_email(text, &prep, a, b)? {
                     continue; // ssh://user@host, ssh user@host, user@host:/path
                 }
                 if has_scheme {
@@ -174,7 +180,7 @@ fn pii_candidates(text: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, ScanError
                 }
             }
             if rule == "et-phone"
-                && (time_after().match_at(&text[b..], 0)?.is_some()
+                && (time_after().match_in(&prep, b)?.is_some()
                     || date_and_hour().match_at(value, 0)?.is_some())
             {
                 continue; // 09...:45: a date and a time

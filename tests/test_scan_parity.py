@@ -1286,5 +1286,81 @@ class PiiParity(unittest.TestCase):
         self.assertEqual(self.p.pii_scan([], ["et-phone"], []), [])
 
 
+class PerfParity(unittest.TestCase):
+    """Big texts: Rust takes at most twice what Python takes, plus half a second. A text with
+    one lone surrogate is not valid UTF-8 for the regex engine, which must not cost
+    O(rest of the text) per match."""
+
+    def setUp(self):
+        self.p = require_module()._parity
+        self.rng = random.Random(77)
+
+    def digits(self, k):
+        return "".join(self.rng.choice(string.digits) for _ in range(k))
+
+    def word(self):
+        return "".join(self.rng.choice(string.ascii_lowercase) for _ in range(self.rng.randint(3, 9)))
+
+    def phones_and_emails(self, size, sep):
+        parts, n = [], 0
+        while n < size:
+            part = self.rng.choice((lambda: "09" + self.digits(8),
+                                    lambda: f"{self.word()}.{self.word()}@mail-{self.word()}.et",
+                                    lambda: self.word()))()
+            parts.append(part)
+            n += len(part) + len(sep)
+        return sep.join(parts)
+
+    def timed(self, f):
+        t = time.perf_counter()
+        out = f()
+        return out, time.perf_counter() - t
+
+    def check(self, name, texts, rust, python):
+        want, py_t = self.timed(python)
+        got, rs_t = self.timed(rust)
+        print(f"{name}: python {py_t:.3f}s rust {rs_t:.3f}s")
+        self.assertEqual(got, want, name)
+        self.assertLessEqual(rs_t, 2 * py_t + 0.5, name)
+
+    def pii(self, name, text):
+        raw = [wtf8(text)]
+        enabled = sorted(dlp.PII_DEFAULT)
+        self.check(name, [text],
+                   lambda: sorted((r, bytes(v)) for r, v in self.p.pii_scan(raw, enabled, [])),
+                   lambda: sorted((r, wtf8(v)) for r, v in dlp.pii_scan([text], dlp.PII_DEFAULT, ())))
+
+    def test_pii_phones_and_emails_with_a_surrogate(self):
+        self.pii("pii 300 KB + surrogate", self.phones_and_emails(300_000, "\n") + "\udc80")
+        self.pii("pii 300 KB, surrogate first", "\udc80" + self.phones_and_emails(300_000, " "))
+
+    def test_pii_one_long_line(self):
+        self.pii("pii 1 MB one line", self.phones_and_emails(1_000_000, " "))
+        self.pii("pii 1 MB one line + surrogate", self.phones_and_emails(1_000_000, " ") + "\udc80")
+
+    def test_fallback_scan_big_text(self):
+        parts = [f"password={self.word()}{self.digits(3)} " if self.rng.random() < .05
+                 else f"https://u:{self.word()}{self.digits(2)}@h.et/ " if self.rng.random() < .05 else self.word() + " "
+                 for _ in range(100_000)]
+        text = "".join(parts)
+        for name, t in (("fallback 1 MB", text), ("fallback 1 MB + surrogate", text + "\udc80")):
+            raw = [wtf8(t)]
+            self.check(name, [t],
+                       lambda: sorted((r, bytes(v)) for r, v in self.p.fallback_scan(raw, [])),
+                       lambda: sorted((r, wtf8(v)) for r, v in dlp.fallback_scan([t])))
+
+    def test_id_plausible_many_unlabelled_numbers(self):
+        while True:
+            secret = self.digits(12)
+            if not dlp.verhoeff_ok(secret):
+                break
+        for suffix in ("", "\udc80"):
+            t = (" ".join("alpha beta " + secret for _ in range(60_000)) + suffix)   # no ID label before any of them
+            raw = [wtf8(t)]
+            self.check("id_plausible" + (" + surrogate" if suffix else ""), [t],
+                       lambda: self.p.id_plausible(wtf8(secret), raw),
+                       lambda: dlp.id_plausible(secret, [t]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1713,6 +1713,29 @@ impl Subject<'_> {
     }
 }
 
+/// A subject prepared once (UTF-8 checked once; surrogates mapped once, with the offset
+/// map), for any number of searches and matches at any position: a lookup then costs what
+/// Python's `search(text, pos)` costs. Offsets are those of the original text.
+pub struct Prepared<'a> {
+    sub: Subject<'a>,
+    bytes: bool,
+}
+
+impl<'a> Prepared<'a> {
+    /// `s` as a subject of a text pattern (`bytes` false) or of a bytes pattern.
+    pub fn new(s: &'a [u8], bytes: bool) -> Prepared<'a> {
+        Prepared {
+            sub: subject(s, bytes),
+            bytes,
+        }
+    }
+
+    /// `s` as the subject of a text (str) pattern.
+    pub fn text(s: &'a [u8]) -> Prepared<'a> {
+        Prepared::new(s, false)
+    }
+}
+
 fn subject(s: &[u8], bytes: bool) -> Subject<'_> {
     if bytes || std::str::from_utf8(s).is_ok() {
         return Subject {
@@ -1910,14 +1933,27 @@ impl Rx {
         out
     }
 
+    fn check_kind(&self, p: &Prepared) -> Result<(), Error> {
+        if p.bytes != self.bytes {
+            return err("a prepared subject of the other kind (text or bytes)");
+        }
+        Ok(())
+    }
+
     /// Like Python's `search(s, pos)`.
     pub fn search_at(&self, s: &[u8], pos: usize) -> Result<Option<Caps>, Error> {
-        let sub = subject(s, self.bytes);
+        self.search_in(&Prepared::new(s, self.bytes), pos)
+    }
+
+    /// `search_at` on a prepared subject.
+    pub fn search_in(&self, p: &Prepared, pos: usize) -> Result<Option<Caps>, Error> {
+        self.check_kind(p)?;
+        let sub = &p.sub;
         let start = sub.to_work(pos);
         if start > sub.work.len() {
             return Ok(None);
         }
-        self.exec(&sub, Variant::Search, start)
+        self.exec(sub, Variant::Search, start)
     }
 
     /// The span of the first match at or after `pos`.
@@ -1932,12 +1968,18 @@ impl Rx {
 
     /// Like Python's `match(s, pos)`: a match starting exactly at `pos`.
     pub fn match_at(&self, s: &[u8], pos: usize) -> Result<Option<Caps>, Error> {
-        let sub = subject(s, self.bytes);
+        self.match_in(&Prepared::new(s, self.bytes), pos)
+    }
+
+    /// `match_at` on a prepared subject.
+    pub fn match_in(&self, p: &Prepared, pos: usize) -> Result<Option<Caps>, Error> {
+        self.check_kind(p)?;
+        let sub = &p.sub;
         let start = sub.to_work(pos);
         if start > sub.work.len() {
             return Ok(None);
         }
-        self.exec(&sub, Variant::Anchored, start)
+        self.exec(sub, Variant::Anchored, start)
     }
 
     /// Like Python's `fullmatch(s)`.
@@ -1948,25 +1990,31 @@ impl Rx {
 
     /// Like Python's `finditer(s)`: every match with its groups.
     pub fn captures_iter(&self, s: &[u8]) -> Result<Vec<Caps>, Error> {
-        let sub = subject(s, self.bytes);
+        self.captures_iter_in(&Prepared::new(s, self.bytes))
+    }
+
+    /// `captures_iter` on a prepared subject.
+    pub fn captures_iter_in(&self, p: &Prepared) -> Result<Vec<Caps>, Error> {
+        self.check_kind(p)?;
+        let sub = &p.sub;
         let len = sub.work.len();
         let mut out = Vec::new();
         let mut pos = 0usize;
         let mut must_advance = false;
         while pos <= len {
             let m = if must_advance {
-                match self.exec(&sub, Variant::NonEmpty, pos)? {
+                match self.exec(sub, Variant::NonEmpty, pos)? {
                     Some(m) => Some(m),
                     None => {
                         let next = sub.next_char(pos, self.bytes);
                         if next > len {
                             break;
                         }
-                        self.exec(&sub, Variant::Search, next)?
+                        self.exec(sub, Variant::Search, next)?
                     }
                 }
             } else {
-                self.exec(&sub, Variant::Search, pos)?
+                self.exec(sub, Variant::Search, pos)?
             };
             let Some(m) = m else { break };
             let (s0, e0) = m.span();

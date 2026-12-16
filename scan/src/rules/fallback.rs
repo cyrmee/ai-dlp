@@ -4,7 +4,7 @@
 use super::{by_length, Hit};
 use crate::extract::{back_chars, ScanError};
 use crate::pypatterns as pp;
-use crate::pyre::Rx;
+use crate::pyre::{Prepared, Rx};
 use std::sync::OnceLock;
 
 macro_rules! rx {
@@ -73,8 +73,9 @@ pub fn fallback_scan(texts: &[Vec<u8>], only: &[&str]) -> Result<Vec<Hit>, ScanE
         .collect();
     for text in texts {
         let text = text.as_slice();
+        let prep = Prepared::text(text);
         for rule in &chosen {
-            for m in rule.rx.captures_iter(text)? {
+            for m in rule.rx.captures_iter_in(&prep)? {
                 // group None: the first alternative that matched (quoted or not)
                 let span = match rule.group {
                     Some(g) => m.get(g),
