@@ -954,3 +954,49 @@ def multipart_header_fuzz_cases(seed: int, n: int) -> list[Case]:
             body = body.replace(b"\r\n", b"\n")
         out.append(Case(id=f"mphdr:{seed}:{i}", body=body, content_type=ct))
     return out
+
+
+# --- the value matcher ------------------------------------------------------------------
+
+def matcher_edge_cases(seed: int = 10) -> list[tuple[str, list[str], list[str]]]:
+    """(id, texts, values) for the value matcher (_matcher) and the presence checks: the
+    edges of its boundaries, of markers and of values inside other values, and 5,000 values
+    at once. Every value is generated here."""
+    r = random.Random(seed)
+    m = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces
+    s = lambda n, abc=ALNUM: "".join(r.choice(abc) for _ in range(n))       # noqa: E731
+    dg = lambda n: str(r.randint(1, 9)) + s(n - 1, string.digits)           # noqa: E731
+    long_v, short_v, word = s(12), s(5, string.ascii_lowercase), s(4, string.ascii_lowercase)
+    fin, fan = dg(12), dg(16)
+    fan_grouped = " ".join(fan[i:i + 4] for i in range(0, 16, 4))
+    fin_in_fan = fan_grouped[:14]                     # the first three groups: a grouped FIN
+    cases = [
+        ("after a marker", [f"{m}known-secret]{long_v} {m}known-secret]{short_v} {m}password-like:3f9a]{fin}",
+                            f"x{m}known-secret]{short_v}x {m}known-secret:3f9a]{long_v}"], [long_v, short_v, fin]),
+        ("a value is a marker id", [f"key {m}known-secret:3f9a] then 3f9a and {m}not-a-label:3f9a]"], ["3f9a", "3f9a]", "f9a"]),
+        ("a value is a marker", [f"{m}known-secret] and {m}{word}]"], [f"{m}known-secret]", f"{m}{word}]", "known"]),
+        ("a value with a quote", [f'say "{short_v}" pa"{long_v} {word}"x', 'a"b c'], [f'pa"{long_v}', f'{word}"x', 'a"b', '"']),
+        ("short next to Ethiopic", [f"ሰ{short_v} ሰ {short_v}ሰ", f"ሰ {short_v} x", f"{short_v}፡"],
+         [short_v, "ሰ", "ሰ " + short_v]),
+        ("short next to a surrogate pair", [f"\U0001F600{short_v} {short_v}\U0001F600", f"\U0001F600 {short_v}"], [short_v]),
+        ("short next to a lone surrogate", [f"\ud83d{short_v} {short_v}\udc80 x\ud800y", f"{short_v}"], [short_v, "\ud800", f"x\ud800y"]),
+        ("FIN inside a grouped FAN", [f"fan {fan_grouped} fin {fin}", f"only {fin_in_fan}x", f"{fan_grouped}-1"],
+         [fan_grouped, fin_in_fan, fin, fan]),
+        ("number after a dot, before .5", [f"v.{fin} {fin}.5 {fin}. ({fin}) -{fin} {fin}_ \\n{fin}", f"{fin}.x {fin}.5x a{fin}"], [fin]),
+        ("prefixes back off", [f"{word}{word} {word}-{word}x {word}{word}{word}1 {word}"], [word, word + word, word * 3 + "1", word[:3]]),
+        ("regex specials", ["a.b*c (x) [y] {z} ^$ |p| \\q a+b?", "tab\there\nnl"],
+         ["a.b*c", "(x)", "[y]", "{z}", "^$", "|p|", "\\q", "a+b?", "\t", "tab\there\nnl"]),
+        ("non-ASCII long", ["пароль-" + long_v + " é" + long_v], ["пароль-" + long_v, "é" + long_v, long_v]),
+        ("numbers with dashes and spaces", [f"{fin[:4]}-{fin[4:8]}-{fin[8:]} and {fin[:4]} {fin[4:8]} {fin[8:]}"],
+         [f"{fin[:4]}-{fin[4:8]}-{fin[8:]}", f"{fin[:4]} {fin[4:8]} {fin[8:]}", fin[:4]]),
+        ("empty text and no values", ["", " "], []),
+    ]
+    many = set()
+    while len(many) < 5000:
+        k = r.random()
+        many.add(dg(r.choice((10, 12, 16))) if k < .2 else s(r.randint(4, 7)) if k < .4 else s(r.randint(8, 40)))
+    many = sorted(many)
+    picks = r.sample(many, 300)
+    text = " ".join(f"{s(3)} {v}" if i % 3 else f"{v}{s(2)}" for i, v in enumerate(picks))
+    cases.append(("5000 values", [text, text.upper(), "\udc80 " + text[:5000]], many))
+    return cases

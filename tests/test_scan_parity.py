@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
                         KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
-                        python_texts, suite_cases, wtf8, from_wtf8)
+                        matcher_edge_cases, python_texts, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
@@ -1472,6 +1472,273 @@ class LooseParity(unittest.TestCase):
             self.assertEqual(struct.pack("<d", self.p.entropy(wtf8(t))), struct.pack("<d", dlp._entropy(t)), t)
 
 
+def clear_python_presence_caches():
+    """Python's matcher, presence and segment caches, and re's own pattern cache."""
+    dlp._MATCHER_CACHE.clear()
+    dlp._PRESENCE.clear()
+    dlp._LAST_SEGMENTS.clear()
+    re.purge()
+
+
+class PresenceParity(unittest.TestCase):
+    """The value matcher (_matcher, built from the same pattern text) and the presence
+    checks: contains_secret, present_values, present_in_body, present_in_views."""
+
+    _cases = None
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @staticmethod
+    def labels():
+        return sorted(dlp.MARKER_LABELS)
+
+    @classmethod
+    def cases(cls):
+        """(id, body, texts, values): the values are Python's own findings on the case (rules,
+        personal data, loose patterns) and the case's listed and learned values; then the
+        matcher edge cases, with their texts in a JSON chat body (escaped and not)."""
+        if cls._cases is None:
+            out = []
+            for c in suite_cases() + corpus_cases() + fuzz_cases(61, 300):
+                texts = python_texts(c)
+                values = set(c.known) | {v for _, v in c.learned}
+                values |= {v for _, v in dlp.fallback_scan(texts)} | {v for _, v in dlp.pii_scan(texts, dlp.PII_RULES, ())}
+                try:
+                    values |= {v for _, v in dlp.audit_hits(c.body, c.content_type)}
+                except Exception:       # noqa: BLE001  (a body Python cannot read: no loose values)
+                    pass
+                out.append((c.id, c.body, texts, values))
+            for cid, texts, values in matcher_edge_cases():
+                for ascii_ in (True, False):
+                    body = json.dumps({"messages": [{"role": "user", "content": t} for t in texts]}, ensure_ascii=ascii_)
+                    out.append((f"edge:{cid}:{ascii_}", body.encode("utf-8", "surrogatepass"), texts, set(values)))
+            cls._cases = out
+        return cls._cases
+
+    @staticmethod
+    def py_finditer(rx, text, as_bytes):
+        out = []
+        for m in rx.finditer(text):
+            start = m.start() if as_bytes else len(wtf8(text[:m.start()]))
+            out.append((start, *[None if g is None else g if as_bytes else wtf8(g) for g in m.groups()]))
+        return out
+
+    def rust_finditer(self, split, as_bytes, find_all, markers_first, text, labels=None):
+        enc = dlp._utf8 if as_bytes else wtf8
+        numbers, short, long = ([enc(v) for v in vs] for vs in split)
+        got = self.p.matcher_finditer(numbers, short, long, as_bytes, find_all, markers_first, labels or self.labels(), text)
+        return [(s, *[None if g is None else bytes(g) for g in gs]) for s, *gs in got]
+
+    def check_matcher(self, cid, values, texts, bodies):
+        """Pattern text and every match, both modes, with and without find_all and markers_first."""
+        split = dlp._split(set(values))
+        for as_bytes, subjects in ((False, texts), (True, bodies)):
+            enc = dlp._utf8 if as_bytes else wtf8
+            for find_all in (False, True):
+                for markers_first in (False, True):
+                    rx = dlp._matcher(*split, as_bytes=as_bytes, find_all=find_all, markers_first=markers_first)
+                    want = rx.pattern if as_bytes else wtf8(rx.pattern)
+                    got = self.p.matcher_pattern(*([enc(v) for v in vs] for vs in split), as_bytes, find_all, markers_first, self.labels())
+                    self.assertEqual(bytes(got), want, (cid, as_bytes, find_all, markers_first))
+                    for s in subjects:
+                        self.assertEqual(self.rust_finditer(split, as_bytes, find_all, markers_first, s if as_bytes else wtf8(s)),
+                                         self.py_finditer(rx, s, as_bytes), (cid, as_bytes, find_all, markers_first, s[:200]))
+
+    def check_presence(self, cid, body, texts, values):
+        raw_texts, raw_values, labels = [wtf8(t) for t in texts], [wtf8(v) for v in values], self.labels()
+        want = sorted(wtf8(v) for v in dlp.present_values(texts, values))
+        for _ in range(2):      # the second run is answered from the matcher cache
+            self.assertEqual(sorted(map(bytes, self.p.present_values(raw_texts, raw_values, labels))), want, cid)
+        forms = sorted({f for v in values for f in dlp.encodings(v)})
+        want = sorted(dlp.present_in_body(body, forms))
+        for _ in range(2):      # the second run is answered from the presence cache
+            self.assertEqual(sorted(map(bytes, self.p.present_in_body(body, forms, labels))), want, cid)
+        for views in (texts, [dlp._without_markers(t, dlp.MARKER_LABELS) for t in texts]):
+            want = sorted(wtf8(v) for v in dlp.present_in_views(views, values))
+            for _ in range(2):
+                self.assertEqual(sorted(map(bytes, self.p.present_in_views([wtf8(v) for v in views], raw_values, labels))), want, cid)
+
+    def test_contains_secret(self):
+        n = 0
+        for cid, _body, texts, values in self.cases():
+            for v in values:
+                for t in texts:
+                    want = dlp.contains_secret(t, v)
+                    n += want
+                    self.assertEqual(self.p.contains_secret(wtf8(t), wtf8(v)), want, (cid, v, t[:200]))
+        self.assertGreater(n, 1000)
+
+    def test_present_values(self):
+        n = 0
+        for cid, _body, texts, values in self.cases():
+            want = sorted(wtf8(v) for v in dlp.present_values(texts, values))
+            n += len(want)
+            for _ in range(2):
+                got = sorted(map(bytes, self.p.present_values([wtf8(t) for t in texts], [wtf8(v) for v in values], self.labels())))
+                self.assertEqual(got, want, cid)
+        self.assertGreater(n, 1000)
+
+    def test_present_in_body(self):
+        n = 0
+        for cid, body, _texts, values in self.cases():
+            forms = sorted({f for v in values for f in dlp.encodings(v)})
+            want = sorted(dlp.present_in_body(body, forms))
+            n += len(want)
+            for _ in range(2):
+                self.assertEqual(sorted(map(bytes, self.p.present_in_body(body, forms, self.labels()))), want, cid)
+        self.assertGreater(n, 1000)
+
+    def test_present_in_views(self):
+        n = 0
+        for cid, _body, texts, values in self.cases():
+            for views in (texts, [dlp._without_markers(t, dlp.MARKER_LABELS) for t in texts]):
+                want = sorted(wtf8(v) for v in dlp.present_in_views(views, values))
+                n += len(want)
+                for _ in range(2):
+                    got = sorted(map(bytes, self.p.present_in_views([wtf8(v) for v in views], [wtf8(v) for v in values], self.labels())))
+                    self.assertEqual(got, want, cid)
+        self.assertGreater(n, 1000)
+
+    def test_matcher_edges(self):
+        for cid, texts, values in matcher_edge_cases():
+            bodies = [json.dumps({"messages": [{"content": t} for t in texts]}, ensure_ascii=a).encode("utf-8", "surrogatepass")
+                      for a in (True, False)] + [dlp._utf8(t) for t in texts]
+            self.check_matcher(cid, values, texts, bodies)
+            for body in bodies:
+                self.check_presence(cid, body, texts, set(values))
+
+    def test_matcher_fuzz(self):
+        """Values from a small alphabet (many prefixes of each other, boundaries, specials,
+        lone surrogates, Ethiopic), texts made of them, markers and JSON escapes: every match,
+        both modes, every option."""
+        r = random.Random(14)
+        abc = ["a", "b", "1", "2", " ", "-", ".", "_", "\\", '"', "[", "]", ":", "ሰ", "\ud800", "\udc80", "é", "\n"]
+        marks = [f"{M}known-secret]", f"{M}known-secret:3f9a]", f"{M}token-like]", f"{M}nope]"]
+        matched = 0
+        for i in range(400):
+            values = {"".join(r.choice(abc) for _ in range(r.randint(1, 10))) for _ in range(r.randint(1, 12))}
+            values |= {"".join(r.choice("1234567890 -") for _ in range(r.randint(2, 14))).strip(" -") or "12" for _ in range(r.randint(0, 4))}
+            vs = sorted(values)
+            parts = [r.choice(vs) if r.random() < .4 else r.choice(marks) if r.random() < .1 else r.choice(abc) for _ in range(r.randint(0, 30))]
+            text = "".join(parts)
+            split = dlp._split(values)
+            body = json.dumps(text).encode("utf-8", "surrogatepass")
+            for as_bytes, subject in ((False, text), (True, dlp._utf8(text)), (True, body)):
+                for find_all, markers_first in ((False, False), (False, True), (True, False), (True, True)):
+                    rx = dlp._matcher(*split, as_bytes=as_bytes, find_all=find_all, markers_first=markers_first)
+                    want = self.py_finditer(rx, subject, as_bytes)
+                    matched += len(want)
+                    got = self.rust_finditer(split, as_bytes, find_all, markers_first, subject if as_bytes else wtf8(subject))
+                    self.assertEqual(got, want, (i, vs, subject, as_bytes, find_all, markers_first))
+        self.assertGreater(matched, 5000)
+
+    def test_matcher_pattern_text_on_every_case(self):
+        """The pattern text equals Python's for every case's values (both modes, every option)."""
+        for cid, body, texts, values in self.cases():
+            split = dlp._split(set(values))
+            for as_bytes in (False, True):
+                enc = dlp._utf8 if as_bytes else wtf8
+                for find_all, markers_first in ((False, False), (False, True), (True, False)):
+                    rx = dlp._matcher(*split, as_bytes=as_bytes, find_all=find_all, markers_first=markers_first)
+                    got = self.p.matcher_pattern(*([enc(v) for v in vs] for vs in split), as_bytes, find_all, markers_first, self.labels())
+                    self.assertEqual(bytes(got), rx.pattern if as_bytes else wtf8(rx.pattern), cid)
+
+    def test_matcher_replace_pass_on_every_body(self):
+        """The matches replace_all's passes take (bytes, no find_all, markers first after
+        the first pass) on every case's body, for the encodings of its values."""
+        for cid, body, texts, values in self.cases():
+            if not values:
+                continue
+            forms = {f.decode("utf-8", "surrogateescape") for v in values for f in dlp.encodings(v)}
+            split = dlp._split(forms)
+            for markers_first in (False, True):
+                rx = dlp._matcher(*split, as_bytes=True, markers_first=markers_first)
+                self.assertEqual(self.rust_finditer(split, True, False, markers_first, body), self.py_finditer(rx, body, True), cid)
+
+    def test_segments(self):
+        bodies = [b for _, b, _, _ in self.cases()] + [b"", b"  ", b" {", b'["a\\\\', b'["a\\', b'{"a": "b\\"c"', b'[ "x" ] tail', b'x{"a"}', b'\x0b[1]', b'\xa0[1]']
+        for body in bodies:
+            got = self.p.segments(body)
+            self.assertEqual(None if got is None else [tuple(s) for s in got], dlp._segments(body), body[:200])
+
+    def test_substrings_in(self):
+        """At or below 24 forms a plain substring loop, above it the matcher; forms inside a
+        longer form found at the same position are checked one by one. And _present_anywhere
+        (always the matcher)."""
+        r = random.Random(12)
+        for i in range(300):
+            abc = r.choice(["ab", "abc", string.ascii_lowercase, "aሰ\ud800b"])
+            text = "".join(r.choice(abc) for _ in range(r.randint(0, 80)))
+            forms = {"".join(r.choice(abc) for _ in range(r.randint(1, 6))) for _ in range(r.choice((3, 24, 25, 60)))}
+            for as_bytes in (False, True):
+                t = dlp._utf8(text) if as_bytes else text
+                fs = {dlp._utf8(f) for f in forms} if as_bytes else forms
+                want = sorted(f if as_bytes else wtf8(f) for f in dlp._substrings_in(t, fs))
+                got = sorted(map(bytes, self.p.substrings_in(t if as_bytes else wtf8(t), [f if as_bytes else wtf8(f) for f in fs], as_bytes, self.labels())))
+                self.assertEqual(got, want, (text, sorted(forms), as_bytes))
+            want = sorted(wtf8(f) for f in dlp._present_anywhere(text, forms))
+            got = sorted(map(bytes, self.p.present_anywhere(wtf8(text), [wtf8(f) for f in forms], self.labels())))
+            self.assertEqual(got, want, (text, sorted(forms)))
+
+    def test_presence_cache_with_changing_forms(self):
+        """A piece seen before with other forms: only the forms not checked yet are looked for,
+        and the result still equals Python's whatever the cache holds."""
+        r = random.Random(13)
+        vals = [f"{w}{r.randint(10, 99)}" for w in ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")]
+        vals += ["".join(r.choice(string.ascii_letters) for _ in range(10)) for _ in range(40)]
+        body = json.dumps({"messages": [{"content": " ".join(r.sample(vals, 8))} for _ in range(30)]}).encode()
+        views = dlp.texts_of(body, "application/json")
+        self.p.clear_presence_caches()
+        for k in range(12):
+            vs = r.sample(vals, r.randint(0, len(vals)))
+            forms = sorted({dlp._utf8(v) for v in vs})
+            self.assertEqual(sorted(map(bytes, self.p.present_in_body(body, forms, self.labels()))),
+                             sorted(dlp.present_in_body(body, forms)), k)
+            self.assertEqual(sorted(map(bytes, self.p.present_in_views([wtf8(v) for v in views], [wtf8(v) for v in vs], self.labels()))),
+                             sorted(wtf8(v) for v in dlp.present_in_views(views, vs)), k)
+
+    def test_labels_are_part_of_the_matcher(self):
+        """A label added since a matcher was built gives a new matcher (markers of it are skipped)."""
+        v = "ab" + "cd" + "ef" + "gh" + "ij"
+        text = wtf8(f"{M}brand-new-rule]{v}")
+        self.assertEqual(self.rust_finditer(([], [], [v]), False, False, False, text), [(len(text) - len(v), wtf8(v), None, None, None)])
+        got = self.rust_finditer(([], [], [v]), False, False, False, text, self.labels() + ["brand-new-rule"])
+        self.assertEqual(got, [(0, None, wtf8(f"{M}brand-new-rule]"), None, None), (len(text) - len(v), wtf8(v), None, None, None)])
+
+    def test_five_thousand_values_compile(self):
+        """5,000 values in one pattern compile (PCRE2 with LINK_SIZE=4), and match like Python."""
+        _cid, texts, values = matcher_edge_cases()[-1]
+        self.assertEqual(len(values), 5000)
+        split = dlp._split(set(values))
+        clear_python_presence_caches()
+        t = time.perf_counter()
+        rx = dlp._matcher(*split, as_bytes=False, find_all=True)
+        py_t = time.perf_counter() - t
+        self.p.clear_presence_caches()
+        t = time.perf_counter()
+        got = self.rust_finditer(split, False, True, False, b"")
+        rs_t = time.perf_counter() - t
+        print(f"5,000-value matcher compile: python {py_t:.3f}s rust {rs_t:.3f}s (pattern {len(rx.pattern):,} chars)")
+        self.assertEqual(got, [])
+        for text in texts:
+            self.assertEqual(self.rust_finditer(split, False, True, False, wtf8(text)), self.py_finditer(rx, text, False))
+        self.assertLessEqual(rs_t, 2 * py_t + 0.5)
+
+    def test_refused_not_raised(self):
+        """A text with a lone surrogate and a value naming U+10F800..U+10FFFF: the regex engine
+        cannot promise Python's answer, so Rust refuses (ValueError, never PythonRaises)."""
+        values = [wtf8("ab\U0010f800cdefgh"), wtf8("x1")]
+        for call in (lambda: self.p.present_values([wtf8("q \udc80 ab\U0010f800cdefgh")], values, self.labels()),
+                     lambda: self.p.present_in_views([wtf8("q \udc80 x1 ab\U0010f800cdefgh")], values + [wtf8(str(i)) for i in range(30)], self.labels())):
+            with self.assertRaises(ValueError) as got:
+                call()
+            self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+        # without a lone surrogate, plane 16 is matched exactly
+        self.assertEqual(sorted(map(bytes, self.p.present_values([wtf8("q ab\U0010f800cdefgh x1")], values, self.labels()))),
+                         sorted(wtf8(v) for v in dlp.present_values(["q ab\U0010f800cdefgh x1"], [from_wtf8(v) for v in values])))
+
+
 class PerfParity(unittest.TestCase):
     """Big texts: Rust takes at most twice what Python takes, plus half a second. A text with
     one lone surrogate is not valid UTF-8 for the regex engine, which must not cost
@@ -1571,6 +1838,42 @@ class PerfParity(unittest.TestCase):
                        lambda: self.p.id_plausible(wtf8(secret), raw),
                        lambda: dlp.id_plausible(secret, [t]))
 
+    def test_presence_2mb_chat_5000_values(self):
+        """A 2 MB chat body, 5,000 listed values and one lone surrogate: present_in_body and
+        present_values, caches cleared first on both sides (the compile is part of the time)."""
+        _cid, _texts, values = matcher_edge_cases()[-1]
+        picks = self.rng.sample(values, 200)
+        msgs, size = [], 0
+        while size < 2_000_000:
+            words = [self.rng.choice(picks) if self.rng.random() < .01 else self.word() for _ in range(self.rng.randint(20, 400))]
+            msgs.append({"role": self.rng.choice(("user", "assistant")), "content": " ".join(words)})
+            size += sum(len(w) + 1 for w in words) + 40
+        msgs[len(msgs) // 2]["content"] += " \udc80"
+        body = json.dumps({"model": "m", "messages": msgs}).encode()
+        texts = dlp.texts_of(body, "application/json")
+        self.assertTrue(any("\udc80" in t for t in texts))
+        forms = sorted({f for v in values for f in dlp.encodings(v)})
+        labels = sorted(dlp.MARKER_LABELS)
+
+        def python_body():
+            clear_python_presence_caches()
+            return sorted(dlp.present_in_body(body, forms))
+
+        def rust_body():
+            self.p.clear_presence_caches()
+            return sorted(map(bytes, self.p.present_in_body(body, forms, labels)))
+        self.check("present_in_body 2 MB, 5,000 values", [], rust_body, python_body)
+        raw_texts, raw_values = [wtf8(t) for t in texts], [wtf8(v) for v in values]
+
+        def python_values():
+            clear_python_presence_caches()
+            return sorted(wtf8(v) for v in dlp.present_values(texts, values))
+
+        def rust_values():
+            self.p.clear_presence_caches()
+            return sorted(map(bytes, self.p.present_values(raw_texts, raw_values, labels)))
+        self.check("present_values 2 MB, 5,000 values", [], rust_values, python_values)
+        self.assertGreater(len(python_values()), 100)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,30 +1,104 @@
-//! Is a secret present in a text: `contains_secret` in core/ai_dlp.py, with `_is_number`,
-//! `_number_rx` and `_word_rx`.
+//! Which listed, learned and found values occur in a request, and where: `_matcher` (one
+//! regex for many values), `_split`, `contains_secret`, `present_values`,
+//! `present_in_body` and `present_in_views` in core/ai_dlp.py, with `_segments`,
+//! `_present_each` (and its cache) and `_substrings_in`.
 //!
-//! This is the minimal form (Python's three-way logic). Task 10 replaces its body with the
-//! shared matcher and keeps the signature.
+//! The matcher is Python's own: `_trie_rx` and `_matcher` are ported string for string (the
+//! same escaping, child order, chain collapsing, group layout, boundaries and lookahead),
+//! and the resulting pattern text is compiled with pyre in text or bytes mode, as Python
+//! compiles it. Its matches then equal Python's by construction: alternation order, the
+//! greedy prefix tree backing off where a boundary fails, the longest value at a position,
+//! leftmost scanning. A pattern of thousands of values needs PCRE2 built with LINK_SIZE=4
+//! (scan/.cargo/config.toml).
+//!
+//! Texts are in surrogatepass form (text.rs). Raw-body forms are `_utf8` bytes (`py_utf8`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 use crate::cache::Lru;
 use crate::extract::ScanError;
+use crate::marker::{without_markers, Labels};
 use crate::pypatterns as pp;
-use crate::pyre::Rx;
-use crate::text::py_len;
-use std::sync::{Arc, OnceLock};
+use crate::pyre::{self, Caps, Prepared, Rx};
+use crate::text::{py_chars, py_len, py_utf8};
 
 pub const SHORT_LEN: usize = pp::SHORT_LEN as usize;
+pub const MARKER_ID_LEN: usize = pp::MARKER_ID_LEN as usize;
+pub const MATCHER_CACHE_SIZE: usize = pp::MATCHER_CACHE_SIZE as usize;
+pub const PRESENCE_CACHE_SIZE: usize = pp::PRESENCE_CACHE_SIZE as usize;
+/// Byte cap of the matcher cache (Python's counts entries only). A matcher is weighed at
+/// `MATCHER_WEIGHT_PER_BYTE` times the bytes of its values: pyre's parsed pattern, PCRE2's
+/// compiled code and its JIT code (measured: 11.2 MB for 5,000 values of 108 KB in all, in
+/// either mode; Python's compiled pattern is 2.8 MB).
+const MATCHER_CACHE_BYTES: usize = 96 << 20;
+const MATCHER_WEIGHT_PER_BYTE: usize = 112;
+/// Byte cap of the presence cache (Python: "about 15 MB a process when full").
+const PRESENCE_CACHE_BYTES: usize = 16 << 20;
+/// At or below this many forms, `_substrings_in` checks each one as a plain substring.
+const SUBSTRING_LOOP_MAX: usize = 24;
+/// Distinct form sets kept for identity checks (Python's `_FORM_SETS`).
+const FORM_SETS_MAX: usize = 64;
+/// Deepest prefix tree built. Each level nests up to two groups, and PCRE2 refuses more
+/// than 250 nested groups (and Python's own recursion would be at risk far below the
+/// length of such values): deeper trees are refused, and Python scans.
+const MAX_TRIE_DEPTH: usize = 250;
+
+/// A set of values or forms, sorted (the order only makes results reproducible).
+pub type FormSet = BTreeSet<Vec<u8>>;
+
+// --- substrings ---------------------------------------------------------------------------
+
+/// `needle in hay` on bytes. On texts in surrogatepass form it is Python's `in` on the
+/// strings: UTF-8 (and a surrogate's 3-byte form) is self-synchronizing, so a match of
+/// whole characters never starts inside another character.
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > hay.len() {
+        return false;
+    }
+    let (first, last) = (needle[0], needle[n - 1]);
+    let end = hay.len() - n;
+    let mut i = 0;
+    while i <= end {
+        match hay[i..=end].iter().position(|&b| b == first) {
+            None => return false,
+            Some(k) => {
+                i += k;
+                if hay[i + n - 1] == last && &hay[i..i + n] == needle {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+// --- contains_secret ----------------------------------------------------------------------
 
 /// Python's `re.escape` on a text in surrogatepass form. Every character it escapes is
 /// ASCII, so working on the bytes is exact.
 pub fn escape(text: &[u8]) -> Vec<u8> {
-    const SPECIAL: &[u8] = b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
     let mut out = Vec::with_capacity(text.len() + 8);
     for &b in text {
-        if SPECIAL.contains(&b) {
+        if is_special(b as u32) {
             out.push(b'\\');
         }
         out.push(b);
     }
     out
+}
+
+/// The characters `re.escape` escapes.
+fn is_special(c: u32) -> bool {
+    const SPECIAL: &[u8] = b"()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
+    c < 128 && SPECIAL.contains(&(c as u8))
 }
 
 fn digits_rx() -> &'static Rx {
@@ -71,40 +145,777 @@ pub fn word_rx(value: &[u8]) -> Result<Arc<Rx>, ScanError> {
     cached(b'w', pp::_WORD_BEFORE_U, value, pp::_WORD_AFTER_U)
 }
 
-/// `secret in text`, on texts in surrogatepass form (UTF-8 is self-synchronizing: a match
-/// of whole characters never starts inside another one).
-fn substring(text: &[u8], secret: &[u8]) -> bool {
-    let Some((&first, _)) = secret.split_first() else {
-        return true;
-    };
-    let mut at = 0;
-    while let Some(i) = text[at..].iter().position(|&b| b == first) {
-        let start = at + i;
-        if text.len() - start < secret.len() {
-            return false;
+/// How a value is matched (`_split`, `contains_secret`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An ID number: stands alone (`_number_rx`).
+    Number,
+    /// Shorter than `SHORT_LEN`: a whole word (`_word_rx`).
+    Short,
+    /// Anywhere, as a plain substring.
+    Long,
+}
+
+/// The kind of a value (a text).
+pub fn kind_of(value: &[u8]) -> Result<Kind, ScanError> {
+    Ok(if is_number(value)? {
+        Kind::Number
+    } else if py_len(value) >= SHORT_LEN {
+        Kind::Long
+    } else {
+        Kind::Short
+    })
+}
+
+/// (numbers, short, long).
+pub type Split = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+/// `_split(values)`: (numbers, short, long), by how each value is matched.
+pub fn split<'a>(values: impl IntoIterator<Item = &'a Vec<u8>>) -> Result<Split, ScanError> {
+    let (mut numbers, mut short, mut long) = (Vec::new(), Vec::new(), Vec::new());
+    for v in values {
+        match kind_of(v)? {
+            Kind::Number => numbers.push(v.clone()),
+            Kind::Short => short.push(v.clone()),
+            Kind::Long => long.push(v.clone()),
         }
-        if &text[start..start + secret.len()] == secret {
-            return true;
-        }
-        at = start + 1;
     }
-    false
+    Ok((numbers, short, long))
 }
 
 /// `contains_secret(text, secret)`.
 pub fn contains_secret(text: &[u8], secret: &[u8]) -> Result<bool, ScanError> {
-    if is_number(secret)? {
-        return Ok(number_rx(secret)?.search_at(text, 0)?.is_some());
+    Ok(match kind_of(secret)? {
+        Kind::Number => number_rx(secret)?.search_at(text, 0)?.is_some(),
+        Kind::Long => find_bytes(text, secret),
+        Kind::Short => word_rx(secret)?.search_at(text, 0)?.is_some(),
+    })
+}
+
+// --- the pattern ----------------------------------------------------------------------------
+
+/// Text or bytes: what a matcher runs on (a text in surrogatepass form, or raw bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    Text,
+    Bytes,
+}
+
+fn push_str(out: &mut Vec<u32>, s: &str) {
+    out.extend(s.chars().map(|c| c as u32));
+}
+
+fn push_escaped(out: &mut Vec<u32>, c: u32) {
+    if is_special(c) {
+        out.push('\\' as u32);
     }
-    if py_len(secret) >= SHORT_LEN {
-        return Ok(substring(text, secret));
+    out.push(c);
+}
+
+/// The characters of a value as the pattern holds them: a text's code points (a lone
+/// surrogate is one), or in bytes mode its bytes as latin-1 characters (Python builds the
+/// bytes pattern from `_utf8(v).decode("latin-1")`).
+fn codes(value: &[u8], mode: Mode) -> Vec<u32> {
+    match mode {
+        Mode::Text => py_chars(value).map(|(_, c)| c.code()).collect(),
+        Mode::Bytes => value.iter().map(|&b| b as u32).collect(),
     }
-    Ok(word_rx(secret)?.search_at(text, 0)?.is_some())
+}
+
+/// A prefix tree of words (`_trie_rx`): children in code-point order, as Python's
+/// `sorted()` of one-character keys.
+#[derive(Default)]
+struct Trie {
+    nodes: Vec<(bool, std::collections::BTreeMap<u32, usize>)>,
+}
+
+impl Trie {
+    fn new<'a>(words: impl IntoIterator<Item = &'a [u32]>) -> Trie {
+        let mut t = Trie {
+            nodes: vec![(false, Default::default())],
+        };
+        for w in words {
+            let mut n = 0;
+            for &c in w {
+                n = match t.nodes[n].1.get(&c) {
+                    Some(&k) => k,
+                    None => {
+                        let k = t.nodes.len();
+                        t.nodes.push((false, Default::default()));
+                        t.nodes[n].1.insert(c, k);
+                        k
+                    }
+                };
+            }
+            t.nodes[n].0 = true;
+        }
+        t
+    }
+
+    /// `build(node)` of `_trie_rx`.
+    fn build(&self, mut n: usize, out: &mut Vec<u32>, depth: usize) -> Result<(), ScanError> {
+        if depth > MAX_TRIE_DEPTH {
+            return Err(ScanError::refused(
+                "the values' prefix tree is too deep for the regex engine",
+            ));
+        }
+        // Collapse a single-child chain into one literal.
+        while !self.nodes[n].0 && self.nodes[n].1.len() == 1 {
+            let (&c, &k) = self.nodes[n].1.iter().next().expect("one child");
+            push_escaped(out, c);
+            n = k;
+        }
+        let (end, kids) = &self.nodes[n];
+        if kids.is_empty() {
+            return Ok(());
+        }
+        if *end {
+            push_str(out, "(?:");
+        }
+        if kids.len() > 1 {
+            push_str(out, "(?:");
+        }
+        for (i, (&c, &k)) in kids.iter().enumerate() {
+            if i > 0 {
+                out.push('|' as u32);
+            }
+            push_escaped(out, c);
+            self.build(k, out, depth + 1)?;
+        }
+        if kids.len() > 1 {
+            out.push(')' as u32);
+        }
+        if *end {
+            push_str(out, ")?");
+        }
+        Ok(())
+    }
+}
+
+/// `_trie_rx(words)` appended to `out`.
+fn trie_rx(words: &[Vec<u8>], mode: Mode, out: &mut Vec<u32>) -> Result<(), ScanError> {
+    if words.is_empty() {
+        push_str(out, "(?!)");
+        return Ok(());
+    }
+    let words: Vec<Vec<u32>> = words.iter().map(|w| codes(w, mode)).collect();
+    Trie::new(words.iter().map(|w| w.as_slice())).build(0, out, 0)
+}
+
+/// The pattern text `_matcher` compiles, as code points (latin-1 characters in bytes mode).
+/// Groups: 1 a long value, 2 a marker with one of `labels`, 3 a short value, 4 a number.
+pub fn pattern(
+    numbers: &[Vec<u8>],
+    short: &[Vec<u8>],
+    long: &[Vec<u8>],
+    mode: Mode,
+    find_all: bool,
+    markers_first: bool,
+    labels: &BTreeSet<String>,
+) -> Result<Vec<u32>, ScanError> {
+    let (num_b, word_b, word_a) = match mode {
+        Mode::Bytes => (
+            format!("(?:{}|{})", pp::_ESC_BEFORE, pp::_NUM_BEFORE),
+            format!("(?:{}|{})", pp::_ESC_BEFORE, pp::_WORD_BEFORE),
+            pp::_WORD_AFTER,
+        ),
+        Mode::Text => (
+            pp::_NUM_BEFORE.to_string(),
+            pp::_WORD_BEFORE_U.to_string(),
+            pp::_WORD_AFTER_U,
+        ),
+    };
+    // Written in pieces, so no marker-shaped text sits in the source.
+    let alts: Vec<String> = labels.iter().map(|l| pyre::escape(l)).collect();
+    let marker = format!(
+        "({}(?:{})(?::[0-9a-f]{{{}}})?\\])",
+        concat!("\\[", "REDACTED", ":"),
+        alts.join("|"),
+        MARKER_ID_LEN
+    );
+    let mut out = Vec::new();
+    if find_all {
+        push_str(&mut out, "(?=(?:");
+    }
+    if long.is_empty() {
+        push_str(&mut out, "((?!))");
+    } else {
+        if markers_first {
+            // Long values never start where a marker does.
+            push_str(&mut out, "(?!");
+            push_str(&mut out, &marker[1..marker.len() - 1]);
+            push_str(&mut out, ")");
+        }
+        push_str(&mut out, "(");
+        trie_rx(long, mode, &mut out)?;
+        push_str(&mut out, ")");
+    }
+    push_str(&mut out, "|");
+    push_str(&mut out, &marker);
+    push_str(&mut out, "|");
+    if short.is_empty() {
+        push_str(&mut out, "((?!))");
+    } else {
+        push_str(&mut out, &word_b);
+        push_str(&mut out, "(");
+        trie_rx(short, mode, &mut out)?;
+        push_str(&mut out, ")");
+        push_str(&mut out, word_a);
+    }
+    push_str(&mut out, "|");
+    if numbers.is_empty() {
+        push_str(&mut out, "((?!))");
+    } else {
+        push_str(&mut out, &num_b);
+        push_str(&mut out, "(");
+        trie_rx(numbers, mode, &mut out)?;
+        push_str(&mut out, ")");
+        push_str(&mut out, pp::_NUM_AFTER);
+    }
+    if find_all {
+        push_str(&mut out, "))");
+    }
+    Ok(out)
+}
+
+/// A pattern's text as Python holds it: a text pattern in surrogatepass form, a bytes
+/// pattern as its bytes.
+pub fn pattern_bytes(codes: &[u32], mode: Mode) -> Vec<u8> {
+    let mut out = Vec::with_capacity(codes.len());
+    for &c in codes {
+        match (mode, char::from_u32(c)) {
+            (Mode::Bytes, _) => out.push(c as u8),
+            (Mode::Text, Some(ch)) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            // A lone surrogate: its 3-byte form.
+            (Mode::Text, None) => out.extend_from_slice(&[
+                0xE0 | (c >> 12) as u8,
+                0x80 | ((c >> 6) & 0x3F) as u8,
+                0x80 | (c & 0x3F) as u8,
+            ]),
+        }
+    }
+    out
+}
+
+// --- the matcher ----------------------------------------------------------------------------
+
+/// `_matcher(numbers, short, long, as_bytes, find_all, markers_first)` compiled.
+pub struct Matcher {
+    rx: Rx,
+    mode: Mode,
+    find_all: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MatcherKey {
+    numbers: Vec<Vec<u8>>,
+    short: Vec<Vec<u8>>,
+    long: Vec<Vec<u8>>,
+    mode: Mode,
+    find_all: bool,
+    markers_first: bool,
+    labels: Vec<String>,
+}
+
+fn sorted_set(values: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut v = values.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn matchers() -> &'static Lru<MatcherKey, Arc<Matcher>> {
+    static C: OnceLock<Lru<MatcherKey, Arc<Matcher>>> = OnceLock::new();
+    C.get_or_init(|| {
+        Lru::new(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
+            let bytes: usize = [&k.numbers, &k.short, &k.long]
+                .iter()
+                .flat_map(|vs| vs.iter())
+                .map(|v| v.len() + 8)
+                .sum();
+            bytes * MATCHER_WEIGHT_PER_BYTE + 65_536
+        })
+    })
+}
+
+impl Matcher {
+    /// The matcher of these values (cached, as Python's `_MATCHER_CACHE`): in text mode
+    /// the values are texts; in bytes mode each is `_utf8(v)` of Python's str value. The
+    /// current marker labels are part of the pattern (and of the cache key).
+    pub fn new(
+        numbers: &[Vec<u8>],
+        short: &[Vec<u8>],
+        long: &[Vec<u8>],
+        mode: Mode,
+        find_all: bool,
+        markers_first: bool,
+        labels: &Labels,
+    ) -> Result<Arc<Matcher>, ScanError> {
+        let labels = labels.snapshot();
+        let key = MatcherKey {
+            numbers: sorted_set(numbers),
+            short: sorted_set(short),
+            long: sorted_set(long),
+            mode,
+            find_all,
+            markers_first,
+            labels: labels.iter().cloned().collect(),
+        };
+        if let Some(m) = matchers().get(&key) {
+            return Ok(m);
+        }
+        let codes = pattern(
+            &key.numbers,
+            &key.short,
+            &key.long,
+            mode,
+            find_all,
+            markers_first,
+            &labels,
+        )?;
+        // A pattern that does not compile is an error, never cached.
+        let rx = Rx::from_codes(codes, pyre::DOTALL, mode == Mode::Bytes)?;
+        let m = Arc::new(Matcher { rx, mode, find_all });
+        matchers().insert(key, m.clone());
+        Ok(m)
+    }
+
+    /// Python's `finditer(subject)`: every match with its groups (1 long, 2 marker, 3 short,
+    /// 4 number), offsets in bytes of the subject.
+    pub fn matches(&self, subject: &[u8]) -> Result<Vec<Caps>, ScanError> {
+        let p = Prepared::new(subject, self.mode == Mode::Bytes);
+        if !self.find_all {
+            return Ok(self.rx.captures_iter_in(&p)?);
+        }
+        // Every match of the lookahead form is empty: after one at `s`, Python's finditer
+        // looks for the next from the character after `s`.
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while let Some(m) = self.rx.search_in(&p, pos)? {
+            let s = m.start();
+            out.push(m);
+            if s >= subject.len() {
+                break;
+            }
+            pos = s + match self.mode {
+                Mode::Bytes => 1,
+                Mode::Text => py_chars(&subject[s..])
+                    .next()
+                    .map_or(1, |(_, c)| c.len_utf8()),
+            };
+        }
+        Ok(out)
+    }
+}
+
+// --- one pass per text ------------------------------------------------------------------
+
+/// `present_values(texts, values)`: the values `contains_secret` would find in any of
+/// texts, one pass per text.
+pub fn present_values<'a>(
+    texts: &[impl AsRef<[u8]>],
+    values: impl IntoIterator<Item = &'a [u8]>,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
+    let values: FormSet = values.into_iter().map(|v| v.to_vec()).collect();
+    let (numbers, short, long) = split(&values)?;
+    let mut found = FormSet::new();
+    if values.is_empty() || texts.is_empty() {
+        return Ok(found);
+    }
+    let m = Matcher::new(&numbers, &short, &long, Mode::Text, true, false, labels)?;
+    for text in texts {
+        let text = text.as_ref();
+        let mut hits = FormSet::new();
+        for caps in m.matches(text)? {
+            for g in [1, 3, 4] {
+                if let Some((a, b)) = caps.get(g) {
+                    hits.insert(text[a..b].to_vec());
+                }
+            }
+        }
+        // A value may also sit inside a longer one found at the same position (a FIN
+        // inside a grouped FAN, a short value inside a long one): checked one by one.
+        if !hits.is_empty() {
+            let mut inner = Vec::new();
+            for v in values.difference(&hits) {
+                if hits.iter().any(|h| find_bytes(h, v)) && contains_secret(text, v)? {
+                    inner.push(v.clone());
+                }
+            }
+            hits.extend(inner);
+        }
+        found.extend(hits);
+    }
+    Ok(found)
+}
+
+/// The forms found as group 1 of a find-all matcher of `forms` (as plain substrings), plus
+/// the forms inside a longer form found at the same position, checked one by one.
+fn by_matcher(text: &[u8], forms: &FormSet, m: &Matcher) -> Result<FormSet, ScanError> {
+    let mut found = FormSet::new();
+    for caps in m.matches(text)? {
+        if let Some((a, b)) = caps.get(1) {
+            found.insert(text[a..b].to_vec());
+        }
+    }
+    if !found.is_empty() {
+        let inner: Vec<Vec<u8>> = forms
+            .iter()
+            .filter(|f| {
+                !found.contains(*f) && found.iter().any(|g| find_bytes(g, f)) && find_bytes(text, f)
+            })
+            .cloned()
+            .collect();
+        found.extend(inner);
+    }
+    Ok(found)
+}
+
+/// `_present_anywhere(text, forms)`: the forms (texts) that occur in text as plain
+/// substrings, in one pass (no boundaries). Python no longer calls it; kept with its
+/// siblings.
+pub fn present_anywhere(
+    text: &[u8],
+    forms: &FormSet,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
+    if forms.is_empty() {
+        return Ok(FormSet::new());
+    }
+    let long: Vec<Vec<u8>> = forms.iter().cloned().collect();
+    let m = Matcher::new(&[], &[], &long, Mode::Text, true, false, labels)?;
+    by_matcher(text, forms, &m)
+}
+
+// --- per piece, cached --------------------------------------------------------------------
+
+/// A set of forms with the find-all matcher of them, built once when first needed.
+struct Forms {
+    set: FormSet,
+    matcher: OnceLock<Arc<Matcher>>,
+}
+
+impl Forms {
+    fn new(set: FormSet) -> Forms {
+        Forms {
+            set,
+            matcher: OnceLock::new(),
+        }
+    }
+
+    fn matcher(&self, mode: Mode, labels: &Labels) -> Result<Arc<Matcher>, ScanError> {
+        if let Some(m) = self.matcher.get() {
+            return Ok(m.clone());
+        }
+        // In bytes mode Python decodes each form with surrogateescape and `_matcher` encodes
+        // it back with `_utf8`: the same bytes.
+        let long: Vec<Vec<u8>> = self.set.iter().cloned().collect();
+        let m = Matcher::new(&[], &[], &long, mode, true, false, labels)?;
+        Ok(self.matcher.get_or_init(|| m).clone())
+    }
+
+    /// `_substrings_in(text, forms)`.
+    fn substrings_in(
+        &self,
+        text: &[u8],
+        mode: Mode,
+        labels: &Labels,
+    ) -> Result<FormSet, ScanError> {
+        if self.set.is_empty() {
+            return Ok(FormSet::new());
+        }
+        if self.set.len() <= SUBSTRING_LOOP_MAX {
+            return Ok(self
+                .set
+                .iter()
+                .filter(|f| find_bytes(text, f))
+                .cloned()
+                .collect());
+        }
+        let m = self.matcher(mode, labels)?;
+        by_matcher(text, &self.set, &m)
+    }
+}
+
+/// `_substrings_in(text, forms)`: the forms (texts in text mode, bytes in bytes mode) that
+/// occur in text as plain substrings.
+pub fn substrings_in(
+    text: &[u8],
+    forms: FormSet,
+    mode: Mode,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
+    Forms::new(forms).substrings_in(text, mode, labels)
+}
+
+/// What `_present_each` caches its findings under (Python's `kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PresenceKind {
+    /// Pieces of a raw body, for `present_in_body` ("listed").
+    Listed,
+    /// Pieces of a raw body, for the replacement ("raw").
+    Raw,
+    /// Texts the scanner sees, for `present_in_views` ("view").
+    View,
+}
+
+impl PresenceKind {
+    fn mode(self) -> Mode {
+        match self {
+            PresenceKind::Listed | PresenceKind::Raw => Mode::Bytes,
+            PresenceKind::View => Mode::Text,
+        }
+    }
+}
+
+/// `_digest(text)`: of the bytes, or of `_utf8(text)` for a text (as Python keys it).
+fn digest(text: &[u8], mode: Mode) -> [u8; 32] {
+    if mode == Mode::Bytes || std::str::from_utf8(text).is_ok() {
+        Sha256::digest(text).into()
+    } else {
+        Sha256::digest(py_utf8(text)).into()
+    }
+}
+
+/// One entry of the presence cache: the forms a text was checked for, those present.
+struct Seen {
+    checked: Arc<Forms>,
+    present: Arc<FormSet>,
+}
+
+/// (kind, digest of a text).
+type PresenceKey = (PresenceKind, [u8; 32]);
+
+fn presence() -> &'static Lru<PresenceKey, Arc<Seen>> {
+    static C: OnceLock<Lru<PresenceKey, Arc<Seen>>> = OnceLock::new();
+    C.get_or_init(|| {
+        Lru::new(PRESENCE_CACHE_SIZE, PRESENCE_CACHE_BYTES, |_, v| {
+            64 + v.present.iter().map(|f| f.len() + 24).sum::<usize>()
+        })
+    })
+}
+
+fn none_present() -> Arc<FormSet> {
+    static E: OnceLock<Arc<FormSet>> = OnceLock::new();
+    E.get_or_init(|| Arc::new(FormSet::new())).clone()
+}
+
+fn no_forms() -> Arc<Forms> {
+    static E: OnceLock<Arc<Forms>> = OnceLock::new();
+    E.get_or_init(|| Arc::new(Forms::new(FormSet::new())))
+        .clone()
+}
+
+/// `_canonical(forms)`: one object per distinct set of forms (up to `FORM_SETS_MAX`), so
+/// a text checked for the same forms before is recognised without comparing the sets.
+fn form_sets() -> &'static Mutex<Vec<Arc<Forms>>> {
+    static SETS: OnceLock<Mutex<Vec<Arc<Forms>>>> = OnceLock::new();
+    SETS.get_or_init(Default::default)
+}
+
+fn canonical(set: FormSet) -> Arc<Forms> {
+    let mut sets = form_sets().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = sets.iter().find(|f| f.set == set) {
+        return f.clone();
+    }
+    if sets.len() >= FORM_SETS_MAX {
+        sets.clear();
+    }
+    let f = Arc::new(Forms::new(set));
+    sets.push(f.clone());
+    f
+}
+
+/// `_present_each(texts, forms, kind)`: for each text, the forms that occur in it as
+/// substrings. PresenceKind per text: a text seen before is only checked for the forms it was
+/// not checked for yet. The results never depend on what the cache holds.
+pub fn present_each(
+    texts: &[&[u8]],
+    forms: FormSet,
+    kind: PresenceKind,
+    labels: &Labels,
+) -> Result<Vec<Arc<FormSet>>, ScanError> {
+    let mode = kind.mode();
+    let forms = canonical(forms);
+    let cache = presence();
+    let mut out = Vec::with_capacity(texts.len());
+    // The forms checked before (by identity) -> those forms, and the forms still to check.
+    let mut need_from: HashMap<usize, (Arc<Forms>, Arc<Forms>)> = HashMap::new();
+    for &text in texts {
+        let key = (kind, digest(text, mode));
+        let hit = cache.get(&key);
+        if let Some(h) = &hit {
+            if Arc::ptr_eq(&h.checked, &forms) {
+                out.push(h.present.clone());
+                continue;
+            }
+        }
+        let (checked, present) = match hit {
+            Some(h) => (h.checked.clone(), h.present.clone()),
+            None => (no_forms(), none_present()),
+        };
+        let (_, need) = need_from
+            .entry(Arc::as_ptr(&checked) as usize)
+            .or_insert_with(|| {
+                let need = forms.set.difference(&checked.set).cloned().collect();
+                (checked.clone(), Arc::new(Forms::new(need)))
+            });
+        let mut found: FormSet = present.intersection(&forms.set).cloned().collect();
+        found.extend(need.substrings_in(text, mode, labels)?);
+        let found = if found.is_empty() {
+            none_present()
+        } else {
+            Arc::new(found)
+        };
+        cache.insert(
+            key,
+            Arc::new(Seen {
+                checked: forms.clone(),
+                present: found.clone(),
+            }),
+        );
+        out.push(found);
+    }
+    Ok(out)
+}
+
+/// `(start, end, is_string_literal)` pieces of a JSON-shaped body.
+pub type Segments = Arc<Vec<(usize, usize, bool)>>;
+
+fn str_literal_rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx::pat(&pp::_STR_LITERAL).expect("the pattern compiles"))
+}
+
+/// `_segments(body)`: every string literal of a JSON-shaped body, quotes included, and
+/// the bytes between them; None if the body is not JSON-shaped. A value that does not
+/// contain `"` never spans two pieces. The last body's split is kept (`_LAST_SEGMENTS`).
+/// The last body split: (its digest, its segments).
+type LastSegments = Mutex<Option<([u8; 32], Segments)>>;
+
+fn last_segments() -> &'static LastSegments {
+    static LAST: OnceLock<LastSegments> = OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+pub fn segments(body: &[u8]) -> Result<Option<Segments>, ScanError> {
+    // bytes.lstrip(): ASCII whitespace.
+    let first = body.iter().find(|b| !b" \t\n\r\x0b\x0c".contains(b));
+    if !matches!(first, Some(b'{') | Some(b'[')) {
+        return Ok(None);
+    }
+    let key: [u8; 32] = Sha256::digest(body).into();
+    let last = last_segments();
+    if let Some((k, segs)) = last.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *k == key {
+            return Ok(Some(segs.clone()));
+        }
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for m in str_literal_rx().captures_iter_in(&Prepared::new(body, true))? {
+        let (a, b) = m.span();
+        if a > pos {
+            out.push((pos, a, false));
+        }
+        out.push((a, b, true));
+        pos = b;
+    }
+    if pos < body.len() {
+        out.push((pos, body.len(), false));
+    }
+    let segs = Arc::new(out);
+    *last.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, segs.clone()));
+    Ok(Some(segs))
+}
+
+/// `present_in_body(body, forms)`: the forms (`_utf8` bytes) that occur anywhere in a raw
+/// body, piece by piece, cached.
+pub fn present_in_body<'a>(
+    body: &[u8],
+    forms: impl IntoIterator<Item = &'a [u8]>,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
+    let (quoted, rest): (FormSet, FormSet) = forms
+        .into_iter()
+        .map(|f| f.to_vec())
+        .partition(|f| f.contains(&b'"'));
+    let segs = segments(body)?;
+    let pieces: Vec<&[u8]> = match &segs {
+        Some(s) => s.iter().map(|&(a, b, _)| &body[a..b]).collect(),
+        None => vec![body],
+    };
+    let mut found = FormSet::new();
+    if !pieces.is_empty() {
+        for set in present_each(&pieces, rest, PresenceKind::Listed, labels)? {
+            found.extend(set.iter().cloned());
+        }
+    }
+    // A form holding '"' may span two pieces: checked on the whole body.
+    found.extend(quoted.into_iter().filter(|f| find_bytes(body, f)));
+    Ok(found)
+}
+
+/// `present_in_views(views, values)`: the values `contains_secret` finds in any of views
+/// (with ai-dlp's markers of `labels` blanked out): a cached substring check per view, then
+/// the exact check where one occurs.
+pub fn present_in_views<'a>(
+    views: &[impl AsRef<[u8]>],
+    values: impl IntoIterator<Item = &'a [u8]>,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
+    let values: FormSet = values.into_iter().map(|v| v.to_vec()).collect();
+    let mut found = FormSet::new();
+    if values.is_empty() {
+        return Ok(found);
+    }
+    let views: Vec<&[u8]> = views.iter().map(|v| v.as_ref()).collect();
+    for (view, there) in views
+        .iter()
+        .zip(present_each(&views, values, PresenceKind::View, labels)?)
+    {
+        let new: Vec<&Vec<u8>> = there.difference(&found).collect();
+        if new.is_empty() {
+            continue;
+        }
+        let blank = without_markers(view, labels)?;
+        let mut hits = Vec::new();
+        for v in new {
+            if contains_secret(&blank, v)? {
+                hits.push(v.clone());
+            }
+        }
+        found.extend(hits);
+    }
+    Ok(found)
+}
+
+/// Empties the matcher, presence and segment caches and the form sets (tests and
+/// benchmarks).
+pub fn clear_caches() {
+    matchers().clear();
+    presence().clear();
+    form_sets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *last_segments().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_pattern(long: &[&str]) -> String {
+        let long: Vec<Vec<u8>> = long.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let labels = BTreeSet::from(["x".to_string()]);
+        let codes = pattern(&[], &[], &long, Mode::Text, false, false, &labels).unwrap();
+        String::from_utf8(pattern_bytes(&codes, Mode::Text)).unwrap()
+    }
 
     #[test]
     fn three_ways() {
@@ -129,5 +940,85 @@ mod tests {
     #[test]
     fn escape_matches_python() {
         assert_eq!(escape(b"a.b c-d_e"), b"a\\.b\\ c\\-d_e".to_vec());
+    }
+
+    #[test]
+    fn find_bytes_is_substring() {
+        assert!(find_bytes(b"abc", b""));
+        assert!(find_bytes(b"abc", b"abc"));
+        assert!(find_bytes(b"aab", b"ab"));
+        assert!(!find_bytes(b"ab", b"abc"));
+        assert!(!find_bytes(b"abd", b"abc"));
+        assert!(find_bytes(b"xxabcabd", b"abd"));
+    }
+
+    #[test]
+    fn trie_like_python() {
+        // Python: _matcher((), (), [...], False).pattern
+        assert!(text_pattern(&["ab", "abc"]).starts_with("(ab(?:c)?)|"));
+        assert!(text_pattern(&["b", "a.c", "ad"]).starts_with("((?:a(?:\\.c|d)|b))|"));
+        assert!(text_pattern(&["abc"]).starts_with("(abc)|"));
+        assert!(text_pattern(&[""]).starts_with("()|"));
+        assert!(text_pattern(&["", "x"]).starts_with("((?:x)?)|"));
+    }
+
+    #[test]
+    fn deep_tries_are_refused() {
+        let words: Vec<Vec<u8>> = (1..400).map(|n| vec![b'a'; n]).collect();
+        let labels = BTreeSet::new();
+        let err = pattern(&[], &[], &words, Mode::Text, true, false, &labels).unwrap_err();
+        assert!(!err.is_raise());
+    }
+
+    #[test]
+    fn five_thousand_values() {
+        let mut state = 11u64;
+        let mut next = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut values = Vec::new();
+        for _ in 0..5000 {
+            let len = 4 + next(30) as usize;
+            values.push((0..len).map(|_| b'a' + next(26) as u8).collect::<Vec<u8>>());
+        }
+        let text = [b"x ".as_slice(), &values[1234], b" y ", &values[4321]].concat();
+        let labels = Labels::default();
+        let t = std::time::Instant::now();
+        let found = present_values(
+            &[text.clone()],
+            values.iter().map(|v| v.as_slice()),
+            &labels,
+        )
+        .unwrap();
+        eprintln!("5,000 values: {:?}", t.elapsed());
+        assert!(found.contains(&values[1234]) && found.contains(&values[4321]));
+        for mode in [Mode::Text, Mode::Bytes] {
+            let set: FormSet = values.iter().cloned().collect();
+            let got = substrings_in(&text, set, mode, &labels).unwrap();
+            assert!(got.contains(&values[1234]) && got.contains(&values[4321]));
+        }
+    }
+
+    #[test]
+    fn segments_of_a_body() {
+        let body = br#" {"a": "b\"c", "d": 1}"#;
+        let segs = segments(body).unwrap().unwrap();
+        let pieces: Vec<&[u8]> = segs.iter().map(|&(a, b, _)| &body[a..b]).collect();
+        assert_eq!(
+            pieces,
+            vec![
+                &b" {"[..],
+                b"\"a\"",
+                b": ",
+                b"\"b\\\"c\"",
+                b", ",
+                b"\"d\"",
+                b": 1}"
+            ]
+        );
+        assert!(segments(b"x{}").unwrap().is_none());
     }
 }

@@ -621,6 +621,183 @@ mod parity {
         bytes(py, &present::escape(text))
     }
 
+    fn labels_of(labels: Vec<String>) -> marker::Labels {
+        marker::Labels::new(labels)
+    }
+
+    fn mode(as_bytes: bool) -> present::Mode {
+        if as_bytes {
+            present::Mode::Bytes
+        } else {
+            present::Mode::Text
+        }
+    }
+
+    fn byte_set<'py>(
+        py: Python<'py>,
+        items: impl IntoIterator<Item = Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, items.into_iter().map(|b| PyBytes::new(py, &b)))
+    }
+
+    #[pyfunction]
+    fn present_values<'py>(
+        py: Python<'py>,
+        texts: Vec<Vec<u8>>,
+        values: Vec<Vec<u8>>,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found = py
+            .detach(|| {
+                present::present_values(&texts, values.iter().map(|v| v.as_slice()), &labels)
+            })
+            .map_err(scan_error)?;
+        byte_set(py, found)
+    }
+
+    #[pyfunction]
+    fn present_in_body<'py>(
+        py: Python<'py>,
+        body: Vec<u8>,
+        forms: Vec<Vec<u8>>,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found = py
+            .detach(|| present::present_in_body(&body, forms.iter().map(|v| v.as_slice()), &labels))
+            .map_err(scan_error)?;
+        byte_set(py, found)
+    }
+
+    #[pyfunction]
+    fn present_in_views<'py>(
+        py: Python<'py>,
+        views: Vec<Vec<u8>>,
+        values: Vec<Vec<u8>>,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found = py
+            .detach(|| {
+                present::present_in_views(&views, values.iter().map(|v| v.as_slice()), &labels)
+            })
+            .map_err(scan_error)?;
+        byte_set(py, found)
+    }
+
+    #[pyfunction]
+    fn substrings_in<'py>(
+        py: Python<'py>,
+        text: Vec<u8>,
+        forms: Vec<Vec<u8>>,
+        as_bytes: bool,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found =
+            present::substrings_in(&text, forms.into_iter().collect(), mode(as_bytes), &labels)
+                .map_err(scan_error)?;
+        byte_set(py, found)
+    }
+
+    /// The pattern text `_matcher` compiles: surrogatepass bytes of the str pattern, or the
+    /// bytes pattern.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn matcher_pattern<'py>(
+        py: Python<'py>,
+        numbers: Vec<Vec<u8>>,
+        short: Vec<Vec<u8>>,
+        long: Vec<Vec<u8>>,
+        as_bytes: bool,
+        find_all: bool,
+        markers_first: bool,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let labels: std::collections::BTreeSet<String> = labels.into_iter().collect();
+        let codes = present::pattern(
+            &numbers,
+            &short,
+            &long,
+            mode(as_bytes),
+            find_all,
+            markers_first,
+            &labels,
+        )
+        .map_err(scan_error)?;
+        Ok(bytes(py, &present::pattern_bytes(&codes, mode(as_bytes))))
+    }
+
+    /// `[(start, *m.groups()) for m in _matcher(...).finditer(text)]`, offsets in bytes.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn matcher_finditer<'py>(
+        py: Python<'py>,
+        numbers: Vec<Vec<u8>>,
+        short: Vec<Vec<u8>>,
+        long: Vec<Vec<u8>>,
+        as_bytes: bool,
+        find_all: bool,
+        markers_first: bool,
+        labels: Vec<String>,
+        text: Vec<u8>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found = py
+            .detach(|| {
+                present::Matcher::new(
+                    &numbers,
+                    &short,
+                    &long,
+                    mode(as_bytes),
+                    find_all,
+                    markers_first,
+                    &labels,
+                )?
+                .matches(&text)
+            })
+            .map_err(scan_error)?;
+        let mut items = Vec::with_capacity(found.len());
+        for caps in &found {
+            let mut row = vec![caps.start().into_pyobject(py)?.into_any()];
+            for g in 1..=4 {
+                row.push(match caps.get(g) {
+                    Some((a, b)) => PyBytes::new(py, &text[a..b]).into_any(),
+                    None => py.None().into_bound(py),
+                });
+            }
+            items.push(PyTuple::new(py, row)?);
+        }
+        PyList::new(py, items)
+    }
+
+    #[pyfunction]
+    fn segments<'py>(py: Python<'py>, body: &[u8]) -> PyResult<Option<Bound<'py, PyList>>> {
+        match present::segments(body).map_err(scan_error)? {
+            None => Ok(None),
+            Some(segs) => Ok(Some(PyList::new(py, segs.iter().copied())?)),
+        }
+    }
+
+    #[pyfunction]
+    fn present_anywhere<'py>(
+        py: Python<'py>,
+        text: Vec<u8>,
+        forms: Vec<Vec<u8>>,
+        labels: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let labels = labels_of(labels);
+        let found = present::present_anywhere(&text, &forms.into_iter().collect(), &labels)
+            .map_err(scan_error)?;
+        byte_set(py, found)
+    }
+
+    #[pyfunction]
+    fn clear_presence_caches() {
+        present::clear_caches();
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
         m.add("PythonRaises", py.get_type::<PythonRaises>())?;
@@ -672,6 +849,15 @@ mod parity {
         m.add_function(wrap_pyfunction!(id_plausible, &m)?)?;
         m.add_function(wrap_pyfunction!(contains_secret, &m)?)?;
         m.add_function(wrap_pyfunction!(escape, &m)?)?;
+        m.add_function(wrap_pyfunction!(present_values, &m)?)?;
+        m.add_function(wrap_pyfunction!(present_in_body, &m)?)?;
+        m.add_function(wrap_pyfunction!(present_in_views, &m)?)?;
+        m.add_function(wrap_pyfunction!(substrings_in, &m)?)?;
+        m.add_function(wrap_pyfunction!(matcher_pattern, &m)?)?;
+        m.add_function(wrap_pyfunction!(matcher_finditer, &m)?)?;
+        m.add_function(wrap_pyfunction!(segments, &m)?)?;
+        m.add_function(wrap_pyfunction!(clear_presence_caches, &m)?)?;
+        m.add_function(wrap_pyfunction!(present_anywhere, &m)?)?;
         parent.add_submodule(&m)
     }
 }
