@@ -298,6 +298,7 @@ CHECKSUM_RULES = ("fayda-fin-uin", "fayda-fan-vid")
 # Matching errs towards redaction: a label found by accident (e.g. "fin" in "define")
 # only means the number is redacted, as it was before check digits were used.
 _ID_LABEL = re.compile(r"(?i)(uin|fin|vid|fan|individual.?id|national.?id|fayda|regid|\brid)[^0-9\n]{0,25}$")
+_NON_DIGITS = re.compile(r"[^0-9]")
 
 
 def verhoeff_ok(digits: str) -> bool:
@@ -309,7 +310,7 @@ def verhoeff_ok(digits: str) -> bool:
 
 def id_plausible(secret: str, texts: list[str]) -> bool:
     """A FIN/UIN or FAN/VID finding is kept if its check digit is right or it is labelled."""
-    if verhoeff_ok(re.sub(r"[^0-9]", "", secret)):
+    if verhoeff_ok(_NON_DIGITS.sub("", secret)):
         return True
     rx = _number_rx(secret)
     return any(_ID_LABEL.search(t[max(0, m.start() - 40):m.start()]) for t in texts for m in rx.finditer(t))
@@ -2129,7 +2130,7 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
                     url_passwords = _url_password_spans(text)
                 if (m.start(1), m.start(1) + value.rindex("@")) in url_passwords:
                     continue
-            digits = re.sub(r"[^0-9]", "", value)
+            digits = _NON_DIGITS.sub("", value)
             if rule == "et-phone" and (_TIME_AFTER.match(text, m.end(1)) or _DATE_AND_HOUR.match(value)):
                 continue  # 07-15-2026 09:45: a date and a time
             if rule == "credit-card" and not card_ok(digits):
@@ -2725,10 +2726,14 @@ def _rebuild_form(body: bytes, secrets, counts: Counter) -> bytes:
                      quote_via=quote).encode()
 
 
+_BOUNDARY = re.compile(r'boundary="?([^";]+)"?', re.I)
+_BASE64_TRANSFER = re.compile(rb"(?im)^content-transfer-encoding:\s*base64")
+
+
 def _rebuild_multipart(body: bytes, content_type: str, secrets, removals: dict, counts: Counter) -> bytes:
     """Replace the content of every part that still holds a secret (an encoded text part, or a
     file holding one) by a short note; everything else is kept byte for byte."""
-    m = re.search(r'boundary="?([^";]+)"?', content_type, re.I)
+    m = _BOUNDARY.search(content_type)
     if not m:
         return body
     sep = b"--" + m.group(1).encode()
@@ -2739,7 +2744,7 @@ def _rebuild_multipart(body: bytes, content_type: str, secrets, removals: dict, 
             continue
         tail = b"\r\n" if content.endswith(b"\r\n") else b""
         payload = content[:-2] if tail else content
-        b64 = re.search(rb"(?im)^content-transfer-encoding:\s*base64", head) is not None
+        b64 = _BASE64_TRANSFER.search(head) is not None
         try:
             data = base64.b64decode(payload) if b64 else payload
         except ValueError:
