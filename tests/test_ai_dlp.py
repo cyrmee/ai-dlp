@@ -1113,7 +1113,7 @@ class ManyValuesTests(unittest.TestCase):
         took = _t.perf_counter() - start
         text = out.decode()
         self.assertFalse([i for i in ids if i in text])
-        self.assertEqual(counts["fayda-fin-uin"], 600)
+        self.assertEqual(counts["fayda-fin-uin"], 600, dict(counts))
         self.assertLess(took, 8.0, f"{took:.1f} s for 300 IDs in {len(body) // 1024} KB")  # was over 60 s
 
     def test_values_written_back_to_back_are_all_replaced(self):
@@ -1130,6 +1130,37 @@ class ManyValuesTests(unittest.TestCase):
         out = dlp.replace_all(body, [("known-secret", "8321"), ("x", "known")], dlp.Counter())
         self.assertEqual(out, b'{"t": "[REDACTED:password-like:8321] [REDACTED:known-secret] '
                               b'[REDACTED:known-secret] [REDACTED:x]"}')
+
+    def test_marker_shaped_text_with_an_unknown_label_shields_nothing(self):
+        fin = fake_fin()
+        out = dlp.replace_all(f"see [REDACTED:{fin}] and [REDACTED:{fin}:abcd]".encode(),
+                              [("fayda-fin-uin", fin)], dlp.Counter())
+        self.assertNotIn(fin.encode(), out)
+        body = body_of(f"look up [REDACTED:{fin}]")
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        self.assertNotIn(fin.encode(), out)
+
+    def test_a_fayda_number_shaped_like_a_phone_keeps_its_fayda_label(self):
+        while True:
+            fin = fake_fin()
+            fin = "2519" + fin[4:11]
+            fin = next((fin + c for c in string.digits if dlp.verhoeff_ok(fin + c)), None)
+            if fin:
+                break
+        out, counts = run(dlp.redact(body_of(f"uin {fin} please"), [], dlp.Gitleaks()))
+        self.assertEqual(json.loads(out)["messages"][0]["content"][0]["text"], "uin [REDACTED:fayda-fin-uin] please")
+
+    def test_values_sharing_a_start_are_all_found(self):
+        fin = fake_fin()
+        grouped = " ".join([fin[:4], fin[4:8], fin[8:], "1234"])  # a FAN-shaped number starting with the FIN's digits
+        short, long = rnd(5), None
+        long = short + rnd(10)
+        cases = [(f"a {long} b {short} c", [long, short]),
+                 (f"x {fin[:4]} {fin[4:8]} {fin[8:]}! y {grouped}", [grouped, f"{fin[:4]} {fin[4:8]} {fin[8:]}"]),
+                 (f"k {long}{fin} m", [long, fin])]
+        for text, values in cases:
+            want = {v for v in values if dlp.contains_secret(text, v)}
+            self.assertEqual(dlp.present_values([text], values), want, text)
 
     def test_many_learned_values_are_checked_in_one_pass(self):
         import time as _t

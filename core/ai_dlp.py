@@ -1386,7 +1386,8 @@ def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, marke
     every value is found even where matches overlap (for presence checks). markers_first:
     markers are tried before long values too (the passes after the first, so nothing is
     replaced inside a marker the first pass inserted)."""
-    key = (frozenset(numbers), frozenset(short), frozenset(long), as_bytes, find_all, markers_first)
+    labels = frozenset(MARKER_LABELS)
+    key = (frozenset(numbers), frozenset(short), frozenset(long), as_bytes, find_all, markers_first, labels)
     hit = _MATCHER_CACHE.get(key)
     if hit is not None:
         _MATCHER_CACHE.move_to_end(key)
@@ -1399,7 +1400,9 @@ def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, marke
     else:
         num_b, word_b = _NUM_BEFORE, _WORD_BEFORE
     parts = [f"({_trie_rx(long)})" if long else "((?!))",
-             r"(\[REDACTED:[A-Za-z0-9_.\-]{1,64}(?::[0-9a-f]{%d})?\])" % MARKER_ID_LEN,
+             # Only markers ai-dlp writes (its real labels), as in _without_markers: text merely
+             # shaped like one ("[REDACTED:<an ID>]") shields nothing.
+             r"(\[REDACTED:(?:%s)(?::[0-9a-f]{%d})?\])" % ("|".join(map(re.escape, sorted(labels))), MARKER_ID_LEN),
              f"{word_b}({_trie_rx(short)}){_WORD_AFTER}" if short else "((?!))",
              f"{num_b}({_trie_rx(numbers)}){_NUM_AFTER}" if numbers else "((?!))"]
     if markers_first and long:   # long values never start where a marker does
@@ -2263,6 +2266,10 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     hits = {(rule, secret) for rule, secret in hits if not is_own_marker(secret)}
     # Fayda numbers: the check digit (or an ID label) must confirm them.
     hits = {(r, s) for r, s in hits if r not in CHECKSUM_RULES or id_plausible(s, scanned)}
+    # A confirmed Fayda number is a Fayda number, even when it is also shaped like a phone
+    # number (a FIN starting 2519... is "251 9XX..." without the "+").
+    fayda = {s for r, s in hits if r in CHECKSUM_RULES or r == "fayda-regid"}
+    hits = {(r, s) for r, s in hits if not (r in PII_RULES and s in fayda)}
     if allow:
         hits = {(r, s) for r, s in hits if fingerprint(s) not in allow}
     loose_out = _LOOSE.get()
