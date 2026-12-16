@@ -574,14 +574,23 @@ class ExtractParity(unittest.TestCase):
             dlp._NOTES.reset(tn)
         return [wtf8(t) for t in texts], media, notes
 
-    def check(self, body, ctype, label, divergent=False):
+    refused = 0
+
+    def check(self, body, ctype, label, divergent=False, may_refuse=False):
+        """Rust must equal Python exactly, or refuse (ValueError: the proxy then scans with
+        Python), which only the cases made of odd headers may do. Where Python raises, Rust must."""
         try:
             want = self.ref(body, ctype)
-        except Exception as e:      # Python raising (RecursionError ...): Rust must refuse too
+        except Exception as e:      # Python raising (RecursionError, IndexError ...): Rust must refuse too
             with self.assertRaises(ValueError, msg=f"{label}: Python raised {e!r}"):
-                self.p.texts_of(body, ctype)
+                self.p.texts_of(body, wtf8(ctype))
             return
-        got = self.p.texts_of(body, ctype)
+        try:
+            got = self.p.texts_of(body, wtf8(ctype))
+        except ValueError:
+            self.assertTrue(may_refuse, f"{label}: refused")
+            self.refused += 1
+            return
         if divergent:
             self.assertLessEqual(set(want[0]), set(got[0]), label)
             return
@@ -597,11 +606,36 @@ class ExtractParity(unittest.TestCase):
 
     def test_multipart_damage_fuzz(self):
         for case in multipart_fuzz_cases(31, 4000):
-            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES, may_refuse=True)
+
+    def test_real_clients_content_types_are_read(self):
+        """Headers real clients send stay inside what Rust reads (no refusal), and match Python."""
+        ct = ["multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW",
+              "multipart/form-data; boundary=---------------------------41184676334",
+              "multipart/form-data; boundary=------------------------d74496d66958873e",
+              "multipart/form-data; boundary=3b8f1a2c9d7e4f60a1b2c3d4e5f60718",
+              'multipart/mixed; boundary="===============1234567890=="',
+              'multipart/related; boundary="----=_Part_0_123456789.1700000000000"; type="text/html"',
+              'multipart/related; type="application/xop+xml"; boundary="uuid:0b9a1d2e-1111-2222-3333-444455556666"; start="<root>"',
+              'multipart/form-data; charset=utf-8; boundary="a1b2C3"', "multipart/mixed;boundary=abc", "Multipart/Mixed; BOUNDARY=abc ",
+              "multipart/form-data; boundary=abc; charset=UTF-8"]
+        import base64
+        for c in ct:
+            b = re.search(r'(?i)boundary="?([^";\s]+)', c).group(1)
+            part_types = ["text/plain; charset=utf-8", 'image/png; name="a b.png"', "application/octet-stream", "multipart/mixed; boundary=in"]
+            parts = b""
+            for t in part_types:
+                inner = b"--in\r\n\r\nnested part text here\r\n--in--" if "multipart" in t else base64.b64encode(b"some text %d" % len(t))
+                parts += (f"--{b}\r\nContent-Type: {t}\r\nContent-Transfer-Encoding: base64\r\n\r\n").encode() + (
+                    inner if "multipart" not in t else inner) + b"\r\n"
+            body = parts + f"--{b}--\r\n".encode()
+            want = self.ref(body, c)
+            self.assertGreater(len(want[0]), 3, c)
+            self.assertEqual(self.p.texts_of(body, wtf8(c)), want, c)
 
     def test_multipart_header_fuzz(self):
         for case in multipart_header_fuzz_cases(41, 5000):
-            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES, may_refuse=True)
 
     def test_half_surrogate_and_invalid_utf8_parity(self):
         marker = "[" + "REDACTED" + ":password-like:d28d]"
@@ -611,6 +645,14 @@ class ExtractParity(unittest.TestCase):
                             (b"\xed\xa0\x80 and \xed\xb2\x80 and \xff", "text/plain"),
                             (b"%ff%fe+x%e1%88%b0 %zz %", "application/x-www-form-urlencoded")]:
             self.check(body, ctype, repr(body))
+
+    def test_content_type_with_surrogate_escapes(self):
+        """A header byte that is not UTF-8 reaches ai_dlp as a surrogate escape: it must not raise."""
+        for ctype in ("application/\udce9x", "\udcff", "text/plain; x=\ud800", "audio/\udce9"):
+            self.check(b"\xc3( binary but readable text", ctype, ascii(ctype))
+            self.check(b"plain words", ctype, ascii(ctype))
+        self.check(b"--b\r\n\r\nhi there\r\n--b--\r\n", "multipart/mixed; boundary=b; x=\udce9", "mp", may_refuse=True)
+        self.check(b'{"type":"base64","data":"/8z/zA==","media_type":"x"}', "\udce9", "json")
 
     def test_json_walk(self):
         docs = [
@@ -682,8 +724,8 @@ class ExtractParity(unittest.TestCase):
     def test_json_nested_beyond_the_limit_is_an_error(self):
         for body in (b"[" * 600 + b"]" * 600, b'{"a":' * 700 + b"1" + b"}" * 700, b"[" * 501 + b"]" * 501):
             with self.assertRaises(ValueError):
-                self.p.texts_of(body, "application/json")
-        self.p.texts_of(b"[" * 500 + b"]" * 500, "")
+                self.p.texts_of(body, b"application/json")
+        self.p.texts_of(b"[" * 500 + b"]" * 500, b"")
 
     def test_base64_views(self):
         import base64
@@ -721,11 +763,16 @@ class ExtractParity(unittest.TestCase):
         seen = 0
         for case in cases:
             want = self.ref(case.body, case.content_type)[1]
-            self.assertEqual(engine.media_of(case.body, case.content_type), want, case.id)
+            try:
+                got = engine.media_of(case.body, wtf8(case.content_type))
+            except ValueError:
+                self.assertTrue(case.id.startswith("mpfuzz"), case.id)
+                continue
+            self.assertEqual(got, want, case.id)
             seen += bool(want)
         self.assertGreater(seen, 3)
         with self.assertRaises(ValueError):
-            engine.media_of(b"[" * 600 + b"]" * 600, "")
+            engine.media_of(b"[" * 600 + b"]" * 600, b"")
 
     def test_small_helpers(self):
         rng = random.Random(4)

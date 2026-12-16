@@ -473,7 +473,7 @@ def multipart_cases() -> list[Case]:
         "empty-parts": (f"--{b}\r\n\r\n--{b}--\r\n".encode(), mp),
         "no-headers-no-blank": (f"--{b}\r\nplain line one\r\nplain line two\r\n--{b}--\r\n".encode(), mp),
         "folded-header": (body(b, [(["Content-Type: text/plain;", " charset=utf-8", "Content-Transfer-Encoding: base64"], base64.b64encode(words(4).encode()))]), mp),
-        "quoted-boundary": (body("a b" + b, plain), 'multipart/form-data; boundary="a b' + b + '"'),
+        "quoted-boundary": (body("a=b:" + b, plain), 'multipart/form-data; boundary="a=b:' + b + '"'),
         "upper-case-type": (body(b, plain), f"MULTIPART/Mixed; BOUNDARY={b}"),
         "json-looking-part": (body(b, [(["Content-Type: application/json"], b'{"k": "' + words(3).encode() + b'"}')]), mp),
         "image-in-base64": (body(b, [(["Content-Type: image/png", "Content-Transfer-Encoding: base64"],

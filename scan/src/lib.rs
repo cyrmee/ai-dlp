@@ -72,7 +72,7 @@ impl Engine {
         &self,
         py: Python<'py>,
         body: &[u8],
-        content_type: &str,
+        content_type: &[u8],
     ) -> PyResult<Bound<'py, PyList>> {
         let mut media = Vec::new();
         let mut notes = extract::Notes::new();
@@ -327,7 +327,7 @@ mod parity {
     /// `(texts, media, notes)` of `texts_of(body, ctype)`; texts and media are bytes, notes
     /// are str (decoded from surrogatepass).
     #[pyfunction]
-    fn texts_of<'py>(py: Python<'py>, body: &[u8], ctype: &str) -> PyResult<Bound<'py, PyTuple>> {
+    fn texts_of<'py>(py: Python<'py>, body: &[u8], ctype: &[u8]) -> PyResult<Bound<'py, PyTuple>> {
         let mut media = Vec::new();
         let mut notes = extract::Notes::new();
         let texts = extract::texts_of(body, ctype, Some(&mut media), &mut notes)
@@ -352,7 +352,7 @@ mod parity {
 
     #[pyfunction]
     fn decoded_pairs<'py>(py: Python<'py>, text: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let pairs = extract::decoded_pairs(text);
+        let pairs = extract::decoded_pairs(text).map_err(|e| PyValueError::new_err(e.0))?;
         PyList::new(
             py,
             pairs
@@ -377,13 +377,14 @@ mod parity {
     }
 
     #[pyfunction]
-    fn readable_runs<'py>(py: Python<'py>, raw: &[u8]) -> Bound<'py, PyBytes> {
-        bytes(py, &extract::readable_runs(raw))
+    fn readable_runs<'py>(py: Python<'py>, raw: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let runs = extract::readable_runs(raw).map_err(|e| PyValueError::new_err(e.0))?;
+        Ok(bytes(py, &runs))
     }
 
     #[pyfunction]
-    fn is_base64(data: &[u8]) -> bool {
-        extract::is_base64(data)
+    fn is_base64(data: &[u8]) -> PyResult<bool> {
+        extract::is_base64(data).map_err(|e| PyValueError::new_err(e.0))
     }
 
     #[pyfunction]

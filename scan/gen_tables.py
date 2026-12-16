@@ -96,6 +96,15 @@ def generate() -> str:
 
     empty_b = re.search(r"\B", "") is not None
     parts.append(f"pub const NON_BOUNDARY_MATCHES_EMPTY: bool = {'true' if empty_b else 'false'};\n")
+    # binascii.a2b_base64 (non-strict) stops at a complete pad sequence up to Python 3.13 and
+    # reads on after it from 3.14 (the email package's base64 decoding depends on it).
+    import binascii
+    try:
+        binascii.a2b_base64(b"RA==QUJD")
+        stops = True
+    except binascii.Error:
+        stops = False
+    parts.append(f"pub const A2B_BASE64_STOPS_AT_PADDING: bool = {'true' if stops else 'false'};\n")
     return "".join(parts)
 
 

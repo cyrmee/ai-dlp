@@ -10,6 +10,7 @@
 
 use crate::extract::ScanError;
 use crate::pybin;
+use crate::text::{py_chars, PyChar};
 use std::collections::VecDeque;
 
 /// Deepest nesting of parts that is parsed (Python fails with RecursionError somewhere
@@ -25,24 +26,21 @@ pub struct Leaf {
 
 /// Parse `body` sent with `ctype`. `None`: the message is not multipart (Python notes
 /// "malformed multipart body").
-pub fn parse_multipart(body: &[u8], ctype: &str) -> Result<Option<Vec<Leaf>>, ScanError> {
+pub fn parse_multipart(body: &[u8], ctype: &[u8]) -> Result<Option<Vec<Leaf>>, ScanError> {
     // b"Content-Type: " + content_type.encode("latin-1", "replace") + b"\r\n\r\n" + body
     let mut raw = b"Content-Type: ".to_vec();
-    for c in ctype.chars() {
-        raw.push(if (c as u32) < 256 {
-            c as u32 as u8
-        } else {
-            b'?'
+    for (_, c) in py_chars(ctype) {
+        raw.push(match c {
+            PyChar::Char(c) if (c as u32) < 256 => c as u32 as u8,
+            _ => b'?',
         });
     }
     raw.extend_from_slice(b"\r\n\r\n");
     raw.extend_from_slice(body);
     let mut p = Parser::new(&raw);
     p.parsegen(0)?;
-    if p.crashed {
-        return Err(ScanError(
-            "a Content-Type header that Python cannot parse".into(),
-        ));
+    if let Some(e) = p.error.take() {
+        return Err(e);
     }
     let root = 0;
     if !matches!(p.msgs[root].payload, Payload::List(_)) {
@@ -131,13 +129,13 @@ struct Msg {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     default_type: &'static str,
     payload: Payload,
+    ctype: Option<CType>,
 }
 
 #[derive(Clone)]
 enum Matcher {
-    /// The enclosing multipart's boundary; `None` can never match (a boundary with 8-bit
-    /// characters, which Python's header parser turns into characters no line holds).
-    Boundary(Option<Vec<u8>>),
+    /// The enclosing multipart's boundary line start (`--` and the boundary).
+    Boundary(Vec<u8>),
     /// A blank line (message/delivery-status blocks).
     Blank,
 }
@@ -149,8 +147,8 @@ struct Parser<'a> {
     stack: Vec<usize>,
     cur: Option<usize>,
     last: usize,
-    /// A Content-Type header that makes Python's header parser raise.
-    crashed: bool,
+    /// A header outside what `parse_ctype` and `parse_cte` read.
+    error: Option<ScanError>,
 }
 
 impl<'a> Parser<'a> {
@@ -162,7 +160,7 @@ impl<'a> Parser<'a> {
             stack: Vec::new(),
             cur: None,
             last: 0,
-            crashed: false,
+            error: None,
         }
     }
 
@@ -174,8 +172,7 @@ impl<'a> Parser<'a> {
         };
         for m in self.eof.iter().rev() {
             let hit = match m {
-                Matcher::Boundary(Some(sep)) => boundary_match(line, sep).is_some(),
-                Matcher::Boundary(None) => false,
+                Matcher::Boundary(sep) => boundary_match(line, sep).is_some(),
                 Matcher::Blank => starts_with_newline(line),
             };
             if hit {
@@ -204,6 +201,7 @@ impl<'a> Parser<'a> {
                 "text/plain"
             },
             payload: Payload::None,
+            ctype: None,
         });
         if let Some(&top) = self.stack.last() {
             match &mut self.msgs[top].payload {
@@ -234,7 +232,10 @@ impl<'a> Parser<'a> {
     fn content_type(&self, m: usize) -> String {
         match self.header(m, "content-type") {
             None => self.msgs[m].default_type.to_string(),
-            Some(v) => main_type(v),
+            Some(_) => self.msgs[m]
+                .ctype
+                .as_ref()
+                .map_or("text/plain".to_string(), |c| c.main.clone()),
         }
     }
 
@@ -316,10 +317,13 @@ impl<'a> Parser<'a> {
             headers.push(line);
         }
         self.parse_headers(me, &headers);
-        // Python reads the Content-Type header (and so parses its parameters) of every part.
+        // Every part's Content-Type is read here, and must be one `parse_ctype` reads.
         if let Some(v) = self.header(me, "content-type") {
-            if boundary_of(v).is_err() {
-                self.crashed = true;
+            match parse_ctype(v) {
+                Ok(c) => self.msgs[me].ctype = Some(c),
+                Err(e) => {
+                    self.error.get_or_insert(e);
+                }
             }
         }
         let ctype = self.content_type(me);
@@ -345,8 +349,10 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if maintype == "multipart" {
-            let boundary = boundary_of(self.header(me, "content-type").unwrap_or(b""))
-                .map_err(|()| ScanError("a Content-Type header that Python cannot parse".into()))?;
+            let boundary = self.msgs[me]
+                .ctype
+                .as_ref()
+                .and_then(|c| c.boundary.clone());
             let Some(boundary) = boundary else {
                 let mut lines = Vec::new();
                 loop {
@@ -359,17 +365,10 @@ impl<'a> Parser<'a> {
                 self.set_payload(me, &lines);
                 return Ok(());
             };
-            let (sep, matcher) = match boundary {
-                Boundary::Ascii(b) => {
-                    let mut s = b"--".to_vec();
-                    s.extend_from_slice(&b);
-                    (Some(s.clone()), Matcher::Boundary(Some(s)))
-                }
-                Boundary::Unmatchable => (None, Matcher::Boundary(None)),
-            };
-            let bmatch = |line: &[u8]| -> Option<bool> {
-                sep.as_ref().and_then(|s| boundary_match(line, s))
-            };
+            let mut sep = b"--".to_vec();
+            sep.extend_from_slice(&boundary);
+            let matcher = Matcher::Boundary(sep.clone());
+            let bmatch = |line: &[u8]| -> Option<bool> { boundary_match(line, &sep) };
             let mut capturing_preamble = true;
             let mut preamble: Vec<&[u8]> = Vec::new();
             let mut close_seen = false;
@@ -454,10 +453,10 @@ impl<'a> Parser<'a> {
                     Payload::Str(s) => Some(s.as_slice()),
                     _ => None,
                 };
-                let cte = self
-                    .header(m, "content-transfer-encoding")
-                    .map(cte_of)
-                    .unwrap_or_default();
+                let cte = match self.header(m, "content-transfer-encoding") {
+                    Some(v) => parse_cte(v)?,
+                    None => String::new(),
+                };
                 let decoded = pybin::decode_payload(raw, &cte)
                     .map_err(|()| ScanError("a multipart part has no payload to decode".into()))?;
                 out.push(Leaf {
@@ -472,295 +471,139 @@ impl<'a> Parser<'a> {
 
 // ---------------------------------------------------------------- header values
 
-/// A boundary as Python's parameter parser hands it to the feed parser.
-pub enum Boundary {
-    Ascii(Vec<u8>),
-    Unmatchable,
+/// A Content-Type value Rust has read: the lower-cased `type/subtype` and the boundary.
+#[derive(Clone)]
+struct CType {
+    main: String,
+    boundary: Option<Vec<u8>>,
 }
 
-const TSPECIAL_ENDS: &[u8] = b"()<>@,:;\"\\/[]?=";
-
-/// White space in a header value (`WSP`): a space or a tab (CR and LF were removed when the
-/// folded lines were joined).
-fn is_ws(b: u8) -> bool {
-    matches!(b, b' ' | b'\t')
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&+^_`{|}~.-".contains(&b)
 }
 
-/// Skip white space and `(comments)` (which nest and take `\` escapes).
-fn skip_cfws(s: &[u8], mut i: usize) -> usize {
-    loop {
-        while i < s.len() && is_ws(s[i]) {
-            i += 1;
-        }
-        if i < s.len() && s[i] == b'(' {
-            let mut depth = 0;
-            while i < s.len() {
-                match s[i] {
-                    b'\\' => i += 1,
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            continue;
-        }
-        return i.min(s.len());
-    }
-}
-
-/// What `get_content_type()` reads from a Content-Type value: the text up to the first `;`,
-/// lower-cased, or `text/plain` unless it has exactly one `/`.
-fn main_type(value: &[u8]) -> String {
-    let end = value.iter().position(|&b| b == b';').unwrap_or(value.len());
-    let main = sanitize(&value[..end]);
-    let main = main.trim().to_lowercase();
-    if main.matches('/').count() == 1 {
-        main
-    } else {
-        "text/plain".to_string()
-    }
-}
-
-/// What Python makes of 8-bit bytes in a header: decoded as UTF-8, bad bytes to U+FFFD.
-fn sanitize(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
-}
-
-struct Param {
-    name: Vec<u8>,
-    /// The name had a `*` (an RFC 2231 section or extended value).
-    starred: bool,
-    section: Option<u32>,
-    /// The value is still percent-encoded (and may start with `charset'language'`).
-    extended: bool,
-    value: Vec<u8>,
-}
-
-const VALUE_ENDS_EXTRA: &[u8] = b"*'";
-
-/// `str.strip()` on the ASCII characters it strips: `_parseparam` strips a parameter's value,
-/// and a token may hold \x0b, \x0c and \x1c-\x1f, which the header parser does not end on.
-fn strip_py_ws(v: &[u8]) -> &[u8] {
-    let ws = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | 0x1c..=0x1f);
-    let a = v.iter().position(|b| !ws(b)).unwrap_or(v.len());
-    let z = v.iter().rposition(|b| !ws(b)).map_or(a, |i| i + 1);
-    &v[a..z]
-}
-
-fn value_end(s: &[u8], mut i: usize) -> usize {
-    while i < s.len()
-        && !is_ws(s[i])
-        && !TSPECIAL_ENDS.contains(&s[i])
-        && !VALUE_ENDS_EXTRA.contains(&s[i])
-    {
+fn skip_ws(v: &[u8], mut i: usize) -> usize {
+    while i < v.len() && (v[i] == b' ' || v[i] == b'\t') {
         i += 1;
     }
     i
 }
 
-/// The parameters after the first `;`, as `get_mime_parameters` reads them. A parameter
-/// without a usable value is dropped.
-fn params_of(s: &[u8]) -> Result<Vec<Param>, ()> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < s.len() {
-        while i < s.len() && (s[i] == b';' || is_ws(s[i])) {
-            i += 1;
+fn unsupported(what: &str) -> ScanError {
+    ScanError(format!(
+        "a {what} that is not read here (Python's header parser is used instead)"
+    ))
+}
+
+/// Read a Content-Type value, but only the plain forms: `type/subtype` and `; name=value`
+/// parameters, a value being a token or a quoted string without backslashes (and, for the
+/// boundary, without white space or `;`). On these Python's header parser gives exactly this
+/// result (verified against it by fuzzing). Anything else is a ScanError: comments, RFC 2231
+/// names (`*`), encoded words (`=?`), control and non-ASCII characters, backslashes, a
+/// repeated or empty boundary, junk between parameters. The proxy then scans with Python.
+fn parse_ctype(v: &[u8]) -> Result<CType, ScanError> {
+    let bad = || unsupported("Content-Type header");
+    if !v.iter().all(|&b| b == b'\t' || (0x20..0x7f).contains(&b)) {
+        return Err(bad());
+    }
+    if v.windows(2).any(|w| w == b"=?") {
+        return Err(bad());
+    }
+    let token = |i: usize| -> usize {
+        let mut j = i;
+        while j < v.len() && is_token_char(v[j]) {
+            j += 1;
         }
-        if i >= s.len() {
+        j
+    };
+    let mut i = skip_ws(v, 0);
+    let t_end = token(i);
+    if t_end == i || v.get(t_end) != Some(&b'/') {
+        return Err(bad());
+    }
+    let s_end = token(t_end + 1);
+    if s_end == t_end + 1 {
+        return Err(bad());
+    }
+    let main = String::from_utf8_lossy(&v[i..s_end]).to_ascii_lowercase();
+    i = skip_ws(v, s_end);
+    let mut boundary: Option<Vec<u8>> = None;
+    while i < v.len() {
+        if v[i] != b';' {
+            return Err(bad());
+        }
+        i = skip_ws(v, i + 1);
+        if i >= v.len() {
             break;
         }
-        i = skip_cfws(s, i);
-        let name_start = i;
-        const NAME_ENDS: &[u8] = b"()<>@,:;\"\\/[]?=*'%";
-        while i < s.len() && !is_ws(s[i]) && !NAME_ENDS.contains(&s[i]) {
-            i += 1;
+        let n_end = {
+            let mut j = i;
+            while j < v.len() && (v[j].is_ascii_alphanumeric() || b"._-".contains(&v[j])) {
+                j += 1;
+            }
+            j
+        };
+        if n_end == i || v.get(n_end) != Some(&b'=') {
+            return Err(bad());
         }
-        let name = s[name_start..i].to_vec();
-        let mut starred = false;
-        let mut section = None;
-        let mut extended = false;
-        if i < s.len() && s[i] == b'*' {
-            starred = true;
-            i += 1;
-            let ds = i;
-            while i < s.len() && s[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i > ds {
-                section = std::str::from_utf8(&s[ds..i])
-                    .ok()
-                    .and_then(|d| d.parse().ok());
-                if i < s.len() && s[i] == b'*' {
-                    extended = true;
-                    i += 1;
-                }
-            } else {
-                extended = true;
-                if i >= s.len() && !name.is_empty() {
-                    // `get_parameter` reads value[0] of nothing: Python's IndexError.
-                    return Err(());
-                }
-            }
-        }
-        i = skip_cfws(s, i);
-        if name.is_empty() || i >= s.len() || s[i] != b'=' {
-            while i < s.len() && s[i] != b';' {
-                i += 1;
-            }
-            continue;
-        }
-        i = skip_cfws(s, i + 1);
-        let mut value: Option<Vec<u8>> = None;
-        let mut done_extended = extended;
-        if i < s.len() && s[i] == b'"' {
-            i += 1;
-            let mut v = Vec::new();
-            while i < s.len() && s[i] != b'"' {
-                if s[i] == b'\\' && i + 1 < s.len() {
-                    i += 1;
-                }
-                v.push(s[i]);
-                i += 1;
-            }
-            i += 1;
-            value = Some(v);
-        } else if i < s.len() && s[i] != b'\'' {
-            let vs = i;
-            i = value_end(s, i);
-            if i > vs {
-                value = Some(strip_py_ws(&s[vs..i]).to_vec());
-            }
-        }
-        // charset'language'value, after the value or instead of it
-        let at = skip_cfws(s, i);
-        if at < s.len() && s[at] == b'\'' {
-            value = None;
-            if let Some(q) = s[at + 1..].iter().position(|&b| b == b'\'') {
-                let rest = skip_cfws(s, at + 1 + q + 1);
-                if rest < s.len() && s[rest] == b'"' {
-                    let mut v = Vec::new();
-                    let mut j = rest + 1;
-                    while j < s.len() && s[j] != b'"' {
-                        if s[j] == b'\\' && j + 1 < s.len() {
-                            j += 1;
-                        }
-                        v.push(s[j]);
-                        j += 1;
-                    }
-                    value = Some(v);
-                    done_extended = false;
-                    i = j + 1;
+        let is_boundary = v[i..n_end].eq_ignore_ascii_case(b"boundary");
+        i = n_end + 1;
+        let value: &[u8];
+        if v.get(i) == Some(&b'"') {
+            let close = v[i + 1..].iter().position(|&b| b == b'"').ok_or_else(bad)? + i + 1;
+            value = &v[i + 1..close];
+            let ok = |b: &u8| {
+                if is_boundary {
+                    (0x21..0x7f).contains(b) && !b"\\;<>".contains(b)
                 } else {
-                    let end = value_end(s, rest);
-                    if end > rest {
-                        value = Some(strip_py_ws(&pct_decode(&s[rest..end])).to_vec());
-                        done_extended = false;
-                    }
-                    i = end;
+                    *b != b'\\'
                 }
-            } else {
-                i = at;
+            };
+            if !value.iter().all(ok) {
+                return Err(bad());
             }
-        }
-        if let Some(value) = value {
-            out.push(Param {
-                name: name.to_ascii_lowercase(),
-                starred,
-                section,
-                extended: done_extended,
-                value,
-            });
-        }
-        while i < s.len() && s[i] != b';' {
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn pct_decode(v: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] == b'%'
-            && i + 2 < v.len()
-            && v[i + 1].is_ascii_hexdigit()
-            && v[i + 2].is_ascii_hexdigit()
-        {
-            out.push(
-                u8::from_str_radix(std::str::from_utf8(&v[i + 1..i + 3]).unwrap(), 16).unwrap(),
-            );
-            i += 3;
+            i = close + 1;
         } else {
-            out.push(v[i]);
-            i += 1;
+            let end = token(i);
+            value = &v[i..end];
+            i = end;
         }
-    }
-    out
-}
-
-/// `get_boundary()` of a Content-Type value. Err: Python's header parser raises on it. Python's
-/// `decode_params` puts the plain parameters first and the RFC 2231 ones after them.
-fn boundary_of(value: &[u8]) -> Result<Option<Boundary>, ()> {
-    let end = value.iter().position(|&b| b == b';').unwrap_or(value.len());
-    let params = params_of(&value[end..])?;
-    let bytes = match params.iter().find(|p| p.name == b"boundary" && !p.starred) {
-        Some(p) => p.value.clone(),
-        None => {
-            let mut group: Vec<&Param> = params.iter().filter(|p| p.name == b"boundary").collect();
-            if group.is_empty() {
-                return Ok(None);
+        if is_boundary {
+            if boundary.is_some() || value.is_empty() {
+                return Err(bad());
             }
-            group.sort_by_key(|p| p.section.unwrap_or(0));
-            group
-                .iter()
-                .flat_map(|p| {
-                    if p.extended {
-                        pct_decode(&p.value)
-                    } else {
-                        p.value.clone()
-                    }
-                })
-                .collect()
+            boundary = Some(value.to_vec());
         }
-    };
-    if bytes.iter().any(|&b| b >= 0x80) {
-        Ok(Some(Boundary::Unmatchable))
-    } else {
-        Ok(Some(Boundary::Ascii(bytes)))
+        i = skip_ws(v, i);
     }
+    Ok(CType { main, boundary })
 }
 
-/// `Content-Transfer-Encoding` as `.cte`: the first token (after comments and white space),
-/// lower-cased; "7bit" when the value does not start with a token.
-fn cte_of(value: &[u8]) -> String {
-    let i = skip_cfws(value, 0);
-    let v = &value[i..];
-    if v.first()
-        .map_or(true, |&b| is_ws(b) || TSPECIAL_ENDS.contains(&b))
-    {
-        return "7bit".to_string();
+/// `Content-Transfer-Encoding` as `.cte`: lower-cased; "7bit" when empty. Only plain tokens.
+fn parse_cte(v: &[u8]) -> Result<String, ScanError> {
+    let a = skip_ws(v, 0);
+    let mut z = v.len();
+    while z > a && (v[z - 1] == b' ' || v[z - 1] == b'\t') {
+        z -= 1;
     }
-    let end = v
+    let t = &v[a..z];
+    if t.is_empty() {
+        return Ok("7bit".to_string());
+    }
+    if !t
         .iter()
-        .position(|&b| is_ws(b) || TSPECIAL_ENDS.contains(&b))
-        .unwrap_or(v.len());
-    sanitize(&v[..end]).trim().to_lowercase()
+        .all(|&b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(unsupported("Content-Transfer-Encoding header"));
+    }
+    Ok(String::from_utf8_lossy(t).to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn leaves(body: &[u8], ctype: &str) -> Vec<(String, Vec<u8>)> {
+    fn leaves(body: &[u8], ctype: &[u8]) -> Vec<(String, Vec<u8>)> {
         parse_multipart(body, ctype)
             .unwrap()
             .expect("multipart")
@@ -773,7 +616,7 @@ mod tests {
     fn parts_in_order_with_decoding() {
         let body = b"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--b--\r\n";
         assert_eq!(
-            leaves(body, "multipart/mixed; boundary=b"),
+            leaves(body, b"multipart/mixed; boundary=b"),
             vec![
                 ("text/plain".to_string(), b"hello".to_vec()),
                 ("text/plain".to_string(), b"hi".to_vec()),
@@ -784,53 +627,80 @@ mod tests {
     #[test]
     fn nested_and_trailing_boundary() {
         let body = b"--o\r\nContent-Type: multipart/mixed; boundary=i\r\n\r\n--i\r\n\r\nx1\r\n--i--\r\n--o\r\n\r\ny2\r\n--o--\r\n";
-        let l = leaves(body, "multipart/mixed; boundary=o");
+        let l = leaves(body, b"multipart/mixed; boundary=o");
         assert_eq!(
             l.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
             vec![b"x1".to_vec(), b"y2".to_vec()]
         );
         // A boundary line at the very end starts one more, empty, part.
-        let l = leaves(b"--b\r\n\r\nx\r\n--b\r\n", "multipart/mixed; boundary=b");
+        let l = leaves(b"--b\r\n\r\nx\r\n--b\r\n", b"multipart/mixed; boundary=b");
         assert_eq!(l.len(), 2);
         assert_eq!(l[1].1, b"");
     }
 
     #[test]
     fn not_multipart() {
-        assert!(parse_multipart(b"plain", "multipart/mixed")
+        assert!(parse_multipart(b"plain", b"multipart/mixed")
             .unwrap()
             .is_none());
         assert!(
-            parse_multipart(b"no boundary line", "multipart/mixed; boundary=b")
+            parse_multipart(b"no boundary line", b"multipart/mixed; boundary=b")
                 .unwrap()
                 .is_none()
         );
     }
 
     #[test]
-    fn boundaries_as_python_reads_them() {
-        let b = |v: &str| match boundary_of(v.as_bytes()).unwrap() {
-            Some(Boundary::Ascii(b)) => Some(String::from_utf8(b).unwrap()),
-            _ => None,
-        };
-        assert_eq!(b("multipart/mixed; boundary=abc"), Some("abc".into()));
+    fn plain_content_types_are_read() {
+        let ok = |v: &str| parse_ctype(v.as_bytes()).unwrap();
+        let c = ok("Multipart/Mixed; boundary=abc");
         assert_eq!(
-            b("multipart/mixed; BOUNDARY = \"a b\" ; x=y"),
-            Some("a b".into())
-        );
-        assert_eq!(b("multipart/mixed; boundary=a/b"), Some("a".into()));
-        assert_eq!(b("multipart/mixed; boundary='abc'"), None);
-        assert_eq!(
-            b("multipart/mixed; boundary*0=ab; boundary*1=cd"),
-            Some("abcd".into())
+            (c.main.as_str(), c.boundary),
+            ("multipart/mixed", Some(b"abc".to_vec()))
         );
         assert_eq!(
-            b("multipart/mixed; boundary*=utf-8''a%41"),
-            Some("aA".into())
+            ok("multipart/mixed ; boundary=\"a=b:c\" ; x=y").boundary,
+            Some(b"a=b:c".to_vec())
         );
-        assert_eq!(main_type(b"Multipart/Mixed; x=1"), "multipart/mixed");
-        assert_eq!(main_type(b"multipart/mixed/x"), "text/plain");
-        assert!(boundary_of(b"multipart/mixed; x*").is_err());
+        assert_eq!(
+            ok("text/plain; charset=\"utf-8\"; name=\"a b.txt\"").boundary,
+            None
+        );
+        for v in [
+            "multipart/mixed; x*",
+            "multipart/mixed; boundary=a; boundary=b",
+            "multipart",
+            "a/b/c",
+            "multipart/mixed; boundary='abc'",
+            "multipart/mixed; boundary=\"a b\"",
+            "multipart/mixed; boundary=\"=?utf-8?q?b?=\"",
+            "multipart/mixed; boundary=a\u{1c}",
+            "multipart/mixed (c); boundary=a",
+            "multipart/mixed; boundary=\"a\\b\"",
+            "multipart/mixed; boundary=\"\"",
+            "multipart/mixed; boundary=a junk",
+        ] {
+            assert!(parse_ctype(v.as_bytes()).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn real_clients_headers_are_read() {
+        for (v, b) in [
+            ("multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW", "----WebKitFormBoundary7MA4YWxkTrZu0gW"),
+            ("multipart/form-data; boundary=---------------------------41184676334", "---------------------------41184676334"),
+            ("multipart/form-data; boundary=------------------------d74496d66958873e", "------------------------d74496d66958873e"),
+            ("multipart/form-data; boundary=3b8f1a2c9d7e4f60a1b2c3d4e5f60718", "3b8f1a2c9d7e4f60a1b2c3d4e5f60718"),
+            ("multipart/mixed; boundary=\"===============1234567890==\"", "===============1234567890=="),
+            ("multipart/related; boundary=\"----=_Part_0_123456789.1700000000000\"; type=\"text/html\"", "----=_Part_0_123456789.1700000000000"),
+            ("multipart/related; type=\"application/xop+xml\"; boundary=\"uuid:0b9a1d2e-1111-2222-3333-444455556666\"; start=\"<root>\"", "uuid:0b9a1d2e-1111-2222-3333-444455556666"),
+            ("multipart/form-data; charset=utf-8; boundary=\"a1b2C3\"", "a1b2C3"),
+            ("multipart/mixed;boundary=abc", "abc"),
+            ("multipart/form-data; boundary=abc ", "abc"),
+        ] {
+            let c = parse_ctype(v.as_bytes()).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(c.boundary.as_deref(), Some(b.as_bytes()), "{v}");
+        }
     }
 
     #[test]
@@ -845,6 +715,6 @@ mod tests {
                 .as_bytes(),
             );
         }
-        assert!(parse_multipart(&body, "multipart/mixed; boundary=b0").is_err());
+        assert!(parse_multipart(&body, b"multipart/mixed; boundary=b0").is_err());
     }
 }

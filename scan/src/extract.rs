@@ -27,6 +27,12 @@ pub const DECODED_CACHE_BYTES: usize = 128_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanError(pub String);
 
+impl From<crate::pyre::Error> for ScanError {
+    fn from(e: crate::pyre::Error) -> Self {
+        ScanError(format!("regular expression engine error: {}", e.0))
+    }
+}
+
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -237,8 +243,8 @@ rx!(b64_cred_rx, pp::_B64_CRED);
 // ---------------------------------------------------------------- small checks
 
 /// `_is_base64(data)`.
-pub fn is_base64(data: &[u8]) -> bool {
-    py_len(data) % 4 == 0 && matches!(b64_rx().fullmatch(data), Ok(Some(_)))
+pub fn is_base64(data: &[u8]) -> Result<bool, ScanError> {
+    Ok(py_len(data) % 4 == 0 && b64_rx().fullmatch(data)?.is_some())
 }
 
 /// `_is_image_or_pdf(head)`: the bytes start like a PNG, JPEG, GIF, WebP or PDF file.
@@ -248,20 +254,15 @@ pub fn is_image_or_pdf(head: &[u8]) -> bool {
 }
 
 /// `_readable_runs(raw)`: the printable ASCII runs of binary data, one per line.
-pub fn readable_runs(raw: &[u8]) -> Vec<u8> {
+pub fn readable_runs(raw: &[u8]) -> Result<Vec<u8>, ScanError> {
     let mut out = Vec::new();
-    for (n, (a, b)) in printable_run_rx()
-        .find_iter(raw)
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
+    for (n, (a, b)) in printable_run_rx().find_iter(raw)?.into_iter().enumerate() {
         if n > 0 {
             out.push(b'\n');
         }
         out.extend_from_slice(&raw[a..b]);
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- views
@@ -273,7 +274,12 @@ pub struct Ctx<'a> {
 }
 
 /// `_bytes_views(raw, media)`.
-fn bytes_views(raw: &[u8], media: &[u8], ctx: &mut Ctx, out: &mut Vec<Vec<u8>>) {
+fn bytes_views(
+    raw: &[u8],
+    media: &[u8],
+    ctx: &mut Ctx,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), ScanError> {
     let lowered = py_lower(media);
     let first = lowered.split(|&b| b == b';').next().unwrap_or(&[]);
     let media = py_strip(first);
@@ -281,15 +287,15 @@ fn bytes_views(raw: &[u8], media: &[u8], ctx: &mut Ctx, out: &mut Vec<Vec<u8>>) 
         if let Some(m) = ctx.media.as_deref_mut() {
             m.push(raw.to_vec());
         }
-        out.push(readable_runs(raw));
-        return;
+        out.push(readable_runs(raw)?);
+        return Ok(());
     }
     if std::str::from_utf8(raw).is_ok() {
         out.push(raw.to_vec());
-        return;
+        return Ok(());
     }
     if media.starts_with(b"audio/") || media.starts_with(b"video/") {
-        return;
+        return Ok(());
     }
     let shown: &[u8] = if media.is_empty() {
         b"unknown type"
@@ -300,13 +306,14 @@ fn bytes_views(raw: &[u8], media: &[u8], ctx: &mut Ctx, out: &mut Vec<Vec<u8>>) 
     note.extend_from_slice(shown);
     note.extend_from_slice(b") sent; only its readable text was scanned");
     ctx.notes.add(&note);
-    out.push(readable_runs(raw));
+    out.push(readable_runs(raw)?);
+    Ok(())
 }
 
 /// `_multipart_views(body, content_type)`.
 fn multipart_views(
     body: &[u8],
-    ctype: &str,
+    ctype: &[u8],
     ctx: &mut Ctx,
     out: &mut Vec<Vec<u8>>,
 ) -> Result<(), ScanError> {
@@ -319,7 +326,7 @@ fn multipart_views(
     };
     out.push(raw_view);
     for leaf in leaves {
-        bytes_views(&leaf.payload, &leaf.ctype, ctx, out);
+        bytes_views(&leaf.payload, &leaf.ctype, ctx, out)?;
     }
     Ok(())
 }
@@ -368,10 +375,10 @@ fn json_strings(
                             None => Vec::new(),
                         };
                         let media = py_prefix(&py_lower(&media), 60).to_vec();
-                        if is_base64(data) {
+                        if is_base64(data)? {
                             let raw = pybin::a2b_base64(data, false)
                                 .map_err(|()| ScanError("base64 payload".into()))?;
-                            bytes_views(&raw, &media, ctx, out);
+                            bytes_views(&raw, &media, ctx, out)?;
                             payload = Some(data);
                         }
                     }
@@ -406,7 +413,7 @@ fn json_strings(
 }
 
 /// `_plain_texts_of(body, content_type)`.
-fn plain_texts_of(body: &[u8], ctype: &str, ctx: &mut Ctx) -> Result<Vec<Vec<u8>>, ScanError> {
+fn plain_texts_of(body: &[u8], ctype: &[u8], ctx: &mut Ctx) -> Result<Vec<Vec<u8>>, ScanError> {
     let mut out = Vec::new();
     match json::parse(body) {
         Ok(doc) => {
@@ -420,14 +427,14 @@ fn plain_texts_of(body: &[u8], ctype: &str, ctx: &mut Ctx) -> Result<Vec<Vec<u8>
         }
         Err(JsonError::NotJson) => {}
     }
-    if ctype.len() >= 10 && ctype.as_bytes()[..10].eq_ignore_ascii_case(b"multipart/") {
+    if ctype.len() >= 10 && ctype[..10].eq_ignore_ascii_case(b"multipart/") {
         multipart_views(body, ctype, ctx, &mut out)?;
         return Ok(out);
     }
     match std::str::from_utf8(body) {
         Err(_) => {
             out.push(decode_surrogateescape(body));
-            bytes_views(body, ctype.as_bytes(), ctx, &mut out);
+            bytes_views(body, ctype, ctx, &mut out)?;
         }
         Ok(_) => {
             out.push(body.to_vec());
@@ -446,7 +453,7 @@ fn plain_texts_of(body: &[u8], ctype: &str, ctx: &mut Ctx) -> Result<Vec<Vec<u8>
 /// text of the readable base64 inside them. `media` collects the images and PDFs to OCR.
 pub fn texts_of(
     body: &[u8],
-    ctype: &str,
+    ctype: &[u8],
     media: Option<&mut Vec<Vec<u8>>>,
     notes: &mut Notes,
 ) -> Result<Vec<Vec<u8>>, ScanError> {
@@ -454,7 +461,7 @@ pub fn texts_of(
     let mut texts = plain_texts_of(body, ctype, &mut ctx)?;
     let views = texts.len();
     for i in 0..views {
-        for (_, decoded, _) in decoded_pairs(&texts[i]).iter() {
+        for (_, decoded, _) in decoded_pairs(&texts[i])?.iter() {
             texts.push(decoded.clone());
         }
     }
@@ -527,17 +534,17 @@ fn back_chars(text: &[u8], at: usize, n: usize) -> usize {
 
 /// `decoded_pairs(text)`: (encoded run, decoded text, is a credential) for the readable
 /// base64 in the text.
-pub fn decoded_pairs(text: &[u8]) -> Arc<[Pair]> {
+pub fn decoded_pairs(text: &[u8]) -> Result<Arc<[Pair]>, ScanError> {
     if text.len() < 16 || py_len(text) < 16 {
-        return Arc::from(Vec::new());
+        return Ok(Arc::from(Vec::new()));
     }
     let key: [u8; 32] = Sha256::digest(text).into();
     let cache = decoded_cache();
     if let Some(hit) = cache.get(&key) {
-        return hit;
+        return Ok(hit);
     }
     let mut out: Vec<Pair> = Vec::new();
-    for caps in b64_run_rx().captures_iter(text).unwrap_or_default() {
+    for caps in b64_run_rx().captures_iter(text)? {
         if out.len() >= B64_RUNS_PER_TEXT {
             break;
         }
@@ -547,16 +554,15 @@ pub fn decoded_pairs(text: &[u8]) -> Arc<[Pair]> {
             continue;
         };
         let start = caps.start();
-        let cred = matches!(b64_cred_rx().match_at(&decoded, 0), Ok(Some(_)))
-            && matches!(
-                b64_cred_before_rx().search_at(&text[back_chars(text, start, 40)..start], 0),
-                Ok(Some(_))
-            );
+        let cred = b64_cred_rx().match_at(&decoded, 0)?.is_some()
+            && b64_cred_before_rx()
+                .search_at(&text[back_chars(text, start, 40)..start], 0)?
+                .is_some();
         out.push((run.to_vec(), decoded, cred));
     }
     let hit: Arc<[Pair]> = Arc::from(out);
     cache.insert(key, hit.clone());
-    hit
+    Ok(hit)
 }
 
 /// Forget the decoded-base64 cache (tests).
@@ -568,7 +574,7 @@ pub fn clear_caches() {
 mod tests {
     use super::*;
 
-    fn texts(body: &[u8], ctype: &str) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    fn texts(body: &[u8], ctype: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let mut media = Vec::new();
         let mut notes = Notes::new();
         let t = texts_of(body, ctype, Some(&mut media), &mut notes).unwrap();
@@ -577,7 +583,7 @@ mod tests {
 
     #[test]
     fn json_strings_keys_ints_and_tools() {
-        let (t, _, _) = texts(br#"{"name":"abcd","n":12345,"s":"ab","tools":[{"minLength":[1000],"x":"toolsvalue"}]}"#, "");
+        let (t, _, _) = texts(br#"{"name":"abcd","n":12345,"s":"ab","tools":[{"minLength":[1000],"x":"toolsvalue"}]}"#, b"");
         let t: Vec<&[u8]> = t.iter().map(|v| v.as_slice()).collect();
         assert_eq!(
             t,
@@ -594,13 +600,13 @@ mod tests {
 
     #[test]
     fn form_body_has_a_decoded_view() {
-        let (t, _, _) = texts(b"a=b%20c+d", "");
+        let (t, _, _) = texts(b"a=b%20c+d", b"");
         assert_eq!(t, vec![b"a=b%20c+d".to_vec(), b"a=b c d".to_vec()]);
     }
 
     #[test]
     fn binary_body_notes_and_views() {
-        let (t, _, n) = texts(b"\xc3(\xc3( hello world", "application/x-thing");
+        let (t, _, n) = texts(b"\xc3(\xc3( hello world", b"application/x-thing");
         assert_eq!(t.len(), 2);
         assert_eq!(
             n,
@@ -613,7 +619,7 @@ mod tests {
 
     #[test]
     fn base64_run_is_decoded() {
-        let (t, _, _) = texts(b"x SGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3Q= y", "");
+        let (t, _, _) = texts(b"x SGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3Q= y", b"");
         assert_eq!(t.len(), 2);
         assert_eq!(t[1], b"Hello world this is a test");
     }
@@ -622,6 +628,6 @@ mod tests {
     fn too_deep_json_is_an_error() {
         let body = [vec![b'['; 600], vec![b']'; 600]].concat();
         let mut notes = Notes::new();
-        assert!(texts_of(&body, "", None, &mut notes).is_err());
+        assert!(texts_of(&body, b"", None, &mut notes).is_err());
     }
 }
