@@ -3,17 +3,22 @@
 //! Text crosses the boundary as bytes in surrogatepass form: `text.encode("utf-8",
 //! "surrogatepass")` (see text.rs).
 
+pub mod cache;
 pub mod checks;
+pub mod extract;
 pub mod json;
 pub mod marker;
+pub mod mime;
 #[rustfmt::skip]
 pub mod pypatterns;
+pub mod pybin;
 pub mod pyre;
 #[rustfmt::skip]
 pub mod pytables;
 pub mod text;
 
 use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyList};
 
 pub use pytables::UNIDATA_VERSION;
 
@@ -60,14 +65,29 @@ impl Engine {
             gitleaks_timeout,
         }
     }
+
+    /// The images and PDFs that `texts_of(body, content_type)` finds, in Python's order:
+    /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed here.
+    fn media_of<'py>(
+        &self,
+        py: Python<'py>,
+        body: &[u8],
+        content_type: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let mut media = Vec::new();
+        let mut notes = extract::Notes::new();
+        extract::texts_of(body, content_type, Some(&mut media), &mut notes)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.0))?;
+        PyList::new(py, media.iter().map(|m| PyBytes::new(py, m)))
+    }
 }
 
 #[cfg(feature = "parity")]
 mod parity {
-    use super::{checks, json, marker, pypatterns, pyre, pytables, text};
+    use super::{checks, extract, json, marker, pybin, pypatterns, pyre, pytables, text};
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
-    use pyo3::types::PyBytes;
+    use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
     use std::sync::OnceLock;
 
     fn bytes<'py>(py: Python<'py>, b: &[u8]) -> Bound<'py, PyBytes> {
@@ -300,6 +320,105 @@ mod parity {
         }
     }
 
+    fn byte_list<'py>(py: Python<'py>, items: &[Vec<u8>]) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, items.iter().map(|b| PyBytes::new(py, b)))
+    }
+
+    /// `(texts, media, notes)` of `texts_of(body, ctype)`; texts and media are bytes, notes
+    /// are str (decoded from surrogatepass).
+    #[pyfunction]
+    fn texts_of<'py>(py: Python<'py>, body: &[u8], ctype: &str) -> PyResult<Bound<'py, PyTuple>> {
+        let mut media = Vec::new();
+        let mut notes = extract::Notes::new();
+        let texts = extract::texts_of(body, ctype, Some(&mut media), &mut notes)
+            .map_err(|e| PyValueError::new_err(e.0))?;
+        let notes_py = PyList::empty(py);
+        for n in notes.items() {
+            notes_py.append(PyString::from_encoded_object(
+                &PyBytes::new(py, n),
+                Some(c"utf-8"),
+                Some(c"surrogatepass"),
+            )?)?;
+        }
+        PyTuple::new(
+            py,
+            [
+                byte_list(py, &texts)?.into_any(),
+                byte_list(py, &media)?.into_any(),
+                notes_py.into_any(),
+            ],
+        )
+    }
+
+    #[pyfunction]
+    fn decoded_pairs<'py>(py: Python<'py>, text: &[u8]) -> PyResult<Bound<'py, PyList>> {
+        let pairs = extract::decoded_pairs(text);
+        PyList::new(
+            py,
+            pairs
+                .iter()
+                .map(|(a, b, c)| {
+                    PyTuple::new(
+                        py,
+                        [
+                            PyBytes::new(py, a).into_any(),
+                            PyBytes::new(py, b).into_any(),
+                            pyo3::types::PyBool::new(py, *c).to_owned().into_any(),
+                        ],
+                    )
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        )
+    }
+
+    #[pyfunction]
+    fn b64_text<'py>(py: Python<'py>, run: &[u8]) -> Option<Bound<'py, PyBytes>> {
+        extract::b64_text(run).map(|t| bytes(py, &t))
+    }
+
+    #[pyfunction]
+    fn readable_runs<'py>(py: Python<'py>, raw: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &extract::readable_runs(raw))
+    }
+
+    #[pyfunction]
+    fn is_base64(data: &[u8]) -> bool {
+        extract::is_base64(data)
+    }
+
+    #[pyfunction]
+    fn is_image_or_pdf(head: &[u8]) -> bool {
+        extract::is_image_or_pdf(head)
+    }
+
+    #[pyfunction]
+    fn a2b_base64<'py>(py: Python<'py>, data: &[u8], strict: bool) -> Option<Bound<'py, PyBytes>> {
+        pybin::a2b_base64(data, strict).ok().map(|v| bytes(py, &v))
+    }
+
+    #[pyfunction]
+    fn a2b_qp<'py>(py: Python<'py>, data: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &pybin::a2b_qp(data))
+    }
+
+    /// `get_payload(decode=True)` of a str payload under this content-transfer-encoding;
+    /// None where Python raises.
+    #[pyfunction]
+    fn payload_decode<'py>(
+        py: Python<'py>,
+        payload: &[u8],
+        cte: &str,
+    ) -> Option<Bound<'py, PyBytes>> {
+        pybin::decode_payload(Some(payload), cte)
+            .ok()
+            .map(|v| bytes(py, &v))
+    }
+
+    #[pyfunction]
+    fn py_lower<'py>(py: Python<'py>, text: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &extract::py_lower(text))
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
         m.add_function(wrap_pyfunction!(float_repr, &m)?)?;
@@ -327,6 +446,16 @@ mod parity {
         m.add_function(wrap_pyfunction!(pattern_match, &m)?)?;
         m.add_function(wrap_pyfunction!(pattern_fullmatch, &m)?)?;
         m.add_function(wrap_pyfunction!(regex_finditer, &m)?)?;
+        m.add_function(wrap_pyfunction!(texts_of, &m)?)?;
+        m.add_function(wrap_pyfunction!(decoded_pairs, &m)?)?;
+        m.add_function(wrap_pyfunction!(b64_text, &m)?)?;
+        m.add_function(wrap_pyfunction!(readable_runs, &m)?)?;
+        m.add_function(wrap_pyfunction!(is_base64, &m)?)?;
+        m.add_function(wrap_pyfunction!(is_image_or_pdf, &m)?)?;
+        m.add_function(wrap_pyfunction!(a2b_base64, &m)?)?;
+        m.add_function(wrap_pyfunction!(a2b_qp, &m)?)?;
+        m.add_function(wrap_pyfunction!(payload_decode, &m)?)?;
+        m.add_function(wrap_pyfunction!(py_lower, &m)?)?;
         parent.add_submodule(&m)
     }
 }

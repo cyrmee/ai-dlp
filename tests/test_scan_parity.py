@@ -17,7 +17,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
-                        corpus_cases, fuzz_cases, python_texts, suite_cases, wtf8, from_wtf8)
+                        KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
+                        python_texts, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
@@ -555,6 +556,241 @@ class JsonParity(unittest.TestCase):
         for _ in range(100_000):  # numbers of everyday size
             f = rng.choice((1, -1)) * rng.random() * 10.0 ** rng.randint(-8, 20)
             self.assertEqual(self.p.float_repr(f), repr(f), f.hex())
+
+
+class ExtractParity(unittest.TestCase):
+    """texts_of: the same texts in the same order, the same OCR media and the same notes."""
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    def ref(self, body, ctype):
+        media, notes = [], []
+        tm, tn = dlp._MEDIA.set(media), dlp._NOTES.set(notes)
+        try:
+            texts = dlp.texts_of(body, ctype)
+        finally:
+            dlp._MEDIA.reset(tm)
+            dlp._NOTES.reset(tn)
+        return [wtf8(t) for t in texts], media, notes
+
+    def check(self, body, ctype, label, divergent=False):
+        try:
+            want = self.ref(body, ctype)
+        except Exception as e:      # Python raising (RecursionError ...): Rust must refuse too
+            with self.assertRaises(ValueError, msg=f"{label}: Python raised {e!r}"):
+                self.p.texts_of(body, ctype)
+            return
+        got = self.p.texts_of(body, ctype)
+        if divergent:
+            self.assertLessEqual(set(want[0]), set(got[0]), label)
+            return
+        self.assertEqual(got, want, label)
+
+    def test_all_cases(self):
+        for case in suite_cases() + corpus_cases() + fuzz_cases(21, 500) + multipart_cases():
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+
+    def test_multipart_cases_one_by_one(self):
+        for case in multipart_cases():
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+
+    def test_multipart_damage_fuzz(self):
+        for case in multipart_fuzz_cases(31, 4000):
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+
+    def test_multipart_header_fuzz(self):
+        for case in multipart_header_fuzz_cases(41, 5000):
+            self.check(case.body, case.content_type, case.id, case.id in KNOWN_DIVERGENCES)
+
+    def test_half_surrogate_and_invalid_utf8_parity(self):
+        marker = "[" + "REDACTED" + ":password-like:d28d]"
+        for body, ctype in [(b'{"t":"key ' + b'\\ud83d' + b' AKIA"}', "application/json"),
+                            (b"password=" + marker.encode() + b" next", "text/plain"),
+                            (b"\xc3(" * 50 + b" token=abc", ""),
+                            (b"\xed\xa0\x80 and \xed\xb2\x80 and \xff", "text/plain"),
+                            (b"%ff%fe+x%e1%88%b0 %zz %", "application/x-www-form-urlencoded")]:
+            self.check(body, ctype, repr(body))
+
+    def test_json_walk(self):
+        docs = [
+            {"a": "abcd", "bcde": 12345, "n": 999, "f": 12345.5, "b": True, "x": None, "neg": -12345},
+            {"tools": [{"name": "toolx", "input_schema": {"maximum": 123456, "minLength": [1000, 2000],
+                                                          "properties": {"maxItems": "strvalue", "maximum": [12345, "ab"]}}}],
+             "other": {"maximum": 1234567}},
+            [{"tools": [{"maximum": 123456}]}, {"x": {"tools": {"maximum": 123456}}}],
+            "toplevel string", 12345, 99, "ab", [], {}, [[["deep text here"]]],
+        ]
+        for d in docs:
+            self.check(json.dumps(d).encode(), "application/json", repr(d))
+        self.check(b'{"a":"first value","a":"second value","b":"third value"}', "", "duplicate keys")
+        self.check(b'{"tools":[{"maximum":123456}],"tools":[{"maximum":123456}]}', "", "duplicate tools")
+        self.check(b'{"minLength":12345,"tools":[1]}', "", "top level schema key")
+
+    def b64_doc(self, data, media="image/png", extra=None, key="data"):
+        d = {"type": "base64", key: data, "media_type": media}
+        d.update(extra or {})
+        return json.dumps({"source": d}).encode()
+
+    def test_base64_payloads_in_json(self):
+        import base64
+        png = [c for c in multipart_cases() if c.id.endswith("png-with-text-chunk")][0].body
+        png = png[png.index(b"\x89PNG"):png.rindex(b"IEND") + 8]
+        text = b"Some readable text that is sent as a document"
+        for raw, media in [(png, "image/png"), (text, "text/plain"), (text, ""), (b"\xc3(" * 30 + b" words words", "application/x-thing"),
+                           (b"\xff\xfe" * 30, "audio/mpeg"), (b"\xff\xfe" * 30, "VIDEO/mp4; codecs=x"), (b"\xff\xfe" * 30, "x" * 100),
+                           (b"%PDF-1.4 \xff text in the pdf", "application/pdf"), (b"RIFF\x00\x00\x00\x00WEBPVP8 \xff\xff readable text", "image/webp"),
+                           (b"\xff\xfe" * 30 + b"abcdefghijkl", " Application/X-Thing ; q=1")]:
+            self.check(self.b64_doc(base64.b64encode(raw).decode(), media), "application/json", f"{media!r}")
+        # Not base64 after all, wrong shapes, duplicates
+        self.check(self.b64_doc("not base64 at all!!", "image/png"), "", "not base64")
+        self.check(self.b64_doc("abc", "image/png"), "", "length 3")
+        self.check(self.b64_doc("QUJD====", "image/png"), "", "too many pads")
+        self.check(self.b64_doc("QUJD", "image/png"), "", "short but valid")
+        self.check(self.b64_doc(base64.b64encode(text).decode(), "image/png", key="dat"), "", "no data key")
+        self.check(b'{"type":"base64","data":"' + base64.b64encode(text) + b'","data":"x","media_type":"a"}', "", "duplicate keys")
+        self.check(b'{"type":"base64","data":12345678,"media_type":"a"}', "", "data not a string")
+        self.check(b'{"type":"Base64","data":"' + base64.b64encode(text) + b'"}', "", "other type")
+        for media in (5, None, True, 1.5, 1e300, float("inf"), ["a", {"b": "c'd"}], {"k": "v", "j": [1, 2.5, None]}, "A" * 200,
+                      "\u00c9\u0130\u03a3x", {"\u00e9": "caf\u00e9\u200b\x00\x7f\U0001f600\ud800"}):
+            for raw in (b"\xff\xfe" * 30 + b"abcdefghijkl", text):
+                doc = json.dumps({"type": "base64", "data": base64.b64encode(raw).decode(), "media_type": media})
+                self.check(doc.encode(), "", f"media_type {media!r}")
+        self.check(b'{"type":"base64","data":"' + base64.b64encode(b"\xff\xfe" * 30 + b"abcdefghijkl") + b'","media_type":"\\ud800x\\udc80Y"}',
+                   "", "media_type with lone surrogates")
+        self.check(b'{"type":"base64","data":"' + base64.b64encode(png) + b'","media_type":"image/png","x":{"type":"base64","data":"'
+                   + base64.b64encode(png) + b'","media_type":"image/png"}}', "", "two images")
+
+    def test_binary_and_form_bodies(self):
+        rng = random.Random(77)
+        for ctype in ("", "application/octet-stream", "audio/ogg", "video/mp4; x=y", "IMAGE/PNG", "x" * 300):
+            for _ in range(40):
+                body = bytes(rng.randrange(256) for _ in range(rng.randint(0, 60)))
+                if rng.random() < .5:
+                    body += b" readable text here "
+                if rng.random() < .1:
+                    body = rng.choice([b"\x89PNG\r\n\x1a\n", b"%PDF-1.7 ", b"GIF89a", b"\xff\xd8\xff"]) + body
+                self.check(body, ctype, f"{ctype!r} {body!r}")
+        for body in (b"a+b=c%20d", b"a=b", b"%41", b"+", b"%", b"x%e1%88%b0y+z", b"%c0%80 %ed%a0%80 %f5", b"q=%7B%22a%22%3A1%7D", b"\xe1\x88\xb0%41+"):
+            self.check(body, "application/x-www-form-urlencoded", repr(body))
+
+    def test_empty_and_odd_bodies(self):
+        for body in (b"", b" ", b"null", b"true", b"{}", b"[]", b'""', b"\xef\xbb\xbf{\"a\": \"bbbbb\"}", "{\"a\": \"b\u00e9bbb\"}".encode("utf-16"),
+                     b'{"a": 1e999}', b"[" * 400 + b"]" * 400, b'{"a":' * 450 + b"1" + b"}" * 450, b"1" * 5000, b"12345", b"-12345"):
+            self.check(body, "", repr(body[:40]))
+
+    def test_json_nested_beyond_the_limit_is_an_error(self):
+        for body in (b"[" * 600 + b"]" * 600, b'{"a":' * 700 + b"1" + b"}" * 700, b"[" * 501 + b"]" * 501):
+            with self.assertRaises(ValueError):
+                self.p.texts_of(body, "application/json")
+        self.p.texts_of(b"[" * 500 + b"]" * 500, "")
+
+    def test_base64_views(self):
+        import base64
+        rng = random.Random(33)
+        words = ["alpha", "bravo", "charlie", "delta", "user", "pass", "auth", "Basic", "basic ", "auth:", 'auth": "', "auth=", "k=v;"]
+        texts = []
+        for _ in range(600):
+            raw = (" ".join(rng.choice(words) for _ in range(rng.randint(2, 7)))).encode()
+            if rng.random() < .3:
+                raw = b"user:" + raw.replace(b" ", b"")
+            if rng.random() < .1:
+                raw += b"\n"
+            if rng.random() < .1:
+                raw = bytes(rng.randrange(256) for _ in range(rng.randint(8, 30)))
+            enc = rng.choice([base64.b64encode, base64.urlsafe_b64encode, lambda x: base64.b64encode(x).rstrip(b"=")])(raw).decode()
+            lead = rng.choice(["", "Basic ", "basic\t", "Authorization: Basic ", 'auth": "', "auth=", "key=", "x", "-", "= ", "AUTH : ", "\u1230"])
+            tail = rng.choice(["", " ", "\n", "=", "x", "\"", "-", "\u1230"])
+            texts.append((lead + enc + tail).replace("\u1230", "\u1230"))
+        texts += ["a" * 15, "a" * 16, "A" * 16 + "=" * 2, "A" * 17, "A" * 20 + "==", "AAAAAAAAAAAAAAAA" * 300, "QUJD" * 25001,
+                  "QUJD" * 4 + "-_" * 4, "+/+/" * 6, "-_-_" * 6, "\ud83d" + "QUJDREVG" * 3, "\udc80" + "QUJDREVGR0hJ" * 3,
+                  " ".join(["dXNlcjpwYXNz" * 2] * 250), ("x " + base64.b64encode(b"\xff\xfe not utf8").decode() + " ") * 5]
+        for t in texts:
+            want = [(wtf8(a), wtf8(b), c) for a, b, c in dlp.decoded_pairs(t)]
+            self.assertEqual(self.p.decoded_pairs(wtf8(t)), want, ascii(t)[:100])
+            self.assertEqual(self.p.decoded_pairs(wtf8(t)), want, "cached")
+        for run in [t.strip() for t in texts][:300] + ["AAAA" * 3, "QUJDRA", "QUJDRA=", "QUJDRA==", "QUJDR", "AA", "a-b_c" * 5, "\u00e9" * 20]:
+            got = self.p.b64_text(wtf8(run))
+            want = dlp._b64_text(run)
+            self.assertEqual(None if got is None else from_wtf8(got), want, ascii(run))
+
+    def test_media_of_lists_what_texts_of_would_ocr(self):
+        mod = require_module()
+        engine = mod.Engine(PARITY_KEY, False, ["gitleaks"], 1, 64 << 20)
+        cases = suite_cases() + corpus_cases() + fuzz_cases(21, 300) + multipart_cases() + multipart_fuzz_cases(32, 500)
+        seen = 0
+        for case in cases:
+            want = self.ref(case.body, case.content_type)[1]
+            self.assertEqual(engine.media_of(case.body, case.content_type), want, case.id)
+            seen += bool(want)
+        self.assertGreater(seen, 3)
+        with self.assertRaises(ValueError):
+            engine.media_of(b"[" * 600 + b"]" * 600, "")
+
+    def test_small_helpers(self):
+        rng = random.Random(4)
+        samples = [b"", b"abc", b"ab\x00cd" * 3, b"\x1f hello world \x7f \x80 more text here", b"a" * 7, b"a" * 8, b"a" * 7 + b"\n" + b"b" * 9,
+                   bytes(rng.randrange(256) for _ in range(500)), b"\x20" * 8 + b"x" + b"\x7e" * 9]
+        for raw in samples:
+            self.assertEqual(self.p.readable_runs(raw), dlp._readable_runs(raw).encode(), raw)
+            self.assertEqual(self.p.is_image_or_pdf(raw[:16]), dlp._is_image_or_pdf(raw[:16]))
+        for head in (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"%PDF-", b"RIFF\x01\x02\x03\x04WEBPxxxx", b"RIFF\x01\x02\x03\x04WEBP",
+                     b"RIFF\x01\x02\x03\x04WEBQxxxx", b"RIFF", b"\x89PNG", b"", b"%PDF"):
+            self.assertEqual(self.p.is_image_or_pdf(head), dlp._is_image_or_pdf(head), head)
+        for s in ("", "QUJD", "QUJDRA==", "QUJDRA=", "QUJDRA", "QUJD====", "QU=D", "=", "====", "A===", "AAAA\n", "QUJD\u00e9", "\u00e9\u00e9\u00e9\u00e9",
+                  "AA==AA==", "+/+/", "-_-_", "A" * 100):
+            self.assertEqual(self.p.is_base64(wtf8(s)), dlp._is_base64(s), ascii(s))
+
+    def test_py_lower(self):
+        for s in ["ABC", "\u0130X", "\u03a3", "A\u03a3", "A\u03a3 B", "x\ud800\u03a3", "\u03a3\ud800", "A\ud800\u03a3\udc80B", "\u00c9\u1e9e", "Mixed CASE \U0001f600 \U00010400"]:
+            self.assertEqual(from_wtf8(self.p.py_lower(wtf8(s))), s.lower(), ascii(s))
+
+
+class MimeDecodeParity(unittest.TestCase):
+    """The decoders Python's email package applies to a part: binascii, quopri, decode_b, uu."""
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    def test_a2b_base64_matches_binascii(self):
+        import binascii
+        rng = random.Random(8)
+        alphabet = b"ABCDabcd0123+/=== \n\r-_\xff"
+        for _ in range(60000):
+            data = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 14)))
+            for strict in (False, True):
+                try:
+                    want = binascii.a2b_base64(data, strict_mode=strict)
+                except binascii.Error:
+                    want = None
+                self.assertEqual(self.p.a2b_base64(data, strict), want, (data, strict))
+
+    def test_quoted_printable_matches_quopri(self):
+        import quopri
+        rng = random.Random(9)
+        alphabet = [b"=", b"=\r\n", b"=\n", b"=\r", b"\r\n", b"\n", b"\r", b"A", b"3", b"D", b"f", b"z", b"=3D", b"=C3=A9", b" ", b"_", b"\xff"]
+        for _ in range(60000):
+            data = b"".join(rng.choice(alphabet) for _ in range(rng.randint(0, 9)))
+            self.assertEqual(self.p.a2b_qp(data), quopri.decodestring(data), data)
+
+    def test_payload_decode_matches_message(self):
+        from email.message import EmailMessage
+        from email import policy
+        rng = random.Random(10)
+        pieces = [b"QUJD", b"RA==", b"RA=", b"QUJDRA", b"=", b" ", b"\r\n", b"\n", b"!", b"\xff", b"begin 644 x\n", b"begin 0o7 x\n", b"begin zz x\n",
+                  b"#86%B\n", b"`\n", b"end\n", b"M" + b"A" * 60 + b"\n", b"\n", b"!!\n", b"#8", b"=3D", b"=\r\n", b"caf=C3=A9"]
+        for cte in ("base64", "quoted-printable", "x-uuencode", "uuencode", "uue", "x-uue", "7bit", "", "identity"):
+            for _ in range(15000):
+                data = b"".join(rng.choice(pieces) for _ in range(rng.randint(0, 6)))
+                msg = EmailMessage(policy=policy.HTTP)
+                msg._payload = data.decode("ascii", "surrogateescape")
+                if cte:
+                    msg["Content-Transfer-Encoding"] = cte
+                try:
+                    want = msg.get_payload(decode=True)
+                except Exception:
+                    want = None
+                self.assertEqual(self.p.payload_decode(data, cte), want, (cte, data))
 
 
 if __name__ == "__main__":

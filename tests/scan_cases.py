@@ -408,3 +408,172 @@ def fuzz_cases(seed: int, n: int | None = None) -> list[Case]:
     multipart and raw binary, mixing every kind of value the scanner looks for."""
     n = n if n is not None else int(os.environ.get("AI_DLP_FUZZ_N", "500"))
     return [Gen(f"{seed}:{i}").case(f"fuzz:{seed}:{i}") for i in range(n)]
+
+
+# --- multipart bodies -------------------------------------------------------------------
+
+def _png_with_text(text: str) -> bytes:
+    """A tiny PNG whose tEXt chunk holds readable text (what _readable_runs finds)."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"tEXt", b"Comment\x00" + text.encode())
+            + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+
+
+def multipart_cases() -> list[Case]:
+    """Multipart bodies of every shape the extractor handles (values are made up here)."""
+    import base64
+    import quopri
+    r = random.Random(5150)
+
+    def words(n):
+        return " ".join(r.choice(WORDS) for _ in range(n))
+
+    def body(boundary, parts, close=True, eol="\r\n"):
+        out = b""
+        for headers, payload in parts:
+            out += f"--{boundary}{eol}".encode()
+            out += (eol.join(headers) + eol if headers else "").encode() + eol.encode() + payload + eol.encode()
+        if close:
+            out += f"--{boundary}--{eol}".encode()
+        return out
+
+    b = "bnd" + "".join(r.choice(string.ascii_letters) for _ in range(12))
+    mp = f"multipart/form-data; boundary={b}"
+    text = words(8).encode()
+    plain = [(["Content-Disposition: form-data; name=\"a\""], text)]
+    cases = {
+        "text-part": (body(b, plain), mp),
+        "two-text-parts": (body(b, plain + [(["Content-Type: text/plain; charset=utf-8"], words(6).encode())]), mp),
+        "base64-part": (body(b, [(["Content-Type: text/plain", "Content-Transfer-Encoding: base64"],
+                                  base64.encodebytes((words(9) + "\n" + words(5)).encode()).replace(b"\n", b"\r\n").rstrip())]), mp),
+        "base64-part-unpadded": (body(b, [(["Content-Transfer-Encoding: BASE64 "], base64.b64encode(words(5).encode()).rstrip(b"="))]), mp),
+        "quoted-printable-part": (body(b, [(["Content-Type: text/plain", "Content-Transfer-Encoding: quoted-printable"],
+                                            quopri.encodestring(("café " + words(30)).encode()).replace(b"\n", b"\r\n").rstrip())]), mp),
+        "nested-multipart": (body(b, [(["Content-Type: multipart/mixed; boundary=inner"],
+                                       body("inner", [([], words(4).encode()), (["Content-Type: text/html"], b"<p>" + words(3).encode() + b"</p>")]).rstrip(b"\r\n"))]
+                                  + plain), "multipart/mixed; boundary=" + b),
+        "png-with-text-chunk": (body(b, [(["Content-Type: image/png", "Content-Disposition: form-data; name=\"f\"; filename=\"x.png\""],
+                                          _png_with_text(words(6)))]), mp),
+        "audio-part": (body(b, [(["Content-Type: audio/webm"], bytes(range(256)) * 2)] + plain), mp),
+        "non-utf8-part": (body(b, [(["Content-Type: application/x-thing"], b"\xc3(" * 20 + b" readable words here")]), mp),
+        "non-utf8-part-no-type": (body(b, [([], b"\xff\xfe\xfd binary but readable text follows")]), mp),
+        "no-boundary-param": (body(b, plain), "multipart/form-data"),
+        "no-boundary-in-body": (words(10).encode(), mp),
+        "no-close-boundary": (body(b, plain, close=False), mp),
+        "preamble-and-epilogue": (b"preamble text\r\n" + body(b, plain) + b"epilogue text\r\n", mp),
+        "bare-lf": (body(b, plain, eol="\n"), mp),
+        "bare-cr": (body(b, plain, eol="\r"), mp),
+        "trailing-boundary-no-eol": (body(b, plain, close=False) + f"--{b}".encode(), mp),
+        "empty-parts": (f"--{b}\r\n\r\n--{b}--\r\n".encode(), mp),
+        "no-headers-no-blank": (f"--{b}\r\nplain line one\r\nplain line two\r\n--{b}--\r\n".encode(), mp),
+        "folded-header": (body(b, [(["Content-Type: text/plain;", " charset=utf-8", "Content-Transfer-Encoding: base64"], base64.b64encode(words(4).encode()))]), mp),
+        "quoted-boundary": (body("a b" + b, plain), 'multipart/form-data; boundary="a b' + b + '"'),
+        "upper-case-type": (body(b, plain), f"MULTIPART/Mixed; BOUNDARY={b}"),
+        "json-looking-part": (body(b, [(["Content-Type: application/json"], b'{"k": "' + words(3).encode() + b'"}')]), mp),
+        "image-in-base64": (body(b, [(["Content-Type: image/png", "Content-Transfer-Encoding: base64"],
+                                      base64.b64encode(_png_with_text(words(4))))]), mp),
+        "delivery-status": (body(b, [(["Content-Type: message/delivery-status"], b"Reporting-MTA: dns; x.example\r\n\r\nFinal-Recipient: rfc822; a@example.org")]), mp),
+        "message-part": (body(b, [(["Content-Type: message/rfc822"], b"Subject: " + words(2).encode() + b"\r\n\r\n" + words(5).encode())]), mp),
+        "digest": (body(b, [([], b"Subject: " + words(2).encode() + b"\r\n\r\n" + words(5).encode())]), f"multipart/digest; boundary={b}"),
+        "multipart-json-body": (b'{"a": "' + words(3).encode() + b'"}', mp),
+    }
+    return [Case(id=f"multipart:{name}", body=body_, content_type=ctype) for name, (body_, ctype) in cases.items()]
+
+
+def multipart_fuzz_cases(seed: int, n: int) -> list[Case]:
+    """n multipart bodies with damaged boundaries, headers and line ends."""
+    r = random.Random(seed)
+    out = []
+    ctypes = ["multipart/mixed; boundary={b}", "multipart/form-data;boundary={b}", 'multipart/related; boundary="{b}"',
+              "multipart/mixed; boundary={b};", "multipart/mixed; boundary = {b}", "Multipart/Mixed; Boundary={b}",
+              "multipart/mixed; charset=x; boundary={b}", "multipart/digest; boundary={b}", "multipart/mixed (c); boundary={b}",
+              "multipart/mixed; boundary*={b}", "multipart/mixed; boundary*0={b}", 'multipart/mixed; boundary="{b}', "multipart/mixed",
+              "multipart/mixed; boundary={b} x", "multipart; boundary={b}", "text/plain; boundary={b}", "multipart/mixed; boundary=\"\"",
+              "multipart/mixed; boundary='{b}'", "multipart/mixed; boundary={b}é"]
+    part_ctypes = ["text/plain", "text/html; charset=utf-8", "application/octet-stream", "image/png", "audio/mp3", "multipart/mixed; boundary=in",
+                   "message/rfc822", "message/delivery-status", "multipart/alternative; boundary=in", "TEXT/PLAIN", "x", "text/plain/x", None]
+    ctes = ["base64", "Base64", "quoted-printable", "7bit", "8bit", "binary", "x-uuencode", "uue", None, None, " base64 ", '"base64"', "base64; x"]
+    eols = ["\r\n", "\n", "\r", "\r\n"]
+    for i in range(n):
+        b = "".join(r.choice(string.ascii_letters + "0123456789-_.=") for _ in range(r.randint(1, 10)))
+        eol = r.choice(eols)
+        ctype = r.choice(ctypes).replace("{b}", b)
+
+        def part(depth=0):
+            headers = []
+            pc = r.choice(part_ctypes)
+            if pc:
+                headers.append("Content-Type: " + pc)
+            cte = r.choice(ctes)
+            if cte:
+                headers.append("Content-Transfer-Encoding: " + cte)
+            if r.random() < .2:
+                headers.append(r.choice(["Content-Disposition: form-data; name=x", "X-Foo: bar", " folded", "From x", ":bad", "From: a"]))
+            r.shuffle(headers)
+            kind = r.random()
+            if kind < .3:
+                payload = " ".join(r.choice(WORDS) for _ in range(r.randint(0, 6))).encode()
+            elif kind < .45:
+                import base64
+                payload = base64.encodebytes(" ".join(r.choice(WORDS) for _ in range(r.randint(1, 9))).encode()).replace(b"\n", eol.encode())
+            elif kind < .55:
+                payload = bytes(r.randrange(256) for _ in range(r.randint(0, 40)))
+            elif kind < .65:
+                payload = b"caf=C3=A9 =\r\nsoft =3D x=\n=zz"
+            elif kind < .72 and depth < 2:
+                payload = (f"--in{eol}\r\nnested words here{eol}--in--{eol}").encode()
+            elif kind < .8:
+                payload = b"begin 644 f\r\n#86%B\r\n`\r\nend\r\n"
+            else:
+                payload = b"line one" + eol.encode() + b"--" + b.encode() + b"x" + eol.encode() + b"line two"
+            head = (eol.join(headers) + eol).encode() if headers else b""
+            return head + (eol.encode() if r.random() < .9 else b"") + payload
+
+        out_body = b""
+        if r.random() < .2:
+            out_body += b"preamble" + eol.encode()
+        for _ in range(r.randint(0, 4)):
+            out_body += (("--" + b) + r.choice(["", " ", "\t", ""]) + eol).encode() + part() + eol.encode()
+            if r.random() < .15:
+                out_body += (("--" + b) + eol).encode()
+        if r.random() < .8:
+            out_body += ("--" + b + "--" + r.choice(["", " ", "-"]) + r.choice([eol, ""])).encode()
+        if r.random() < .15:
+            out_body = out_body[:r.randint(0, len(out_body))]
+        out.append(Case(id=f"mpfuzz:{seed}:{i}", body=out_body, content_type=ctype))
+    return out
+
+
+def multipart_header_fuzz_cases(seed: int, n: int) -> list[Case]:
+    """n multipart bodies whose Content-Type and part headers are random runs of the characters
+    that make Python's header parser do odd things (quotes, comments, RFC 2231 stars, folding)."""
+    r = random.Random(seed)
+    atoms = ["multipart/mixed", "multipart/", "multipart", "text/plain", ";", ";", " ", "\t", "boundary", "boundary", "=", "=", '"', "'", "\\",
+             "(", ")", "(c)", "*", "*0", "*1", "*=", "%41", "%", "bb", "bb", "b b", "/", ",", ":", "<", ">", "@", "[", "]", "?", "utf-8", "''",
+             "x", "charset", "\u00e9", "-", "_", "\x0b", "\r\n ", "\r\n\t"]
+    out = []
+    for i in range(n):
+        ct = "".join(r.choice(atoms) for _ in range(r.randint(1, 10)))
+        if r.random() < .6:
+            ct = "multipart/mixed; boundary=" + r.choice(["bb", '"bb"', "b b", '"b b"', "bb;", '"bb"x']) \
+                + "".join(r.choice(atoms) for _ in range(r.randint(0, 3)))
+        part_ct = "".join(r.choice(atoms) for _ in range(r.randint(1, 6)))
+        cte = r.choice(["base64", '"base64"', "(c)base64", " base64 x", "", "x", "'base64'", "".join(r.choice(atoms) for _ in range(3))])
+        sep = r.choice(["bb", "b b", "bbx"])
+        parts = b""
+        for _ in range(r.randint(0, 3)):
+            h = "Content-Type: " + r.choice([part_ct, "text/plain", "image/png", "audio/x"]) + "\r\n"
+            if cte or r.random() < .5:
+                h += "Content-Transfer-Encoding: " + cte + "\r\n"
+            parts += f"--{sep}\r\n".encode() + h.encode("latin-1", "replace") + b"\r\nU2VjcmV0IHdvcmRz\r\n"
+        body = b"pre\r\n" + parts + f"--{sep}--\r\n".encode()
+        if r.random() < .2:
+            body = body.replace(b"\r\n", b"\n")
+        out.append(Case(id=f"mphdr:{seed}:{i}", body=body, content_type=ct))
+    return out
