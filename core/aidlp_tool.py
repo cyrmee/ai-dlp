@@ -60,7 +60,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
-                    ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings)
+                    ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings,
+                    scan_worker_count)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -717,6 +718,10 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
         enabled, allow = pii_settings(Options(conf / "options.conf"))
         names = [c for c, (rule, _) in PII_CATEGORIES.items() if rule in enabled]
         yield "PASS", "personal data redacted: " + (", ".join(names) or "none")
+        setting = Options(conf / "options.conf").get("scan-workers", "auto")
+        n = scan_worker_count(setting)
+        yield "PASS", (f"scans run in {n} worker process(es) (scan-workers = {setting})" if n
+                       else "scans run in the proxy itself (scan-workers = 0)")
     except Exception:
         pass
     if linux:

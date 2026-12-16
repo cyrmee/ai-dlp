@@ -476,6 +476,8 @@ def _known_option(key: str) -> str | None:
         return "on|off"
     if key == "email-allow":
         return "a comma-separated list of domains"
+    if key == "scan-workers":
+        return "auto, or a number of worker processes from 0 to 16"
     return None
 
 
@@ -489,6 +491,8 @@ def option_problems(values: dict[str, str]) -> list[str]:
             out.append(f"option {key} = {value!r}: expected on or off")
         elif key == "email-allow" and not _DOMAIN_LIST_RX.match(value):
             out.append(f"option email-allow = {value!r}: expected {want}")
+        elif key == "scan-workers" and not (value == "auto" or value.isdigit() and int(value) <= 16):
+            out.append(f"option scan-workers = {value!r}: expected {want}")
     return out
 
 
@@ -2966,6 +2970,206 @@ class Scanner:
         return await self.run(wrapped())
 
 
+# --- Worker processes ---------------------------------------------------------------
+# One Python process runs one thread at a time, so on the scanner thread several
+# sessions' big requests were scanned one after another. With scan workers, each request
+# is scanned in one of several worker processes, in parallel. A conversation always goes
+# to the same worker (chosen from the start of its message list), so its caches stay warm
+# from turn to turn. A worker that fails to start, crashes or hangs is replaced, and the
+# request is scanned on the scanner thread instead: nothing is ever sent unscanned.
+#
+# Workers are this file run with --worker, talking over their stdin and stdout (pickled
+# frames; both ends are this proxy). They log to stderr, so to the proxy's own log.
+SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the option (tests)
+WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
+WORKER_MAX_AUTO = 6
+PLACED_MAX = 10_000          # conversations whose worker is remembered
+_AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
+
+
+def scan_worker_count(setting: str) -> int:
+    """How many workers the scan-workers option asks for ("auto": half the cores, 1-6)."""
+    if setting.isdigit():
+        return min(int(setting), 16)
+    return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
+
+
+def affinity(host: str, body: bytes) -> int:
+    """A stable number for a conversation: from the first string of 64 bytes or more in
+    its message list (the first message's text, which an agent resends unchanged every
+    turn and which later turns never move), else the start of the body."""
+    m = _AFFINITY_KEY.search(body, 0, 65_536)
+    start, key = (m.end() if m else 0), None
+    if m:
+        for lit in _STR_LITERAL.finditer(body, start, start + 1_000_000):
+            if lit.end() - lit.start() >= 64:
+                key = body[lit.start():min(lit.end(), lit.start() + 4096)]
+                break
+    if key is None:
+        key = body[start:start + 256]
+    return int.from_bytes(_digest(host.encode() + b"|" + key)[:8], "big")
+
+
+def _send_frame(stream, obj) -> None:
+    import pickle
+    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(len(data).to_bytes(8, "big") + data)
+    stream.flush()
+
+
+def _recv_frame(stream):
+    import pickle
+    head = stream.read(8)
+    if len(head) < 8:
+        raise EOFError("worker pipe closed")
+    n = int.from_bytes(head, "big")
+    data = stream.read(n)
+    if len(data) < n:
+        raise EOFError("worker pipe closed")
+    return pickle.loads(data)
+
+
+class ScanWorker:
+    """One worker process, used from one dispatcher thread at a time."""
+
+    def __init__(self, index: int):
+        self.index = index
+        self.proc = None
+
+    def _start(self) -> None:
+        import subprocess
+        self.proc = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--worker"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
+                                     env=os.environ.copy(), close_fds=True)
+        _send_frame(self.proc.stdin, {"gitleaks_cmd": GITLEAKS_CMD, "gitleaks_config": str(GITLEAKS_CONFIG),
+                                      "policy_dir": str(POLICY_DIR), "marker_ids": MARKER_IDS})
+        log.info("ai-dlp: scan worker %d started (pid %d)", self.index, self.proc.pid)
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.close()   # a worker exits when its stdin closes
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
+    def ensure_started(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            self._start()
+
+    def scan(self, job: dict):
+        """Run one job; raises if the worker cannot (it is then stopped and restarted next time)."""
+        timer = None
+        try:
+            self.ensure_started()
+            # A hung worker is killed, which ends the read below (on every platform).
+            timer = threading.Timer(WORKER_TIMEOUT, self.proc.kill)
+            timer.daemon = True
+            timer.start()
+            _send_frame(self.proc.stdin, job)
+            reply = _recv_frame(self.proc.stdout)
+        except BaseException:
+            if self.proc is not None:
+                self.proc.kill()
+            self.proc = None
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+        if reply.get("error"):
+            raise RuntimeError(reply["error"])
+        return reply
+
+
+class WorkerPool:
+    """Scan workers, each fed by its own dispatcher thread (one job at a time per worker)."""
+
+    def __init__(self) -> None:
+        self.workers: list[ScanWorker] = []
+        self.dispatchers: list = []
+        self.busy: list[int] = []                      # scans in progress or queued, per worker
+        self.placed: OrderedDict[int, int] = OrderedDict()   # conversation -> its worker
+
+    def resize(self, n: int) -> None:
+        if n == len(self.workers):
+            return
+        import concurrent.futures as cf
+        self.stop()
+        self.workers = [ScanWorker(i) for i in range(n)]
+        self.busy, self.placed = [0] * n, OrderedDict()
+        self.dispatchers = [cf.ThreadPoolExecutor(1, thread_name_prefix=f"ai-dlp-worker-{i}") for i in range(n)]
+        if n:
+            marker_key()   # created once here, before the workers read it
+            log.info("ai-dlp: scanning with %d worker process(es)", n)
+            for w, d in zip(self.workers, self.dispatchers):   # started now, in the background
+                d.submit(self._start_quietly, w)
+
+    @staticmethod
+    def _start_quietly(worker) -> None:
+        try:
+            worker.ensure_started()
+        except Exception as e:   # retried at its first scan, which falls back if it fails again
+            log.warning("ai-dlp: scan worker %d did not start: %s", worker.index, e)
+
+    def stop(self) -> None:
+        for w, d in zip(self.workers, self.dispatchers):
+            d.submit(w.stop)
+            d.shutdown(wait=False)
+        self.workers, self.dispatchers = [], []
+
+    def place(self, key: int) -> int:
+        """The worker for a conversation: the one it used before (its caches are there),
+        else the one with the fewest scans in progress."""
+        i = self.placed.get(key)
+        if i is None:
+            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], w))
+            self.placed[key] = i
+            while len(self.placed) > PLACED_MAX:
+                self.placed.popitem(last=False)
+        self.placed.move_to_end(key)
+        return i
+
+    async def scan(self, key: int, job: dict) -> dict:
+        i = self.place(key)
+        loop = asyncio.get_running_loop()
+        self.busy[i] += 1
+        try:
+            return await loop.run_in_executor(self.dispatchers[i], self.workers[i].scan, job)
+        finally:
+            self.busy[i] -= 1
+
+
+def _worker_main() -> int:
+    """The scan worker loop (ai_dlp.py --worker)."""
+    global GITLEAKS_CMD, GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(message)s")
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    sys.stdout = sys.stderr   # nothing else may write to the frame pipe
+    init = _recv_frame(stdin)
+    GITLEAKS_CMD = list(init["gitleaks_cmd"])
+    GITLEAKS_CONFIG, POLICY_DIR, MARKER_IDS = Path(init["gitleaks_config"]), Path(init["policy_dir"]), init["marker_ids"]
+    gitleaks, ocr = Gitleaks(), OCR()
+    loop = asyncio.new_event_loop()
+    while True:
+        try:
+            job = _recv_frame(stdin)
+        except EOFError:
+            return 0
+        try:
+            MARKER_LABELS.update(job["labels"])
+            notes, found, loose = [], [], []
+            cleaned, counts = loop.run_until_complete(redact(
+                job["body"], job["known"], gitleaks, job["content_type"], ocr, notes,
+                learned=job["learned"], allow=job["allow"], found=found, loose=loose, pii=job["pii"]))
+            reply = {"cleaned": cleaned, "counts": counts, "notes": notes, "found": found, "loose": loose,
+                     "labels": sorted(MARKER_LABELS)}
+        except Exception as e:
+            log.exception("ai-dlp: scan worker error")
+            reply = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        _send_frame(stdout, reply)
+
+
 VAULT_MAX = 2_000            # markers remembered per account for reveal
 REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
 
@@ -2980,6 +3184,7 @@ class AiDLP:
         self.vault: dict[int, OrderedDict] = {}
         self.gitleaks = Gitleaks()
         self.scanner = Scanner()
+        self.workers = WorkerPool()
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -3013,9 +3218,36 @@ class AiDLP:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
         log.info("ai-dlp %s running", VERSION)
+        self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
 
     def done(self) -> None:
         self.learned.save(force=True)
+        self.workers.stop()
+
+    async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
+                    loose: list | None, uid) -> tuple[bytes, Counter]:
+        """redact() in a worker process when there are workers, else on the scanner thread.
+        A worker that fails is replaced, and the request is scanned on the thread instead."""
+        known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
+        pii = pii_settings(self.options)
+        self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+        if self.workers.workers:
+            job = {"body": content, "known": known, "content_type": content_type, "learned": learned,
+                   "allow": allow, "pii": pii, "labels": sorted(MARKER_LABELS)}
+            try:
+                reply = await self.workers.scan(affinity(host, content), job)
+            except Exception as e:
+                log.warning("ai-dlp: scan worker failed (%s); scanning in the proxy itself", e)
+                notes.append(f"scan worker failed ({type(e).__name__}); scanned in the proxy itself")
+            else:
+                MARKER_LABELS.update(reply["labels"])
+                notes.extend(n for n in reply["notes"] if n not in notes)
+                found.extend(reply["found"])
+                if loose is not None:
+                    loose.extend(reply["loose"])
+                return reply["cleaned"], reply["counts"]
+        return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
+                                             learned=learned, allow=allow, found=found, loose=loose, pii=pii))
 
     def tls_clienthello(self, data) -> None:
         """Decide per connection, from the TLS ClientHello.
@@ -3128,10 +3360,8 @@ class AiDLP:
         found: list[tuple[str, str]] = []
         loose: list[tuple[str, str, str]] = []
         try:
-            cleaned, counts = await self.scanner.run(redact(
-                content, self.secrets.current(), self.gitleaks, req.headers.get("content-type", ""), self.ocr, notes,
-                learned=self.learned.current(uid), allow=self.allow.current(),
-                found=found, loose=loose, pii=pii_settings(self.options)))
+            cleaned, counts = await self._scan(req.pretty_host, content, req.headers.get("content-type", ""),
+                                               notes, found, loose, uid)
         except Exception as e:
             # Never refuse a request: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: %s: scanner error (%s); redacted with the built-in rules", where, type(e).__name__)
@@ -3264,10 +3494,7 @@ class AiDLP:
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
             uid = client_uid(flow)
             found: list[tuple[str, str]] = []
-            cleaned, counts = await self.scanner.run(redact(
-                msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
-                learned=self.learned.current(uid), allow=self.allow.current(),
-                found=found, pii=pii_settings(self.options)))
+            cleaned, counts = await self._scan(flow.request.pretty_host, msg.content, kind, [], found, None, uid)
             self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
@@ -3279,4 +3506,6 @@ class AiDLP:
             record_event("redacted", flow.request.pretty_host, flow.request.path, "WS", len(msg.content), counts)
 
 
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    sys.exit(_worker_main())
 addons = [AiDLP()]
