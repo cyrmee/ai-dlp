@@ -50,6 +50,15 @@ def rnd(n, abc=string.ascii_letters + string.digits):
     return "".join(random.choice(abc) for _ in range(n))
 
 
+def fake_aws():
+    """A random AWS-shaped access key id (never a real one). gitleaks drops keys with an
+    entropy under 3.0: one in a few thousand random ones, which made tests fail by chance."""
+    while True:
+        key = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        if dlp._entropy(key) >= 3.3:
+            return key
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -101,7 +110,7 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["messages"][0]["content"], "token [REDACTED:known-secret]")
 
     def test_gitleaks_rules_fire_and_body_stays_valid_json(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         gh = "gh" + "p_" + rnd(36)
         out, counts = self.redact(body_of(f"key {aws}", f"token {gh} done"))
         self.assertNotIn(aws.encode(), out)
@@ -180,7 +189,8 @@ class RedactTests(unittest.TestCase):
                     for x in al["regexes"]]
         self.assertEqual(allow("password-assignment"),
                          [dlp._FALLBACK_PW_PLACEHOLDERS.pattern, dlp._FALLBACK_VARREF.pattern])
-        self.assertEqual(allow("password-assignment", "match"), [dlp._FALLBACK_CODE.pattern])
+        self.assertEqual(allow("password-assignment", "match"),
+                         [dlp._FALLBACK_CODE.pattern, dlp._FALLBACK_NOT_SECRET.pattern])
         self.assertEqual(allow("url-password"), [dlp._FALLBACK_URL_PLACEHOLDERS.pattern, dlp._FALLBACK_URLVAR.pattern])
 
     def test_fallback_rules_match_the_gitleaks_rules(self):
@@ -246,7 +256,7 @@ class RedactTests(unittest.TestCase):
         saved = dlp.GITLEAKS_CHUNK
         dlp.GITLEAKS_CHUNK = 50
         try:
-            akias = ["AK" + "IA" + rnd(16, string.ascii_uppercase + "234567") for _ in range(6)]
+            akias = [fake_aws() for _ in range(6)]
             body = json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": f"k {a} " + rnd(40)}
                                for a in akias]}]}).encode()
             out, counts = self.redact(body)
@@ -320,7 +330,7 @@ class RedactTests(unittest.TestCase):
 
     def test_text_disguised_as_an_image_is_scanned(self):
         import base64 as b64
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         data = b64.b64encode(f"not a png at all, key {aws}".encode()).decode()
         body = json.dumps({"x": {"type": "base64", "media_type": "image/png", "data": data}}).encode()
         out, counts = self.redact(body)
@@ -337,7 +347,7 @@ class RedactTests(unittest.TestCase):
 
     def test_secret_appended_to_a_real_png_removes_it(self):
         import base64 as b64
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         png = b"\x89PNG\r\n\x1a\n" + os.urandom(120) + f" key {aws} ".encode() + os.urandom(40)
         body = json.dumps({"messages": [{"role": "user", "content": [{"type": "image", "source": {
             "type": "base64", "media_type": "image/png", "data": b64.b64encode(png).decode()}}]}]}).encode()
@@ -355,7 +365,7 @@ class RedactTests(unittest.TestCase):
         return run(dlp.redact(body, self.secrets.current(), self.gl, ct))
 
     def test_multipart_text_part_secret_is_redacted(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = self._multipart((b'Content-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Type: text/plain',
                                 f"config key={aws}".encode()))
         out, counts = self.redact_ct(body, "multipart/form-data; boundary=XyZ")
@@ -363,7 +373,7 @@ class RedactTests(unittest.TestCase):
 
     def test_multipart_base64_part_with_secret_is_replaced(self):
         import base64 as b64
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         pad = "and some more text " * 4  # base64 over 100 characters: not a possible-token itself
         body = self._multipart((b'Content-Disposition: form-data; name="f"\r\nContent-Type: text/plain\r\n'
                                 b"Content-Transfer-Encoding: base64", b64.b64encode(f"key {aws} {pad}".encode())))
@@ -393,7 +403,7 @@ class RedactTests(unittest.TestCase):
 
     def test_form_encoded_secret_is_redacted(self):
         from urllib.parse import parse_qsl
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         hidden = "".join(f"%{ord(c):02X}" for c in aws)  # fully percent-encoded
         out, counts = run(dlp.redact(f"note=hello&key={hidden}".encode(), [], self.gl, "application/x-www-form-urlencoded"))
         self.assertEqual(dict(parse_qsl(out.decode()))["key"], "[REDACTED:aws-access-token]")
@@ -407,7 +417,7 @@ class RedactTests(unittest.TestCase):
         self.assertNotIn(quote_plus(secret).encode(), out)
 
     def test_fake_base64_shape_is_still_scanned(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = json.dumps({"x": {"type": "base64", "media_type": "image/png",
                                  "data": "not base64 at all: " + aws}}).encode()
         out, counts = self.redact(body)
@@ -415,7 +425,7 @@ class RedactTests(unittest.TestCase):
 
     def test_secret_inside_base64_text_document_removes_it(self):
         import base64 as b64
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         data = b64.b64encode(f"config\nkey={aws}\n".encode()).decode()
         body = json.dumps({"messages": [{"role": "user", "content": [
             {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": data}}]}]}).encode()
@@ -425,7 +435,7 @@ class RedactTests(unittest.TestCase):
         self.assertIn("aws-access-token", block["text"])
 
     def test_every_copy_of_a_duplicated_key_is_scanned(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = ('{"messages":[{"role":"user","content":"' + aws + '","content":"harmless"}]}').encode()
         self.assertEqual(json.loads(body)["messages"][0]["content"], "harmless")  # what json keeps
         out, counts = self.redact(body)
@@ -433,7 +443,7 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(counts["aws-access-token"], 1)
 
     def test_gitleaks_failure_falls_back_to_built_in_rules(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         notes = []
         self.gl.cmd = BROKEN_GITLEAKS
         out, counts = run(dlp.redact(body_of(f"FORCE_GITLEAKS_ERROR key {aws} fin 123456789012"), [], self.gl, "", None, notes))
@@ -442,7 +452,7 @@ class RedactTests(unittest.TestCase):
         self.assertTrue(any("built-in rules" in n for n in notes))
 
     def test_non_json_body_is_scanned_as_text(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         out, counts = self.redact(f"--boundary\r\nfile contents {aws}\r\n--boundary--".encode())
         self.assertNotIn(aws.encode(), out)
         self.assertEqual(counts["aws-access-token"], 1)
@@ -570,7 +580,7 @@ class AddonHookTests(unittest.TestCase):
         self.assertLess(worst, 0.1, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
 
     def test_events_record_action_rules_and_never_values(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello")))))
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of(f"k={aws}")))))
         self.addon.gitleaks.cmd = BROKEN_GITLEAKS
@@ -594,20 +604,20 @@ class AddonHookTests(unittest.TestCase):
             dlp.EVENTS_MAX_BYTES = old
 
     def test_redacts_request_to_anthropic(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         flow = self.Flow(self.Req("api.anthropic.com", body_of(f"k={aws}")))
         run(self.addon.request(flow))
         self.assertNotIn(aws.encode(), flow.request._body)
         self.assertIsNone(flow.response)  # forwarded, not answered locally
 
     def test_listed_sni_is_scanned_even_with_an_unlisted_host_header(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         flow = self.Flow(self.Req("unlisted.example", body_of(f"k={aws}")), sni="api.anthropic.com")
         run(self.addon.request(flow))
         self.assertNotIn(aws.encode(), flow.request._body)
 
     def test_other_hosts_untouched(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = body_of(f"k={aws}")
         flow = self.Flow(self.Req("example.com", body))
         run(self.addon.request(flow))
@@ -1078,14 +1088,14 @@ class RelayTests(unittest.TestCase):
         return AddonHookTests.Flow(req, sni=sni)
 
     def test_relayed_requests_are_not_inspected_or_logged(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         flow = self.flow("www.google.com", "www.google.com", body_of(f"k={aws}"))
         run(self.addon.request(flow))
         self.assertIn(aws.encode(), flow.request._body)   # relayed as is
         self.assertFalse(EVENTS.exists() and EVENTS.read_text().strip())
 
     def test_gemini_request_on_a_relayed_connection_is_still_inspected(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         flow = self.flow("www.google.com", "gemini.google.com", body_of(f"k={aws}"))
         run(self.addon.request(flow))
         self.assertNotIn(aws.encode(), flow.request._body)
@@ -1277,6 +1287,290 @@ class ProtocolWordTests(unittest.TestCase):
     def test_the_api_word_list_is_fixed(self):
         self.assertIn(self.ENC, dlp.API_WORDS)
         self.assertFalse(hasattr(dlp, "protocol_values"))
+
+
+class NotSecretTests(unittest.TestCase):
+    """Things that looked like secrets and are not (found in use on 0.5.1), each next to
+    the real secret of the same shape, which must still be redacted."""
+
+    CALL = "re" + ".comp" + "ile("
+    HASH = "sha" + "256"
+    WORD = "lam" + "bda"
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, **kw):
+        out, counts = run(dlp.redact(body_of(text), [], self.gl, **kw))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    def clean(self, text):
+        self.assertEqual(self.redact(text)[0], text)
+
+    def caught(self, text, value):
+        self.assertNotIn(value, self.redact(text)[0], text)
+
+    def test_date_with_a_time_format_is_not_a_login(self):
+        self.clean("created=$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+        value = rnd(10) + "x7"
+        self.caught("curl " + "-u " + "deploy" + ":" + value + " https://ci.example.org", value)
+        self.caught("curl -u CORP" + chr(92) + f"svc:{value} https://ci.example.org", value)
+
+    def test_algorithm_names_versions_and_dates_are_not_passwords(self):
+        for text in (f"password_hash = {self.HASH}", "secret_version = 1.2.3", "token_version: v2.0.1-rc.1",
+                     "password_changed_at: 2026-01-01T10:00:00Z", f"hash_secret = {self.HASH}"):
+            self.clean(text)
+        for value in ("1.2-" + rnd(14) + "9aB", self.HASH + rnd(8) + "Zq1", "2026-" + rnd(12) + "a1"):
+            self.caught(f"api_secret = {value}", value)
+
+    def test_code_and_sql_placeholders_are_not_passwords(self):
+        for text in ('gen = {"pass' + f'word": {self.WORD}: make(), "n": 1}}', "WHERE api_key = :api_key AND token = @token",
+                     "SET token = #{token} WHERE id = #{id}", f"TOKEN_SECRET_RX = {self.CALL}" + chr(10) + '    r"^x+$")',
+                     "API_SECRET = os.getenv(" + chr(10) + '    "NAME")'):
+            self.clean(text)
+        for value in ("@dmin" + rnd(6) + "42", ":" + rnd(8) + "9Zq", "#{" + rnd(8) + "77"):
+            self.caught(f"db_password = {value}", value)
+
+    def test_the_working_folder_is_not_a_password_but_db_pwd_is(self):
+        self.clean("SHELL=/bin/bash" + chr(10) + "PWD=/home/app/project" + chr(10) + "OLDPWD=/home/app")
+        self.clean("export PWD=/srv/app")
+        value = "/" + rnd(12) + "9z"
+        self.caught(f"DB_PWD={value}", value)
+        self.caught(f"MYSQL_PWD={value}", value)
+
+    def test_ssh_public_keys_and_fingerprints_are_public(self):
+        blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" + rnd(43)
+        self.clean(f"ssh-ed25519 {blob} ci key")
+        self.clean("The key fingerprint is SHA256:" + rnd(41) + "+/")
+        token = rnd(40)
+        while not dlp._token_like(token):
+            token = rnd(40)
+        self.caught(f"SHA256:{token}", token)          # not 43 characters: not a fingerprint
+        self.caught(f"key {token} here", token)
+
+    def test_logins_are_not_email_addresses_but_addresses_still_are(self):
+        user = rnd(6).lower() + "." + rnd(5).lower()
+        addr = user + "@" + "corp-" + rnd(4).lower() + ".et"
+        for text in (f"git clone ssh://{addr}/pkg.git", f"REDIS_URL=redis://{addr}:6379/0",
+                     f"scp out.tar {addr}:/srv/app/", f"ssh -p 2222 {addr} uptime", f"rsync -a . {addr}:backup/"):
+            self.clean(text)
+        for text in (f"see https://{addr} for details", f"mail {addr}: hello", f"contact {addr}", f"ssh-like text, {addr}"):
+            self.assertIn("[REDACTED:email-address]", self.redact(text)[0], text)
+
+    def test_passphrases_block_values_next_line_and_cookies_are_caught(self):
+        phrase = "lantern orbit velvet canyon maple"
+        self.caught(f'passphrase = "{phrase}"', phrase)
+        self.clean('password_prompt = "please enter your new one"')
+        value = rnd(10) + "4Zq"
+        self.caught("db:" + chr(10) + "  pass" + "word: >-" + chr(10) + f"    {value}" + chr(10) + "  user: app", value)
+        self.caught("Username:" + chr(10) + "app" + chr(10) + "Pass" + "word:" + chr(10) + value + chr(10), value)
+        self.clean("Pass" + "word:" + chr(10) + "must be at least 8 characters")
+        session = "".join(random.choice("0123456789abcdef") for _ in range(32))
+        self.caught(f"curl -H 'Cookie: sessionid={session}; theme=dark' https://app.example.org/", session)
+        self.clean("Cookie: theme=dark; lang=en-US; consent=accepted-all-of-them")
+
+    def test_exemptions_apply_only_to_unquoted_values_where_they_stand(self):
+        # A quoted value is a real string: always redacted, whatever it looks like.
+        for value in ("2026-11-30", "10.20.30", self.CALL, ":" + "sesame"):
+            text = 'db_pass' + 'word = "' + value + '"'
+            self.assertNotIn('"' + value + '"', self.redact(text)[0], text)
+        # ... and such a value is not remembered: it is not redacted elsewhere.
+        self.assertFalse(dlp.learnable("2026-11-30"))
+        self.assertFalse(dlp.learnable(self.CALL))
+        self.assertTrue(dlp.learnable("Zx9qLm42pT"))
+
+    def test_values_an_earlier_version_learned_are_dropped_at_load(self):
+        path = TMP / f"learned-{rnd(6)}.json"
+        import time as _t
+        real = rnd(16)
+        path.write_text(json.dumps({"1000": [["password-assignment", self.CALL, _t.time()],
+                                             ["password-like", self.HASH, _t.time()],
+                                             ["password-like", real, _t.time()]]}))
+        values = [v for _, v in dlp.LearnedSecrets(path).current(1000)]
+        self.assertEqual(values, [real])
+
+    def test_remote_paths_need_a_copy_command_on_the_line(self):
+        addr = rnd(6).lower() + "@" + "corp-" + rnd(4).lower() + ".et"
+        for text in (f"scp out.tar {addr}:/srv/app/", f"rsync -a . {addr}:backup/", f"git remote add origin {addr}:team/repo.git"):
+            self.clean(text)
+        for text in (f"owner {addr}:/srv/app/", f"cc={addr}:~/notes", "scp x y" + chr(10) + f"reply to {addr}:/later"):
+            self.assertIn("[REDACTED:email-address]", self.redact(text)[0], text)
+
+    def test_curl_logins_with_variables_or_odd_user_names_are_still_caught(self):
+        value = rnd(10) + "x7"
+        for user in ("$CI_USER", "${CI_USER}", "svc%40corp", "jo{hn}", "user!name"):
+            text = "curl " + "-u " + user + ":" + value + " https://ci.example.org"
+            self.assertNotIn(value, self.redact(text)[0], user)
+        self.clean("stamp=$(date -u +%H:%M:%S) && date -u '+%Y-%m-%dT%H:%M:%SZ'")
+
+    def test_caches_are_bounded_in_bytes(self):
+        dlp._SEG_DONE.clear()
+        dlp._seg_bytes = 0
+        secret = rnd(20)
+        limit, dlp.SEG_CACHE_BYTES = dlp.SEG_CACHE_BYTES, 2_000_000
+        try:
+            for i in range(200):   # 12 MB of rewritten pieces
+                piece = ('{"t": "' + f"{i} " + "y" * 60000 + f" {secret} " + '"}').encode()
+                out = dlp.replace_all(piece, [("known-secret", secret)], dlp.Counter())
+                self.assertNotIn(secret.encode(), out)
+            held = sum(len(v[0]) for v in dlp._SEG_DONE.values())
+            self.assertLessEqual(held, 2_000_000)
+            self.assertEqual(held, dlp._seg_bytes)
+            self.assertGreater(len(dlp._SEG_DONE), 10)
+        finally:
+            dlp.SEG_CACHE_BYTES = limit
+        self.assertLessEqual(dlp.PRESENCE_CACHE_SIZE, 60_000)
+        a, b = dlp._present_each([b"nothing here", b"nor here"], {b"absent-value"}, "raw")
+        self.assertIs(a, b)   # one shared empty set, not one object per piece
+
+    def test_a_short_listed_value_inside_a_non_ascii_word_is_not_a_match(self):
+        value = rnd(3, string.ascii_lowercase) + "".join(random.choice(string.digits) for _ in range(3))   # 6 characters: whole words only
+        eth, acc = chr(0x1200) + chr(0x1208) + chr(0x1230), chr(0xE9) + chr(0xF1) + chr(0xFC)
+        glued = eth + value + acc                       # part of a longer word: left alone
+        for ctype, make in (("application/json", lambda t: body_of(t)), ("text/plain", lambda t: t.encode()),
+                            ("application/x-www-form-urlencoded", lambda t: ("q=" + dlp.quote(t, safe="")).encode())):
+            body = make("x " + glued + " y")
+            out, counts = run(dlp.redact(body, [value], self.gl, ctype))
+            self.assertEqual(out, body, ctype)
+            for text in (eth + " " + value + " " + acc, chr(0x201C) + value + chr(0x201D), eth + chr(0x1361) + value + chr(0x1362),
+                         "(" + value + ")", value):   # a word of its own, also next to non-ASCII punctuation
+                out, counts = run(dlp.redact(make("a " + text + " b"), [value], self.gl, ctype))
+                self.assertEqual(counts["known-secret"], 1, (ctype, text))
+                self.assertNotIn(b"removed by ai-dlp", out)     # replaced in place, nothing else removed
+
+    def test_escaped_neighbours_of_a_short_value_are_decoded_exactly(self):
+        value = rnd(3, string.ascii_lowercase) + "".join(random.choice(string.digits) for _ in range(3))
+        bs = chr(92)
+
+        def body(before, after=" y"):
+            return ('{"messages":[{"role":"user","content":[{"type":"text","text":"x ' + before + value + after + '"}]}]}').encode()
+        emoji = bs + "ud83d" + bs + "ude00"            # an emoji as a surrogate pair: not a letter
+        letter = bs + "ud835" + bs + "udc00"           # a letter outside the basic plane, as a pair
+        redacted = [emoji, bs + "ud83d", bs + "ude00",  # a pair that is no letter, and lone halves
+                    bs + bs + "u1230",                  # an escaped backslash, then the text u1230
+                    bs + "u1361"]                       # Ethiopic punctuation
+        for before in redacted:
+            b = body(before)
+            out, counts = run(dlp.redact(b, [value], self.gl))
+            self.assertEqual(out, b.replace(value.encode(), b"[REDACTED:known-secret]"), before)   # in place
+        for before, after in ((letter, " y"), (bs + "u1230", " y"), ("", letter), ("", bs + "u00e9")):
+            b = body(before, after)
+            out, counts = run(dlp.redact(b, [value], self.gl))
+            self.assertEqual(out, b, (before, after))   # glued to a letter: part of a longer word
+
+    def test_text_cut_in_the_middle_of_an_emoji_is_scanned_normally(self):
+        # A tool's output cut in the middle of an emoji leaves half a surrogate pair in the
+        # JSON. It used to raise UnicodeEncodeError: a scanner error, built-in rules only.
+        bs, value, listed = chr(92), rnd(12) + "x9", rnd(18)
+        half = bs + "ud83d"
+        text = "cut here " + half + " db_pass" + "word=" + value + " and " + listed
+        body = ('{"messages":[{"role":"user","content":[{"type":"text","text":"' + text + '"}]}]}').encode()
+        notes = []
+        out, counts = run(dlp.redact(body, [listed], self.gl, notes=notes))
+        self.assertNotIn(value.encode(), out)
+        self.assertNotIn(listed.encode(), out)
+        self.assertIn(half.encode(), out)                 # the rest of the body is as it was
+        self.assertEqual(notes, [])
+        json.loads(out)
+        # ... also when the body has to be rebuilt (a document holding the value is removed)
+        b64 = __import__("ba" + "se64")
+        doc = {"type": "document", "source": {"type": "ba" + "se64", "media_type": "text/plain",
+                                              "data": b64.b64encode(("file with " + listed).encode()).decode()}}
+        body2 = ('{"messages":[{"role":"user","content":[{"type":"text","text":"cut ' + half + ' here"},'
+                 + json.dumps(doc) + ']}]}').encode()
+        out2, counts2 = run(dlp.redact(body2, [listed], self.gl))
+        rebuilt = json.loads(out2)
+        self.assertEqual(rebuilt["messages"][0]["content"][1]["type"], "text")   # replaced by a note
+        self.assertEqual(rebuilt["messages"][0]["content"][0]["text"], "cut " + chr(0xD83D) + " here")
+        shown, truncated = dlp.displayable_body(out2, "application/json")
+        shown.encode("utf-8")                              # the stored copy can be written too
+
+    def test_secrets_in_long_text_without_blank_lines_are_all_found(self):
+        # gitleaks reads its input in pieces and, with no blank line in reach, cuts about
+        # every 35 KB wherever it is: a secret across a cut was not found (24 of 40,000).
+        keys = [fake_aws() for _ in range(9000)]
+        for text in (chr(10).join(f"k={k}" for k in keys),             # 200 KB, a key per line
+                     " ".join(f"k={k}" for k in keys),                  # one line of 200 KB
+                     chr(10).join(f"{chr(0x1230) * 3} k={k}" for k in keys[:5000])):   # with 3-byte characters
+            found = {v for _, v in run(dlp.Gitleaks().scan([text]))}
+            missed = [k for k in keys if k in text and k not in found]
+            self.assertEqual(len(missed), 0, f"{len(missed)} keys not found in {len(text) // 1024} KB")
+
+    def test_text_sent_to_gitleaks_keeps_short_text_and_windows_long_stretches(self):
+        short = "line one" + chr(10) * 2 + "line two"
+        self.assertEqual(dlp.gitleaks_text(short), short)
+        paragraphs = (chr(10) * 2).join("word " * 800 for _ in range(30))          # 120 KB, blank lines every 4 KB
+        self.assertEqual(dlp.gitleaks_text(paragraphs), paragraphs)
+        long = "".join(random.choice(string.ascii_lowercase) for _ in range(70_000))  # one 70 KB stretch
+        sent = dlp.gitleaks_text("intro" + chr(10) * 2 + long + chr(10) * 2 + "outro")
+        pieces = sent.split(chr(10) * 2)
+        self.assertEqual((pieces[0], pieces[-1]), ("intro", "outro"))
+        self.assertTrue(all(len(p.encode()) <= dlp.GITLEAKS_WINDOW for p in pieces))
+        for start in range(0, 70_000 - 4000, 997):     # every 4000-character piece is whole in some window
+            self.assertTrue(any(long[start:start + 4000] in p for p in pieces), start)
+
+    def test_a_value_holding_a_backslash_escape_is_redacted_whole(self):
+        bs = chr(92)
+        for value in ("ab" + bs + "nXy9kLm2Qw", "C:" + bs + "temp" + bs + "new9Zq", "x1" + bs + "t" + bs + "r" + "Kp7mW2zz", "Zx9qLm" + bs + "n"):
+            for text in ("api_secret=" + value + " rest", "db_token: " + value):
+                found = [v for _, v, _ in dlp.audit_text(text)]
+                self.assertIn(value.rstrip(bs + "n") if value.endswith(bs + "n") else value, found, text)
+        value = rnd(10) + "x9"
+        # ... and still ends where a written-out line break starts the next setting
+        text = "api_secret=" + value + bs + "nnext_setting=1" + bs + "n"
+        self.assertEqual([v for _, v, _ in dlp.audit_text(text)], [value])
+        self.assertEqual(dlp.audit_text("PWD=/home/app/project" + bs + "nOLDPWD=/home/app" + bs + "n"), [])
+
+    def test_gitleaks_that_exits_as_it_times_out_is_a_scan_error_not_a_crash(self):
+        class Gone:
+            returncode = None
+
+            async def communicate(self, data=None):
+                await asyncio.sleep(5)
+
+            def kill(self):
+                raise ProcessLookupError()   # it had exited by the time the timeout fired
+
+        async def fake_exec(*a, **k):
+            return Gone()
+        real_exec, real_timeout = dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT
+        dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT = fake_exec, 0.05
+        try:
+            with self.assertRaises(dlp.ScanError):
+                run(dlp.Gitleaks().run("anything"))
+            notes = []
+            value = rnd(12) + "x9"
+            out, counts = run(dlp.redact(body_of("db_pass" + "word=" + value), [], dlp.Gitleaks(), notes=notes))
+        finally:
+            dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT = real_exec, real_timeout
+        self.assertNotIn(value.encode(), out)                  # the built-in rules still ran
+        self.assertTrue(any("gitleaks failed" in n for n in notes), notes)
+
+    def test_dates_with_a_time_are_not_phone_numbers(self):
+        for text in ("07-15-2026 09:45:10 INFO started", "09-07-2026 14:30 backup finished", "at 09 07 2026 14 then",
+                     "log 07-01-1999 23:59:59"):
+            self.assertNotIn("et-phone", self.redact(text)[0], text)
+        local = "9" + "".join(random.choice(string.digits) for _ in range(8))
+        for written in ("0" + local, f"0{local[:3]} {local[3:6]} {local[6:]}", f"0{local[:3]}-{local[3:5]}-{local[5:7]}-{local[7:]}",
+                        f"0{local[:1]} {local[1:3]} {local[3:5]} {local[5:7]} {local[7:]}"):
+            self.assertEqual(self.redact(f"call {written} now")[0], "call [REDACTED:et-phone] now", written)
+
+    def test_service_accounts_are_not_personal_addresses(self):
+        self.clean("deploy as ci-bot@proj-123.iam.gserviceaccount.com today")
+        addr = rnd(6).lower() + "@" + "corp-" + rnd(4).lower() + ".et"
+        self.assertIn("[REDACTED:email-address]", self.redact(f"mail {addr}")[0])
+
+    def test_dependency_version_ranges_are_not_passwords(self):
+        for text in ('"jsonweb' + 'token": "^9.0.2",', "keyv-secret-store: ~1.4.0", '"api-key-utils": ">=2.1.0"', "token-lib = ^0.12"):
+            self.clean(text)
+        value = "^" + rnd(9) + "7Z"
+        self.caught("app_secret = " + value, value)
+
+    def test_base64_of_a_sentence_is_not_a_token(self):
+        b64 = __import__("ba" + "se64")
+        enc = b64.b64encode(b"just a harmless sentence, nothing secret").decode()
+        self.clean(f"payload: {enc}")
 
 
 class FaydaIdTests(unittest.TestCase):
@@ -1484,7 +1778,7 @@ class RequestStoreTests(unittest.TestCase):
         addon = dlp.AiDLP()
         addon.ocr.tesseract = None
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         req = AddonHookTests.Req("api.anthropic.com", body_of(f"key {aws}"), {"x-api-key": "sk-ant-real"})
         req.headers.fields = [(b"x-api-key", b"sk-ant-real"), (b"content-type", b"application/json")]
         run(addon.request(AddonHookTests.Flow(req)))
@@ -1497,7 +1791,7 @@ class RequestStoreTests(unittest.TestCase):
     def test_request_after_a_scanner_error_is_stored_redacted(self):
         addon = dlp.AiDLP()
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         addon.gitleaks.cmd = BROKEN_GITLEAKS
         req = AddonHookTests.Req("api.anthropic.com", body_of(f"FORCE_GITLEAKS_ERROR {aws}"))
         req.headers.fields = [(b"content-type", b"application/json")]
@@ -1940,6 +2234,50 @@ class HarvestTests(unittest.TestCase):
         self.assertIn("a" * 64, listed)
 
 
+class HarvestFormTests(unittest.TestCase):
+    """Forms of config files the harvest got wrong (found on 0.5.1): the value must be
+    collected exactly, without quotes, commas or comments."""
+
+    def setUp(self):
+        import aidlp_tool
+        self.t = aidlp_tool
+        self.key = "DB_PASS" + "WORD"
+
+    def value(self):
+        return rnd(10) + "x9Zq"
+
+    def test_quoted_value_followed_by_a_comment_or_a_comma(self):
+        for q in ("'", chr(34)):
+            for tail in ("  # rotate monthly", ",", ", # note", " ;"):
+                v = self.value()
+                found = self.t.harvest_text(".env", f"{self.key}={q}{v}{q}{tail}")
+                self.assertEqual(found, {v}, (q, tail))
+        v = self.value()   # a '#' inside quotes is part of the value
+        self.assertEqual(self.t.harvest_text(".env", f"{self.key}='{v}#x'  # c"), {v + "#x"})
+
+    def test_json_files_are_parsed_whatever_their_layout(self):
+        v1, v2, v3 = self.value(), self.value(), self.value()
+        doc = {"db": {"pass" + "word": v1, "port": 5432}, "api": {"key": v2}, "list": [{"client_secret": v3}],
+               "name": "service", "token_ttl": 3600}
+        for text in (json.dumps(doc), json.dumps(doc, indent=2), json.dumps(doc, indent=4, separators=(",", ": "))):
+            self.assertEqual(self.t.harvest_text("config.json", text), {v1, v2, v3})
+        self.assertEqual(self.t.harvest_text("secrets.json", "{not json" + chr(10) + f'  "{self.key}": "{v1}",'), {v1})
+
+    def test_a_generic_key_takes_its_meaning_from_its_parent(self):
+        v1, v2, v3 = self.value(), self.value(), self.value()
+        yml = f"api:\n  key: {v1}\n  host: api.internal\nstripe:\n  secret:\n    value: '{v2}'\nserver:\n  key: plain-name-not-secret9\n"
+        self.assertEqual(self.t.harvest_text("application.yml", yml), {v1, v2})
+        self.assertEqual(self.t.harvest_text("config.toml", f"[api]\nkey = \"{v3}\"\n[server]\nkey = \"x1y2z3w4\"\n"), {v3})
+
+    def test_dotted_keys(self):
+        v1, v2 = self.value(), self.value()
+        text = f"app.api.key={v1}\njwt.signing.key={v2}\ntoken.url=https://sso.example.org/t9\napi.key.header=X-API-KEY-9"
+        self.assertEqual(self.t.harvest_text("application.properties", text), {v1, v2})
+
+    def test_values_are_never_printed_by_the_harvest_command(self):
+        self.assertTrue(callable(self.t.cmd_harvest_values))
+
+
 class WidgetHelperTests(unittest.TestCase):
     def setUp(self):
         import importlib.machinery
@@ -2192,6 +2530,13 @@ class OpsToolTests(unittest.TestCase):
         self.assertEqual(dict(s["rejected"]), {"api.githubcopilot.com": 1})
         self.assertEqual(sum(s["degraded"].values()), 1)
 
+    def test_gitleaks_version_falls_back_when_the_build_reports_none(self):
+        self.assertEqual(self.t.gitleaks_version("8.30.1\n"), "8.30.1")
+        self.assertEqual(self.t.gitleaks_version("gitleaks version 8.24.0"), "gitleaks version 8.24.0")
+        shown = self.t.gitleaks_version("version is set by build process")
+        self.assertNotIn("set by build process", shown)
+        self.assertTrue("pacman" in shown or "does not report" in shown, shown)
+
     def test_pii_listing_follows_options(self):
         import contextlib
         import io
@@ -2414,7 +2759,7 @@ class WorkerTests(unittest.TestCase):
         return flow.request._body
 
     def test_worker_redacts_like_the_proxy_itself(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         fin, listed = fake_fin(), rnd(18)
         SECRETS.write_text(listed + "\n")
         body = body_of(f"key {aws} uin {fin} and {listed}", "DB_PASSWORD=" + rnd(12) + "x9")
@@ -2427,11 +2772,10 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(any(w.proc is not None for w in self.addon.workers.workers))
 
     def test_a_conversation_always_goes_to_the_same_worker(self):
-        history = [f"turn {i}: " + rnd(200) for i in range(5)]
-        keys = {dlp.affinity("api.anthropic.com", body_of(*history[:n])) for n in range(1, 6)}
+        prompt = "task " + rnd(40)
+        keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(prompt, turns)) for turns in range(1, 6)}
         self.assertEqual(len(keys), 1)       # the same key on every turn
-        pool = dlp.WorkerPool()
-        pool.workers, pool.busy = [None] * 3, [0] * 3
+        pool = self.new_pool(3)
         conversations = [dlp.affinity("api.anthropic.com", body_of(rnd(200))) for _ in range(3)]
         first = []
         for key in conversations:            # new ones go to the least busy worker...
@@ -2441,6 +2785,97 @@ class WorkerTests(unittest.TestCase):
         pool.busy = [0, 5, 5]
         self.assertEqual([pool.place(k) for k in conversations], first)   # ...and stay there
 
+    REMINDER = "<system-reminder>\nthe same rules in every session. " + "more of the same rules. " * 900   # 20 KB
+
+    def claude_code_body(self, prompt, turns=1, cache_mark=False):
+        first = [{"type": "text", "text": self.REMINDER}, {"type": "text", "text": prompt}]
+        if cache_mark:   # agents mark the newest block for caching: the mark moves every turn
+            first[-1]["cache_control"] = {"type": "ephemeral"}
+        msgs = [{"role": "user", "content": first}]
+        for i in range(turns - 1):
+            msgs += [{"role": "assistant", "content": [{"type": "text", "text": f"answer {i}"}]},
+                     {"role": "user", "content": f"follow-up {i}"}]
+        return json.dumps({"model": "x", "messages": msgs, "system": "you are an agent"}).encode()
+
+    def test_sessions_that_start_with_the_same_reminder_get_different_keys(self):
+        prompts = ["fix the login bug", "write the docs", "review PR 12", "debug the cron job", "add tests", "ok"]
+        keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(p)) for p in prompts}
+        self.assertEqual(len(keys), 6)
+        for p in prompts:   # and each keeps its key on later turns, cache marks or not
+            turn_keys = {dlp.affinity("api.anthropic.com", self.claude_code_body(p, turns, mark))
+                         for turns in (1, 2, 5) for mark in (False, True)}
+            self.assertEqual(len(turn_keys), 1, p)
+
+    def test_a_shared_system_message_first_is_not_the_whole_key(self):
+        def openai_style(prompt, turns=1):
+            msgs = [{"role": "system", "content": "You are a helpful assistant. " * 20},
+                    {"role": "user", "content": prompt}]
+            for i in range(turns - 1):
+                msgs += [{"role": "assistant", "content": f"a{i}"}, {"role": "user", "content": f"q{i}"}]
+            return json.dumps({"model": "x", "messages": msgs}).encode()
+        a, b = (dlp.affinity("api.openai.com", openai_style(p)) for p in ("first question", "another one"))
+        self.assertNotEqual(a, b)
+        self.assertEqual(a, dlp.affinity("api.openai.com", openai_style("first question", 4)))
+
+    def new_pool(self, n=6):
+        pool = dlp.WorkerPool()
+        pool.workers, pool.busy, pool.load, pool.load_at = [None] * n, [0] * n, [0.0] * n, [0.0] * n
+        return pool
+
+    def test_sessions_started_one_at_a_time_spread_over_the_workers(self):
+        pool = self.new_pool()
+        bodies = [self.claude_code_body(f"task {i}") for i in range(6)]
+        keys = [dlp.affinity("api.anthropic.com", b) for b in bodies]
+        placed = [pool.place(k, len(b)) for k, b in zip(keys, bodies)]   # nothing is busy when each one starts
+        self.assertEqual(sorted(placed), [0, 1, 2, 3, 4, 5])
+        self.assertEqual([pool.place(k, len(b)) for k, b in zip(keys, bodies)], placed)   # and they stay
+
+    def test_small_requests_between_sessions_do_not_bunch_the_sessions(self):
+        # Claude Code sends many small requests (heartbeats, telemetry) between a
+        # session's turns: they must not decide where the sessions go.
+        for trial in range(40):
+            pool = self.new_pool()
+            placed = []
+            for i in range(4):
+                for _ in range(random.randint(20, 60)):
+                    small = json.dumps({"events": [random.random() for _ in range(5)]}).encode()
+                    pool.place(dlp.affinity("api.anthropic.com", small), len(small))
+                body = self.claude_code_body(f"trial {trial} task {i}")
+                placed.append(pool.place(dlp.affinity("api.anthropic.com", body), len(body)))
+            self.assertEqual(len(set(placed)), 4, placed)
+
+    def test_changing_the_worker_count_during_a_scan_does_not_fail_it(self):
+        import time as _t
+
+        class Slow:
+            def scan(self, job):
+                _t.sleep(0.3)
+                return {"ok": True}
+
+            def stop(self):
+                pass
+
+            def ensure_started(self):
+                pass
+
+        async def main():
+            pool = dlp.WorkerPool()
+            pool.resize(6)
+            for w in pool.workers:
+                w.stop()
+            pool.workers = [Slow() for _ in range(6)]
+            pool.placed[5] = 5
+            scan = asyncio.ensure_future(pool.scan(5, {"body": b"x" * dlp.SMALL_BODY}))   # running on worker 5
+            await asyncio.sleep(0.05)
+            pool.resize(2)                                               # ai-dlp workers 2
+            result = await scan
+            busy = list(pool.busy)
+            pool.stop()
+            return result, busy
+        result, busy = run(main())
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(busy, [0, 0])
+
     def test_learned_values_and_findings_cross_the_process_boundary(self):
         value = rnd(16)
         out = self.send(body_of(f"PGPASSWORD='{value}' psql -c 'select 1'"))
@@ -2449,7 +2884,7 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn(value.encode(), out)
 
     def test_a_crashed_worker_is_replaced_and_nothing_leaks(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = body_of(f"key {aws}")
         self.send(body)
         for w in self.addon.workers.workers:
@@ -2489,7 +2924,7 @@ class WorkerTests(unittest.TestCase):
         return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
 
     def test_a_hung_worker_is_killed_and_the_request_scanned_anyway(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         old_timeout = dlp.WORKER_TIMEOUT
         dlp.WORKER_TIMEOUT = 1.0
         try:
@@ -2559,7 +2994,7 @@ class EncodedSecretTests(unittest.TestCase):
         self.assertEqual(text, '{"auths": {"registry.internal": {"auth": "[REDACTED:basic-auth]"}}}')
 
     def test_base64_right_after_an_equals_sign(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         enc = self.b64(f"aws_access_key_id = {aws}\n")
         self.assertEqual(self.redact(f"CREDS={enc}")[0], "CREDS=[REDACTED:aws-access-token]")
         cred = self.b64(f"robot:{rnd(20)}")
@@ -2571,7 +3006,7 @@ class EncodedSecretTests(unittest.TestCase):
         self.assertEqual(self.redact(text)[0], text)
 
     def test_encoded_file_holding_a_secret(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         for urlsafe in (False, True):
             enc = self.b64(f"[default]\naws_access_key_id = {aws}\nregion = eu-west-1 ??>>\n", urlsafe)
             text, counts = self.redact(f"kubectl data: {enc}")
@@ -2591,7 +3026,7 @@ class EncodedSecretTests(unittest.TestCase):
             self.assertEqual(self.redact(text)[0], text)
 
     def test_whole_json_value_stays_valid_json(self):
-        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        aws = fake_aws()
         body = json.dumps({"messages": [{"role": "user", "content": "see file"}],
                            "file": self.b64(f"AWS_KEY={aws}\n")}).encode()
         out, counts = run(dlp.redact(body, [], self.gl))

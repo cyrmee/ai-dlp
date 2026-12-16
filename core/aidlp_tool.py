@@ -70,10 +70,21 @@ def _rnd(n: int, abc: str = string.ascii_letters + string.digits) -> str:
     return "".join(random.choice(abc) for _ in range(n))
 
 
+def _fake_aws() -> str:
+    """A random AWS-shaped key id. gitleaks ignores keys with too little variety (entropy
+    under 3.0), about one random key in a few thousand: the self-test must not fail on it."""
+    import math
+    from collections import Counter
+    while True:
+        key = "AK" + "IA" + _rnd(16, string.ascii_uppercase + "234567")
+        if -sum(n / 20 * math.log2(n / 20) for n in Counter(key).values()) >= 3.3:
+            return key
+
+
 def fake_secrets() -> dict[str, str]:
     """Random values in formats gitleaks recognises; never real credentials."""
     return {
-        "AWS access key": "AK" + "IA" + _rnd(16, string.ascii_uppercase + "234567"),
+        "AWS access key": _fake_aws(),
         "GitHub token": "gh" + "p_" + _rnd(36),
         "Anthropic key": "sk-" + "ant-api03-" + _rnd(93, string.ascii_letters + string.digits + "_-") + "AA",
         "GitLab token": "gl" + "pat-" + _rnd(20),
@@ -284,36 +295,101 @@ HARVEST_PLAIN = re.compile(
 _ASSIGN = re.compile(r"""^\s*(?:export\s+)?(?:-\s+)?["']?([A-Za-z0-9_.\-\[\]]{1,120})["']?\s*[:=]\s*(.*?)\s*$""")
 
 
+_AFTER_QUOTED = re.compile(r"^\s*[,;]?\s*(?:(?:#|//).*)?$")   # what may follow a quoted value
+
+
 def _clean_value(raw: str) -> str:
+    """The value of a setting as written: without its quotes, and without a trailing
+    comma, semicolon or comment (KEY='value',  # note)."""
     value = raw.strip()
-    if value[:1] in "'\"" and value[-1:] == value[:1] and len(value) >= 2:
-        return value[1:-1]
+    if value[:1] in ("'", '"'):
+        q, i = value[0], 1
+        while i < len(value):                     # the closing quote (\" does not close "...")
+            if value[i] == "\\" and q == '"':
+                i += 2
+                continue
+            if value[i] == q:
+                break
+            i += 1
+        if i < len(value) and _AFTER_QUOTED.match(value[i + 1:]):
+            return value[1:i]
     for sep in (" #", "\t#"):  # trailing comment of an unquoted value
         if sep in value:
             value = value.split(sep, 1)[0].rstrip()
     return value.rstrip(",")
 
 
+# A key that says nothing alone takes its meaning from the one above it:
+#   api:            [api]           {"api": {"key": "..."}}
+#     key: ...      key = "..."
+_GENERIC_KEYS = frozenset({"key", "value"})
+_SECTION = re.compile(r"^\s*\[+\s*([A-Za-z0-9_.\-]+)\s*\]+\s*(?:#.*)?$")
+
+
+def _names_a_secret(key: str, parent: str = "") -> bool:
+    key = key.replace(".", "_")   # Spring's dotted keys: app.api.key, token.url
+    if HARVEST_KEY_SKIP.search(key):
+        return False
+    if HARVEST_KEY.search(key):
+        return True
+    joined = f"{parent}_{key}"
+    return bool(parent and key.lower() in _GENERIC_KEYS and HARVEST_KEY.search(joined)
+                and not HARVEST_KEY_SKIP.search(joined))
+
+
+def _harvest_json(obj, found: set, parent: str = "") -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str):
+                found.update(m.group(1) for m in HARVEST_URL_PW.finditer(v))
+                if _names_a_secret(str(k), parent) and v and " " not in v:
+                    found.add(v)
+            else:
+                _harvest_json(v, found, str(k))
+    elif isinstance(obj, list):
+        for v in obj:
+            _harvest_json(v, found, parent)
+
+
 def harvest_text(name: str, text: str):
     """Secret values in one file's text: (setting values whose key names a secret, URL
     passwords, .pgpass / .netrc passwords). Placeholders and references are skipped."""
     found = set()
+    parsed = False
     if name == ".pgpass":
         found.update(_pgpass_values_text(text))
     elif name == ".netrc":
         found.update(re.findall(r"(?:^|\s)password\s+(\S+)", text))
-    for line in text.splitlines():
+    elif name.lower().endswith(".json"):   # whatever its layout (one line, or a key per line)
+        try:
+            _harvest_json(json.loads(text), found)
+            parsed = True
+        except ValueError:
+            pass                           # not valid JSON (comments, a fragment): line by line
+    parents: list[tuple[int, str]] = []    # (indent, key) of the YAML mappings a line is inside
+    section = ""                           # the [section] of a TOML or INI file
+    for line in () if parsed else text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";", "//")):
             continue
         for m in HARVEST_URL_PW.finditer(line):
             found.add(m.group(1))
+        sec = _SECTION.match(line)
+        if sec:
+            section, parents = sec.group(1).split(".")[-1], []
+            continue
         m = _ASSIGN.match(line)
         if not m:
             continue
+        indent = len(line) - len(line.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
         key, value = m.group(1), _clean_value(m.group(2))
-        if HARVEST_KEY.search(key) and not HARVEST_KEY_SKIP.search(key) and value \
-                and not value.startswith(("{", "[", "|", ">", "&", "*")) and " " not in value:
+        parent = parents[-1][1] if parents else section
+        if not value:                      # "key:" opens a mapping
+            parents.append((indent, key))
+            continue
+        if _names_a_secret(key, parent) and not value.startswith(("{", "[", "|", ">", "&", "*")) and " " not in value:
             found.add(value)
     # Plain words and short values (DB_PASSWORD=postgres in a dev .env) are skipped: redacting
     # them everywhere would garble conversations about code. Add such values by hand if needed.
@@ -497,7 +573,9 @@ def summarize(events: list[dict]) -> dict:
             note = str(note)
             if "scanner error" in note or "gitleaks failed" in note:
                 degraded["scanned with the built-in rules only (scanner error)"] += 1
-            elif "without OCR" in note or "only its readable text" in note or "unscanned" in note:
+            elif "only its readable text" in note:
+                degraded["binary content: only its readable text could be scanned"] += 1
+            elif "without OCR" in note or "unscanned" in note:
                 degraded["content sent without a full scan (OCR limit, unreadable file)"] += 1
     return {"actions": actions, "rules": rules, "hosts": hosts, "redacted_hosts": redacted_hosts,
             "rejected": rejected, "days": days, "degraded": degraded}
@@ -521,7 +599,8 @@ def cmd_stats(args: list[str]) -> int:
     print(f"  requests inspected      {total}")
     share = f"  ({100 * s['actions']['redacted'] / total:.1f}%)" if total else ""
     print(f"  with redactions         {s['actions']['redacted']}{share}")
-    print(f"  values redacted         {sum(s['rules'].values())}")
+    # Agents resend the whole conversation every turn: the same value is counted each time.
+    print(f"  redactions made         {sum(s['rules'].values())}  (a value is counted every time it is sent)")
     print(f"  certificates refused    {sum(s['rejected'].values())}")
     if s["rules"]:
         print("\nRedactions by rule:")
@@ -654,6 +733,19 @@ def _ca_in_bundles(ca: Path) -> bool | None:
     return False
 
 
+def gitleaks_version(reported: str) -> str:
+    """The version `gitleaks version` printed, or, when the build does not carry one (Arch's
+    prints "version is set by build process"), the package manager's."""
+    first = reported.splitlines()[0].strip() if reported.strip() else ""
+    if re.search(r"\d+\.\d+", first):
+        return first
+    if shutil.which("pacman"):
+        code, out = _run(["pacman", "-Q", "gitleaks"])
+        if code == 0 and out.split()[1:]:
+            return out.split()[1] + " (from pacman)"
+    return "(this build does not report its version)"
+
+
 def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: bool = True):
     """Yield (level, message): PASS, WARN, FAIL or SKIP."""
     linux = sys.platform.startswith("linux")
@@ -701,7 +793,7 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
     gitleaks = _linux_gitleaks() if linux else shutil.which("gitleaks")
     if gitleaks:
         code, out = _run([gitleaks, "version"])
-        yield ("PASS" if code == 0 else "FAIL"), f"gitleaks {out.splitlines()[0] if out else '?'} ({gitleaks})"
+        yield ("PASS" if code == 0 else "FAIL"), f"gitleaks {gitleaks_version(out)} ({gitleaks})"
     elif linux:
         yield "FAIL", "gitleaks not found: only ai-dlp's built-in rules run"
     else:

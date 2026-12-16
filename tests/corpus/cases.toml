@@ -363,3 +363,193 @@ text = '{"type": "object", "properties": {"password": {"type": "string", "minLen
 id = "lockfile-integrity"
 kind = "clean"
 text = "resolved \"https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz#679591c564c3bffaae8454cf0b3df370c3d6911c\""
+
+# --- found in use (0.5.1): harmless text that was redacted ------------------------------
+
+[[case]]
+id = "date-u-time-format"
+kind = "clean"
+text = "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+[[case]]
+id = "dict-of-lambdas"
+kind = "clean"
+text = 'gen = {"password": lambda: make(), "other": lambda: 1}'  # ggignore: code, no value
+
+[[case]]
+id = "ssh-public-key"
+kind = "clean"
+text = "ssh-ed25519 <fake:ssh_pubkey> ci key"
+
+[[case]]
+id = "ssh-key-fingerprint"
+kind = "clean"
+text = "The key fingerprint is SHA256:<fake:ssh_fingerprint>"
+
+[[case]]
+id = "ssh-url-with-user"
+kind = "clean"
+text = "git clone ssh://aur@aur.archlinux.org/pkg.git"
+
+[[case]]
+id = "redis-url-with-user"
+kind = "clean"
+text = "REDIS_URL=redis://default@cache.internal:6379/0"
+
+[[case]]
+id = "scp-user-at-host"
+kind = "clean"
+text = "scp out.tar deploy@build.internal:/srv/app/ && ssh -p 2222 deploy@build.internal uptime"
+
+[[case]]
+id = "env-output-pwd"
+kind = "clean"
+text = "SHELL=/bin/bash\nPWD=/home/dev/project\nOLDPWD=/home/dev"  # ggignore: the working folder
+
+[[case]]
+id = "sql-named-parameter"
+kind = "clean"
+text = "SELECT id FROM keys WHERE api_key = :api_key AND token = @token"
+
+[[case]]
+id = "mybatis-placeholder"
+kind = "clean"
+text = "UPDATE users SET token = #{token} WHERE id = #{id}"
+
+[[case]]
+id = "password-changed-date"
+kind = "clean"
+text = "password_changed_at: 2026-11-30T10:15:00Z"  # ggignore: a date
+
+[[case]]
+id = "secret-version"
+kind = "clean"
+text = "secret_version = v2026.12.1"  # ggignore: a version
+
+[[case]]
+id = "password-hash-algorithm"
+kind = "clean"
+text = "password_hash = sha256\ntoken_encoding: base64"  # ggignore: algorithm names
+
+# --- found in use (0.5.1): secrets that were missed --------------------------------------
+
+[[case]]
+id = "passphrase-with-spaces"
+kind = "secret"
+text = 'passphrase = "<fake:passphrase>"'
+expect = ["passphrase"]
+
+[[case]]
+id = "yaml-block-password"
+kind = "secret"
+text = "db:\n  password: >-\n    <fake:password>\n  user: app"
+expect = ["password"]
+
+[[case]]
+id = "password-on-the-next-line"
+kind = "secret"
+text = "Username:\napp\nPassword:\n<fake:password>\n"
+expect = ["password"]
+
+[[case]]
+id = "session-cookie-hex"
+kind = "secret"
+text = "curl -H 'Cookie: sessionid=<fake:session_hex>; theme=dark' https://app.example.org/"
+expect = ["session_hex"]
+
+[[case]]
+id = "call-spread-over-lines"
+kind = "clean"
+text = "TOKEN_SECRET_RX = re.compile(\n    r\"^x+$\")\nAPI_SECRET = os.getenv(\n    \"NAME\")"  # ggignore: code
+
+[[case]]
+id = "db-pwd-path-like-value"
+kind = "secret"
+text = "export PWD=/home/app/project\nDB_PWD=/<fake:password>"
+expect = ["password"]
+
+# --- found by probing (0.5.1): a value named as a credential, in forms that were missed ---
+
+[[case]]
+id = "dotted-property-keys"
+kind = "secret"
+text = "app.api.key=<fake:weak_secret>\njwt.signing.key: <fake:weak_secret2>"
+expect = ["weak_secret", "weak_secret2"]
+
+[[case]]
+id = "authorization-bearer-and-token"
+kind = "secret"
+text = "headers = {'Authorization': 'Bearer <fake:weak_secret>'}\nAuthorization: Token <fake:weak_secret2>"
+expect = ["weak_secret", "weak_secret2"]
+
+[[case]]
+id = "cli-token-flags"
+kind = "secret"
+text = "vault login --token <fake:weak_secret> && deploy --api-key=<fake:weak_secret2> --env prod"
+expect = ["weak_secret", "weak_secret2"]
+
+[[case]]
+id = "xml-credential-element"
+kind = "secret"
+text = "<server><id>nexus</id><username>deploy</username><password><fake:weak_secret></password></server>"
+expect = ["weak_secret"]
+
+[[case]]
+id = "xml-key-value-attributes"
+kind = "secret"
+text = '<add key="Dbpassword" value="<fake:weak_secret>" />'
+expect = ["weak_secret"]
+
+[[case]]
+id = "prose-the-credential-is"
+kind = "secret"
+text = "the staging password is <fake:weak_secret>, please do not share it"
+expect = ["weak_secret"]
+
+[[case]]
+id = "authorization-placeholders"
+kind = "clean"
+text = "Authorization: Bearer $TOKEN\nAuthorization: Bearer ${ACCESS_TOKEN}\nAuthorization: Bearer <your-token>\nheaders = {'Authorization': f'Bearer {access_token}'}\nAuthorization: Bearer YOUR_ACCESS_TOKEN"
+
+[[case]]
+id = "cli-flag-references"
+kind = "clean"
+text = "deploy --token \"$CI_TOKEN\" --api-key ${API_KEY} --token-file /run/secrets/token --token <your-token> --token-ttl 3600"
+
+[[case]]
+id = "prose-about-credentials"
+kind = "clean"
+text = "the password is incorrect; the password is required; the token is expired; password is at least 12 characters; the secret is rotated monthly"
+
+[[case]]
+id = "xml-references-and-limits"
+kind = "clean"
+text = "<password>${env.DB_PASSWORD}</password><maxTokens>100000</maxTokens><password></password><tokenType>bearer-jwt2</tokenType>"
+
+[[case]]
+id = "dotted-key-references"
+kind = "clean"
+text = "api.key=${API_KEY}\napi.key.header=X-API-KEY-V2\nsigning.key.path=/etc/keys/jwt2.pem\nthis.api.key = options.apiKey2;"
+
+[[case]]
+id = "prose-descriptions-after-is"
+kind = "clean"
+text = "the token is base64-encoded; the token is sha256-signed; the token is oauth2-based; the token is 32-bytes; the token is 200000 characters; the token is RS256-signed and short-lived; the token is utf8-safe; the token is 128-bit; the token is x509-backed; the token is ISO8601-dated; the token is e2e-tested; the password is 8-characters minimum; the password is bcrypt2-hashed; the password is md5-hashed; the password is user-defined9; the secret is v2-compatible"
+
+[[case]]
+id = "prose-credential-with-symbols"
+kind = "secret"
+text = "fyi the admin password is <fake:symbol_password> for now."
+expect = ["symbol_password"]
+
+[[case]]
+id = "prose-word-and-number-credentials"
+kind = "secret"
+text = "the password is <fake:word_year> and the wifi password is <fake:word_number>; the door code is not needed. Also the password is <fake:long_pin> today"
+expect = ["word_year", "word_number", "long_pin"]
+
+[[case]]
+id = "prose-sizes-and-units"
+kind = "clean"
+text = "the token is 86400 seconds old; the secret is 4096 bits; the token is 12345678 characters at most; the password is v2-compatible; the token is jwt-formatted"
+

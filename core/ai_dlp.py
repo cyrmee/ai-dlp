@@ -136,6 +136,28 @@ EVENTS_MAX_BYTES = 20_000_000   # with events.jsonl.1: about a week of history
 log = logging.getLogger("ai-dlp")
 
 
+def _utf8(text: str) -> bytes:
+    """text as UTF-8 bytes, whatever it holds. Bytes that were not UTF-8 come back as they
+    were (surrogateescape). Half of a surrogate pair (the \\ud83d a JSON body carries when
+    text was cut in the middle of an emoji) cannot be written as UTF-8: it is encoded as it
+    stands instead of raising, which used to turn the whole request into a scanner error."""
+    try:
+        return text.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="surrogatepass")
+
+
+def _json_text(obj, **kw) -> str:
+    """obj as JSON that can always be written as UTF-8: text as it is, unless it holds half
+    of a surrogate pair, then with everything outside ASCII as \\uXXXX escapes."""
+    text = json.dumps(obj, ensure_ascii=False, **kw)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(obj, ensure_ascii=True, **kw)
+    return text
+
+
 class ScanError(Exception):
     """Content could not be scanned reliably (the caller falls back, never blocks)."""
 
@@ -175,7 +197,7 @@ def marker_key() -> bytes:
 def fingerprint(secret: str) -> str:
     """A keyed fingerprint of a value: identifies it in allow lists and the widget without
     revealing it (useless without this machine's key)."""
-    return hmac.new(marker_key(), secret.encode("utf-8", errors="surrogateescape"), hashlib.sha256).hexdigest()
+    return hmac.new(marker_key(), _utf8(secret), hashlib.sha256).hexdigest()
 
 
 def marker_id(secret: str) -> str:
@@ -243,7 +265,7 @@ def encodings(value: str) -> list[bytes]:
     """The ways a string can appear in a raw body: as-is, JSON-escaped, percent-encoded."""
     forms = {value, json.dumps(value, ensure_ascii=False)[1:-1], json.dumps(value, ensure_ascii=True)[1:-1],
              quote(value, safe=""), quote_plus(value, safe="")}
-    return [f.encode("utf-8", errors="surrogateescape") for f in forms]
+    return [_utf8(f) for f in forms]
 
 
 def _entries(text: str, relay: bool, warn=None) -> tuple[str, ...]:
@@ -510,6 +532,8 @@ def learnable(value: str) -> bool:
     """Distinctive enough to redact everywhere: ID numbers, 8+ characters, or 6+ with three
     kinds of character. A short or plain value a rule matched by mistake (pwd=test) is
     redacted where it was found, but not remembered."""
+    if not_a_secret_value(value):
+        return False   # an algorithm name, a version, a date, code: redacted where found only
     if _is_number(value):
         return True
     if _AUDIT_WORDS.match(value) and len(value) < 12:
@@ -543,7 +567,8 @@ class LearnedSecrets:
             for item in items if isinstance(items, list) else []:
                 if (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
                         and isinstance(item[1], str) and isinstance(item[2], (int, float))
-                        and now - item[2] < LEARN_TTL):
+                        and now - item[2] < LEARN_TTL
+                        and learnable(item[1])):   # (drops what an earlier version learned by mistake)
                     od[(item[0], item[1])] = float(item[2])
             if od:
                 self.by_uid[int(uid)] = od
@@ -589,6 +614,55 @@ class LearnedSecrets:
             os.replace(tmp, self.path)
         except OSError as e:
             log.warning("ai-dlp: could not save learned secrets: %s", e)
+
+
+# gitleaks reads its input in pieces: up to 10 KB, then on to the next blank line, but at
+# most 25 KB further. In a stretch without a blank line longer than that (a log, a CSV, a
+# minified file, one long line) it cuts wherever it is, and a secret across the cut is
+# not found: 24 of 40,000 test keys in 900 KB. Such stretches are sent as overlapping
+# windows with blank lines between them instead, so gitleaks cuts only there, and every
+# piece of text up to GITLEAKS_OVERLAP bytes long is whole in one of the windows.
+GITLEAKS_STRETCH = 20_000    # bytes without a blank line that gitleaks handles whole
+GITLEAKS_WINDOW = 16_000     # the most bytes in one window
+GITLEAKS_OVERLAP = 4_096     # bytes two neighbouring windows share: the longest secret kept whole
+_GITLEAKS_SLACK = 2_000      # a window runs on to the end of its line, at most this far
+_BLANK_LINE = re.compile(r"\n[ \t\r]*\n")
+
+
+def gitleaks_text(text: str) -> str:
+    """text as it is sent to gitleaks: as it is, except that stretches without a blank
+    line too long for gitleaks become overlapping windows (each a part of text)."""
+    if len(text) * 4 <= GITLEAKS_STRETCH:        # (a character is at most 4 bytes)
+        return text
+    out, pos, changed = [], 0, False
+    for a, b in [m.span() for m in _BLANK_LINE.finditer(text)] + [(len(text), len(text))]:
+        seg = text[pos:a]
+        width = 1 if seg.isascii() else 4
+        if len(seg) * width > GITLEAKS_STRETCH:
+            win = (GITLEAKS_WINDOW - _GITLEAKS_SLACK) // width
+            step, slack = win - GITLEAKS_OVERLAP // width, _GITLEAKS_SLACK // width
+            windows, i = [], 0
+            while True:
+                end = i + win
+                if end >= len(seg):
+                    windows.append(seg[i:])
+                    break
+                nl = seg.find("\n", end, end + slack)   # on to the end of the line, if it is near
+                windows.append(seg[i:nl + 1 if nl >= 0 else end])
+                i += step
+            seg, changed = "\n\n".join(windows), True
+        out += [seg, text[a:b]]
+        pos = b
+    return "".join(out) if changed else text
+
+
+def _kill(proc) -> None:
+    """Kill a tool that ran out of time. It may have just exited (a late timeout on a busy
+    machine): that is not an error, and must not turn a scan into a scanner error."""
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
 
 
 class Gitleaks:
@@ -643,9 +717,9 @@ class Gitleaks:
                 stderr=asyncio.subprocess.PIPE)
             try:
                 _, err = await asyncio.wait_for(
-                    proc.communicate(data.encode("utf-8", errors="surrogateescape")), GITLEAKS_TIMEOUT)
+                    proc.communicate(_utf8(data)), GITLEAKS_TIMEOUT)
             except asyncio.TimeoutError:
-                proc.kill()
+                _kill(proc)
                 raise ScanError("gitleaks timed out")
             if proc.returncode != 0:
                 raise ScanError(f"gitleaks exited {proc.returncode}: {err.decode(errors='replace')[:300]}")
@@ -656,7 +730,7 @@ class Gitleaks:
     async def scan(self, texts: list[str]) -> list[tuple[str, str]]:
         """Return the unique (rule id, literal secret text) found across texts."""
         self._check_config()
-        keyed = {hashlib.sha256(t.encode("utf-8", errors="surrogateescape")).digest(): t for t in texts}
+        keyed = {hashlib.sha256(_utf8(t)).digest(): t for t in texts}
         # Results already cached are taken now: the cache can change while this scan waits
         # (other requests evict entries; a rules change clears it).
         known = {k: self.cache[k] for k in keyed if k in self.cache}
@@ -706,7 +780,7 @@ class Gitleaks:
 
         async def one(chunk):
             async with self._limit:
-                return await self.run("\n\n".join(chunk))
+                return await self.run("\n\n".join(gitleaks_text(t) for t in chunk))
         found = []
         for part in await asyncio.gather(*(one(c) for c in chunks)):
             found += part
@@ -879,7 +953,7 @@ class OCR:
         try:
             out, err = await asyncio.wait_for(proc.communicate(data), OCR_TIMEOUT)
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            proc.kill()
+            _kill(proc)
             await proc.wait()
             raise ScanError(f"{Path(cmd[0]).name} timed out reading an image or PDF")
         if proc.returncode != 0:
@@ -1094,7 +1168,7 @@ def decoded_pairs(text: str) -> tuple[tuple[str, str, bool], ...]:
     """(encoded run, decoded text, is a credential) for the readable base64 in text."""
     if len(text) < 16:
         return ()
-    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    h = hashlib.sha256(_utf8(text)).digest()
     hit = _DECODED_CACHE.get(h)
     if hit is not None:
         _DECODED_CACHE.move_to_end(h)
@@ -1175,7 +1249,9 @@ def _word_rx(value: str | bytes):
     """Match value only where it is not part of a longer word (for short secrets)."""
     if isinstance(value, bytes):
         return re.compile(rb"(?:" + _ESCAPE_BEFORE + rb"|(?<![A-Za-z0-9]))" + re.escape(value) + rb"(?![A-Za-z0-9])")
-    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(value) + r"(?![A-Za-z0-9])")
+    # Letters and digits of any script: a short value glued to Ethiopic or accented letters
+    # is part of a longer word, not the value.
+    return re.compile(_WORD_BEFORE_U + re.escape(value) + _WORD_AFTER_U)
 
 
 # Labels ai-dlp writes into markers: "known-secret" plus every rule id gitleaks has
@@ -1382,6 +1458,8 @@ def _trie_rx(words) -> str:
 # such as \n right before a value, as a boundary).
 _NUM_BEFORE = r"(?<![0-9A-Za-z_.\-])"
 _NUM_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
+_WORD_BEFORE_U = r"(?<![^\W_])"    # str patterns: letters and digits of any script
+_WORD_AFTER_U = r"(?![^\W_])"
 _WORD_BEFORE = r"(?<![A-Za-z0-9])"
 _WORD_AFTER = r"(?![A-Za-z0-9])"
 _ESC_BEFORE = r'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
@@ -1402,17 +1480,17 @@ def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, marke
         _MATCHER_CACHE.move_to_end(key)
         return hit
     if as_bytes:
-        enc = lambda v: v.encode("utf-8", errors="surrogateescape").decode("latin-1")  # noqa: E731
+        enc = lambda v: _utf8(v).decode("latin-1")  # noqa: E731
         numbers, short, long = map(lambda vs: [enc(v) for v in vs], (numbers, short, long))
         num_b = f"(?:{_ESC_BEFORE}|{_NUM_BEFORE})"
         word_b = f"(?:{_ESC_BEFORE}|{_WORD_BEFORE})"
     else:
-        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE
+        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE_U
     parts = [f"({_trie_rx(long)})" if long else "((?!))",
              # Only markers ai-dlp writes (its real labels), as in _without_markers: text merely
              # shaped like one ("[REDACTED:<an ID>]") shields nothing.
              r"(\[REDACTED:(?:%s)(?::[0-9a-f]{%d})?\])" % ("|".join(map(re.escape, sorted(labels))), MARKER_ID_LEN),
-             f"{word_b}({_trie_rx(short)}){_WORD_AFTER}" if short else "((?!))",
+             f"{word_b}({_trie_rx(short)}){_WORD_AFTER if as_bytes else _WORD_AFTER_U}" if short else "((?!))",
              f"{num_b}({_trie_rx(numbers)}){_NUM_AFTER}" if numbers else "((?!))"]
     if markers_first and long:   # long values never start where a marker does
         parts[0] = f"(?!{parts[1][1:-1]})" + parts[0]
@@ -1500,7 +1578,8 @@ def _segments(body: bytes) -> list[tuple[int, int, bool]] | None:
 
 
 _PRESENCE: OrderedDict = OrderedDict()   # (kind, digest of a text) -> (forms checked, forms present)
-PRESENCE_CACHE_SIZE = 200_000
+PRESENCE_CACHE_SIZE = 60_000            # about 15 MB a process when full
+_NONE_PRESENT: frozenset = frozenset()  # shared: most pieces hold none of the values
 _FORM_SETS: dict = {}                    # one object per distinct set of forms (cheap identity checks)
 
 
@@ -1514,7 +1593,7 @@ def _canonical(forms: frozenset) -> frozenset:
 
 
 def _digest(text) -> bytes:
-    data = text if isinstance(text, bytes) else text.encode("utf-8", errors="surrogateescape")
+    data = text if isinstance(text, bytes) else _utf8(text)
     return hashlib.blake2b(data, digest_size=16).digest()
 
 
@@ -1550,7 +1629,7 @@ def _present_each(texts, forms, kind: str) -> list[frozenset]:
         entry = need_from.get(id(checked))
         if entry is None:
             entry = need_from[id(checked)] = (checked, forms - checked)
-        found = frozenset((present & forms) | _substrings_in(text, entry[1]))
+        found = frozenset((present & forms) | _substrings_in(text, entry[1])) or _NONE_PRESENT
         _PRESENCE[key] = (forms, found)
         _PRESENCE.move_to_end(key)
         out.append(found)
@@ -1585,6 +1664,8 @@ def present_in_views(views: list[str], values) -> set[str]:
 
 _SEG_DONE: OrderedDict = OrderedDict()   # key -> (rewritten piece, counts per rule)
 SEG_CACHE_SIZE = 50_000
+SEG_CACHE_BYTES = 32_000_000   # of rewritten pieces kept (a piece can be tens of kilobytes)
+_seg_bytes = 0
 
 
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
@@ -1605,7 +1686,7 @@ def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> by
             forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
             k = "long" if len(secret) >= SHORT_LEN else "short"
         for form in forms:
-            key = form.encode("utf-8", errors="surrogateescape")
+            key = _utf8(form)
             if key not in marks:
                 marks[key], kind[key] = (rule, mark), k
     quoted = {f for f in marks if b'"' in f}
@@ -1650,10 +1731,12 @@ def _replace_piece(piece, marks, kind, counts, labels, bare, limit_at) -> bytes:
             if out == before:
                 break
         hit = (out, tuple(done.items()))
-        if not bare:
+        if not bare and len(out) <= SEG_CACHE_BYTES // 8:
+            global _seg_bytes
             _SEG_DONE[key] = hit
-            while len(_SEG_DONE) > SEG_CACHE_SIZE:
-                _SEG_DONE.popitem(last=False)
+            _seg_bytes += len(out)
+            while _SEG_DONE and (len(_SEG_DONE) > SEG_CACHE_SIZE or _seg_bytes > SEG_CACHE_BYTES):
+                _seg_bytes -= len(_SEG_DONE.popitem(last=False)[1][0])
     else:
         _SEG_DONE.move_to_end(key)
     for rule, n in hit[1]:
@@ -1685,10 +1768,58 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
 MAX_REPLACE_PASSES = 4
 
 
+_U_ESCAPE = re.compile(rb"\\u([0-9A-Fa-f]{4})")
+
+
+def _escape_at(data: bytes, i: int):
+    """The code unit of a JSON \\uXXXX escape starting at i, or None (also when the
+    backslash is itself escaped: an odd number of backslashes before it)."""
+    m = _U_ESCAPE.match(data, i) if i >= 0 else None
+    if not m:
+        return None
+    n = 0
+    while i - n - 1 >= 0 and data[i - n - 1] == 0x5C:
+        n += 1
+    return int(m.group(1), 16) if n % 2 == 0 else None
+
+
+def _letter_at(data: bytes, pos: int, before: bool) -> bool:
+    """Is the character just before (or at) pos a letter or digit that is not ASCII: raw
+    UTF-8, or a JSON \\uXXXX escape (a surrogate pair is put together; half a pair is no
+    letter)? ASCII neighbours are the pattern's own business."""
+    cp = _escape_at(data, pos - 6) if before else _escape_at(data, pos)
+    if cp is not None:
+        if before and 0xDC00 <= cp <= 0xDFFF:
+            high = _escape_at(data, pos - 12)
+            if high is None or not 0xD800 <= high <= 0xDBFF:
+                return False
+            cp = 0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00)
+        elif not before and 0xD800 <= cp <= 0xDBFF:
+            low = _escape_at(data, pos + 6)
+            if low is None or not 0xDC00 <= low <= 0xDFFF:
+                return False
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+        elif 0xD800 <= cp <= 0xDFFF:
+            return False
+        return chr(cp).isalnum()
+    for k in range(1, 5):
+        chunk = data[max(0, pos - k):pos] if before else data[pos:pos + k]
+        if len(chunk) < k:
+            break
+        try:
+            ch = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return len(ch) == 1 and not ch.isascii() and ch.isalnum()
+    return False
+
+
 def _sub_pass(rx, data: bytes, marks, counts, bare_at, limit_at) -> bytes:
     def repl(m: re.Match[bytes]) -> bytes:
         if m.group(2) is not None:
             return m.group(2)  # one of ai-dlp's markers: never rewritten
+        if m.group(3) is not None and (_letter_at(data, m.start(3), True) or _letter_at(data, m.end(3), False)):
+            return m.group(0)  # a short value inside a longer word (see _word_rx)
         value = m.group(1) or m.group(3) or m.group(4)
         rule, mark = marks[value]
         if m.group(4) is not None and bare_at(m.start()):
@@ -1734,6 +1865,9 @@ _FALLBACK_CODE = re.compile(r"""(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[)
 _FALLBACK_URLVAR = re.compile(r"^\$[A-Z_][A-Z0-9_]*$")
 
 
+# As in gitleaks.toml: the shell's working folder in `env` output is not a password.
+_FALLBACK_PWD = re.compile(r"^PWD=(?:~|/)[A-Za-z0-9_.\-/~]*$")
+_PWD_LINE_START = re.compile(r"(?:^|\n)(?:export[ \t]+|declare -x[ \t]+)?(?:OLD)?$")
 PASSWORD_RULES = ("password-assignment", "url-password")
 
 
@@ -1750,9 +1884,13 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                 if rule == "url-password" and (_FALLBACK_URLVAR.match(secret)
                                                or _FALLBACK_URL_PLACEHOLDERS.match(secret)):
                     continue
+                if (rule == "password-assignment" and _FALLBACK_PWD.match(m.group(0))
+                        and _PWD_LINE_START.search(text, max(0, m.start() - 16), m.start())):
+                    continue  # PWD=/home/me/project in `env` output: the shell's working folder
                 if rule == "password-assignment" and (_FALLBACK_VARREF.match(secret)
                                                       or _FALLBACK_PW_PLACEHOLDERS.match(secret)
-                                                      or _FALLBACK_CODE.search(m.group(0))):
+                                                      or _FALLBACK_CODE.search(m.group(0))
+                                                      or _FALLBACK_NOT_SECRET.search(m.group(0))):
                     continue
                 found.add((rule, secret))
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
@@ -1862,7 +2000,7 @@ _EMAIL_SYSTEM_USERS = frozenset({"git", "root", "ubuntu", "ec2-user", "centos", 
                                  "www-data", "nobody", "mailer-daemon", "postmaster"})
 _EMAIL_NOREPLY = re.compile(r"(?i)^(?:no-?reply|do-?not-?reply|bounces?)(?:[+._\-].*)?$")
 _EMAIL_DOMAINS_EXEMPT = ("example.com", "example.org", "example.net", "example", "test", "invalid", "localhost",
-                         "local", "users.noreply.github.com", "yourdomain.com", "yourcompany.com", "domain.com")
+                         "local", "users.noreply.github.com", "gserviceaccount.com", "yourdomain.com", "yourcompany.com", "domain.com")
 
 
 def luhn_ok(digits: str) -> bool:
@@ -1918,6 +2056,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     for rule, rx in _PII_RX.items():
         for m in rx.finditer(text):
             value = m.group(1)
+            if rule == "email-address" and _login_not_email(text, m.start(1), m.end(1)):
+                continue  # ssh://user@host, ssh user@host, user@host:/path
             if rule == "email-address" and "://" in text:
                 # scheme://user:password@host: skipped only where the url-password rule
                 # itself redacts exactly this "local part" (the password), never otherwise.
@@ -1926,6 +2066,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
                 if (m.start(1), m.start(1) + value.rindex("@")) in url_passwords:
                     continue
             digits = re.sub(r"[^0-9]", "", value)
+            if rule == "et-phone" and (_TIME_AFTER.match(text, m.end(1)) or _DATE_AND_HOUR.match(value)):
+                continue  # 07-15-2026 09:45: a date and a time
             if rule == "credit-card" and not card_ok(digits):
                 continue
             if rule == "iban" and not iban_ok(value):
@@ -1938,6 +2080,26 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+# user@host is a login, not an email address: right after "scheme://", as the target of
+# ssh/sftp/mosh/ssh-copy-id (options may come first), or followed by ":" and a path.
+_URL_USER_BEFORE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])(?:ssh|sftp|scp|git|git\+ssh|rsync|rediss?|amqps?|mongodb(?:\+srv)?"
+                              r"|postgres(?:ql)?|mysql|mariadb|ftps?|smb|ldaps?|smtps?|imaps?|nats|mqtts?|kafka)://$")
+_SSH_BEFORE = re.compile(r"(?:^|[\s;&|(`$])(?:ssh|sftp|mosh|ssh-copy-id)[ \t]+(?:-[A-Za-z0-9]+(?:[ \t]+[^\s\-]\S*)?[ \t]+)*$")
+_REMOTE_PATH_AFTER = re.compile(r":(?:~|/|\./|[A-Za-z0-9._\-]+/)")
+
+
+_COPY_COMMAND = re.compile(r"(?:^|[\s;&|(`$])(?:scp|rsync|sftp|git|rclone|borg|restic)(?=\s)")
+
+
+def _login_not_email(text: str, start: int, end: int) -> bool:
+    before = text[max(text.rfind("\n", 0, start) + 1, start - 300):start]   # this line only
+    if _URL_USER_BEFORE.search(before) or _SSH_BEFORE.search(before):
+        return True
+    # user@host:path, as an argument (after a space or a quote) of scp, rsync, git, ...
+    return bool(_REMOTE_PATH_AFTER.match(text, end) and before[-1:] in (" ", "\t", '"', "'")
+                and _COPY_COMMAND.search(before))
+
+
 def _url_password_spans(text: str) -> set[tuple[int, int]]:
     """(start, end) of every password the url-password rule redacts in text (the same
     pattern and placeholder checks as fallback_scan and gitleaks.toml)."""
@@ -1948,6 +2110,10 @@ def _url_password_spans(text: str) -> set[tuple[int, int]]:
         if not (_FALLBACK_PLACEHOLDERS.match(pw) or _FALLBACK_URLVAR.match(pw) or _FALLBACK_URL_PLACEHOLDERS.match(pw)):
             spans.add((m.start(1), m.end(1)))
     return spans
+# A date followed by a time has a phone number's digits: "09-07-2026 14:30" is 09 and eight
+# more. Left alone when a time's ":" follows, or when it is DD-MM-YYYY and an hour.
+_TIME_AFTER = re.compile(r":[0-5][0-9]")
+_DATE_AND_HOUR = re.compile(r"^[0-3][0-9][ \-][0-3][0-9][ \-](?:19|20)[0-9]{2}[ \-][0-2][0-9]$")
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
@@ -1957,7 +2123,7 @@ def pii_scan(texts: list[str], enabled=PII_DEFAULT, email_allow=()) -> list[tupl
         return []
     found = set()
     for text in texts:
-        h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+        h = hashlib.sha256(_utf8(text)).digest()
         hit = _PII_CACHE.get(h)
         if hit is None:
             hit = _PII_CACHE[h] = _pii_candidates(text)
@@ -2000,17 +2166,22 @@ def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
 # a request leaves, and what they find is redacted like any other finding (password-like,
 # token-like) and learned; a false positive is let through by marking it as not a secret.
 # Nothing is checked after a request has left: what these patterns can see never leaves.
-_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-                    r"|credentials?|auth[_-]?key|client[_-]?secret")
+# (Also with a dot between the words: Spring's app.api.key, jwt.signing.key.)
+_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_.\-]?key|access[_.\-]?key|private[_.\-]?key"
+                    r"|credentials?|auth[_.\-]?key|client[_.\-]?secret|signing[_.\-]?key|encryption[_.\-]?key"
+                    r"|master[_.\-]?key")
+# (The value also ends at a written-out line break, \n in source code or in JSON inside JSON, when a
+# new setting or the end of the value follows it. Elsewhere a backslash is part of the value.)
 _AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
-                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?([^\s\"'`]{6,200})")
+                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?((?:(?!(?:\\[nrt])+(?:[A-Za-z_][\w.\-]*[ \t]{0,3}[:=]|[\s\"'`]|$))[^\s\"'`]){6,200})")
 # Key names that hold counts, limits, names or locations, not credentials.
 _AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type|method|policy|length|url|uri"
                              r"|endpoint|file|path|dir|name|header|expir|ttl|timeout|enabled|required|field|label"
                              r"|hint|reset|rule|strength|regex|pattern|mode|kind|format)")
 _AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH)=|\bsshpass\s+-p\s*)"
                         r"['\"]?([^\s'\"]{4,200})")
-_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
+# A "name" that starts with "+" is a format, not a login: `date -u +%Y-%m-%dT%H:%M`.
+_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?(?!\+)[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
 # 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
 # that long have known formats gitleaks already finds (JWTs, keys).
 # "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
@@ -2040,6 +2211,103 @@ _AUDIT_WORDS = re.compile(r"^[A-Za-z]+(?:[_.\-][A-Za-z]+)*$")
 _AUDIT_TEMPLATE = re.compile(r"^\{[^{}\s]*\}$")
 # File paths (/usr/lib/ai-dlp/merge-secrets, ~/.config/x, ./run.sh): segments of plain names.
 _AUDIT_PATH = re.compile(r"^(?:~|\.{1,2})?(?:/[A-Za-z0-9_.\-]+)+/?$")
+
+
+# Values that are not secrets, whatever the setting is called: algorithm and encoding names
+# (password_hash = sha256), versions and dates (secret_version = 1.2.3, password_changed_at:
+# 2026-01-01), code (lambda:) and SQL placeholders (:api_key, @token, #{token}).
+_NOT_SECRET_ALTS = (
+    r"sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?"
+    r"|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\d+)?|hmac[-_]?sha\d+|[hrep]s(?:256|384|512)"
+    r"|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519"
+    r"|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2"
+    # versions (1.2.3, v2.0, 1.2.3-rc.1) and dates; a longer suffix could be a password
+    # (also as a dependency range: ^9.0.2, ~1.2.3, >=2.0.0 after "jsonwebtoken":)
+    r"|(?:[\^~]|[<>]=?)?v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
+    r"|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?"
+    # code and SQL placeholders: names made of letters only ("@dmin123" is a password)
+    r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?"
+    # the start of a call that goes on over the next lines: SECRET_RX = module.function(
+    r"|[a-z_][a-z0-9_.]*\(")
+_AUDIT_NOT_SECRET = re.compile(r"(?i)^(?:" + _NOT_SECRET_ALTS + r")$")
+# The same for the password rule, in gitleaks.toml too (tested equal): only an UNQUOTED
+# value at the end of the match, right after the first ":" or "=". A quoted value is a
+# real string and is always redacted.
+_FALLBACK_NOT_SECRET = re.compile(r"(?i)^[^:=]*[:=][ \t]{0,3}(?:" + _NOT_SECRET_ALTS + r")[\r\n]?$")
+
+
+def not_a_secret_value(value: str) -> bool:
+    """True for values that are not secrets whatever the setting is called: algorithm and
+    encoding names, versions, dates, code and SQL placeholders (_NOT_SECRET_ALTS). Used by
+    the loose patterns, and to decide what is remembered (learnable); a value a rule finds
+    in quotes is still redacted where it stands."""
+    return bool(_AUDIT_NOT_SECRET.match(value))
+
+
+# SSH public keys ("ssh-ed25519 AAAAC3Nza...") and key fingerprints ("SHA256:...") are public.
+_SSH_PUBLIC_BLOB = ("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNz", "AAAAInNrLWVj")
+_FINGERPRINT_BEFORE = "SHA256:"   # followed by exactly 43 characters (an unpadded SHA-256)
+
+# A quoted phrase of 3 to 24 lower-case words (a diceware passphrase, a wallet seed phrase)
+# after a password-like name. Sentences ("enter your password") are left alone: they
+# hold one of the everyday words below.
+_AUDIT_PHRASE = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:pass(?:word|wd|phrase)|pwd|secret|mnemonic"
+                           r"|(?:seed|recovery)[_-]?phrase)[A-Za-z0-9_.\-]*)[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
+                           r"([\"'])((?-i:[a-z]+(?: [a-z]+){2,23}))\2")
+_PHRASE_EVERYDAY = frozenset(
+    "the a an is are was be been your you my our their this that these those it its to of for in on at by with "
+    "from and or not no must should can will please enter type choose set new old current confirm repeat "
+    "invalid required wrong incorrect password passphrase secret token key here there example sample test "
+    "changeme value text string none null".split())
+# YAML block values:  password: >-  /  password: |   with the value alone on the next line.
+_AUDIT_YAML_BLOCK = re.compile(r"(?im)^([ \t]*)(?:- )?[\"']?([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS
+                               + r")[A-Za-z0-9_.\-]*)[\"']?:[ \t]*[>|][+\-]?[0-9]?[ \t]*\r?\n\1[ \t]+(\S{6,200})[ \t]*\r?$")
+# A password alone on the line after its label ("Password:" then the value).
+_AUDIT_NEXT_LINE = re.compile(r"(?im)^[ \t>*\-#]*(?:pass(?:word|phrase)|passwd)[ \t]*:[ \t]*\r?\n[ \t]*(\S{6,200})[ \t]*\r?$")
+# Cookies: the value of a session-like cookie in a Cookie / Set-Cookie header or curl -b.
+_AUDIT_COOKIE = re.compile(r"(?i)(?:\b(?:set-cookie|cookie)[\"']?[ \t]*:|(?<=\s)(?:-b|--cookie)[ \t])[ \t]*[\"']?([^\r\n\"']{8,4000})")
+_COOKIE_PAIR = re.compile(r"(?:^|;)[ \t]*([A-Za-z0-9_.\-]{1,64})=([^;\s\"']{16,2000})")
+_COOKIE_NAME = re.compile(r"(?i)sess|sid$|auth|token|jwt|csrf|xsrf|login|remember|secret")
+
+
+# A value named as a credential by what stands around it, however plain it looks:
+#   Authorization: Bearer <value>   /   "Authorization": "Token <value>"
+_AUDIT_BEARER = re.compile(r"(?i)\bauthorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:bearer|token|apikey|api-key)[ \t]+([^\s\"'`,;]{8,400})")
+#   --token <value>, --api-key=<value>     (--token-file, --token-ttl are other flags)
+_AUDIT_FLAG = re.compile(r"(?<=\s)--(?:token|api-?key|api-token|access-token|auth-token|client-secret|secret-key)"
+                         r"(?:=|[ \t]+)['\"]?([^\s'\"]{6,200})")
+#   <password>value</password>     (Maven settings.xml, Spring and .NET XML configuration)
+_AUDIT_XML = re.compile(r"(?i)<([A-Za-z0-9_.\-:]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]{0,60})>([^<>\s]{6,200})</")
+#   <add key="DbPassword" value="value" />
+_AUDIT_XML_ATTR = re.compile(r"(?i)\b(?:key|name)=[\"']([^\"'<>]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[^\"'<>]{0,60})[\"']"
+                             r"[ \t]+value=[\"']([^\"'<>]{6,200})[\"']")
+#   "the password is value"     (a plain word after it is prose: "the password is required")
+_AUDIT_PROSE = re.compile(r"(?i)\b(pass(?:word|phrase|code)|pwd|secret|token|api[ _\-]?key)[ \t]+(?:is|was)[ \t]+[\"'`]?([^\s\"'`]{6,200})")
+
+
+# In a sentence, what follows "is" is often a description, not the value ("the token is
+# HASH-signed", "is 128-bit", "is 200000 characters"). Left alone: a compound with a
+# describing word in it, a number under 8 digits, and a number followed by a unit.
+# Everything else that passes the usual checks is a credential ("is Summer-2024!").
+_PROSE_DESCRIBES = frozenset(
+    "encoded encrypted signed hashed salted based backed bound scoped safe sensitive lived dated tested "
+    "defined generated derived issued prefixed suffixed formatted compatible compliant "
+    "bit bits byte bytes chars character characters digit digits minimum maximum".split())
+_PROSE_UNIT_AFTER = re.compile(r"[ \t]+(?:characters?|chars|bytes?|bits?|digits?|seconds?|minutes?|hours?|days?|tokens|long)\b")
+_PROSE_PART = re.compile(r"[-_/.]")
+
+
+def _prose_value_ok(value: str, after: str = "") -> bool:
+    if len(value) < 6 or not _named_value_ok(value):
+        return False
+    if value.isdigit():
+        return len(value) >= 8 and not _PROSE_UNIT_AFTER.match(after)
+    parts = _PROSE_PART.split(value)
+    return not (len(parts) > 1 and any(p.strip("0123456789").lower() in _PROSE_DESCRIBES for p in parts))
+
+
+def _named_value_ok(value: str) -> bool:
+    return not _AUDIT_TEMPLATE.match(value) and _audit_value_ok(value)
 
 
 def _entropy(value: str) -> float:
@@ -2078,7 +2346,7 @@ def _audit_value_ok(value: str) -> bool:
     if _AUDIT_PATH.match(value) and not any(_token_like(seg) for seg in value.split("/") if seg):
         return False
     return not (_FALLBACK_PW_PLACEHOLDERS.match(value) or _FALLBACK_VARREF.match(value)
-                or _AUDIT_CODEISH.match(value) or _AUDIT_WORDS.match(value))
+                or _AUDIT_CODEISH.match(value) or _AUDIT_WORDS.match(value) or not_a_secret_value(value))
 
 
 def audit_text(text: str) -> list[tuple[str, str, str]]:
@@ -2100,9 +2368,46 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
     for m in _AUDIT_BASIC.finditer(text):
         if _audit_value_ok(m.group(1)):
             out.append(("password-like", m.group(1), "--user name: …"))
+    for m in _AUDIT_BEARER.finditer(text):
+        if _named_value_ok(m.group(1)):
+            out.append(("token-like", m.group(1), "Authorization: Bearer …"))
+    for m in _AUDIT_FLAG.finditer(text):
+        value = m.group(1).rstrip(",;)")
+        if len(value) >= 6 and _named_value_ok(value):
+            out.append(("password-like", value, m.group(0).split("=")[0].split()[0][:30] + " …"))
+    for rx in (_AUDIT_XML, _AUDIT_XML_ATTR):
+        for m in rx.finditer(text):
+            if not _AUDIT_KEY_SKIP.search(m.group(1)) and _named_value_ok(m.group(2)):
+                out.append(("password-like", m.group(2), f"<{m.group(1)[-40:]}> …"))
+    for m in _AUDIT_PROSE.finditer(text):
+        value = m.group(2).rstrip(".,;:!?)")
+        if _prose_value_ok(value, text[m.start(2) + len(value):m.start(2) + len(value) + 24]):
+            out.append(("password-like", value, f"the {m.group(1).lower()} is …"))
+    for m in _AUDIT_PHRASE.finditer(text):
+        key, phrase = m.group(1), m.group(3)
+        if not _AUDIT_KEY_SKIP.search(key) and not _PHRASE_EVERYDAY.intersection(phrase.split()):
+            out.append(("password-like", phrase, f"{key[-40:]}= … (a phrase)"))
+    for m in _AUDIT_YAML_BLOCK.finditer(text):
+        if not _AUDIT_KEY_SKIP.search(m.group(2)) and _audit_value_ok(m.group(3)):
+            out.append(("password-like", m.group(3), f"{m.group(2)[-40:]}: (block) …"))
+    for m in _AUDIT_NEXT_LINE.finditer(text):
+        value = m.group(1)
+        if (_audit_value_ok(value) and not value.endswith(":") and any(c.isdigit() for c in value)
+                and any(c.isalpha() for c in value)):
+            out.append(("password-like", value, "the line after Password: …"))
+    for m in _AUDIT_COOKIE.finditer(text):
+        for pair in _COOKIE_PAIR.finditer(m.group(1)):
+            if _COOKIE_NAME.search(pair.group(1)) and _audit_value_ok(pair.group(2)):
+                out.append(("token-like", pair.group(2), f"cookie {pair.group(1)[:40]}= …"))
     for m in _AUDIT_TOKEN.finditer(text):
-        if _token_like(m.group(1)) and _stands_alone(text, m.start(1), m.end(1)):
-            out.append(("token-like", m.group(1), f"random-looking string of {len(m.group(1))} characters"))
+        token = m.group(1)
+        if token.startswith(_SSH_PUBLIC_BLOB) or (len(token) == 43 and text.endswith(_FINGERPRINT_BEFORE, 0, m.start(1))):
+            continue   # an SSH public key or a key fingerprint: public
+        if _token_like(token) and _stands_alone(text, m.start(1), m.end(1)):
+            decoded = _b64_text(token)   # readable text that was encoded (a sentence), not a random key
+            if decoded is not None and " " in decoded.strip() and not _B64_CRED.match(decoded):
+                continue
+            out.append(("token-like", token, f"random-looking string of {len(token)} characters"))
     return out
 
 
@@ -2169,7 +2474,7 @@ _AUDIT_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
 def _audit_cached(text: str) -> tuple:
-    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    h = hashlib.sha256(_utf8(text)).digest()
     hit = _AUDIT_CACHE.get(h)
     if hit is None:
         hit = _AUDIT_CACHE[h] = tuple(audit_text(text))
@@ -2256,7 +2561,7 @@ class RevealStream:
             if held:
                 self.pending[index] = held
             data["delta"]["partial_json"] = self._fill(ready)
-            lines[data_at] = b"data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            lines[data_at] = b"data: " + _json_text(data, separators=(",", ":")).encode()
         elif kind == "content_block_stop" and index in self.pending:
             prefix = self._event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                 "type": "input_json_delta", "partial_json": self._fill(self.pending.pop(index))}})
@@ -2545,8 +2850,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     ctype = (content_type or "").lower()
     if _valid_json(original):
         doc = json.loads(original, object_pairs_hook=_Pairs)
-        rebuilt = json.dumps(_rebuild_json(doc, secrets, removals, counts), ensure_ascii=False,
-                             separators=(",", ":")).encode()
+        rebuilt = _json_text(_rebuild_json(doc, secrets, removals, counts), separators=(",", ":")).encode()
     elif "x-www-form-urlencoded" in ctype:
         rebuilt = _rebuild_form(original, secrets, counts)
     elif ctype.startswith("multipart/"):
@@ -2568,8 +2872,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         log.warning("ai-dlp: could not redact %s in place; removed the content holding it", ", ".join(rules))
         _note(f"removed content holding {', '.join(rules)} (it could not be redacted in place)")
         if _valid_json(rebuilt):
-            rebuilt = json.dumps(_scrub(json.loads(rebuilt), left_secrets, note), ensure_ascii=False,
-                                 separators=(",", ":")).encode()
+            rebuilt = _json_text(_scrub(json.loads(rebuilt), left_secrets, note), separators=(",", ":")).encode()
         if not _valid_json(rebuilt) or remaining(rebuilt):
             rebuilt = note.encode()
         for r in rules:
@@ -2821,7 +3124,7 @@ def _compact(obj):
 def displayable_body(body: bytes, content_type: str = "") -> tuple[str, bool]:
     """(text, truncated): the body as readable text, JSON pretty-printed."""
     try:
-        text = json.dumps(_compact(json.loads(body)), indent=2, ensure_ascii=False)
+        text = _json_text(_compact(json.loads(body)), indent=2)
     except ValueError:
         try:
             text = body.decode("utf-8")
@@ -2853,7 +3156,7 @@ def store_request(method: str, host: str, path: str, headers: list[list[str]],
         tmp = REQUESTS_DIR / f".{rid}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(record, f, ensure_ascii=False)
+            f.write(_json_text(record))
         os.replace(tmp, REQUESTS_DIR / f"{rid}.json")
         stored = sorted(REQUESTS_DIR.glob("*.json"))  # ids start with the time: oldest first
         for old in stored[:-KEEP_REQUESTS]:
@@ -2908,7 +3211,7 @@ def write_loose_log(lines: list[dict]) -> None:
             path.replace(path.with_name(path.name + ".1"))
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o640)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+            f.writelines(_json_text(line) + "\n" for line in lines)
     except OSError as e:
         log.warning("ai-dlp: could not write the loose-pattern log: %s", e)
 
@@ -3007,6 +3310,8 @@ SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the optio
 WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
 WORKER_MAX_AUTO = 6
 PLACED_MAX = 10_000          # conversations whose worker is remembered
+SMALL_BODY = 16_384          # smaller requests go to any free worker and are not counted as load
+LOAD_HALF_LIFE = 600         # seconds after which bytes a worker scanned count half
 _AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
 
 
@@ -3017,20 +3322,45 @@ def scan_worker_count(setting: str) -> int:
     return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
 
 
+_JSON_TOKEN = re.compile(_STR_LITERAL.pattern + rb"|[{}\[\]]", re.DOTALL)
+AFFINITY_SCAN_MAX = 1_000_000   # bytes of the message list looked at for the key
+
+
 def affinity(host: str, body: bytes) -> int:
-    """A stable number for a conversation: from the first string of 64 bytes or more in
-    its message list (the first message's text, which an agent resends unchanged every
-    turn and which later turns never move), else the start of the body."""
+    """A stable number for a conversation: from the text of its messages up to and
+    including the first one from the user. Agents resend those unchanged every turn, and
+    they hold the user's own first prompt. (The first long string alone is not enough:
+    Claude Code starts every session with the same reminder text, and other APIs with the
+    same system message, so every session got the same key, and the same worker.)
+    Only "text" and "content" values count: cache marks and the like move between turns."""
+    h = hashlib.blake2b(host.encode() + b"|", digest_size=16)
     m = _AFFINITY_KEY.search(body, 0, 65_536)
-    start, key = (m.end() if m else 0), None
-    if m:
-        for lit in _STR_LITERAL.finditer(body, start, start + 1_000_000):
-            if lit.end() - lit.start() >= 64:
-                key = body[lit.start():min(lit.end(), lit.start() + 4096)]
-                break
-    if key is None:
-        key = body[start:start + 256]
-    return int.from_bytes(_digest(host.encode() + b"|" + key)[:8], "big")
+    if not m:
+        h.update(body[:256])
+        return int.from_bytes(h.digest()[:8], "big")
+    depth, last_key, from_user, got, n = 0, b"", False, False, len(body)
+    for t in _JSON_TOKEN.finditer(body, m.end(), m.end() + AFFINITY_SCAN_MAX):
+        tok = t.group()
+        if tok[:1] == b'"':
+            j = t.end()
+            while j < n and body[j] in b" \t\r\n":
+                j += 1
+            if j < n and body[j] == 0x3A:   # followed by ':': a key
+                last_key = tok
+            elif last_key in (b'"text"', b'"content"'):
+                h.update(tok)
+                got = True
+            elif last_key == b'"role"' and depth == 1 and tok == b'"user"':
+                from_user = True
+        elif tok in (b"{", b"["):
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0 or (depth == 0 and from_user):
+                break   # the end of the list, or of the first message from the user
+    if not got:
+        h.update(body[m.end():m.end() + 256])
+    return int.from_bytes(h.digest()[:8], "big")
 
 
 def _send_frame(stream, obj) -> None:
@@ -3113,6 +3443,9 @@ class WorkerPool:
         self.dispatchers: list = []
         self.busy: list[int] = []                      # scans in progress or queued, per worker
         self.placed: OrderedDict[int, int] = OrderedDict()   # conversation -> its worker
+        self.load: list[float] = []                    # bytes scanned lately, per worker (decays)
+        self.load_at: list[float] = []
+        self._next = 0
 
     def resize(self, n: int) -> None:
         if n == len(self.workers):
@@ -3121,6 +3454,7 @@ class WorkerPool:
         self.stop()
         self.workers = [ScanWorker(i) for i in range(n)]
         self.busy, self.placed = [0] * n, OrderedDict()
+        self.load, self.load_at = [0.0] * n, [0.0] * n
         self.dispatchers = [cf.ThreadPoolExecutor(1, thread_name_prefix=f"ai-dlp-worker-{i}") for i in range(n)]
         if n:
             marker_key()   # created once here, before the workers read it
@@ -3141,26 +3475,43 @@ class WorkerPool:
             d.shutdown(wait=False)
         self.workers, self.dispatchers = [], []
 
-    def place(self, key: int) -> int:
-        """The worker for a conversation: the one it used before (its caches are there),
-        else the one with the fewest scans in progress."""
+    def _load_now(self, w: int, now: float) -> float:
+        return self.load[w] * 0.5 ** ((now - self.load_at[w]) / LOAD_HALF_LIFE)
+
+    def place(self, key: int, size: int = SMALL_BODY) -> int:
+        """The worker for a request of size bytes. A conversation keeps the worker it used
+        before (its caches are there); a new one goes to the worker with the fewest scans
+        in progress and, among those, the fewest bytes scanned lately. (Sessions usually
+        start one at a time with nothing in progress: by scans in progress alone they
+        all went to worker 0.) Small requests (heartbeats, telemetry: most of what an
+        agent sends) are cheap anywhere: they go to any worker with the fewest scans in
+        progress, and neither get a place nor count as load, or they would decide where
+        the sessions go."""
+        n = len(self.workers)
+        if size < SMALL_BODY:
+            self._next = (self._next + 1) % n
+            return min(range(n), key=lambda w: (self.busy[w], (w - self._next) % n))
+        now = time.monotonic()
         i = self.placed.get(key)
-        if i is None:
-            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], w))
+        if i is None or i >= n:
+            i = min(range(n), key=lambda w: (self.busy[w], self._load_now(w, now), w))
             self.placed[key] = i
             while len(self.placed) > PLACED_MAX:
                 self.placed.popitem(last=False)
         self.placed.move_to_end(key)
+        self.load[i], self.load_at[i] = self._load_now(i, now) + size, now
         return i
 
     async def scan(self, key: int, job: dict) -> dict:
-        i = self.place(key)
+        i = self.place(key, len(job["body"]))
+        # (Kept in local names: resize() replaces these lists while this scan is running.)
+        busy, dispatcher, worker = self.busy, self.dispatchers[i], self.workers[i]
         loop = asyncio.get_running_loop()
-        self.busy[i] += 1
+        busy[i] += 1
         try:
-            return await loop.run_in_executor(self.dispatchers[i], self.workers[i].scan, job)
+            return await loop.run_in_executor(dispatcher, worker.scan, job)
         finally:
-            self.busy[i] -= 1
+            busy[i] -= 1
 
 
 def _release_memory() -> None:
@@ -3564,7 +3915,7 @@ class AiDLP:
             if isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use") and "input" in block:
                 block["input"] = fill(block["input"])
         if filled[0]:
-            flow.response.set_content(json.dumps(doc, ensure_ascii=False).encode())
+            flow.response.set_content(_json_text(doc).encode())
             self._revealed(flow, filled[0])
 
     async def websocket_message(self, flow) -> None:

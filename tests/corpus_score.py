@@ -75,6 +75,12 @@ class Fakes:
             if not check(v):
                 return v
 
+    def aws_key(self):
+        while True:   # gitleaks drops keys with an entropy under 3.0 (rare among random ones)
+            key = "AK" + "IA" + self.s(16, UPPER + "234567")
+            if dlp._entropy(key) >= 3.3:
+                return key
+
     def iban(self):
         bban = "37040044" + self.s(10, DIGITS)
         n = int("".join(str(int(c, 36)) for c in bban + "DE00"))
@@ -85,7 +91,7 @@ class Fakes:
             return self.cache[name]
         kind = name.rstrip(DIGITS)
         gen = {
-            "aws_key": lambda: "AK" + "IA" + self.s(16, UPPER + "234567"),
+            "aws_key": self.aws_key,
             "github_pat": lambda: "gh" + "p_" + self.s(36),
             "gitlab_pat": lambda: "gl" + "pat-" + self.s(20),
             "slack_token": lambda: "xo" + "xb-" + self.s(11, DIGITS) + "-" + self.s(12, DIGITS) + "-" + self.s(24),
@@ -114,6 +120,20 @@ class Fakes:
             "tin": lambda: "0" + self.s(9, DIGITS),
             "bank_account": lambda: "1000" + self.s(9, DIGITS),
             "passport": lambda: "EP" + self.s(7, DIGITS),
+            "passphrase": lambda: " ".join(self.r.sample(
+                ["correct", "horse", "battery", "staple", "lantern", "orbit", "velvet", "canyon", "maple",
+                 "thunder", "pebble", "quartz", "harbor", "saddle", "ember", "walnut"], 5)),
+            # Named as a credential, but not random-looking: only its context gives it away.
+            "weak_secret": lambda: "".join(self.r.sample("abcdefghjkmnpqrstuvwxyz", 8)) + self.s(4, DIGITS),
+            # A word, a separator and a number: what people really pick (never a real one).
+            "word_year": lambda: self.r.choice(["Summer", "Winter", "Welcome", "Monday", "Orange", "Falcon"]) + "-"
+                                 + str(self.r.randint(2019, 2031)) + "!",
+            "word_number": lambda: self.r.choice(["Welcome", "Coffee", "Dragon", "Guitar", "Planet"]) + "_" + self.s(3, DIGITS),
+            "long_pin": lambda: str(self.r.randint(1, 9)) + self.s(7, DIGITS),
+            "session_hex": lambda: self.s(32, "0123456789abcdef"),
+            # Public, so never redacted: an SSH public key and a key fingerprint.
+            "ssh_pubkey": lambda: "AAAAC3NzaC1lZDI1NTE5AAAAI" + self.s(43, ALNUM + "+/"),
+            "ssh_fingerprint": lambda: self.s(43, ALNUM + "+/"),
             # Look-alikes that must NOT be redacted: a 12-digit build number with a wrong
             # Fayda check digit, and a card-shaped number failing both Luhn and Verhoeff.
             "build_number": lambda: self.failing(lambda: "2026" + self.s(8, DIGITS),

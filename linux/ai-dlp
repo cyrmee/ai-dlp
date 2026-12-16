@@ -51,7 +51,18 @@ USAGE
 
 installed_version() { sed -n 's/^VERSION = "\(.*\)"$/\1/p' /etc/ai-dlp/ai_dlp.py 2>/dev/null | head -1; }
 running_version() {
-  journalctl -u ai-dlp-proxy -o cat --no-pager -n 2000 2>/dev/null | sed -n 's/.*ai-dlp \([0-9][0-9.]*\) running.*/\1/p' | tail -1
+  # The line the proxy logged when it started, looked up in this run of the service (the
+  # last 2000 journal lines no longer hold it after half an hour of traffic).
+  local id v=""
+  id=$(systemctl show -p InvocationID --value ai-dlp-proxy 2>/dev/null)
+  if [[ -n $id ]]; then
+    v=$(journalctl _SYSTEMD_INVOCATION_ID="$id" -o cat --no-pager --grep 'ai-dlp [0-9][0-9.]* running' -n 1 2>/dev/null \
+          | sed -n 's/.*ai-dlp \([0-9][0-9.]*\) running.*/\1/p' | tail -1)
+  fi
+  if [[ -z $v ]]; then   # a journalctl without --grep
+    v=$(journalctl -u ai-dlp-proxy -o cat --no-pager -n 2000 2>/dev/null | sed -n 's/.*ai-dlp \([0-9][0-9.]*\) running.*/\1/p' | tail -1)
+  fi
+  echo "$v"
 }
 latest_version() {
   curl -fsS -o /dev/null -w '%{redirect_url}' --max-time 8 "https://github.com/$REPO/releases/latest" 2>/dev/null \
@@ -113,8 +124,10 @@ cmd_harvest() {
 cmd_pii() {
   case ${1:-} in
     "")          /usr/bin/python3 -I "$TOOL" pii /etc/ai-dlp/options.conf ;;
-    email-allow) elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
-    *)           [[ ${2:-} =~ ^(on|off)$ ]] || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
+    email-allow) [[ ${2:-} =~ ^[A-Za-z0-9.-]*(,[A-Za-z0-9.-]+)*$ ]] || { echo "usage: ai-dlp pii email-allow DOMAIN,..." >&2; return 2; }
+                 elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
+    *)           [[ $1 =~ ^(phone|email|card|iban|tin|bank-account|passport|names)$ && ${2:-} =~ ^(on|off)$ ]] \
+                   || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
                  elevate /usr/local/lib/ai-dlp/set-option "pii-$1" "$2" ;;
   esac
 }
@@ -202,6 +215,8 @@ case ${1:-} in
            if [[ -z ${1:-} ]]; then
              v=$(sed -n 's/^[[:space:]]*scan-workers[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/ai-dlp/options.conf 2>/dev/null | tail -1)
              echo "scan-workers = ${v:-auto}  (change with: ai-dlp workers auto|N; takes effect at the next request)"
+           elif [[ ! $1 =~ ^(auto|[0-9]|1[0-6])$ ]]; then
+             echo "usage: ai-dlp workers auto|N (N from 0 to 16)" >&2; exit 2
            else
              elevate /usr/local/lib/ai-dlp/set-option scan-workers "$1"
            fi ;;
