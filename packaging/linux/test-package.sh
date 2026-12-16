@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install-test a .deb or .rpm in a throwaway container running systemd:
-#   packaging/linux/test-package.sh IMAGE PACKAGE        e.g.  ubuntu:24.04 dist/ai-dlp_0.4.4-1_amd64.deb
+#   packaging/linux/test-package.sh IMAGE PACKAGE        e.g.  ubuntu:24.04 dist/ai-dlp_0.5.0-1_amd64.deb
 # Uses podman if present, else docker (CI). Installs the package, checks the proxy, CA,
 # routing and redaction (`ai-dlp test`, as an ordinary user), reinstalls it (the CA must be
 # kept), removes it and checks nothing is left. The container is removed afterwards.
