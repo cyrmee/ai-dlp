@@ -1780,7 +1780,7 @@ def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> by
 
 
 def _replace_piece(piece, marks, kind, counts, labels, bare, limit_at) -> bytes:
-    key = (_digest(piece), tuple(sorted((f, m) for f, (_, m) in marks.items())), labels, bare)
+    key = (_digest(piece), tuple(sorted((f, kind[f], m) for f, (_, m) in marks.items())), labels, bare)
     hit = _SEG_DONE.get(key)
     if hit is None or bare:   # (a bare number's result depends on where it sits: not cached)
         done: Counter = Counter()

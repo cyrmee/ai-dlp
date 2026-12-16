@@ -1413,6 +1413,26 @@ class NotSecretTests(unittest.TestCase):
             self.assertNotIn(value, self.redact(text)[0], user)
         self.clean("stamp=$(date -u +%H:%M:%S) && date -u '+%Y-%m-%dT%H:%M:%SZ'")
 
+    def test_a_short_values_cached_piece_is_not_reused_for_a_long_value(self):
+        """The same form can be a short value's (a whole word only) and a long value's (anywhere):
+        what was cached for the first is not the answer for the second."""
+        raw = "a" + "+" + "b" + "/" + "c"
+        form = dlp.quote(raw, safe="")
+        body = f"see x{form}x here".encode()
+        dlp._SEG_DONE.clear()
+        was, dlp.MARKER_IDS = dlp.MARKER_IDS, False
+        try:
+            first = dlp.Counter()
+            dlp.replace_all(body, [("password-like", raw)], first)
+            self.assertEqual(sum(first.values()), 0)
+            second = dlp.Counter()
+            out = dlp.replace_all(body, [("password-like", form)], second)
+            self.assertIn("password-like", second)
+            self.assertNotIn(form.encode(), out)
+        finally:
+            dlp.MARKER_IDS = was
+            dlp._SEG_DONE.clear()
+
     def test_caches_are_bounded_in_bytes(self):
         dlp._SEG_DONE.clear()
         dlp._seg_bytes = 0
