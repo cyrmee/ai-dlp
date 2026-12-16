@@ -3,14 +3,20 @@
 Run: AI_DLP_LIB_DIR=scan/dist AI_DLP_REQUIRE_SCAN=1 python3 -I tests/test_scan_parity.py
 (scan/build.py --features parity builds the module). Without the module these tests are
 skipped, unless AI_DLP_REQUIRE_SCAN=1, which makes its absence a failure."""
+import asyncio
 import itertools
 import json
 import random
 import re
+import os
 import string
 import struct
 import sys
+import tempfile
+import threading
+import time
 import unittest
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -838,6 +844,159 @@ class MimeDecodeParity(unittest.TestCase):
                 except Exception:
                     want = None
                 self.assertEqual(self.p.payload_decode(data, cte), want, (cte, data))
+
+
+class GitleaksParity(unittest.TestCase):
+    """The gitleaks runner: windows, chunks, cache, parallel limit, timeout."""
+    CMD = [os.environ.get("AI_DLP_TEST_GITLEAKS") or sys.executable] + (
+        [] if os.environ.get("AI_DLP_TEST_GITLEAKS") else [str(HERE / "fake_gitleaks.py")])
+    PROBE = [sys.executable, str(HERE / "probe_gitleaks.py")]
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    def probe_env(self, **extra):
+        log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
+        log.close()
+        self.addCleanup(os.unlink, log.name)
+        saved = {k: os.environ.get(k) for k in ("AI_DLP_PROBE_LOG", *extra)}
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+        os.environ["AI_DLP_PROBE_LOG"] = log.name
+        for k, v in extra.items():
+            os.environ[k] = v
+        return log.name
+
+    @staticmethod
+    def starts(log):
+        return [ln for ln in Path(log).read_text().splitlines() if ln.startswith("start ")]
+
+    def scan(self, cmd, texts, stamp="s", timeout=120.0):
+        return self.p.gitleaks_scan(cmd, [wtf8(t) for t in texts], str(dlp.GITLEAKS_CONFIG), stamp, timeout)
+
+    def test_windows_match_python(self):
+        rng = random.Random(3)
+        for size in (1_000, 19_999, 20_001, 90_000, 1_000_000):
+            for alphabet in ("ab c\n", "ሰላ ም\n", "x"):
+                t = "".join(rng.choice(alphabet) for _ in range(size))
+                self.assertEqual(from_wtf8(self.p.gitleaks_text(wtf8(t))), dlp.gitleaks_text(t), (size, alphabet))
+
+    def test_windows_with_blank_lines_and_surrogates(self):
+        rng = random.Random(4)
+        for alphabet in ("ab \n\n\r\t", "ሰ\n \n\ud800\udc80", "q\n\n"):
+            for size in (30_000, 70_000):
+                t = "".join(rng.choice(alphabet) for _ in range(size))
+                self.assertEqual(from_wtf8(self.p.gitleaks_text(wtf8(t))), dlp.gitleaks_text(t), (size, alphabet))
+
+    def test_findings_match_python(self):
+        texts = [t for c in corpus_cases() + fuzz_cases(31, 200) for t in python_texts(c)]
+        if os.environ.get("AI_DLP_TEST_GITLEAKS"):
+            texts = texts[::8]          # a real gitleaks run costs far more than the stand-in's
+        want = lambda batch: asyncio.run(dlp.Gitleaks(self.CMD).scan(batch))     # noqa: E731
+
+        def accepted(batch):
+            """The texts Python scans without error, found by halving the batch; the engine
+            must refuse every batch that Python refuses (the real gitleaks reports secrets
+            Python cannot locate in some texts)."""
+            try:
+                want(batch)
+                return batch
+            except dlp.ScanError:
+                with self.assertRaises(RuntimeError):
+                    self.scan(self.CMD, batch, stamp="refused")
+                if len(batch) == 1:
+                    return []
+                mid = len(batch) // 2
+                return accepted(batch[:mid]) + accepted(batch[mid:])
+        texts = accepted(texts)
+        self.assertTrue(texts)
+        ref = want(texts)
+        got = self.scan(self.CMD, texts)
+        self.assertEqual(sorted(got), sorted((r, wtf8(s)) for r, s in ref))
+        self.assertEqual([len(from_wtf8(s)) for _, s in got], sorted((len(s) for _, s in ref), reverse=True))
+
+    def test_chunks_match_python(self):
+        # 6 texts of 150 000 characters: three chunks, and long stretches that are windowed
+        rng = random.Random(5)
+        texts = []
+        for i in range(6):
+            body = "".join(rng.choice("ab cd\nef ") for _ in range(150_000))
+            at = rng.randrange(1000, 140_000)
+            key = "ghp_" + "".join(rng.choice(string.ascii_letters + string.digits) for _ in range(36))
+            texts.append(body[:at] + " " + key + " " + body[at:])
+        ref = asyncio.run(dlp.Gitleaks(self.CMD).scan(texts))
+        self.assertEqual(len(ref), 6)
+        got = self.scan(self.CMD, texts)
+        self.assertEqual(sorted(got), sorted((r, wtf8(s)) for r, s in ref))
+
+    def test_error_exit_matches_python(self):
+        if os.environ.get("AI_DLP_TEST_GITLEAKS"):
+            self.skipTest("the real gitleaks does not fail on this text")
+        texts = ["FORCE_GITLEAKS_ERROR here"]
+        with self.assertRaises(dlp.ScanError) as want:
+            asyncio.run(dlp.Gitleaks(self.CMD).scan(texts))
+        with self.assertRaises(RuntimeError) as got:
+            self.scan(self.CMD, texts)
+        self.assertEqual(str(got.exception), str(want.exception))
+
+    def test_unlocatable_finding(self):
+        # a command that reports a secret which is not in the text
+        script = Path(tempfile.mkdtemp()) / "lie.py"
+        script.write_text("import sys, json\nsys.stdin.buffer.read()\n"
+                          "a = sys.argv\nopen(a[a.index('--report-path') + 1], 'w').write("
+                          "json.dumps([{'RuleID': 'r1', 'Secret': 'not-in-the-text', 'Match': ''}]))\n")
+        self.addCleanup(script.unlink)
+        with self.assertRaisesRegex(RuntimeError, r"gitleaks finding 'r1' could not be located \(encoded secret\?\)"):
+            self.scan([sys.executable, str(script)], ["some text " + uuid.uuid4().hex])
+
+    def test_timeout(self):
+        self.probe_env(AI_DLP_PROBE_SLEEP="5")
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "gitleaks timed out"):
+            self.scan(self.PROBE, ["sleep-now " + uuid.uuid4().hex], timeout=1.0)
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_config_change_clears_cache(self):
+        log = self.probe_env()
+        texts = ["cache probe " + uuid.uuid4().hex]
+        self.scan(self.PROBE, texts, stamp="a")
+        self.scan(self.PROBE, texts, stamp="a")
+        self.assertEqual(len(self.starts(log)), 1)
+        self.scan(self.PROBE, texts, stamp="b")
+        self.assertEqual(len(self.starts(log)), 2)
+
+    def test_at_most_four_at_once(self):
+        log = self.probe_env(AI_DLP_PROBE_SLEEP="0.5")
+        errors = []
+
+        def one(i):
+            try:
+                self.scan(self.PROBE, [f"sleep-now {i} {uuid.uuid4().hex}"])
+            except Exception as e:      # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        events = []
+        for line in Path(log).read_text().splitlines():
+            what, _pid, at = line.split()
+            if what in ("start", "end"):
+                events.append((float(at), 1 if what == "start" else -1))
+        self.assertEqual(sum(1 for _, d in events if d == 1), 8)
+        running = most = 0
+        for _, d in sorted(events):
+            running += d
+            most = max(most, running)
+        self.assertEqual(most, 4)
 
 
 if __name__ == "__main__":

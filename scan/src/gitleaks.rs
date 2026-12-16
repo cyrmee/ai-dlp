@@ -1,0 +1,524 @@
+//! How ai-dlp runs gitleaks: `gitleaks_text` (windows over long stretches), `Gitleaks.scan`
+//! (cache, locating findings), `_run_chunked` (chunks, parallel limit) and `Gitleaks.run`
+//! (one process, its report) of core/ai_dlp.py.
+//!
+//! Texts are in surrogatepass form (see text.rs). Python sends gitleaks `_utf8()` of the
+//! joined chunk, once for the whole chunk; so does `Runner`.
+
+use crate::cache::Lru;
+use crate::extract::ScanError;
+use crate::json::{self, Node};
+use crate::pypatterns as pp;
+use crate::pyre::Rx;
+use crate::text::{py_chars, py_len, py_utf8, PyChar};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+use wait_timeout::ChildExt;
+
+const STRETCH: usize = pp::GITLEAKS_STRETCH as usize;
+const WINDOW: usize = pp::GITLEAKS_WINDOW as usize;
+const OVERLAP: usize = pp::GITLEAKS_OVERLAP as usize;
+const SLACK: usize = pp::_GITLEAKS_SLACK as usize;
+const CHUNK: usize = pp::GITLEAKS_CHUNK as usize;
+const PARALLEL: usize = pp::GITLEAKS_PARALLEL as usize;
+const CACHE_SIZE: usize = pp::CACHE_SIZE as usize;
+/// Most bytes of cached findings (Rust only; Python's cache has an entry limit alone).
+const CACHE_BYTES: usize = 32_000_000;
+/// `err.decode(errors='replace')[:300]`.
+const STDERR_CHARS: usize = 300;
+
+fn blank_line() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx::pat(&pp::_BLANK_LINE).expect("the pattern compiles"))
+}
+
+/// `text.isascii()`.
+fn is_ascii(text: &[u8]) -> bool {
+    text.is_ascii()
+}
+
+/// Where each character of `seg` starts in `seg`, and `seg.len()` at the end.
+fn char_offsets(seg: &[u8]) -> Vec<usize> {
+    let mut offs: Vec<usize> = py_chars(seg).map(|(i, _)| i).collect();
+    offs.push(seg.len());
+    offs
+}
+
+/// `seg.find("\n", start, stop)` in characters, as an index.
+fn find_newline(seg: &[u8], offs: &[usize], start: usize, stop: usize) -> Option<usize> {
+    let stop = stop.min(offs.len() - 1);
+    (start..stop).find(|&i| seg[offs[i]] == b'\n')
+}
+
+/// `gitleaks_text(text)`: the text as it is sent to gitleaks. Lengths and positions are in
+/// Python characters.
+pub fn window(text: &[u8]) -> Cow<'_, [u8]> {
+    if py_len(text) * 4 <= STRETCH {
+        return Cow::Borrowed(text);
+    }
+    let blanks = blank_line().find_iter(text).unwrap_or_default();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() + text.len() / 4);
+    let (mut pos, mut changed) = (0, false);
+    for (a, b) in blanks.into_iter().chain([(text.len(), text.len())]) {
+        let seg = &text[pos..a];
+        let width = if is_ascii(seg) { 1 } else { 4 };
+        let n = if width == 1 { seg.len() } else { py_len(seg) };
+        if n * width > STRETCH {
+            let win = (WINDOW - SLACK) / width;
+            let step = win - OVERLAP / width;
+            let slack = SLACK / width;
+            let offs = char_offsets(seg);
+            let mut windows: Vec<&[u8]> = Vec::new();
+            let mut i = 0;
+            loop {
+                let end = i + win;
+                if end >= n {
+                    windows.push(&seg[offs[i]..]);
+                    break;
+                }
+                let stop = match find_newline(seg, &offs, end, end + slack) {
+                    Some(nl) => nl + 1,
+                    None => end,
+                };
+                windows.push(&seg[offs[i]..offs[stop]]);
+                i += step;
+            }
+            for (k, w) in windows.iter().enumerate() {
+                if k > 0 {
+                    out.extend_from_slice(b"\n\n");
+                }
+                out.extend_from_slice(w);
+            }
+            changed = true;
+        } else {
+            out.extend_from_slice(seg);
+        }
+        out.extend_from_slice(&text[a..b]);
+        pos = b;
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// `candidate in text`, both in surrogatepass form.
+fn contains(text: &[u8], candidate: &[u8]) -> bool {
+    if candidate.is_empty() {
+        return true;
+    }
+    match (std::str::from_utf8(text), std::str::from_utf8(candidate)) {
+        (Ok(t), Ok(c)) => t.contains(c),
+        _ => {
+            let first = candidate[0];
+            let mut from = 0;
+            while let Some(p) = text[from..].iter().position(|&b| b == first) {
+                let at = from + p;
+                if text[at..].starts_with(candidate) {
+                    return true;
+                }
+                from = at + 1;
+            }
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the process
+
+/// A counting semaphore.
+struct Limit {
+    free: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct Permit<'a>(&'a Limit);
+
+impl Limit {
+    fn new(n: usize) -> Limit {
+        Limit {
+            free: Mutex::new(n),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.cv.notify_one();
+    }
+}
+
+/// A finding of gitleaks: (rule id, secret, match).
+type Finding = (String, Vec<u8>, Vec<u8>);
+
+/// One entry of the cache: the findings for a text, valid for the rules of `stamp`.
+struct Entry {
+    stamp: String,
+    hits: Vec<(String, Vec<u8>)>,
+}
+
+pub struct Runner {
+    cmd: Vec<String>,
+    timeout: Duration,
+    limit: Limit,
+    cache: Lru<[u8; 32], Arc<Entry>>,
+    stamp: Mutex<Option<String>>,
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+impl Runner {
+    pub fn new(cmd: Vec<String>, timeout: Duration) -> Runner {
+        Runner {
+            cmd,
+            timeout,
+            limit: Limit::new(PARALLEL),
+            cache: Lru::new(CACHE_SIZE, CACHE_BYTES, |_, e: &Arc<Entry>| {
+                e.stamp.len()
+                    + e.hits
+                        .iter()
+                        .map(|(r, s)| r.len() + s.len() + 48)
+                        .sum::<usize>()
+                    + 64
+            }),
+            stamp: Mutex::new(None),
+        }
+    }
+
+    /// `Gitleaks.scan`: the unique (rule id, literal secret text) found across `texts`,
+    /// longest secret first. `config` and `stamp` come from `Gitleaks.current_config()`:
+    /// the config file to pass (used when it exists) and a value that changes with the rules.
+    pub fn scan(
+        &self,
+        texts: &[Vec<u8>],
+        config: Option<&Path>,
+        stamp: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, ScanError> {
+        {
+            let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_deref() != Some(stamp) {
+                self.cache.clear();
+                *last = Some(stamp.to_string());
+            }
+        }
+        let mut keyed: Vec<([u8; 32], &Vec<u8>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for t in texts {
+            let k: [u8; 32] = Sha256::digest(t).into();
+            if seen.insert(k) {
+                keyed.push((k, t));
+            }
+        }
+        // Results already cached are taken now: the cache can change while this scan runs.
+        let mut known: Vec<Option<Arc<Entry>>> = keyed
+            .iter()
+            .map(|(k, _)| self.cache.get(k).filter(|e| e.stamp == stamp))
+            .collect();
+        let pending: Vec<usize> = (0..keyed.len()).filter(|&i| known[i].is_none()).collect();
+        if !pending.is_empty() {
+            let ptexts: Vec<&[u8]> = pending.iter().map(|&i| keyed[i].1.as_slice()).collect();
+            let found = self.run_chunked(&ptexts, config)?;
+            let mut per_text: Vec<Vec<(String, Vec<u8>)>> = vec![Vec::new(); pending.len()];
+            for (rule, secret, matched) in found {
+                let mut located = false;
+                for candidate in [&secret, &matched] {
+                    if candidate.is_empty() {
+                        continue;
+                    }
+                    for (j, t) in ptexts.iter().enumerate() {
+                        if contains(t, candidate) {
+                            per_text[j].push((rule.clone(), candidate.clone()));
+                            located = true;
+                        }
+                    }
+                    if located {
+                        break;
+                    }
+                }
+                if !located {
+                    return Err(ScanError(format!(
+                        "gitleaks finding '{rule}' could not be located (encoded secret?)"
+                    )));
+                }
+            }
+            for (j, hits) in per_text.into_iter().enumerate() {
+                let entry = Arc::new(Entry {
+                    stamp: stamp.to_string(),
+                    hits,
+                });
+                self.cache.insert(keyed[pending[j]].0, entry.clone());
+                known[pending[j]] = Some(entry);
+            }
+        }
+        let mut results: HashSet<(String, Vec<u8>)> = HashSet::new();
+        for e in known.into_iter().flatten() {
+            results.extend(e.hits.iter().cloned());
+        }
+        let mut results: Vec<_> = results.into_iter().collect();
+        // Python sorts a set by length alone, so equal lengths have no fixed order; this order
+        // is at least the same on every run.
+        results.sort_by(|a, b| py_len(&b.1).cmp(&py_len(&a.1)).then_with(|| a.cmp(b)));
+        Ok(results)
+    }
+
+    /// `_run_chunked`: chunks of about `GITLEAKS_CHUNK` characters, several processes at once
+    /// (at most `GITLEAKS_PARALLEL` across this runner).
+    fn run_chunked(
+        &self,
+        texts: &[&[u8]],
+        config: Option<&Path>,
+    ) -> Result<Vec<Finding>, ScanError> {
+        let mut chunks: Vec<Vec<&[u8]>> = Vec::new();
+        let (mut cur, mut size): (Vec<&[u8]>, usize) = (Vec::new(), 0);
+        for t in texts {
+            let n = py_len(t);
+            if !cur.is_empty() && size + n > CHUNK {
+                chunks.push(std::mem::take(&mut cur));
+                size = 0;
+            }
+            cur.push(t);
+            size += n + 2;
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        let results: Vec<Mutex<Option<Result<Vec<Finding>, ScanError>>>> =
+            chunks.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let work = || loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= chunks.len() || failed.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut joined: Vec<u8> = Vec::new();
+            for (k, t) in chunks[i].iter().enumerate() {
+                if k > 0 {
+                    joined.extend_from_slice(b"\n\n");
+                }
+                joined.extend_from_slice(&window(t));
+            }
+            let data = py_utf8(&joined);
+            drop(joined);
+            let r = {
+                let _permit = self.limit.acquire();
+                self.run(&data, config)
+            };
+            if r.is_err() {
+                failed.store(true, Ordering::SeqCst);
+            }
+            *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        };
+        std::thread::scope(|s| {
+            for _ in 1..PARALLEL.min(chunks.len()) {
+                s.spawn(work);
+            }
+            work();
+        });
+        let mut found = Vec::new();
+        for r in results {
+            match r.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(part)) => found.extend(part),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// `Gitleaks.run`: (rule id, secret, match) for every finding in `data` (what gitleaks
+    /// reads on stdin).
+    fn run(&self, data: &[u8], config: Option<&Path>) -> Result<Vec<Finding>, ScanError> {
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-dlp-")
+            .tempdir()
+            .map_err(|e| ScanError(format!("gitleaks could not be started: {e}")))?;
+        let report = tmp.path().join("report.json");
+        let mut cmd = Command::new(&self.cmd[0]);
+        cmd.args(&self.cmd[1..]).args([
+            "stdin",
+            "--no-banner",
+            "--log-level",
+            "error",
+            "--exit-code",
+            "0",
+            "--report-format",
+            "json",
+            "--report-path",
+        ]);
+        cmd.arg(&report);
+        if let Some(c) = config.filter(|c| c.exists()) {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ScanError(format!("gitleaks could not be started: {e}")))?;
+        let mut stdin = child.stdin.take();
+        let mut stderr = child.stderr.take();
+        let (status, err) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                if let Some(mut w) = stdin.take() {
+                    let _ = w.write_all(data); // a process that exits early closes the pipe
+                }
+            });
+            let reader = s.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(r) = stderr.as_mut() {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            });
+            let status = child.wait_timeout(self.timeout);
+            if !matches!(status, Ok(Some(_))) {
+                let _ = child.kill(); // it may have just exited: not an error
+                let _ = child.wait();
+            }
+            let _ = writer.join();
+            let err = reader.join().unwrap_or_default();
+            (status, err)
+        });
+        let status = match status {
+            Ok(Some(st)) => st,
+            Ok(None) => return Err(ScanError("gitleaks timed out".to_string())),
+            Err(e) => return Err(ScanError(format!("gitleaks could not be waited for: {e}"))),
+        };
+        if !status.success() {
+            let msg: String = lossy(&err).chars().take(STDERR_CHARS).collect();
+            return Err(ScanError(format!(
+                "gitleaks exited {}: {msg}",
+                exit_code(&status)
+            )));
+        }
+        let raw = std::fs::read(&report).unwrap_or_default();
+        parse_report(&raw)
+    }
+}
+
+/// `proc.returncode`: the exit code, or minus the signal number.
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return -sig;
+        }
+    }
+    status.code().unwrap_or(-1)
+}
+
+/// What Python does with a report: read it as UTF-8 with errors replaced, `json.loads` it
+/// unless it is blank, and take `RuleID` (default "secret"), `Secret` and `Match` (default "").
+fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, ScanError> {
+    let text = String::from_utf8_lossy(raw);
+    if py_chars(text.as_bytes()).all(|(_, c)| matches!(c, PyChar::Char(c) if c.is_whitespace())) {
+        return Ok(Vec::new());
+    }
+    let bad = || ScanError("gitleaks wrote a report that is not JSON findings".to_string());
+    // json::parse sniffs the encoding of bytes; Python parses this as a str.
+    if text.starts_with('\u{feff}') || raw.iter().take(4).any(|&b| b == 0) {
+        return Err(bad());
+    }
+    let Node::Array(items) = json::parse(text.as_bytes()).map_err(|_| bad())? else {
+        return Err(bad());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Node::Object(_) = item else {
+            return Err(bad());
+        };
+        let Node::Object(pairs) = item.collapse_dups() else {
+            return Err(bad());
+        };
+        let get = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key.as_bytes())
+                .map(|(_, v)| v)
+        };
+        let rule = match get("RuleID") {
+            None => b"secret".to_vec(),
+            Some(Node::Str(s)) => s.clone(),
+            Some(_) => return Err(bad()),
+        };
+        let field = |key: &str| -> Result<Vec<u8>, ScanError> {
+            match get(key) {
+                None | Some(Node::Null) | Some(Node::Bool(false)) => Ok(Vec::new()),
+                Some(Node::Str(s)) => Ok(s.clone()),
+                Some(Node::Int(i)) if i == "0" => Ok(Vec::new()),
+                _ => Err(bad()),
+            }
+        };
+        let secret = field("Secret")?;
+        let matched = field("Match")?;
+        out.push((lossy(&rule), secret, matched));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_texts_are_not_windowed() {
+        let t = "abc\n\ndef".repeat(100);
+        assert!(matches!(window(t.as_bytes()), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn long_stretch_becomes_overlapping_windows() {
+        let t = "x".repeat(40_000);
+        let w = window(t.as_bytes()).into_owned();
+        let parts: Vec<&[u8]> = w.split(|&b| b == b'\n').filter(|p| !p.is_empty()).collect();
+        assert!(parts.len() > 2);
+        assert_eq!(parts[0].len(), WINDOW - SLACK);
+    }
+
+    #[test]
+    fn report_defaults() {
+        let r =
+            parse_report(br#"[{"Secret": "s"}, {"RuleID": "r", "Secret": null, "Match": "m"}]"#)
+                .unwrap();
+        assert_eq!(r[0], ("secret".to_string(), b"s".to_vec(), Vec::new()));
+        assert_eq!(r[1], ("r".to_string(), Vec::new(), b"m".to_vec()));
+        assert!(parse_report(b"  \n").unwrap().is_empty());
+        assert!(parse_report(b"{").is_err());
+    }
+
+    #[test]
+    fn report_lone_surrogate_escape_is_kept() {
+        let r = parse_report(br#"[{"Secret": "a\ud800b"}]"#).unwrap();
+        assert_eq!(r[0].1, b"a\xed\xa0\x80b".to_vec());
+    }
+
+    #[test]
+    fn containment() {
+        assert!(contains(b"hello world", b"o w"));
+        assert!(!contains(b"hello", b"world"));
+        assert!(contains(b"a\xed\xa0\x80b", b"\xed\xa0\x80"));
+    }
+}

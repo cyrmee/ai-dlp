@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod checks;
 pub mod extract;
+pub mod gitleaks;
 pub mod json;
 pub mod marker;
 pub mod mime;
@@ -84,11 +85,14 @@ impl Engine {
 
 #[cfg(feature = "parity")]
 mod parity {
-    use super::{checks, extract, json, marker, pybin, pypatterns, pyre, pytables, text};
+    use super::{checks, extract, gitleaks, json, marker, pybin, pypatterns, pyre, pytables, text};
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
-    use std::sync::OnceLock;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
 
     fn bytes<'py>(py: Python<'py>, b: &[u8]) -> Bound<'py, PyBytes> {
         PyBytes::new(py, b)
@@ -420,6 +424,57 @@ mod parity {
         bytes(py, &extract::py_lower(text))
     }
 
+    #[pyfunction]
+    fn gitleaks_text<'py>(py: Python<'py>, text: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &gitleaks::window(text))
+    }
+
+    /// One runner (cache and process limit) per command and timeout, so that calls share them.
+    fn runner(cmd: Vec<String>, timeout: f64) -> Arc<gitleaks::Runner> {
+        type Key = (Vec<String>, u64);
+        static ALL: OnceLock<Mutex<HashMap<Key, Arc<gitleaks::Runner>>>> = OnceLock::new();
+        let mut all = ALL
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        all.entry((cmd.clone(), timeout.to_bits()))
+            .or_insert_with(|| {
+                Arc::new(gitleaks::Runner::new(cmd, Duration::from_secs_f64(timeout)))
+            })
+            .clone()
+    }
+
+    /// `Runner::scan`; RuntimeError(message) on a ScanError.
+    #[pyfunction]
+    fn gitleaks_scan<'py>(
+        py: Python<'py>,
+        cmd: Vec<String>,
+        texts: Vec<Vec<u8>>,
+        config: Option<String>,
+        stamp: String,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let r = runner(cmd, timeout);
+        let found = py
+            .detach(|| r.scan(&texts, config.as_deref().map(Path::new), &stamp))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.0))?;
+        PyList::new(
+            py,
+            found
+                .iter()
+                .map(|(rule, secret)| {
+                    PyTuple::new(
+                        py,
+                        [
+                            PyString::new(py, rule).into_any(),
+                            PyBytes::new(py, secret).into_any(),
+                        ],
+                    )
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        )
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
         m.add_function(wrap_pyfunction!(float_repr, &m)?)?;
@@ -457,6 +512,8 @@ mod parity {
         m.add_function(wrap_pyfunction!(a2b_qp, &m)?)?;
         m.add_function(wrap_pyfunction!(payload_decode, &m)?)?;
         m.add_function(wrap_pyfunction!(py_lower, &m)?)?;
+        m.add_function(wrap_pyfunction!(gitleaks_text, &m)?)?;
+        m.add_function(wrap_pyfunction!(gitleaks_scan, &m)?)?;
         parent.add_submodule(&m)
     }
 }

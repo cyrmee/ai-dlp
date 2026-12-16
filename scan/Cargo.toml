@@ -18,6 +18,8 @@ sha2 = "0.10"
 hmac = "0.12"
 pcre2 = "0.2.11"
 quick_cache = "0.8.0"
+tempfile = "3.27.0"
+wait-timeout = "0.2.1"
 
 [build-dependencies]
 pyo3-build-config = "0.30"
