@@ -3194,6 +3194,24 @@ def _worker_main() -> int:
 
 VAULT_MAX = 2_000            # markers remembered per account for reveal
 REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
+HANGUPS_TO_REPORT = 3        # hang-ups in a row during the handshake that count as a refusal
+HANGUP_WINDOW = 120          # seconds within which they must happen
+
+
+def refusal_kind(error: str) -> str | None:
+    """What a failed client handshake says about ai-dlp's certificate (mitmproxy's error
+    text): "refused" when the app said it does not trust it, "hangup" when it closed the
+    connection during the handshake, None when it left before seeing the certificate or
+    the failure has nothing to do with it (a TLS version mismatch, a malformed hello)."""
+    e = error.lower()
+    if not e or e == "connection closed early" or "cannot parse clienthello" in e or "agree on a tls version" in e:
+        return None
+    # (Checked first: mitmproxy's hang-up message also mentions "does not trust".)
+    if "disconnected during the handshake" in e or e == "connection closed":
+        return "hangup"
+    if any(k in e for k in ("unknown ca", "bad certificate", "certificate unknown", "does not trust")):
+        return "refused"
+    return "refused" if "may not trust" in e else None
 
 
 class AiDLP:
@@ -3215,6 +3233,7 @@ class AiDLP:
         self.ai_addresses: set[str] = set()
         self._resolver = None
         self._rejected: dict[str, float] = {}  # host -> when a refused certificate was last recorded
+        self._hangups: dict[str, list[float]] = {}  # host -> recent hang-ups during the handshake
 
     def _learn(self, ip: str | None) -> None:
         if ip and len(self.ai_addresses) < AI_ADDRESSES_MAX:
@@ -3299,22 +3318,47 @@ class AiDLP:
             return
         data.ignore_connection = True
 
+    def tls_established_client(self, data) -> None:
+        """A handshake for this host worked: earlier hang-ups were not a refused certificate."""
+        client = getattr(getattr(data, "context", None), "client", None)
+        host = (getattr(client, "sni", None) or "").lower().rstrip(".")
+        self._hangups.pop(host, None)
+
     def tls_failed_client(self, data) -> None:
         """An app refused the proxy's certificate for a listed domain: it pins certificates,
         or does not trust ai-dlp's CA. Its requests did not leave (nothing was sent
         unscanned), but the app is broken until it trusts the CA or the domain is unlisted:
-        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it."""
+        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it.
+
+        Only real refusals are recorded. An app that gives up before the handshake (it
+        timed out, or no longer needed the connection: "connection closed early") never saw
+        the certificate. An app that hangs up during the handshake might have refused it,
+        or just gone away: only when it keeps doing so for a host, with no handshake for
+        that host working in between, is it recorded."""
         client = getattr(getattr(data, "context", None), "client", None)
         host = (getattr(client, "sni", None) or "").lower().rstrip(".")
         if not host or not self.domains.matches(host):
             return
+        error = str(getattr(getattr(data, "conn", None), "error", "") or "")
+        kind = refusal_kind(error)
         now = time.monotonic()
+        if kind is None:
+            return
+        if kind == "hangup":
+            recent = [t for t in self._hangups.get(host, []) if now - t < HANGUP_WINDOW] + [now]
+            self._hangups[host] = recent
+            while len(self._hangups) > 1_000:
+                self._hangups.pop(next(iter(self._hangups)))
+            if len(recent) < HANGUPS_TO_REPORT:
+                return
+            self._hangups.pop(host, None)
+            error = f"the app hung up during the handshake {len(recent)} times in a row"
         if now - self._rejected.get(host, -REJECTED_EVERY) < REJECTED_EVERY:
             return  # apps retry in a loop: one event per host per REJECTED_EVERY
         self._rejected[host] = now
         while len(self._rejected) > 1_000:
             self._rejected.pop(next(iter(self._rejected)))
-        error = str(getattr(getattr(data, "conn", None), "error", "") or "")[:160]
+        error = error[:160]
         log.warning("ai-dlp: an app refused the certificate for %s (%s): it pins certificates or does "
                     "not trust the ai-dlp CA", host, error or "no reason given")
         peer = getattr(client, "peername", None)

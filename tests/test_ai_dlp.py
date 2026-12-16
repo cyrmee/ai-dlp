@@ -495,11 +495,30 @@ class AddonHookTests(unittest.TestCase):
     def events(self):
         return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
 
-    def tls_failure(self, sni):
+    def tls_failure(self, sni, error="The client does not trust the proxy's certificate for x (unknown ca)"):
         from types import SimpleNamespace as NS
         client = NS(sni=sni, peername=("127.0.0.1", 50123))
-        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))),
-                  conn=NS(error="client does not trust the proxy's certificate"))
+        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))), conn=NS(error=error))
+
+    def test_giving_up_or_hanging_up_once_is_not_a_refused_certificate(self):
+        DOMAINS.write_text("anthropic.com\n")
+        hangup = ("The client disconnected during the handshake. If this happens consistently for "
+                  "api.anthropic.com, this may indicate that the client does not trust the proxy's certificate.")
+        for error in ("connection closed early", "Cannot parse ClientHello: x",
+                      "Client and mitmproxy cannot agree on a TLS version to use."):
+            self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", error))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.assertEqual(self.events(), [])
+        from types import SimpleNamespace as NS        # a handshake that works resets the count
+        self.addon.tls_established_client(NS(context=NS(client=NS(sni="api.anthropic.com"))))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.assertEqual(self.events(), [])
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com", hangup))   # 3 in a row
+        events = self.events()
+        self.assertEqual([e["action"] for e in events], ["rejected"])
+        self.assertIn("3 times in a row", events[0]["reason"])
 
     def test_refused_certificate_is_recorded_once_per_host(self):
         DOMAINS.write_text("anthropic.com\n")
