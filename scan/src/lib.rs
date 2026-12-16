@@ -12,8 +12,10 @@ pub mod marker;
 pub mod mime;
 #[rustfmt::skip]
 pub mod pypatterns;
+pub mod present;
 pub mod pybin;
 pub mod pyre;
+pub mod rules;
 #[rustfmt::skip]
 pub mod pytables;
 pub mod text;
@@ -85,7 +87,10 @@ impl Engine {
 
 #[cfg(feature = "parity")]
 mod parity {
-    use super::{checks, extract, gitleaks, json, marker, pybin, pypatterns, pyre, pytables, text};
+    use super::{
+        checks, extract, gitleaks, json, marker, present, pybin, pypatterns, pyre, pytables, rules,
+        text,
+    };
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyList, PyString, PyTuple};
@@ -478,6 +483,84 @@ mod parity {
         )
     }
 
+    fn hits<'py>(py: Python<'py>, found: &[(String, Vec<u8>)]) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(
+            py,
+            found
+                .iter()
+                .map(|(rule, secret)| {
+                    PyTuple::new(
+                        py,
+                        [
+                            PyString::new(py, rule).into_any(),
+                            PyBytes::new(py, secret).into_any(),
+                        ],
+                    )
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        )
+    }
+
+    fn scan_error(e: extract::ScanError) -> PyErr {
+        PyValueError::new_err(e.0)
+    }
+
+    #[pyfunction]
+    fn fallback_scan<'py>(
+        py: Python<'py>,
+        texts: Vec<Vec<u8>>,
+        only: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let only: Vec<&str> = only.iter().map(String::as_str).collect();
+        let found = py
+            .detach(|| rules::fallback_scan(&texts, &only))
+            .map_err(scan_error)?;
+        hits(py, &found)
+    }
+
+    #[pyfunction]
+    fn password_rules<'py>(py: Python<'py>, texts: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyList>> {
+        let found = py
+            .detach(|| rules::password_rules_cached(&texts))
+            .map_err(scan_error)?;
+        hits(py, &found)
+    }
+
+    #[pyfunction]
+    fn basic_auth_hits<'py>(py: Python<'py>, texts: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyList>> {
+        let found = py
+            .detach(|| rules::basic_auth_hits(&texts))
+            .map_err(scan_error)?;
+        hits(py, &found)
+    }
+
+    #[pyfunction]
+    fn encoded_hits<'py>(
+        py: Python<'py>,
+        texts: Vec<Vec<u8>>,
+        secrets: Vec<(String, Vec<u8>)>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let found = py
+            .detach(|| rules::encoded_hits(&texts, &secrets))
+            .map_err(scan_error)?;
+        hits(py, &found)
+    }
+
+    #[pyfunction]
+    fn id_plausible(secret: &[u8], texts: Vec<Vec<u8>>) -> PyResult<bool> {
+        checks::id_plausible(secret, &texts).map_err(scan_error)
+    }
+
+    #[pyfunction]
+    fn contains_secret(text: &[u8], secret: &[u8]) -> PyResult<bool> {
+        present::contains_secret(text, secret).map_err(scan_error)
+    }
+
+    #[pyfunction]
+    fn escape<'py>(py: Python<'py>, text: &[u8]) -> Bound<'py, PyBytes> {
+        bytes(py, &present::escape(text))
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
         m.add_function(wrap_pyfunction!(float_repr, &m)?)?;
@@ -517,6 +600,13 @@ mod parity {
         m.add_function(wrap_pyfunction!(py_lower, &m)?)?;
         m.add_function(wrap_pyfunction!(gitleaks_text, &m)?)?;
         m.add_function(wrap_pyfunction!(gitleaks_scan, &m)?)?;
+        m.add_function(wrap_pyfunction!(fallback_scan, &m)?)?;
+        m.add_function(wrap_pyfunction!(password_rules, &m)?)?;
+        m.add_function(wrap_pyfunction!(basic_auth_hits, &m)?)?;
+        m.add_function(wrap_pyfunction!(encoded_hits, &m)?)?;
+        m.add_function(wrap_pyfunction!(id_plausible, &m)?)?;
+        m.add_function(wrap_pyfunction!(contains_secret, &m)?)?;
+        m.add_function(wrap_pyfunction!(escape, &m)?)?;
         parent.add_submodule(&m)
     }
 }

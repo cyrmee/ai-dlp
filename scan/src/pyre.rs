@@ -1266,8 +1266,7 @@ struct Parsed {
     names: HashMap<String, u32>,
 }
 
-fn parse(pattern: &str, flags: u32, bytes: bool) -> Result<Parsed, Error> {
-    let src: Vec<u32> = pattern.chars().map(|c| c as u32).collect();
+fn parse(src: Vec<u32>, flags: u32, bytes: bool) -> Result<Parsed, Error> {
     if bytes && src.iter().any(|&c| c > MAX_BYTE) {
         return err("a bytes pattern holds a character above U+00FF");
     }
@@ -1745,7 +1744,12 @@ impl Rx {
     /// A pattern with Python `re` flags; `bytes` for a bytes pattern, whose text is then the
     /// latin-1 decoding of its bytes.
     pub fn new(pattern: &str, flags: u32, bytes: bool) -> Result<Rx, Error> {
-        let parsed = parse(pattern, flags, bytes)?;
+        Rx::from_codes(pattern.chars().map(|c| c as u32).collect(), flags, bytes)
+    }
+
+    /// A pattern given as code points (a str pattern may hold lone surrogates).
+    pub fn from_codes(src: Vec<u32>, flags: u32, bytes: bool) -> Result<Rx, Error> {
+        let parsed = parse(src, flags, bytes)?;
         let plain = write(
             &parsed.node,
             Style {
@@ -1781,6 +1785,13 @@ impl Rx {
     /// A str pattern (flags may be given inline).
     pub fn text(pattern: &str) -> Result<Rx, Error> {
         Rx::new(pattern, 0, false)
+    }
+
+    /// A str pattern held as a text in surrogatepass form (a lone surrogate in it is matched
+    /// as the same character in a subject, as in Python).
+    pub fn text_of(pattern: &[u8]) -> Result<Rx, Error> {
+        let codes = py_chars(pattern).map(|(_, c)| c.code()).collect();
+        Rx::from_codes(codes, 0, false)
     }
 
     /// A bytes pattern, written as its latin-1 text.

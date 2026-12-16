@@ -4,7 +4,11 @@
 //! digits (and, for iban_ok, ASCII letters, digits and spaces). Here any other byte makes
 //! the check false, where Python would raise.
 
-use crate::pypatterns::{_VERHOEFF_D, _VERHOEFF_P};
+use crate::extract::{back_chars, ScanError};
+use crate::present::number_rx;
+use crate::pypatterns::{self as pp, _VERHOEFF_D, _VERHOEFF_P};
+use crate::pyre::Rx;
+use std::sync::OnceLock;
 
 fn digit(b: u8) -> Option<usize> {
     b.is_ascii_digit().then(|| (b - b'0') as usize)
@@ -29,6 +33,33 @@ pub fn luhn_ok(digits: &[u8]) -> bool {
         total += if n > 9 { n - 9 } else { n };
     }
     total.is_multiple_of(10)
+}
+
+fn id_label_rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx::pat(&pp::_ID_LABEL).expect("the pattern compiles"))
+}
+
+/// `id_plausible(secret, texts)`: a FIN/UIN or FAN/VID finding is kept if its check digit is
+/// right or it is labelled (an ID label within 40 characters before an occurrence).
+pub fn id_plausible(secret: &[u8], texts: &[Vec<u8>]) -> Result<bool, ScanError> {
+    let digits: Vec<u8> = secret.iter().copied().filter(u8::is_ascii_digit).collect();
+    if verhoeff_ok(&digits) {
+        return Ok(true);
+    }
+    let rx = number_rx(secret)?;
+    for t in texts {
+        for m in rx.captures_iter(t)? {
+            let start = m.start();
+            if id_label_rx()
+                .search_at(&t[back_chars(t, start, 40)..start], 0)?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn prefix(digits: &[u8], n: usize) -> u32 {

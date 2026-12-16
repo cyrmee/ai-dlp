@@ -519,7 +519,7 @@ fn decoded_cache() -> &'static Lru<[u8; 32], Arc<[Pair]>> {
 }
 
 /// The byte offset of the character `n` characters before `at`.
-fn back_chars(text: &[u8], at: usize, n: usize) -> usize {
+pub(crate) fn back_chars(text: &[u8], at: usize, n: usize) -> usize {
     let mut i = at;
     let mut left = n;
     while i > 0 && left > 0 {

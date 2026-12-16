@@ -1057,5 +1057,130 @@ class GitleaksParity(unittest.TestCase):
         self.assertEqual(most, 4)
 
 
+class RulesParity(unittest.TestCase):
+    """The built-in password rules, base64 credentials, encoded secrets, Fayda plausibility."""
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @staticmethod
+    def cases():
+        return suite_cases() + corpus_cases() + fuzz_cases(41, 500)
+
+    @staticmethod
+    def norm(pairs):
+        return sorted((r, wtf8(v)) for r, v in pairs)
+
+    @staticmethod
+    def rust_norm(pairs):
+        return sorted((r, bytes(v)) for r, v in pairs)
+
+    def texts_cases(self):
+        for c in self.cases():
+            yield c.id, python_texts(c)
+
+    def test_fallback_scan(self):
+        for cid, texts in self.texts_cases():
+            for only in ((), dlp.PASSWORD_RULES):
+                got = self.rust_norm(self.p.fallback_scan([wtf8(t) for t in texts], list(only)))
+                self.assertEqual(got, self.norm(dlp.fallback_scan(texts, only)), (cid, only))
+
+    def test_fallback_scan_order(self):
+        texts = ["password=aaaaaa password=bbbbbbbb password=cccc password=dddddddd"]
+        got = self.p.fallback_scan([wtf8(t) for t in texts], [])
+        lens = [len(v) for _, v in got]
+        self.assertEqual(lens, sorted(lens, reverse=True))
+
+    def test_fallback_scan_handmade(self):
+        env = ["export PWD=/home/me\nOLDPWD=/x\nPWD=/y\nsecret: sha256 password=Hunter2xyz\n",
+               "x" * 20 + "PWD=/home/me", "a\nPWD=/home/me", "\ud800password=ab\udc80cd1\n",
+               "password=\"q\ud800w1\" pwd='abcd' secret:\tabcd\r\n", "https://u:pw12@host/ https://u:$HOME@h/ ",
+               "x=" + "7" * 12 + " " + "1234 5678 9012" + " 1234-5678-9012-3456 " + "9" * 29]
+        for t in env:
+            for only in ((), dlp.PASSWORD_RULES):
+                self.assertEqual(self.rust_norm(self.p.fallback_scan([wtf8(t)], list(only))),
+                                 self.norm(dlp.fallback_scan([t], only)), t)
+
+    def test_pwd_window_fuzz(self):
+        rng = random.Random(16)
+        atoms = ["\n", " ", "export ", "declare -x ", "OLD", "x", "\t", "ሰ", "\ud800", "declare -x\t", "export"]
+        hits = 0
+        for _ in range(3000):
+            t = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 9))) + "PWD=/home/me" + rng.choice(["", "\n", " x"])
+            want = self.norm(dlp.fallback_scan([t]))
+            hits += bool(want)
+            self.assertEqual(self.rust_norm(self.p.fallback_scan([wtf8(t)], [])), want, t)
+        self.assertTrue(0 < hits < 3000)
+
+    def test_cases_are_not_vacuous(self):
+        n = sum(bool(dlp.fallback_scan(texts)) for _, texts in self.texts_cases())
+        self.assertGreater(n, 20)
+
+    def test_password_rules(self):
+        for cid, texts in self.texts_cases():
+            for _ in range(2):      # the second run is answered from the cache
+                got = self.rust_norm(self.p.password_rules([wtf8(t) for t in texts]))
+                self.assertEqual(got, self.norm(dlp.password_rules_cached(texts)), cid)
+
+    def test_basic_auth(self):
+        import base64
+        extra = ["Authorization: Basic " + base64.b64encode(b"alice:Hunter2xyz").decode(),
+                 'auth": "' + base64.b64encode(b"bob:ab").decode() + '"',
+                 'auth = ' + base64.b64encode(b"bob:$HOME").decode(),
+                 "basic " + base64.b64encode("us\u00e9r:p\u00e4ssw\u00f6rd".encode()).decode(),
+                 "basic " + base64.b64encode(b"user:password").decode()]
+        for cid, texts in list(self.texts_cases()) + [("extra", extra)]:
+            got = self.rust_norm(self.p.basic_auth_hits([wtf8(t) for t in texts]))
+            self.assertEqual(got, self.norm(dlp.basic_auth_hits(texts)), cid)
+        self.assertTrue(self.p.basic_auth_hits([wtf8(t) for t in extra]))
+
+    def test_encoded_hits(self):
+        import base64
+        enc = base64.b64encode(b"token = " + b"password=Hunter2xyz and 1234 and abc").decode()
+        extra = [enc, "x " + enc, "AKIA" + "Q" * 16]
+        seen = 0
+        for cid, texts in list(self.texts_cases()) + [("extra", extra)]:
+            secrets = list(dlp.fallback_scan(texts))
+            for t in texts:
+                for _run, decoded, _ in dlp.decoded_pairs(t):
+                    secrets += dlp.fallback_scan([decoded])
+                    secrets += [("known-secret", w) for w in decoded.split()[:3]] + [("known-secret", "1234")]
+            want = self.norm(dlp.encoded_hits(texts, secrets))
+            seen += bool(want)
+            got = self.rust_norm(self.p.encoded_hits([wtf8(t) for t in texts], [(r, wtf8(s)) for r, s in secrets]))
+            self.assertEqual(got, want, cid)
+        self.assertTrue(seen)
+
+    def test_id_plausible(self):
+        digits = re.compile(r"[0-9]{12}|[0-9]{16}|[0-9]{4}[ -][0-9]{4}[ -][0-9]{4}(?:[ -][0-9]{4})?")
+        n = 0
+        for cid, texts in self.texts_cases():
+            for secret in {m.group(0) for t in texts for m in digits.finditer(t)}:
+                n += 1
+                self.assertEqual(self.p.id_plausible(wtf8(secret), [wtf8(t) for t in texts]),
+                                 dlp.id_plausible(secret, texts), (cid, secret))
+        self.assertGreater(n, 20)
+        for t in ["fin: 123456789012", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxuin 123456789012 000000000000", "123456789012"]:
+            for secret in ("123456789012", "000000000000"):
+                self.assertEqual(self.p.id_plausible(wtf8(secret), [wtf8(t)]), dlp.id_plausible(secret, [t]))
+
+    def test_contains_secret(self):
+        pool = "aZ09 _-.\u0f00ሰ١é😀\ud800\udc80()[]{}*+?|^$\\#&~\t\n"
+        rng = random.Random(8)
+        for i in range(3000):
+            secret = "".join(rng.choice(pool) for _ in range(rng.randint(1, 12)))
+            if rng.random() < .25:
+                secret = "".join(rng.choice("0123456789 -") for _ in range(rng.randint(1, 14)))
+            text = "".join(rng.choice(pool + secret) for _ in range(rng.randint(0, 25))) + secret + \
+                "".join(rng.choice(pool + "0123456789") for _ in range(rng.randint(0, 6)))
+            self.assertEqual(self.p.contains_secret(wtf8(text), wtf8(secret)), dlp.contains_secret(text, secret), (text, secret))
+
+    def test_escape_like_python(self):
+        for i in range(2000):
+            rng = random.Random(i)
+            s = "".join(rng.choice(POOL + "\ud800\udcff\v\f") for _ in range(rng.randint(0, 20)))
+            self.assertEqual(from_wtf8(self.p.escape(wtf8(s))), re.escape(s), s)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
