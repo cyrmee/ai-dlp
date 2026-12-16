@@ -654,6 +654,19 @@ def _ca_in_bundles(ca: Path) -> bool | None:
     return False
 
 
+def gitleaks_version(reported: str) -> str:
+    """The version `gitleaks version` printed, or, when the build does not carry one (Arch's
+    prints "version is set by build process"), the package manager's."""
+    first = reported.splitlines()[0].strip() if reported.strip() else ""
+    if re.search(r"\d+\.\d+", first):
+        return first
+    if shutil.which("pacman"):
+        code, out = _run(["pacman", "-Q", "gitleaks"])
+        if code == 0 and out.split()[1:]:
+            return out.split()[1] + " (from pacman)"
+    return "(this build does not report its version)"
+
+
 def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: bool = True):
     """Yield (level, message): PASS, WARN, FAIL or SKIP."""
     linux = sys.platform.startswith("linux")
@@ -701,7 +714,7 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
     gitleaks = _linux_gitleaks() if linux else shutil.which("gitleaks")
     if gitleaks:
         code, out = _run([gitleaks, "version"])
-        yield ("PASS" if code == 0 else "FAIL"), f"gitleaks {out.splitlines()[0] if out else '?'} ({gitleaks})"
+        yield ("PASS" if code == 0 else "FAIL"), f"gitleaks {gitleaks_version(out)} ({gitleaks})"
     elif linux:
         yield "FAIL", "gitleaks not found: only ai-dlp's built-in rules run"
     else:

@@ -44,6 +44,13 @@ regexes = [
 regexTarget = "match"
 regexes = ['''(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[);,]*|[);,]+)|\$[0-9]+)[\r\n]?$''']
 
+# The shell's working folder in `env` output (PWD=/home/me/project, OLDPWD=...) is not a
+# password. Checked on the line itself, so DB_PWD=/x is still found. gitleaks hands over
+# the line with the one before it: the pattern is tied to the end, to the last line.
+[[rules.allowlists]]
+regexTarget = "line"
+regexes = ['''(?:^|\n)(?:export[ \t]+|declare -x[ \t]+)?(?:OLD)?PWD=(?:~|/)[A-Za-z0-9_.\-/~]*[ \t]*\r?\n?$''']
+
 # --- Fayda national ID numbers (personal data) -------------------------------------
 # Matched only as stand-alone numbers: not when attached to letters, dots or hyphens, so
 # UUIDs, version numbers, timestamps and longer numbers are left alone. FIN/UIN and

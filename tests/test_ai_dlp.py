@@ -1279,6 +1279,99 @@ class ProtocolWordTests(unittest.TestCase):
         self.assertFalse(hasattr(dlp, "protocol_values"))
 
 
+class NotSecretTests(unittest.TestCase):
+    """Things that looked like secrets and are not (found in use on 0.5.1), each next to
+    the real secret of the same shape, which must still be redacted."""
+
+    CALL = "re" + ".comp" + "ile("
+    HASH = "sha" + "256"
+    WORD = "lam" + "bda"
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, **kw):
+        out, counts = run(dlp.redact(body_of(text), [], self.gl, **kw))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    def clean(self, text):
+        self.assertEqual(self.redact(text)[0], text)
+
+    def caught(self, text, value):
+        self.assertNotIn(value, self.redact(text)[0], text)
+
+    def test_date_with_a_time_format_is_not_a_login(self):
+        self.clean("created=$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+        value = rnd(10) + "x7"
+        self.caught("curl " + "-u " + "deploy" + ":" + value + " https://ci.example.org", value)
+        self.caught("curl -u CORP" + chr(92) + f"svc:{value} https://ci.example.org", value)
+
+    def test_algorithm_names_versions_and_dates_are_not_passwords(self):
+        for text in (f"password_hash = {self.HASH}", "secret_version = 1.2.3", "token_version: v2.0.1-rc.1",
+                     "password_changed_at: 2026-01-01T10:00:00Z", f"hash_secret = {self.HASH}"):
+            self.clean(text)
+        for value in ("1.2-" + rnd(14) + "9aB", self.HASH + rnd(8) + "Zq1", "2026-" + rnd(12) + "a1"):
+            self.caught(f"api_secret = {value}", value)
+
+    def test_code_and_sql_placeholders_are_not_passwords(self):
+        for text in ('gen = {"pass' + f'word": {self.WORD}: make(), "n": 1}}', "WHERE api_key = :api_key AND token = @token",
+                     "SET token = #{token} WHERE id = #{id}", f"TOKEN_SECRET_RX = {self.CALL}" + chr(10) + '    r"^x+$")',
+                     "API_SECRET = os.getenv(" + chr(10) + '    "NAME")'):
+            self.clean(text)
+        for value in ("@dmin" + rnd(6) + "42", ":" + rnd(8) + "9Zq", "#{" + rnd(8) + "77"):
+            self.caught(f"db_password = {value}", value)
+
+    def test_a_call_learned_as_a_password_is_no_longer_applied(self):
+        text = f"rx = {self.CALL}r'x')"
+        self.assertEqual(self.redact(text, learned=[("password-assignment", self.CALL)])[0], text)
+        value = rnd(16)
+        self.assertNotIn(value, self.redact(f"it is {value}", learned=[("password-assignment", value)])[0])
+
+    def test_the_working_folder_is_not_a_password_but_db_pwd_is(self):
+        self.clean("SHELL=/bin/bash" + chr(10) + "PWD=/home/app/project" + chr(10) + "OLDPWD=/home/app")
+        self.clean("export PWD=/srv/app")
+        value = "/" + rnd(12) + "9z"
+        self.caught(f"DB_PWD={value}", value)
+        self.caught(f"MYSQL_PWD={value}", value)
+
+    def test_ssh_public_keys_and_fingerprints_are_public(self):
+        blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" + rnd(43)
+        self.clean(f"ssh-ed25519 {blob} ci key")
+        self.clean("The key fingerprint is SHA256:" + rnd(41) + "+/")
+        token = rnd(40)
+        while not dlp._token_like(token):
+            token = rnd(40)
+        self.caught(f"SHA256:{token}", token)          # not 43 characters: not a fingerprint
+        self.caught(f"key {token} here", token)
+
+    def test_logins_are_not_email_addresses_but_addresses_still_are(self):
+        user = rnd(6).lower() + "." + rnd(5).lower()
+        addr = user + "@" + "corp-" + rnd(4).lower() + ".et"
+        for text in (f"git clone ssh://{addr}/pkg.git", f"REDIS_URL=redis://{addr}:6379/0",
+                     f"scp out.tar {addr}:/srv/app/", f"ssh -p 2222 {addr} uptime", f"rsync -a . {addr}:backup/"):
+            self.clean(text)
+        for text in (f"see https://{addr} for details", f"mail {addr}: hello", f"contact {addr}", f"ssh-like text, {addr}"):
+            self.assertIn("[REDACTED:email-address]", self.redact(text)[0], text)
+
+    def test_passphrases_block_values_next_line_and_cookies_are_caught(self):
+        phrase = "lantern orbit velvet canyon maple"
+        self.caught(f'passphrase = "{phrase}"', phrase)
+        self.clean('password_prompt = "please enter your new one"')
+        value = rnd(10) + "4Zq"
+        self.caught("db:" + chr(10) + "  pass" + "word: >-" + chr(10) + f"    {value}" + chr(10) + "  user: app", value)
+        self.caught("Username:" + chr(10) + "app" + chr(10) + "Pass" + "word:" + chr(10) + value + chr(10), value)
+        self.clean("Pass" + "word:" + chr(10) + "must be at least 8 characters")
+        session = "".join(random.choice("0123456789abcdef") for _ in range(32))
+        self.caught(f"curl -H 'Cookie: sessionid={session}; theme=dark' https://app.example.org/", session)
+        self.clean("Cookie: theme=dark; lang=en-US; consent=accepted-all-of-them")
+
+    def test_base64_of_a_sentence_is_not_a_token(self):
+        b64 = __import__("ba" + "se64")
+        enc = b64.b64encode(b"just a harmless sentence, nothing secret").decode()
+        self.clean(f"payload: {enc}")
+
+
 class FaydaIdTests(unittest.TestCase):
     def setUp(self):
         SECRETS.write_text("")
@@ -2191,6 +2284,13 @@ class OpsToolTests(unittest.TestCase):
         self.assertEqual(dict(s["rules"]), {"et-phone": 2})
         self.assertEqual(dict(s["rejected"]), {"api.githubcopilot.com": 1})
         self.assertEqual(sum(s["degraded"].values()), 1)
+
+    def test_gitleaks_version_falls_back_when_the_build_reports_none(self):
+        self.assertEqual(self.t.gitleaks_version("8.30.1\n"), "8.30.1")
+        self.assertEqual(self.t.gitleaks_version("gitleaks version 8.24.0"), "gitleaks version 8.24.0")
+        shown = self.t.gitleaks_version("version is set by build process")
+        self.assertNotIn("set by build process", shown)
+        self.assertTrue("pacman" in shown or "does not report" in shown, shown)
 
     def test_pii_listing_follows_options(self):
         import contextlib

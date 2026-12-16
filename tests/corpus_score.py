@@ -114,6 +114,13 @@ class Fakes:
             "tin": lambda: "0" + self.s(9, DIGITS),
             "bank_account": lambda: "1000" + self.s(9, DIGITS),
             "passport": lambda: "EP" + self.s(7, DIGITS),
+            "passphrase": lambda: " ".join(self.r.sample(
+                ["correct", "horse", "battery", "staple", "lantern", "orbit", "velvet", "canyon", "maple",
+                 "thunder", "pebble", "quartz", "harbor", "saddle", "ember", "walnut"], 5)),
+            "session_hex": lambda: self.s(32, "0123456789abcdef"),
+            # Public, so never redacted: an SSH public key and a key fingerprint.
+            "ssh_pubkey": lambda: "AAAAC3NzaC1lZDI1NTE5AAAAI" + self.s(43, ALNUM + "+/"),
+            "ssh_fingerprint": lambda: self.s(43, ALNUM + "+/"),
             # Look-alikes that must NOT be redacted: a 12-digit build number with a wrong
             # Fayda check digit, and a card-shaped number failing both Luhn and Verhoeff.
             "build_number": lambda: self.failing(lambda: "2026" + self.s(8, DIGITS),

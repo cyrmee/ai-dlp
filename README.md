@@ -104,7 +104,7 @@ A listed domain is only intercepted once the CA covers it, so editing the list n
 
 Each [release](https://github.com/cyrmee/ai-dlp/releases/latest) has a package for every platform. The `.deb`, `.rpm`, `.pkg` and `.msi` carry their own Python, mitmproxy and gitleaks, so nothing else needs installing first. Installing a package runs the installer described below; upgrading keeps your domain list, secret lists and settings; removing it undoes everything.
 
-- **Arch:** `yay -S ai-dlp` (AUR; see [Arch package](#arch-package)).
+- **Arch:** `yay -S ai-dlp` once the package is on the AUR; until then, build it from a checkout: `cd packaging/arch && makepkg -si` (see [Arch package](#arch-package)).
 - **Debian, Ubuntu:** `sudo apt install ./ai-dlp_<version>-1_amd64.deb` (or `_arm64`).
 - **Fedora, RHEL:** `sudo dnf install ./ai-dlp-<version>-1.x86_64.rpm` (or `.aarch64`).
 - **macOS:** open `ai-dlp-<version>-macos-arm64.pkg` (Apple silicon) or `-x86_64.pkg` (Intel), then run `ai-dlp on` in Terminal: it asks you to trust the CA and to allow the network extension.
@@ -193,7 +193,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 
 ### Arch package
 
-ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a checkout instead: `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
+Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PRIVATE_KEY` secret is set and its public key is on the maintainer's AUR account: then `yay -S ai-dlp` (or any AUR helper) installs it. Until the first release with the key in place, there is no `ai-dlp` package on the AUR: build it from a checkout with `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
 
 ## Commands
 

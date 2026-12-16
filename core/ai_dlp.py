@@ -1734,6 +1734,9 @@ _FALLBACK_CODE = re.compile(r"""(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[)
 _FALLBACK_URLVAR = re.compile(r"^\$[A-Z_][A-Z0-9_]*$")
 
 
+# As in gitleaks.toml: the shell's working folder in `env` output is not a password.
+_FALLBACK_PWD = re.compile(r"^PWD=(?:~|/)[A-Za-z0-9_.\-/~]*$")
+_PWD_LINE_START = re.compile(r"(?:^|\n)(?:export[ \t]+|declare -x[ \t]+)?(?:OLD)?$")
 PASSWORD_RULES = ("password-assignment", "url-password")
 
 
@@ -1750,6 +1753,9 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                 if rule == "url-password" and (_FALLBACK_URLVAR.match(secret)
                                                or _FALLBACK_URL_PLACEHOLDERS.match(secret)):
                     continue
+                if (rule == "password-assignment" and _FALLBACK_PWD.match(m.group(0))
+                        and _PWD_LINE_START.search(text, max(0, m.start() - 16), m.start())):
+                    continue  # PWD=/home/me/project in `env` output: the shell's working folder
                 if rule == "password-assignment" and (_FALLBACK_VARREF.match(secret)
                                                       or _FALLBACK_PW_PLACEHOLDERS.match(secret)
                                                       or _FALLBACK_CODE.search(m.group(0))):
@@ -1918,6 +1924,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     for rule, rx in _PII_RX.items():
         for m in rx.finditer(text):
             value = m.group(1)
+            if rule == "email-address" and _login_not_email(text, m.start(1), m.end(1)):
+                continue  # ssh://user@host, ssh user@host, user@host:/path
             if rule == "email-address" and "://" in text:
                 # scheme://user:password@host: skipped only where the url-password rule
                 # itself redacts exactly this "local part" (the password), never otherwise.
@@ -1936,6 +1944,20 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
                 continue  # 00000000: a placeholder
             out.append((rule, value))
     return tuple(out)
+
+
+# user@host is a login, not an email address: right after "scheme://", as the target of
+# ssh/sftp/mosh/ssh-copy-id (options may come first), or followed by ":" and a path.
+_URL_USER_BEFORE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])(?:ssh|sftp|scp|git|git\+ssh|rsync|rediss?|amqps?|mongodb(?:\+srv)?"
+                              r"|postgres(?:ql)?|mysql|mariadb|ftps?|smb|ldaps?|smtps?|imaps?|nats|mqtts?|kafka)://$")
+_SSH_BEFORE = re.compile(r"(?:^|[\s;&|(`$])(?:ssh|sftp|mosh|ssh-copy-id)[ \t]+(?:-[A-Za-z0-9]+(?:[ \t]+[^\s\-]\S*)?[ \t]+)*$")
+_REMOTE_PATH_AFTER = re.compile(r":(?:~|/|\./|[A-Za-z0-9._\-]+/)")
+
+
+def _login_not_email(text: str, start: int, end: int) -> bool:
+    before = text[max(0, start - 200):start]
+    return bool(_URL_USER_BEFORE.search(before) or _SSH_BEFORE.search(before)
+                or _REMOTE_PATH_AFTER.match(text, end))
 
 
 def _url_password_spans(text: str) -> set[tuple[int, int]]:
@@ -2010,7 +2032,8 @@ _AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type
                              r"|hint|reset|rule|strength|regex|pattern|mode|kind|format)")
 _AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH)=|\bsshpass\s+-p\s*)"
                         r"['\"]?([^\s'\"]{4,200})")
-_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
+# The name before ":" must look like a user name: `date -u +%Y-%m-%dT%H:%M` is not a login.
+_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[A-Za-z0-9._\-\\+]{1,64}:([^\s'\"@]{4,200})")
 # 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
 # that long have known formats gitleaks already finds (JWTs, keys).
 # "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
@@ -2040,6 +2063,57 @@ _AUDIT_WORDS = re.compile(r"^[A-Za-z]+(?:[_.\-][A-Za-z]+)*$")
 _AUDIT_TEMPLATE = re.compile(r"^\{[^{}\s]*\}$")
 # File paths (/usr/lib/ai-dlp/merge-secrets, ~/.config/x, ./run.sh): segments of plain names.
 _AUDIT_PATH = re.compile(r"^(?:~|\.{1,2})?(?:/[A-Za-z0-9_.\-]+)+/?$")
+
+
+# Values that are not secrets, whatever the setting is called: algorithm and encoding names
+# (password_hash = sha256), versions and dates (secret_version = 1.2.3, password_changed_at:
+# 2026-01-01), code (lambda:) and SQL placeholders (:api_key, @token, #{token}).
+_AUDIT_NOT_SECRET = re.compile(
+    r"(?i)^(?:sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?"
+    r"|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\d+)?|hmac[-_]?sha\d+|[hrep]s(?:256|384|512)"
+    r"|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519"
+    r"|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2"
+    # versions (1.2.3, v2.0, 1.2.3-rc.1) and dates; a longer suffix could be a password
+    r"|v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
+    r"|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?"
+    # code and SQL placeholders: names made of letters only ("@dmin123" is a password)
+    r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?)$")
+# An unquoted "value" that is the start of a call spread over several lines
+# (SECRET_RX = <module>.<function>( ... ): code, not a password.
+_AUDIT_OPEN_CALL = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\($")
+
+
+def not_a_secret_value(value: str) -> bool:
+    """True for values that are not secrets whatever the setting is called (see
+    _AUDIT_NOT_SECRET and _AUDIT_OPEN_CALL). A fixed test of the value itself."""
+    return bool(_AUDIT_NOT_SECRET.match(value) or _AUDIT_OPEN_CALL.match(value))
+# SSH public keys ("ssh-ed25519 AAAAC3Nza...") and key fingerprints ("SHA256:...") are public.
+_SSH_PUBLIC_BLOB = ("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNz", "AAAAInNrLWVj")
+_FINGERPRINT_BEFORE = "SHA256:"   # followed by exactly 43 characters (an unpadded SHA-256)
+
+# A quoted phrase of 3 to 24 lower-case words (a diceware passphrase, a wallet seed phrase)
+# after a password-like name. Sentences ("enter your password") are left alone: they
+# hold one of the everyday words below.
+_AUDIT_PHRASE = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:pass(?:word|wd|phrase)|pwd|secret|mnemonic"
+                           r"|(?:seed|recovery)[_-]?phrase)[A-Za-z0-9_.\-]*)[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
+                           r"([\"'])((?-i:[a-z]+(?: [a-z]+){2,23}))\2")
+_PHRASE_EVERYDAY = frozenset(
+    "the a an is are was be been your you my our their this that these those it its to of for in on at by with "
+    "from and or not no must should can will please enter type choose set new old current confirm repeat "
+    "invalid required wrong incorrect password passphrase secret token key here there example sample test "
+    "changeme value text string none null".split())
+# YAML block values:  password: >-  /  password: |   with the value alone on the next line.
+_AUDIT_YAML_BLOCK = re.compile(r"(?im)^([ \t]*)(?:- )?[\"']?([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS
+                               + r")[A-Za-z0-9_.\-]*)[\"']?:[ \t]*[>|][+\-]?[0-9]?[ \t]*\r?\n\1[ \t]+(\S{6,200})[ \t]*\r?$")
+# A password alone on the line after its label ("Password:" then the value).
+_AUDIT_NEXT_LINE = re.compile(r"(?im)^[ \t>*\-#]*(?:pass(?:word|phrase)|passwd)[ \t]*:[ \t]*\r?\n[ \t]*(\S{6,200})[ \t]*\r?$")
+# Cookies: the value of a session-like cookie in a Cookie / Set-Cookie header or curl -b.
+_AUDIT_COOKIE = re.compile(r"(?i)(?:\b(?:set-cookie|cookie)[\"']?[ \t]*:|(?<=\s)(?:-b|--cookie)[ \t])[ \t]*[\"']?([^\r\n\"']{8,4000})")
+_COOKIE_PAIR = re.compile(r"(?:^|;)[ \t]*([A-Za-z0-9_.\-]{1,64})=([^;\s\"']{16,2000})")
+_COOKIE_NAME = re.compile(r"(?i)sess|sid$|auth|token|jwt|csrf|xsrf|login|remember|secret")
+
+
+_PASSWORD_LIKE_RULES = frozenset({"password-assignment", "password-like", "possible-password"})
 
 
 def _entropy(value: str) -> float:
@@ -2078,7 +2152,7 @@ def _audit_value_ok(value: str) -> bool:
     if _AUDIT_PATH.match(value) and not any(_token_like(seg) for seg in value.split("/") if seg):
         return False
     return not (_FALLBACK_PW_PLACEHOLDERS.match(value) or _FALLBACK_VARREF.match(value)
-                or _AUDIT_CODEISH.match(value) or _AUDIT_WORDS.match(value))
+                or _AUDIT_CODEISH.match(value) or _AUDIT_WORDS.match(value) or not_a_secret_value(value))
 
 
 def audit_text(text: str) -> list[tuple[str, str, str]]:
@@ -2100,9 +2174,31 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
     for m in _AUDIT_BASIC.finditer(text):
         if _audit_value_ok(m.group(1)):
             out.append(("password-like", m.group(1), "--user name: …"))
+    for m in _AUDIT_PHRASE.finditer(text):
+        key, phrase = m.group(1), m.group(3)
+        if not _AUDIT_KEY_SKIP.search(key) and not _PHRASE_EVERYDAY.intersection(phrase.split()):
+            out.append(("password-like", phrase, f"{key[-40:]}= … (a phrase)"))
+    for m in _AUDIT_YAML_BLOCK.finditer(text):
+        if not _AUDIT_KEY_SKIP.search(m.group(2)) and _audit_value_ok(m.group(3)):
+            out.append(("password-like", m.group(3), f"{m.group(2)[-40:]}: (block) …"))
+    for m in _AUDIT_NEXT_LINE.finditer(text):
+        value = m.group(1)
+        if (_audit_value_ok(value) and not value.endswith(":") and any(c.isdigit() for c in value)
+                and any(c.isalpha() for c in value)):
+            out.append(("password-like", value, "the line after Password: …"))
+    for m in _AUDIT_COOKIE.finditer(text):
+        for pair in _COOKIE_PAIR.finditer(m.group(1)):
+            if _COOKIE_NAME.search(pair.group(1)) and _audit_value_ok(pair.group(2)):
+                out.append(("token-like", pair.group(2), f"cookie {pair.group(1)[:40]}= …"))
     for m in _AUDIT_TOKEN.finditer(text):
-        if _token_like(m.group(1)) and _stands_alone(text, m.start(1), m.end(1)):
-            out.append(("token-like", m.group(1), f"random-looking string of {len(m.group(1))} characters"))
+        token = m.group(1)
+        if token.startswith(_SSH_PUBLIC_BLOB) or (len(token) == 43 and text.endswith(_FINGERPRINT_BEFORE, 0, m.start(1))):
+            continue   # an SSH public key or a key fingerprint: public
+        if _token_like(token) and _stands_alone(text, m.start(1), m.end(1)):
+            decoded = _b64_text(token)   # readable text that was encoded (a sentence), not a random key
+            if decoded is not None and " " in decoded.strip() and not _B64_CRED.match(decoded):
+                continue
+            out.append(("token-like", token, f"random-looking string of {len(token)} characters"))
     return out
 
 
@@ -2419,9 +2515,12 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     original = body
     counts: Counter = Counter()
     known_set = set(known)
-    # A learned value that is a word of the API (API_WORDS) is not a secret.
+    # A learned value that is a word of the API (API_WORDS), or that the password rules no
+    # longer take for a secret (an algorithm name, a version, the start of a call: values
+    # learned by an earlier version), is not applied.
     known_hits = [("known-secret", s) for s in known] + [
-        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow]
+        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow
+        and not (r in _PASSWORD_LIKE_RULES and not_a_secret_value(s))]
     # Which listed or learned values are in the body at all (cached per piece of the body).
     forms_of = {h: encodings(h[1]) for h in known_hits}
     there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
@@ -2485,7 +2584,8 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         _note(f"loose patterns failed: {str(e)[:80]}")
     # A finding that is a word of the API (an image's source type names its encoding) is
     # not a secret: redacting it everywhere would break the request. Listed values still are.
-    hits = [(r, s) for r, s in hits if s not in API_WORDS]
+    hits = [(r, s) for r, s in hits if s not in API_WORDS
+            and not (r in _PASSWORD_LIKE_RULES and not_a_secret_value(s))]
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.

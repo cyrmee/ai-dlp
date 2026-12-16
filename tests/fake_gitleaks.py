@@ -43,7 +43,12 @@ for rule in rules:
         # Like gitleaks' per-rule allowlists: regexTarget "secret" (default) or "match".
         allowed = False
         for al in rule.get("allowlists", []):
-            target = m.group(0) if al.get("regexTarget") == "match" else secret
+            if al.get("regexTarget") == "line":
+                start = data.rfind("\n", 0, m.start()) + 1   # the line the match starts on
+                end = data.find("\n", m.start())
+                target = data[start:end if end >= 0 else len(data)].rstrip("\r")
+            else:
+                target = m.group(0) if al.get("regexTarget") == "match" else secret
             allowed |= any(re.search(a2, target) for a2 in al.get("regexes", []))
         if allowed:
             continue
