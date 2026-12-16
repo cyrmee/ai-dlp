@@ -42,7 +42,12 @@ regexes = [
 # Code, only when the value is unquoted (a quoted value is a real string, always redacted).
 [[rules.allowlists]]
 regexTarget = "match"
-regexes = ['''(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[);,]*|[);,]+)|\$[0-9]+)[\r\n]?$''']
+regexes = [
+  '''(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[);,]*|[);,]+)|\$[0-9]+)[\r\n]?$''',
+  # Not secrets, when unquoted: algorithm and encoding names, versions, dates, code, SQL
+  # placeholders, the start of a call (SECRET_RX = module.function( ...).
+  '''(?i)^[^:=]*[:=][ \t]{0,3}(?:sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\d+)?|hmac[-_]?sha\d+|[hrep]s(?:256|384|512)|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2|v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?|[a-z_][a-z0-9_.]*\()[\r\n]?$''',
+]
 
 # The shell's working folder in `env` output (PWD=/home/me/project, OLDPWD=...) is not a
 # password. Checked on the line itself, so DB_PWD=/x is still found. gitleaks hands over

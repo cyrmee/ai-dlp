@@ -510,6 +510,8 @@ def learnable(value: str) -> bool:
     """Distinctive enough to redact everywhere: ID numbers, 8+ characters, or 6+ with three
     kinds of character. A short or plain value a rule matched by mistake (pwd=test) is
     redacted where it was found, but not remembered."""
+    if not_a_secret_value(value):
+        return False   # an algorithm name, a version, a date, code: redacted where found only
     if _is_number(value):
         return True
     if _AUDIT_WORDS.match(value) and len(value) < 12:
@@ -543,7 +545,8 @@ class LearnedSecrets:
             for item in items if isinstance(items, list) else []:
                 if (isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)
                         and isinstance(item[1], str) and isinstance(item[2], (int, float))
-                        and now - item[2] < LEARN_TTL):
+                        and now - item[2] < LEARN_TTL
+                        and learnable(item[1])):   # (drops what an earlier version learned by mistake)
                     od[(item[0], item[1])] = float(item[2])
             if od:
                 self.by_uid[int(uid)] = od
@@ -1500,7 +1503,8 @@ def _segments(body: bytes) -> list[tuple[int, int, bool]] | None:
 
 
 _PRESENCE: OrderedDict = OrderedDict()   # (kind, digest of a text) -> (forms checked, forms present)
-PRESENCE_CACHE_SIZE = 200_000
+PRESENCE_CACHE_SIZE = 60_000            # about 15 MB a process when full
+_NONE_PRESENT: frozenset = frozenset()  # shared: most pieces hold none of the values
 _FORM_SETS: dict = {}                    # one object per distinct set of forms (cheap identity checks)
 
 
@@ -1550,7 +1554,7 @@ def _present_each(texts, forms, kind: str) -> list[frozenset]:
         entry = need_from.get(id(checked))
         if entry is None:
             entry = need_from[id(checked)] = (checked, forms - checked)
-        found = frozenset((present & forms) | _substrings_in(text, entry[1]))
+        found = frozenset((present & forms) | _substrings_in(text, entry[1])) or _NONE_PRESENT
         _PRESENCE[key] = (forms, found)
         _PRESENCE.move_to_end(key)
         out.append(found)
@@ -1585,6 +1589,8 @@ def present_in_views(views: list[str], values) -> set[str]:
 
 _SEG_DONE: OrderedDict = OrderedDict()   # key -> (rewritten piece, counts per rule)
 SEG_CACHE_SIZE = 50_000
+SEG_CACHE_BYTES = 32_000_000   # of rewritten pieces kept (a piece can be tens of kilobytes)
+_seg_bytes = 0
 
 
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
@@ -1650,10 +1656,12 @@ def _replace_piece(piece, marks, kind, counts, labels, bare, limit_at) -> bytes:
             if out == before:
                 break
         hit = (out, tuple(done.items()))
-        if not bare:
+        if not bare and len(out) <= SEG_CACHE_BYTES // 8:
+            global _seg_bytes
             _SEG_DONE[key] = hit
-            while len(_SEG_DONE) > SEG_CACHE_SIZE:
-                _SEG_DONE.popitem(last=False)
+            _seg_bytes += len(out)
+            while _SEG_DONE and (len(_SEG_DONE) > SEG_CACHE_SIZE or _seg_bytes > SEG_CACHE_BYTES):
+                _seg_bytes -= len(_SEG_DONE.popitem(last=False)[1][0])
     else:
         _SEG_DONE.move_to_end(key)
     for rule, n in hit[1]:
@@ -1758,7 +1766,8 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                     continue  # PWD=/home/me/project in `env` output: the shell's working folder
                 if rule == "password-assignment" and (_FALLBACK_VARREF.match(secret)
                                                       or _FALLBACK_PW_PLACEHOLDERS.match(secret)
-                                                      or _FALLBACK_CODE.search(m.group(0))):
+                                                      or _FALLBACK_CODE.search(m.group(0))
+                                                      or _FALLBACK_NOT_SECRET.search(m.group(0))):
                     continue
                 found.add((rule, secret))
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
@@ -1954,10 +1963,16 @@ _SSH_BEFORE = re.compile(r"(?:^|[\s;&|(`$])(?:ssh|sftp|mosh|ssh-copy-id)[ \t]+(?
 _REMOTE_PATH_AFTER = re.compile(r":(?:~|/|\./|[A-Za-z0-9._\-]+/)")
 
 
+_COPY_COMMAND = re.compile(r"(?:^|[\s;&|(`$])(?:scp|rsync|sftp|git|rclone|borg|restic)(?=\s)")
+
+
 def _login_not_email(text: str, start: int, end: int) -> bool:
-    before = text[max(0, start - 200):start]
-    return bool(_URL_USER_BEFORE.search(before) or _SSH_BEFORE.search(before)
-                or _REMOTE_PATH_AFTER.match(text, end))
+    before = text[max(text.rfind("\n", 0, start) + 1, start - 300):start]   # this line only
+    if _URL_USER_BEFORE.search(before) or _SSH_BEFORE.search(before):
+        return True
+    # user@host:path, as an argument (after a space or a quote) of scp, rsync, git, ...
+    return bool(_REMOTE_PATH_AFTER.match(text, end) and before[-1:] in (" ", "\t", '"', "'")
+                and _COPY_COMMAND.search(before))
 
 
 def _url_password_spans(text: str) -> set[tuple[int, int]]:
@@ -2032,8 +2047,8 @@ _AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type
                              r"|hint|reset|rule|strength|regex|pattern|mode|kind|format)")
 _AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH)=|\bsshpass\s+-p\s*)"
                         r"['\"]?([^\s'\"]{4,200})")
-# The name before ":" must look like a user name: `date -u +%Y-%m-%dT%H:%M` is not a login.
-_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?[A-Za-z0-9._\-\\+]{1,64}:([^\s'\"@]{4,200})")
+# A "name" that starts with "+" is a format, not a login: `date -u +%Y-%m-%dT%H:%M`.
+_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?(?!\+)[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
 # 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
 # that long have known formats gitleaks already finds (JWTs, keys).
 # "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
@@ -2068,8 +2083,8 @@ _AUDIT_PATH = re.compile(r"^(?:~|\.{1,2})?(?:/[A-Za-z0-9_.\-]+)+/?$")
 # Values that are not secrets, whatever the setting is called: algorithm and encoding names
 # (password_hash = sha256), versions and dates (secret_version = 1.2.3, password_changed_at:
 # 2026-01-01), code (lambda:) and SQL placeholders (:api_key, @token, #{token}).
-_AUDIT_NOT_SECRET = re.compile(
-    r"(?i)^(?:sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?"
+_NOT_SECRET_ALTS = (
+    r"sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?"
     r"|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\d+)?|hmac[-_]?sha\d+|[hrep]s(?:256|384|512)"
     r"|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519"
     r"|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2"
@@ -2077,16 +2092,24 @@ _AUDIT_NOT_SECRET = re.compile(
     r"|v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
     r"|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?"
     # code and SQL placeholders: names made of letters only ("@dmin123" is a password)
-    r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?)$")
-# An unquoted "value" that is the start of a call spread over several lines
-# (SECRET_RX = <module>.<function>( ... ): code, not a password.
-_AUDIT_OPEN_CALL = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\($")
+    r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?"
+    # the start of a call that goes on over the next lines: SECRET_RX = module.function(
+    r"|[a-z_][a-z0-9_.]*\(")
+_AUDIT_NOT_SECRET = re.compile(r"(?i)^(?:" + _NOT_SECRET_ALTS + r")$")
+# The same for the password rule, in gitleaks.toml too (tested equal): only an UNQUOTED
+# value at the end of the match, right after the first ":" or "=". A quoted value is a
+# real string and is always redacted.
+_FALLBACK_NOT_SECRET = re.compile(r"(?i)^[^:=]*[:=][ \t]{0,3}(?:" + _NOT_SECRET_ALTS + r")[\r\n]?$")
 
 
 def not_a_secret_value(value: str) -> bool:
-    """True for values that are not secrets whatever the setting is called (see
-    _AUDIT_NOT_SECRET and _AUDIT_OPEN_CALL). A fixed test of the value itself."""
-    return bool(_AUDIT_NOT_SECRET.match(value) or _AUDIT_OPEN_CALL.match(value))
+    """True for values that are not secrets whatever the setting is called: algorithm and
+    encoding names, versions, dates, code and SQL placeholders (_NOT_SECRET_ALTS). Used by
+    the loose patterns, and to decide what is remembered (learnable); a value a rule finds
+    in quotes is still redacted where it stands."""
+    return bool(_AUDIT_NOT_SECRET.match(value))
+
+
 # SSH public keys ("ssh-ed25519 AAAAC3Nza...") and key fingerprints ("SHA256:...") are public.
 _SSH_PUBLIC_BLOB = ("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNz", "AAAAInNrLWVj")
 _FINGERPRINT_BEFORE = "SHA256:"   # followed by exactly 43 characters (an unpadded SHA-256)
@@ -2111,9 +2134,6 @@ _AUDIT_NEXT_LINE = re.compile(r"(?im)^[ \t>*\-#]*(?:pass(?:word|phrase)|passwd)[
 _AUDIT_COOKIE = re.compile(r"(?i)(?:\b(?:set-cookie|cookie)[\"']?[ \t]*:|(?<=\s)(?:-b|--cookie)[ \t])[ \t]*[\"']?([^\r\n\"']{8,4000})")
 _COOKIE_PAIR = re.compile(r"(?:^|;)[ \t]*([A-Za-z0-9_.\-]{1,64})=([^;\s\"']{16,2000})")
 _COOKIE_NAME = re.compile(r"(?i)sess|sid$|auth|token|jwt|csrf|xsrf|login|remember|secret")
-
-
-_PASSWORD_LIKE_RULES = frozenset({"password-assignment", "password-like", "possible-password"})
 
 
 def _entropy(value: str) -> float:
@@ -2515,12 +2535,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     original = body
     counts: Counter = Counter()
     known_set = set(known)
-    # A learned value that is a word of the API (API_WORDS), or that the password rules no
-    # longer take for a secret (an algorithm name, a version, the start of a call: values
-    # learned by an earlier version), is not applied.
+    # A learned value that is a word of the API (API_WORDS) is not a secret.
     known_hits = [("known-secret", s) for s in known] + [
-        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow
-        and not (r in _PASSWORD_LIKE_RULES and not_a_secret_value(s))]
+        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow]
     # Which listed or learned values are in the body at all (cached per piece of the body).
     forms_of = {h: encodings(h[1]) for h in known_hits}
     there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
@@ -2584,8 +2601,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         _note(f"loose patterns failed: {str(e)[:80]}")
     # A finding that is a word of the API (an image's source type names its encoding) is
     # not a secret: redacting it everywhere would break the request. Listed values still are.
-    hits = [(r, s) for r, s in hits if s not in API_WORDS
-            and not (r in _PASSWORD_LIKE_RULES and not_a_secret_value(s))]
+    hits = [(r, s) for r, s in hits if s not in API_WORDS]
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.
@@ -3107,7 +3123,8 @@ SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the optio
 WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
 WORKER_MAX_AUTO = 6
 PLACED_MAX = 10_000          # conversations whose worker is remembered
-PLACED_RECENT = 1800         # a conversation counts towards its worker's load this long (seconds)
+SMALL_BODY = 16_384          # smaller requests go to any free worker and are not counted as load
+LOAD_HALF_LIFE = 600         # seconds after which bytes a worker scanned count half
 _AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
 
 
@@ -3238,7 +3255,10 @@ class WorkerPool:
         self.workers: list[ScanWorker] = []
         self.dispatchers: list = []
         self.busy: list[int] = []                      # scans in progress or queued, per worker
-        self.placed: OrderedDict[int, tuple] = OrderedDict()   # conversation -> (its worker, last used)
+        self.placed: OrderedDict[int, int] = OrderedDict()   # conversation -> its worker
+        self.load: list[float] = []                    # bytes scanned lately, per worker (decays)
+        self.load_at: list[float] = []
+        self._next = 0
 
     def resize(self, n: int) -> None:
         if n == len(self.workers):
@@ -3247,6 +3267,7 @@ class WorkerPool:
         self.stop()
         self.workers = [ScanWorker(i) for i in range(n)]
         self.busy, self.placed = [0] * n, OrderedDict()
+        self.load, self.load_at = [0.0] * n, [0.0] * n
         self.dispatchers = [cf.ThreadPoolExecutor(1, thread_name_prefix=f"ai-dlp-worker-{i}") for i in range(n)]
         if n:
             marker_key()   # created once here, before the workers read it
@@ -3267,38 +3288,43 @@ class WorkerPool:
             d.shutdown(wait=False)
         self.workers, self.dispatchers = [], []
 
-    def place(self, key: int) -> int:
-        """The worker for a conversation: the one it used before (its caches are there),
-        else the one with the fewest scans in progress and, among those, the fewest
-        conversations in the last PLACED_RECENT seconds. (Sessions usually start one at a
-        time, with nothing in progress: by scans in progress alone they all went to
-        worker 0.)"""
+    def _load_now(self, w: int, now: float) -> float:
+        return self.load[w] * 0.5 ** ((now - self.load_at[w]) / LOAD_HALF_LIFE)
+
+    def place(self, key: int, size: int = SMALL_BODY) -> int:
+        """The worker for a request of size bytes. A conversation keeps the worker it used
+        before (its caches are there); a new one goes to the worker with the fewest scans
+        in progress and, among those, the fewest bytes scanned lately. (Sessions usually
+        start one at a time with nothing in progress: by scans in progress alone they
+        all went to worker 0.) Small requests (heartbeats, telemetry: most of what an
+        agent sends) are cheap anywhere: they go to any worker with the fewest scans in
+        progress, and neither get a place nor count as load, or they would decide where
+        the sessions go."""
+        n = len(self.workers)
+        if size < SMALL_BODY:
+            self._next = (self._next + 1) % n
+            return min(range(n), key=lambda w: (self.busy[w], (w - self._next) % n))
         now = time.monotonic()
-        hit = self.placed.get(key)
-        if hit is not None:
-            i = hit[0]
-        else:
-            recent = [0] * len(self.workers)
-            for k in reversed(self.placed):   # most recently used first
-                w, used = self.placed[k]
-                if now - used > PLACED_RECENT:
-                    break
-                recent[w] += 1
-            i = min(range(len(self.workers)), key=lambda w: (self.busy[w], recent[w], w))
-        self.placed[key] = (i, now)
+        i = self.placed.get(key)
+        if i is None or i >= n:
+            i = min(range(n), key=lambda w: (self.busy[w], self._load_now(w, now), w))
+            self.placed[key] = i
+            while len(self.placed) > PLACED_MAX:
+                self.placed.popitem(last=False)
         self.placed.move_to_end(key)
-        while len(self.placed) > PLACED_MAX:
-            self.placed.popitem(last=False)
+        self.load[i], self.load_at[i] = self._load_now(i, now) + size, now
         return i
 
     async def scan(self, key: int, job: dict) -> dict:
-        i = self.place(key)
+        i = self.place(key, len(job["body"]))
+        # (Kept in local names: resize() replaces these lists while this scan is running.)
+        busy, dispatcher, worker = self.busy, self.dispatchers[i], self.workers[i]
         loop = asyncio.get_running_loop()
-        self.busy[i] += 1
+        busy[i] += 1
         try:
-            return await loop.run_in_executor(self.dispatchers[i], self.workers[i].scan, job)
+            return await loop.run_in_executor(dispatcher, worker.scan, job)
         finally:
-            self.busy[i] -= 1
+            busy[i] -= 1
 
 
 def _release_memory() -> None:
