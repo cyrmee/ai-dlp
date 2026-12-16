@@ -111,26 +111,10 @@ pub fn window(text: &[u8]) -> Result<Cow<'_, [u8]>, crate::pyre::Error> {
     })
 }
 
-/// `candidate in text`, both in surrogatepass form.
+/// `candidate in text`, both in surrogatepass form (UTF-8 and a surrogate's 3-byte form
+/// are self-synchronizing: a byte match is a match of whole characters).
 fn contains(text: &[u8], candidate: &[u8]) -> bool {
-    if candidate.is_empty() {
-        return true;
-    }
-    match (std::str::from_utf8(text), std::str::from_utf8(candidate)) {
-        (Ok(t), Ok(c)) => t.contains(c),
-        _ => {
-            let first = candidate[0];
-            let mut from = 0;
-            while let Some(p) = text[from..].iter().position(|&b| b == first) {
-                let at = from + p;
-                if text[at..].starts_with(candidate) {
-                    return true;
-                }
-                from = at + 1;
-            }
-            false
-        }
-    }
+    memchr::memmem::find(text, candidate).is_some()
 }
 
 // ---------------------------------------------------------------- the process

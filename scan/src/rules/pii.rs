@@ -143,7 +143,7 @@ fn url_password_spans(text: &[u8]) -> Result<HashSet<(usize, usize)>, ScanError>
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 /// `_pii_candidates(text)`: (rule, value) for every match that passes its checks.

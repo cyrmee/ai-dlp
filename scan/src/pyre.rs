@@ -30,6 +30,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
@@ -48,6 +49,11 @@ pub const ASCII: u32 = 256;
 
 /// Largest repeat count PCRE2 accepts (Python allows more; no ai_dlp pattern needs it).
 const MAX_REPEAT: u32 = 65_535;
+/// Deepest group nesting parsed. Parsing and writing recurse once or twice per level, so
+/// this bounds the stack a pattern takes (static patterns nest a few levels; the value
+/// matcher at most 400, present.rs). PCRE2 is built for 1000 nested parentheses and about
+/// 750 nested `(?:` (scan/.cargo/config.toml); a Python `(?:...)?` is written as one group.
+const MAX_NESTING: usize = 500;
 /// Largest JIT stack one match may use.
 const JIT_STACK: usize = 8 << 20;
 /// Where a surrogate (or escaped byte) is mapped to in a text subject that is not UTF-8.
@@ -636,6 +642,8 @@ struct Parser {
     group_nodes: Vec<Option<Node>>,
     names: HashMap<String, u32>,
     max_cond: u32,
+    /// Alternations open (group nesting), at most `MAX_NESTING`.
+    depth: usize,
 }
 
 impl Parser {
@@ -989,6 +997,16 @@ impl Parser {
 
     /// An alternation (re's _parse_sub).
     fn parse_sub(&mut self, ctx: Ctx) -> Result<Node, Error> {
+        if self.depth >= MAX_NESTING {
+            return err("groups nested too deeply");
+        }
+        self.depth += 1;
+        let out = self.parse_sub_items(ctx);
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_sub_items(&mut self, ctx: Ctx) -> Result<Node, Error> {
         let mut items = vec![self.parse_seq(ctx)?];
         while self.eat('|')? {
             items.push(self.parse_seq(ctx)?);
@@ -1283,6 +1301,7 @@ fn parse(src: Vec<u32>, flags: u32, bytes: bool) -> Result<Parsed, Error> {
         group_nodes: vec![None],
         names: HashMap::new(),
         max_cond: 0,
+        depth: 0,
     };
     // Global flags may only come first (possibly after VERBOSE whitespace and comments).
     let mut flags = flags;
@@ -1463,6 +1482,9 @@ impl Writer {
                 self.out.push(')');
             }
             Node::Group(x) => self.wrap("(", x),
+            // A non-capturing group around what is written as one group already adds
+            // nothing but nesting (PCRE2 allows ~750 nested `(?:`).
+            Node::NonCap(x) if Self::one_group(x) => self.node(x),
             Node::NonCap(x) => self.wrap("(?:", x),
             Node::Atomic(x) => self.wrap("(?>", x),
             Node::Look { behind, neg, inner } => {
@@ -1489,6 +1511,8 @@ impl Writer {
                             self.out.push_str(&t);
                         }
                     }
+                    // Already one group (a Python `(?:...)?`): quantified as it is.
+                    other if Self::one_group(other) => self.node(other),
                     other => self.wrap("(?:", other),
                 }
                 let q = match (min, max) {
@@ -1541,6 +1565,11 @@ impl Writer {
             }
             Node::Fail => self.out.push_str("(?!)"),
         }
+    }
+
+    /// Written as one non-capturing group, `(?:...)`.
+    fn one_group(n: &Node) -> bool {
+        matches!(n, Node::Alt(_) | Node::NonCap(_))
     }
 
     fn wrap(&mut self, open: &str, inner: &Node) {
@@ -1634,7 +1663,14 @@ struct Program {
 
 /// A Python pattern compiled for PCRE2.
 pub struct Rx {
-    node: Node,
+    /// The parsed pattern, which writes each variant's PCRE2 pattern. `shrink` drops it
+    /// (it can take many times PCRE2's compiled size); a variant compiled later parses
+    /// `src` again.
+    node: Mutex<Option<Node>>,
+    /// The pattern's code points, as `encode_codes` writes them, and its flags.
+    src: Box<[u8]>,
+    flags: u32,
+    shrunk: AtomicBool,
     bytes: bool,
     groups: usize,
     names: HashMap<String, u32>,
@@ -1802,6 +1838,7 @@ impl Rx {
 
     /// A pattern given as code points (a str pattern may hold lone surrogates).
     pub fn from_codes(src: Vec<u32>, flags: u32, bytes: bool) -> Result<Rx, Error> {
+        let text = encode_codes(&src).into_boxed_slice();
         let parsed = parse(src, flags, bytes)?;
         let plain = write(
             &parsed.node,
@@ -1825,7 +1862,10 @@ impl Rx {
                 );
         let plane16 = !bytes && names_plane16(&parsed.node);
         let rx = Rx {
-            node: parsed.node,
+            node: Mutex::new(Some(parsed.node)),
+            src: text,
+            flags,
+            shrunk: AtomicBool::new(false),
             bytes,
             groups: parsed.groups as usize,
             names: parsed.names,
@@ -1869,6 +1909,28 @@ impl Rx {
         self.names.get(name).map(|&g| g as usize)
     }
 
+    /// Drops the parsed pattern, keeping the programs compiled so far (each a fraction of
+    /// its size). A program needed later is written from the pattern parsed again then, and
+    /// the parse is dropped again.
+    pub fn shrink(&self) {
+        self.shrunk.store(true, Ordering::Relaxed);
+        *self.node.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// `f` on the parsed pattern (parsed again if `shrink` dropped it).
+    fn with_node<T>(&self, f: impl FnOnce(&Node) -> T) -> Result<T, Error> {
+        let mut node = self.node.lock().unwrap_or_else(|e| e.into_inner());
+        if node.is_none() {
+            let codes = py_chars(&self.src).map(|(_, c)| c.code()).collect();
+            *node = Some(parse(codes, self.flags, self.bytes)?.node);
+        }
+        let out = f(node.as_ref().expect("parsed"));
+        if self.shrunk.load(Ordering::Relaxed) {
+            *node = None;
+        }
+        Ok(out)
+    }
+
     fn program(&self, v: Variant, mapped: bool) -> Result<&Program, Error> {
         let mapped = mapped && self.mapped_differs;
         let i = v as usize * 2 + mapped as usize;
@@ -1879,23 +1941,25 @@ impl Rx {
                     mapped,
                     define: false,
                 };
-                let regex = match compile(&write(&self.node, style, v), self.bytes) {
-                    Ok(r) => r,
-                    // Too large for PCRE2 with every class written in place: write the large
-                    // classes once and call them.
-                    Err(first) => compile(
-                        &write(
-                            &self.node,
-                            Style {
-                                define: true,
-                                ..style
-                            },
-                            v,
-                        ),
-                        self.bytes,
-                    )
-                    .map_err(|e| Error(format!("{first}; with subroutines: {e}")))?,
-                };
+                let regex = self.with_node(|node| {
+                    match compile(&write(node, style, v), self.bytes) {
+                        Ok(r) => Ok(r),
+                        // Too large for PCRE2 with every class written in place: write the
+                        // large classes once and call them.
+                        Err(first) => compile(
+                            &write(
+                                node,
+                                Style {
+                                    define: true,
+                                    ..style
+                                },
+                                v,
+                            ),
+                            self.bytes,
+                        )
+                        .map_err(|e| Error(format!("{first}; with subroutines: {e}"))),
+                    }
+                })??;
                 Ok(Program {
                     regex,
                     locs: Mutex::new(Vec::new()),
@@ -2051,6 +2115,26 @@ impl Rx {
         out.extend_from_slice(&s[last..]);
         Ok(out)
     }
+}
+
+/// Code points as generalized UTF-8: a character's UTF-8, a lone surrogate's 3-byte form
+/// (the surrogatepass form of a text; `py_chars` reads it back).
+pub fn encode_codes(codes: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(codes.len());
+    for &c in codes {
+        match char::from_u32(c) {
+            Some(ch) => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            None => out.extend_from_slice(&[
+                0xE0 | (c >> 12) as u8,
+                0x80 | ((c >> 6) & 0x3F) as u8,
+                0x80 | (c & 0x3F) as u8,
+            ]),
+        }
+    }
+    out
 }
 
 /// Python's `re.escape` for a str pattern (on text; also right for a bytes pattern's latin-1
@@ -2248,5 +2332,43 @@ mod size_tests {
             .unwrap());
         let rx = Rx::bytes(&pattern).expect("and as a bytes pattern");
         assert!(rx.is_match(format!("{}", words[17]).as_bytes()).unwrap());
+    }
+
+    /// 480 nested groups compile: over PCRE2's default limit of 250 (PARENS_NEST_LIMIT is
+    /// 1000 here), within pyre's own 500. Deeper is an error, not a stack overflow. Run on a
+    /// thread with the engine's 16 MiB stack: a debug build takes ~4 KB per level.
+    #[test]
+    fn deep_nesting_compiles() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                for open in ["(", "(?:"] {
+                    let rx = Rx::text(&format!("{}a{}", open.repeat(480), ")?".repeat(480)))
+                        .expect("480 nested groups compile");
+                    assert!(rx.is_match(b"xa").unwrap());
+                }
+                for n in [501, 100_000] {
+                    assert!(Rx::text(&format!("{}a{}", "(".repeat(n), ")".repeat(n))).is_err());
+                }
+            })
+            .expect("a thread")
+            .join()
+            .expect("no panic");
+    }
+
+    /// The release build parses and compiles the deepest pattern pyre accepts on a 2 MB
+    /// stack (Python's main thread has 8 MB).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn deepest_pattern_fits_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| {
+                let p = format!("{}a{}", "(?:".repeat(499), ")?".repeat(499));
+                assert!(Rx::text(&p).unwrap().is_match(b"a").unwrap());
+            })
+            .expect("a thread")
+            .join()
+            .expect("no overflow");
     }
 }

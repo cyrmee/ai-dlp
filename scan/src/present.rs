@@ -29,22 +29,27 @@ pub const SHORT_LEN: usize = pp::SHORT_LEN as usize;
 pub const MARKER_ID_LEN: usize = pp::MARKER_ID_LEN as usize;
 pub const MATCHER_CACHE_SIZE: usize = pp::MATCHER_CACHE_SIZE as usize;
 pub const PRESENCE_CACHE_SIZE: usize = pp::PRESENCE_CACHE_SIZE as usize;
-/// Byte cap of the matcher cache (Python's counts entries only). A matcher is weighed at
-/// `MATCHER_WEIGHT_PER_BYTE` times the bytes of its values: pyre's parsed pattern, PCRE2's
-/// compiled code and its JIT code (measured: 11.2 MB for 5,000 values of 108 KB in all, in
-/// either mode; Python's compiled pattern is 2.8 MB).
+/// Byte cap of the matcher cache (Python's counts entries only), in one shard so a single
+/// matcher may use nearly all of it. A matcher is weighed at `MATCHER_WEIGHT_PER_BYTE`
+/// times the bytes of its values plus 64 KiB: what it keeps once pyre has dropped the parse
+/// (PCRE2's compiled and JIT code, the pattern text). Measured after malloc_trim, 5,000
+/// values: 4-40 ASCII characters (0.11 MB) 1.7 MB, Ethiopic (0.33 MB) 1.8 MB as text and
+/// 2.3 MB as bytes; Python's compiled patterns 2.2, 2.5 and 4.5 MB.
 const MATCHER_CACHE_BYTES: usize = 96 << 20;
-const MATCHER_WEIGHT_PER_BYTE: usize = 112;
+const MATCHER_WEIGHT_PER_BYTE: usize = 16;
 /// Byte cap of the presence cache (Python: "about 15 MB a process when full").
 const PRESENCE_CACHE_BYTES: usize = 16 << 20;
 /// At or below this many forms, `_substrings_in` checks each one as a plain substring.
 const SUBSTRING_LOOP_MAX: usize = 24;
 /// Distinct form sets kept for identity checks (Python's `_FORM_SETS`).
 const FORM_SETS_MAX: usize = 64;
-/// Deepest prefix tree built. Each level nests up to two groups, and PCRE2 refuses more
-/// than 250 nested groups (and Python's own recursion would be at risk far below the
-/// length of such values): deeper trees are refused, and Python scans.
-const MAX_TRIE_DEPTH: usize = 250;
+/// Deepest group nesting of a matcher pattern (as Python's pattern text nests). Python's
+/// own parser stops near 490 (RecursionError, sooner from deeper in a call stack; measured
+/// on 3.12 and 3.14: a chain of 492 values that are prefixes of each other, or 246 levels
+/// that also branch). pyre writes at most two PCRE2 groups per Python group, within
+/// PCRE2's PARENS_NEST_LIMIT of 1000 (scan/.cargo/config.toml). Deeper patterns are
+/// refused, and Python scans.
+const MAX_NESTING: usize = 400;
 
 /// A set of values or forms, sorted (the order only makes results reproducible).
 pub type FormSet = BTreeSet<Vec<u8>>;
@@ -55,29 +60,7 @@ pub type FormSet = BTreeSet<Vec<u8>>;
 /// strings: UTF-8 (and a surrogate's 3-byte form) is self-synchronizing, so a match of
 /// whole characters never starts inside another character.
 pub fn find_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    let n = needle.len();
-    if n == 0 {
-        return true;
-    }
-    if n > hay.len() {
-        return false;
-    }
-    let (first, last) = (needle[0], needle[n - 1]);
-    let end = hay.len() - n;
-    let mut i = 0;
-    while i <= end {
-        match hay[i..=end].iter().position(|&b| b == first) {
-            None => return false,
-            Some(k) => {
-                i += k;
-                if hay[i + n - 1] == last && &hay[i..i + n] == needle {
-                    return true;
-                }
-                i += 1;
-            }
-        }
-    }
-    false
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 // --- contains_secret ----------------------------------------------------------------------
@@ -254,7 +237,7 @@ impl Trie {
 
     /// `build(node)` of `_trie_rx`.
     fn build(&self, mut n: usize, out: &mut Vec<u32>, depth: usize) -> Result<(), ScanError> {
-        if depth > MAX_TRIE_DEPTH {
+        if depth > MAX_NESTING {
             return Err(ScanError::refused(
                 "the values' prefix tree is too deep for the regex engine",
             ));
@@ -375,29 +358,41 @@ pub fn pattern(
     if find_all {
         push_str(&mut out, "))");
     }
+    if nesting(&out) > MAX_NESTING {
+        return Err(ScanError::refused(
+            "the values' prefix tree nests deeper than the regex engines compile",
+        ));
+    }
     Ok(out)
+}
+
+/// The deepest group nesting of a matcher pattern: unescaped parentheses (every value
+/// character is escaped as `re.escape` does, and no fixed piece has a parenthesis inside a
+/// character class).
+fn nesting(pattern: &[u32]) -> usize {
+    let (mut depth, mut deepest, mut escaped) = (0usize, 0usize, false);
+    for &c in pattern {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' as u32 {
+            escaped = true;
+        } else if c == '(' as u32 {
+            depth += 1;
+            deepest = deepest.max(depth);
+        } else if c == ')' as u32 {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    deepest
 }
 
 /// A pattern's text as Python holds it: a text pattern in surrogatepass form, a bytes
 /// pattern as its bytes.
 pub fn pattern_bytes(codes: &[u32], mode: Mode) -> Vec<u8> {
-    let mut out = Vec::with_capacity(codes.len());
-    for &c in codes {
-        match (mode, char::from_u32(c)) {
-            (Mode::Bytes, _) => out.push(c as u8),
-            (Mode::Text, Some(ch)) => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-            }
-            // A lone surrogate: its 3-byte form.
-            (Mode::Text, None) => out.extend_from_slice(&[
-                0xE0 | (c >> 12) as u8,
-                0x80 | ((c >> 6) & 0x3F) as u8,
-                0x80 | (c & 0x3F) as u8,
-            ]),
-        }
+    match mode {
+        Mode::Bytes => codes.iter().map(|&c| c as u8).collect(),
+        Mode::Text => pyre::encode_codes(codes),
     }
-    out
 }
 
 // --- the matcher ----------------------------------------------------------------------------
@@ -430,7 +425,7 @@ fn sorted_set(values: &[Vec<u8>]) -> Vec<Vec<u8>> {
 fn matchers() -> &'static Lru<MatcherKey, Arc<Matcher>> {
     static C: OnceLock<Lru<MatcherKey, Arc<Matcher>>> = OnceLock::new();
     C.get_or_init(|| {
-        Lru::new(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
+        Lru::single_shard(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
             let bytes: usize = [&k.numbers, &k.short, &k.long]
                 .iter()
                 .flat_map(|vs| vs.iter())
@@ -478,6 +473,8 @@ impl Matcher {
         )?;
         // A pattern that does not compile is an error, never cached.
         let rx = Rx::from_codes(codes, pyre::DOTALL, mode == Mode::Bytes)?;
+        // Keep the compiled program, not the parse (many times its size).
+        rx.shrink();
         let m = Arc::new(Matcher { rx, mode, find_all });
         matchers().insert(key, m.clone());
         Ok(m)
@@ -527,6 +524,7 @@ pub fn present_values<'a>(
         return Ok(found);
     }
     let m = Matcher::new(&numbers, &short, &long, Mode::Text, true, false, labels)?;
+    let mut needles = None;
     for text in texts {
         let text = text.as_ref();
         let mut hits = FormSet::new();
@@ -540,9 +538,13 @@ pub fn present_values<'a>(
         // A value may also sit inside a longer one found at the same position (a FIN
         // inside a grouped FAN, a short value inside a long one): checked one by one.
         if !hits.is_empty() {
+            let needles = needles.get_or_insert_with(|| Needles::new(&values));
             let mut inner = Vec::new();
-            for v in values.difference(&hits) {
-                if hits.iter().any(|h| find_bytes(h, v)) && contains_secret(text, v)? {
+            for (v, finder) in values.iter().zip(&needles.0) {
+                if !hits.contains(v)
+                    && inside_any(finder, v.len(), &hits)
+                    && contains_secret(text, v)?
+                {
                     inner.push(v.clone());
                 }
             }
@@ -553,9 +555,36 @@ pub fn present_values<'a>(
     Ok(found)
 }
 
+/// A substring searcher for each member of a set, in the set's order, built once: memmem's
+/// setup costs more than searching a value-sized text, and the "inside a longer one"
+/// checks search thousands of values in each hit.
+struct Needles(Vec<memchr::memmem::Finder<'static>>);
+
+impl Needles {
+    fn new(set: &FormSet) -> Needles {
+        Needles(
+            set.iter()
+                .map(|f| memchr::memmem::Finder::new(f).into_owned())
+                .collect(),
+        )
+    }
+}
+
+/// `any(v in h for h in hits)` for a `v` that is not one of `hits`: only a longer hit can
+/// hold it.
+fn inside_any(finder: &memchr::memmem::Finder, v_len: usize, hits: &FormSet) -> bool {
+    hits.iter()
+        .any(|h| h.len() > v_len && finder.find(h).is_some())
+}
+
 /// The forms found as group 1 of a find-all matcher of `forms` (as plain substrings), plus
 /// the forms inside a longer form found at the same position, checked one by one.
-fn by_matcher(text: &[u8], forms: &FormSet, m: &Matcher) -> Result<FormSet, ScanError> {
+fn by_matcher(
+    text: &[u8],
+    forms: &FormSet,
+    needles: &OnceLock<Needles>,
+    m: &Matcher,
+) -> Result<FormSet, ScanError> {
     let mut found = FormSet::new();
     for caps in m.matches(text)? {
         if let Some((a, b)) = caps.get(1) {
@@ -563,12 +592,16 @@ fn by_matcher(text: &[u8], forms: &FormSet, m: &Matcher) -> Result<FormSet, Scan
         }
     }
     if !found.is_empty() {
+        let needles = needles.get_or_init(|| Needles::new(forms));
         let inner: Vec<Vec<u8>> = forms
             .iter()
-            .filter(|f| {
-                !found.contains(*f) && found.iter().any(|g| find_bytes(g, f)) && find_bytes(text, f)
+            .zip(&needles.0)
+            .filter(|(f, finder)| {
+                !found.contains(*f)
+                    && inside_any(finder, f.len(), &found)
+                    && finder.find(text).is_some()
             })
-            .cloned()
+            .map(|(f, _)| f.clone())
             .collect();
         found.extend(inner);
     }
@@ -588,7 +621,7 @@ pub fn present_anywhere(
     }
     let long: Vec<Vec<u8>> = forms.iter().cloned().collect();
     let m = Matcher::new(&[], &[], &long, Mode::Text, true, false, labels)?;
-    by_matcher(text, forms, &m)
+    by_matcher(text, forms, &OnceLock::new(), &m)
 }
 
 // --- per piece, cached --------------------------------------------------------------------
@@ -597,6 +630,7 @@ pub fn present_anywhere(
 struct Forms {
     set: FormSet,
     matcher: OnceLock<Arc<Matcher>>,
+    needles: OnceLock<Needles>,
 }
 
 impl Forms {
@@ -604,6 +638,7 @@ impl Forms {
         Forms {
             set,
             matcher: OnceLock::new(),
+            needles: OnceLock::new(),
         }
     }
 
@@ -637,7 +672,7 @@ impl Forms {
                 .collect());
         }
         let m = self.matcher(mode, labels)?;
-        by_matcher(text, &self.set, &m)
+        by_matcher(text, &self.set, &self.needles, &m)
     }
 }
 
@@ -964,10 +999,36 @@ mod tests {
 
     #[test]
     fn deep_tries_are_refused() {
-        let words: Vec<Vec<u8>> = (1..400).map(|n| vec![b'a'; n]).collect();
         let labels = BTreeSet::new();
-        let err = pattern(&[], &[], &words, Mode::Text, true, false, &labels).unwrap_err();
-        assert!(!err.is_raise());
+        for depth in [MAX_NESTING, 5_000] {
+            let words: Vec<Vec<u8>> = (1..=depth).map(|n| vec![b'a'; n]).collect();
+            let err = pattern(&[], &[], &words, Mode::Text, true, false, &labels).unwrap_err();
+            assert!(!err.is_raise());
+        }
+    }
+
+    /// A chain of 390 values that are prefixes of each other (one group per level) compiles
+    /// and matches. On a thread with the engine's 16 MiB stack: a debug build takes ~4 KB
+    /// of stack per level (release: pyre::size_tests::deepest_pattern_fits_a_small_stack).
+    #[test]
+    fn deep_tries_compile() {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| {
+                let words: Vec<Vec<u8>> = (1..=390).map(|n| vec![b'a'; n]).collect();
+                let text = [b"x ".as_slice(), &[b'a'; 200], b" y"].concat();
+                let found = present_values(
+                    &[text],
+                    words.iter().map(|w| w.as_slice()),
+                    &Labels::default(),
+                )
+                .unwrap();
+                // values shorter than SHORT_LEN are whole words only: none here
+                assert_eq!(found.len(), 200 - (SHORT_LEN - 1));
+            })
+            .expect("a thread")
+            .join()
+            .expect("no panic");
     }
 
     #[test]

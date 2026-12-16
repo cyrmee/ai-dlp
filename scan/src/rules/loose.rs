@@ -82,7 +82,7 @@ const TOKEN_LIKE: &str = "token-like";
 // ---------------------------------------------------------------- small helpers
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 /// `s.rstrip(chars)` for ASCII `chars`.

@@ -1633,6 +1633,29 @@ class PresenceParity(unittest.TestCase):
                     self.assertEqual(got, want, (i, vs, subject, as_bytes, find_all, markers_first))
         self.assertGreater(matched, 5000)
 
+    def test_deep_prefix_chains(self):
+        """Values that are prefixes of each other nest one group per level (two when each
+        level also branches). 130 levels match like Python; deeper than the engines compile
+        is refused (ValueError, never PythonRaises), never a crash or an empty answer."""
+        for n in (130, 390):
+            for branch in (False, True):
+                if branch and n > 200:
+                    continue        # two groups per level: Python itself stops near 246 levels
+                values = ["a" * k for k in range(1, n + 1)] + (["a" * k + "b" for k in range(n)] if branch else [])
+                texts = [" ".join(["a" * 60, "a" * 125 + "b", "a" * n, "x"])]
+                want = sorted(wtf8(v) for v in dlp.present_values(texts, values))
+                self.assertGreater(len(want), 50)
+                got = sorted(map(bytes, self.p.present_values([wtf8(t) for t in texts], [wtf8(v) for v in values], self.labels())))
+                self.assertEqual(got, want, (n, branch))
+                split = dlp._split(set(values))
+                self.assertEqual(self.rust_finditer(split, False, False, False, wtf8(texts[0])),
+                                 self.py_finditer(dlp._matcher(*split, as_bytes=False), texts[0], False), (n, branch))
+        for n in (420, 5000):
+            values = [wtf8("a" * k) for k in range(1, n + 1)]
+            with self.assertRaises(ValueError) as got:
+                self.p.present_values([wtf8("a" * 50)], values, self.labels())
+            self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
     def test_matcher_pattern_text_on_every_case(self):
         """The pattern text equals Python's for every case's values (both modes, every option)."""
         for cid, body, texts, values in self.cases():
@@ -1874,6 +1897,57 @@ class PerfParity(unittest.TestCase):
             return sorted(map(bytes, self.p.present_values(raw_texts, raw_values, labels)))
         self.check("present_values 2 MB, 5,000 values", [], rust_values, python_values)
         self.assertGreater(len(python_values()), 100)
+    def long_values(self, n=5000):
+        r = random.Random(78)
+        return sorted({"".join(r.choice(string.ascii_letters + string.digits + "_-") for _ in range(r.randint(200, 400)))
+                       for _ in range(n)})
+
+    def test_matcher_repeated_calls_5000_long_values(self):
+        """5,000 values of 200-400 characters (JWT-sized learned values), each call made 5
+        times with the caches kept: the matcher is compiled once and stays cached (it used to
+        be too heavy for a shard of the cache and was compiled on every call)."""
+        values = self.long_values()
+        picks = self.rng.sample(values, 5)
+        text = " ".join(self.word() for _ in range(200)) + " " + " ".join(picks)
+        raw_values, labels = [wtf8(v) for v in values], sorted(dlp.MARKER_LABELS)
+        forms = [dlp._utf8(v) for v in values]
+        for name, rust, python in (
+                ("substrings_in text", lambda: sorted(map(bytes, self.p.substrings_in(wtf8(text), raw_values, False, labels))),
+                 lambda: sorted(wtf8(v) for v in dlp._substrings_in(text, set(values)))),
+                ("substrings_in bytes", lambda: sorted(map(bytes, self.p.substrings_in(dlp._utf8(text), forms, True, labels))),
+                 lambda: sorted(dlp._substrings_in(dlp._utf8(text), set(forms)))),
+                ("present_values", lambda: sorted(map(bytes, self.p.present_values([wtf8(text)], raw_values, labels))),
+                 lambda: sorted(wtf8(v) for v in dlp.present_values([text], values)))):
+            clear_python_presence_caches()
+            self.p.clear_presence_caches()
+            self.check(f"5,000 long values, {name}, 5 calls", [], lambda: [rust() for _ in range(5)], lambda: [python() for _ in range(5)])
+            # caches warm on both sides: Python answers in milliseconds, so must Rust
+            self.check(f"5,000 long values, {name}, 5 more calls", [], lambda: [rust() for _ in range(5)], lambda: [python() for _ in range(5)])
+            self.assertEqual(len(python()), 5, name)
+
+    def test_substring_check_adversarial(self):
+        """24 forms of 2 KB on a 2 MB JSON string of one repeated letter: the substring search
+        must not cost the text's length times the form's (a naive loop took 0.8 s)."""
+        forms = [b"a" * (1998 - i) + b"b" + b"a" * (1 + i) for i in range(24)]     # first and last bytes match everywhere
+        body = json.dumps({"t": "a" * 2_000_000}).encode()
+        labels = sorted(dlp.MARKER_LABELS)
+
+        def python():
+            clear_python_presence_caches()
+            return sorted(dlp.present_in_body(body, forms))
+
+        def rust():
+            self.p.clear_presence_caches()
+            return sorted(map(bytes, self.p.present_in_body(body, forms, labels)))
+        self.check("24 forms of 2 KB in 2 MB of one letter", [], rust, python)
+        quoted = [b'"' + f for f in forms]       # checked on the whole body
+        self.check("24 quoted forms of 2 KB in 2 MB of one letter", [],
+                   lambda: sorted(map(bytes, self.p.present_in_body(body, quoted, labels))),
+                   lambda: sorted(dlp.present_in_body(body, quoted)))
+        text = "a" * 2_000_000
+        self.check("contains_secret 2 KB value in 2 MB of one letter", [],
+                   lambda: [self.p.contains_secret(wtf8(text), f) for f in forms],
+                   lambda: [dlp.contains_secret(text, f.decode()) for f in forms])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
