@@ -646,62 +646,40 @@ class ExtractParity(unittest.TestCase):
     RAISING = ["multipart/mixed; boundary=b; a*=\"''\"", "multipart/mixed; a*=\"'\"", "multipart/form-data; boundary=b; name*=\"utf-8''\"",
                "multipart/mixed;a*=\"x'\" ", "multipart/mixed; boundary=\"b\"; q*=\"'v'\"", "multipart/mixed; x=y; z*=\"a'b'\""]
 
-    def test_python_raising_headers_are_raise_errors(self):
-        """The header shapes that make Python's email parser raise IndexError are ScanError kind
-        Raises (a Python `except Exception` catches them); every other refusal is not."""
+    def test_headers_outside_the_grammar_are_refused_never_raises(self):
+        """Python's email parser raises IndexError on the RAISING headers, and some headers that
+        look like them read fine (a plain parameter of the same name comes first). Rust reads
+        neither: every one is a refusal (ValueError), none is labelled Raises, so the proxy scans
+        with Python. No header Rust rejects is ever called a Python exception."""
         body = b"--b\r\n\r\nhi there\r\n--b--\r\n"
-        for ct in self.RAISING:
-            with self.assertRaises(IndexError, msg=ct):
-                dlp._multipart_views(body, ct)
-            with self.assertRaises(self.p.PythonRaises, msg=ct):
-                self.p.texts_of(body, wtf8(ct))
-        for ct in ["multipart/mixed; boundary=(c)b", "multipart/mixed; boundary=b; x=y\\z", "multipart/mixed; a*0*=utf-8''x",
-                   "multipart/mixed; boundary=b; a*=\"'x\"", "multipart/mixed; boundary=b; a*=\"''x\"", "multipart/mixed; a*=\"''\"; b=c",
-                   "multipart/mixed; a*=\"\u00e9''\"", "multipart/mixed; boundary=\"\"", "multipart/mixed; x==?utf-8?q?x?="]:
+        same_name = ["multipart/mixed; boundary=b; a=1; a*=\"''\"", "multipart/mixed; boundary=\"b\"; boundary*=\"''\"",
+                     "multipart/mixed; a=1; boundary=b; a*=\"x'\"", "multipart/mixed; boundary=b; a=\"1\"; a*=\"'\"",
+                     "multipart/mixed; boundary=b; A=1; a*=\"''\""]
+        for ct in self.RAISING + same_name:
             with self.assertRaises(ValueError, msg=ct) as got:
                 self.p.texts_of(body, wtf8(ct))
             self.assertNotIsInstance(got.exception, self.p.PythonRaises, ct)
-        # a nested part's header counts the same, and the first problem decides
         nested = b"--b\r\nContent-Type: text/plain; a*=\"''\"\r\n\r\nhi\r\n--b--\r\n"
-        with self.assertRaises(IndexError):
-            dlp._multipart_views(nested, "multipart/mixed; boundary=b")
-        with self.assertRaises(self.p.PythonRaises):
-            self.p.texts_of(nested, wtf8("multipart/mixed; boundary=b"))
-        odd_first = b"--b\r\nContent-Type: text/plain; x=(c\r\n\r\nhi\r\n--b\r\nContent-Type: text/plain; a*=\"''\"\r\n\r\nhi\r\n--b--\r\n"
         with self.assertRaises(ValueError) as got:
-            self.p.texts_of(odd_first, wtf8("multipart/mixed; boundary=b"))
+            self.p.texts_of(nested, wtf8("multipart/mixed; boundary=b"))
         self.assertNotIsInstance(got.exception, self.p.PythonRaises)
 
-    def test_raise_detection_is_sound(self):
-        """Whenever Rust says Python raises, Python raises."""
+    def test_no_rejected_header_is_labelled_raises(self):
         rng = random.Random(5)
         atoms = ["a", "x1", "-", "_", "'", "''", "\"", "*", "=", ";", " ", "\t", "%", "b", "utf-8", "0", ".", "\\", "(", ")", ",", "?"]
         body = b"--b\r\n\r\nhi there\r\n--b--\r\n"
-        said = missed = 0
+        refused = 0
         for _ in range(20000):
-            ct = "multipart/mixed" + rng.choice(["; ", ";", "; boundary=b; "]) + "".join(rng.choice(atoms) for _ in range(rng.randint(1, 8)))
+            ct = "multipart/mixed" + rng.choice(["; ", ";", "; boundary=b; ", "; boundary=b; a=1; "]) + "".join(rng.choice(atoms) for _ in range(rng.randint(1, 8)))
             if rng.random() < .5:
                 ct = "multipart/mixed; a*=\"" + "".join(rng.choice(["'", "a", "b", "-", "'", "_"]) for _ in range(rng.randint(0, 6))) + rng.choice(["\"", "\" ", "\";"])
             try:
-                dlp._multipart_views(body, ct)
-                python_raised = False
-            except Exception:
-                python_raised = True
-            try:
                 self.p.texts_of(body, wtf8(ct))
-                rust = "ok"
             except self.p.PythonRaises:
-                rust = "raises"
+                self.fail(f"labelled Raises: {ct!r}")
             except ValueError:
-                rust = "refused"
-            if rust == "raises":
-                said += 1
-                self.assertTrue(python_raised, f"Rust says Python raises, Python does not: {ct!r}")
-            if rust == "ok":
-                self.assertFalse(python_raised, f"Python raises, Rust reads it: {ct!r}")
-            missed += python_raised and rust != "raises"
-        print(f"raise detection: Rust claims {said} headers (all raise in Python); {missed} more raise in Python and are refused")
-        self.assertGreater(said, 300)
+                refused += 1
+        self.assertGreater(refused, 1000)
 
     def test_half_surrogate_and_invalid_utf8_parity(self):
         marker = "[" + "REDACTED" + ":password-like:d28d]"
@@ -1429,21 +1407,30 @@ class LooseParity(unittest.TestCase):
         seen, refused = self.run_all([type("C", (), {"id": f"handmade:{i}", "body": b, "content_type": c}) for i, (b, c) in enumerate(cases)])
         self.assertEqual(refused, [])
 
-    def test_python_raising_multipart_header_falls_back_to_a_plain_view(self):
-        """Python's texts_of raises IndexError on this header, which audit_texts catches; the
-        view is then the plain text (or, for a binary body, its replaced decoding)."""
-        pw = "Zq81" + "xy9w" + "Kd"
-        for ct in ExtractParity.RAISING:
-            for raw in (f"--b\r\n\r\npassword={pw} and the rest\r\n--b--\r\n".encode(),
-                        f"--b\r\n\r\ntoken={pw}Xy7 x\n".encode("latin-1"),
-                        f"--b\r\n\r\npassword={pw}}} secret={pw}!\r\n".encode()):
-                with self.assertRaises(Exception):
-                    dlp.texts_of(raw, ct)
-                with self.assertRaises(self.p.PythonRaises):
-                    self.p.texts_of(raw, wtf8(ct))
-                want = self.python(raw, ct)
-                self.assertTrue(want, (ct, raw))
-                self.assertEqual(self.rust(raw, ct), want, (ct, raw))
+    def test_python_raising_multipart_header_is_refused(self):
+        """Python's texts_of raises IndexError on these headers and audit_texts would fall back to
+        a plain view; Rust does not read them, so audit_hits raises (a refusal) and the proxy scans
+        with Python. A same-name plain parameter first makes Python read the header normally
+        (reviewer's cases): Rust refuses those too, instead of guessing."""
+        body = b"--b\r\n\r\npass" + b"word=x7Kd9wQ2\r\n--b--\r\n"
+        cases = ExtractParity.RAISING + ["multipart/mixed; boundary=b; a=1; a*=\"''\"", "multipart/mixed; boundary=\"b\"; boundary*=\"''\"",
+                                         "multipart/mixed; a=1; boundary=b; a*=\"x'\"", "multipart/mixed; boundary=b; a=\"1\"; a*=\"'\"",
+                                         "multipart/mixed; boundary=b; A=1; a*=\"''\""]
+        for ct in cases:
+            self.python(body, ct)        # Python itself answers
+            for raw in (body, body + b"\xff"):
+                with self.assertRaises(ValueError, msg=ct) as got:
+                    self.rust(raw, ct)
+                self.assertNotIsInstance(got.exception, self.p.PythonRaises, ct)
+
+    def test_no_certain_raise_site_is_reachable_from_a_body(self):
+        """The fallback path of audit_texts (Raises caught, plain view) needs a multipart part
+        that makes Python raise: its base64 payload that fails to decode, or a decoded payload
+        that was never set. Neither can be built from a body (tried: empty and truncated base64
+        parts, message/* parts with a transfer encoding), so that path is covered only by the unit
+        test in loose.rs on the error kinds."""
+        body = b"--b\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--b--\r\n"
+        self.assertEqual(self.rust(body, "multipart/mixed; boundary=b"), self.python(body, "multipart/mixed; boundary=b"))
 
     def test_multipart_outside_the_grammar_is_refused(self):
         """A header Rust does not read is not a Python exception: audit_hits raises, never a

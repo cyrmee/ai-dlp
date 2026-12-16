@@ -664,13 +664,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(!e.is_raise(), "{e:?}");
-        // a header that makes Python raise: the plain view follows
-        let got = audit_hits(
-            b"--b\r\n\r\npassword=hunter2xyz\r\n--b--\r\n",
+        // a header that makes Python raise is outside the grammar too: refused, never a plain view
+        let e = audit_hits(
+            &[b"--b\r\n\r\npass".as_slice(), b"word=x7Kd9wQ2\r\n"].concat(),
             b"multipart/mixed; boundary=b; a*=\"''\"",
         )
-        .unwrap();
-        assert_eq!(got.len(), 1, "{got:?}");
+        .unwrap_err();
+        assert!(!e.is_raise(), "{e:?}");
+        // a Raises error is the only kind the multipart fallback catches
+        assert!(ScanError::raises("x").is_raise() && !ScanError::refused("x").is_raise());
     }
 
     #[test]
