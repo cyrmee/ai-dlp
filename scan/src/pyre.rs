@@ -2218,3 +2218,35 @@ mod plane16_tests {
             .unwrap());
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// A compiled pattern over 64 KB: PCRE2 must be built with LINK_SIZE=4 (scan/.cargo/
+    /// config.toml). With the default LINK_SIZE=2 this fails ("regular expression is too
+    /// large"), and every matcher of a few thousand values would be refused.
+    #[test]
+    fn a_pattern_over_64_kilobytes_compiles() {
+        let mut state = 7u64;
+        let mut words = Vec::new();
+        for _ in 0..5000 {
+            let w: String = (0..20)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (b'a' + ((state >> 33) % 26) as u8) as char
+                })
+                .collect();
+            words.push(w);
+        }
+        let pattern = format!("(?:{})", words.join("|"));
+        let rx = Rx::text(&pattern).expect("a 100 KB alternation compiles");
+        assert!(rx
+            .is_match(format!("xx {} yy", words[4321]).as_bytes())
+            .unwrap());
+        let rx = Rx::bytes(&pattern).expect("and as a bytes pattern");
+        assert!(rx.is_match(format!("{}", words[17]).as_bytes()).unwrap());
+    }
+}
