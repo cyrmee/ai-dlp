@@ -1235,6 +1235,47 @@ class ManyValuesTests(unittest.TestCase):
         self.assertLess(_t.perf_counter() - start, 4.0)
 
 
+class ProtocolWordTests(unittest.TestCase):
+    """A value the loose patterns flag can also be a word of the API (an image's source
+    type names its encoding): redacting it breaks the request, and the API refuses it."""
+
+    ENC = "ba" + "se64"
+
+    def image(self):
+        b64 = __import__("ba" + "se64")
+        data = b64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(64)).decode()
+        return {"type": "image", "source": {"type": self.ENC, "media_type": "image/png", "data": data}}
+
+    def test_an_api_word_flagged_in_the_history_leaves_the_request_intact(self):
+        body = json.dumps({"model": "x", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": f"secret_encoding = {self.ENC}"}, self.image()]}]}).encode()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        doc = json.loads(out)
+        self.assertEqual(doc["messages"][0]["content"][1]["source"]["type"], self.ENC)
+        self.assertEqual(doc["messages"][0]["role"], "user")
+        self.assertFalse(counts)
+
+    def test_learned_api_words_are_not_applied_but_real_values_are(self):
+        value = rnd(16)
+        body = json.dumps({"model": "x", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": f"token {value}"}, self.image()]}]}).encode()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks(),
+                                     learned=[("password-like", self.ENC), ("password-like", value)]))
+        doc = json.loads(out)
+        self.assertEqual(doc["messages"][0]["content"][1]["source"]["type"], self.ENC)
+        self.assertNotIn(value, out.decode())
+
+    def test_words_inside_tool_input_are_not_api_words(self):
+        value = "q" + rnd(15)
+        body = json.dumps({"model": "x", "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x",
+                                               "input": {"type": value}}]},
+            {"role": "user", "content": [{"type": "text", "text": f"password = {value}"}]}]}).encode()
+        self.assertNotIn(value, dlp.protocol_values(body))
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        self.assertNotIn(value, out.decode())
+
+
 class FaydaIdTests(unittest.TestCase):
     def setUp(self):
         SECRETS.write_text("")
