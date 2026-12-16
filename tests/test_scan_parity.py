@@ -894,6 +894,20 @@ class GitleaksParity(unittest.TestCase):
                 t = "".join(rng.choice(alphabet) for _ in range(size))
                 self.assertEqual(from_wtf8(self.p.gitleaks_text(wtf8(t))), dlp.gitleaks_text(t), (size, alphabet))
 
+    def test_window_refuses_a_lone_surrogate_next_to_plane_16(self):
+        """The refusal of the regex engine is an error, never a text with the blank-line
+        split skipped (which would differ from Python's)."""
+        def text(mid):
+            return "ab \n\n" * 8000 + mid + "\n\n" + "ab \n\n" * 8000
+        bad = text("\udcff \U0010f800")
+        with self.assertRaises(ValueError):
+            self.p.gitleaks_text(wtf8(bad))
+        with self.assertRaises(OSError):        # Other: Python scans, no built-in rules
+            self.scan(self.CMD, [bad])
+        for mid in ("\udcff x", "\U0010f800 x"):
+            t = text(mid)
+            self.assertEqual(from_wtf8(self.p.gitleaks_text(wtf8(t))), dlp.gitleaks_text(t))
+
     def test_findings_match_python(self):
         texts = [t for c in corpus_cases() + fuzz_cases(31, 200) for t in python_texts(c)]
         if os.environ.get("AI_DLP_TEST_GITLEAKS"):

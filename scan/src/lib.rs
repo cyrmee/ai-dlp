@@ -430,8 +430,9 @@ mod parity {
     }
 
     #[pyfunction]
-    fn gitleaks_text<'py>(py: Python<'py>, text: &[u8]) -> Bound<'py, PyBytes> {
-        bytes(py, &gitleaks::window(text))
+    fn gitleaks_text<'py>(py: Python<'py>, text: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let w = gitleaks::window(text).map_err(value_error)?;
+        Ok(bytes(py, &w))
     }
 
     /// One runner (cache and process limit) per command and timeout, so that calls share them.

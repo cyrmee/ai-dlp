@@ -57,11 +57,14 @@ fn find_newline(seg: &[u8], offs: &[usize], start: usize, stop: usize) -> Option
 
 /// `gitleaks_text(text)`: the text as it is sent to gitleaks. Lengths and positions are in
 /// Python characters.
-pub fn window(text: &[u8]) -> Cow<'_, [u8]> {
+///
+/// An error is the regex engine refusing the text (see pyre.rs); Python's version cannot
+/// fail, so the caller must not scan with the built-in rules but let Python scan.
+pub fn window(text: &[u8]) -> Result<Cow<'_, [u8]>, crate::pyre::Error> {
     if py_len(text) * 4 <= STRETCH {
-        return Cow::Borrowed(text);
+        return Ok(Cow::Borrowed(text));
     }
-    let blanks = blank_line().find_iter(text).unwrap_or_default();
+    let blanks = blank_line().find_iter(text)?;
     let mut out: Vec<u8> = Vec::with_capacity(text.len() + text.len() / 4);
     let (mut pos, mut changed) = (0, false);
     for (a, b) in blanks.into_iter().chain([(text.len(), text.len())]) {
@@ -101,11 +104,11 @@ pub fn window(text: &[u8]) -> Cow<'_, [u8]> {
         out.extend_from_slice(&text[a..b]);
         pos = b;
     }
-    if changed {
+    Ok(if changed {
         Cow::Owned(out)
     } else {
         Cow::Borrowed(text)
-    }
+    })
 }
 
 /// `candidate in text`, both in surrogatepass form.
@@ -331,15 +334,31 @@ impl Runner {
                 // The chunk is built only once a process may start: waiting workers hold none.
                 let _permit = self.limit.acquire();
                 let mut joined: Vec<u8> = Vec::new();
+                let mut refused = None;
                 for (k, t) in chunks[i].iter().enumerate() {
                     if k > 0 {
                         joined.extend_from_slice(b"\n\n");
                     }
-                    joined.extend_from_slice(&window(t));
+                    match window(t) {
+                        Ok(w) => joined.extend_from_slice(&w),
+                        Err(e) => {
+                            refused = Some(e);
+                            break;
+                        }
+                    }
                 }
-                let data = Arc::new(py_utf8(&joined));
-                drop(joined);
-                self.run(data, config)
+                match refused {
+                    // Not a gitleaks failure: Python's gitleaks_text cannot fail, so the
+                    // built-in rules must not stand in; the proxy scans with Python.
+                    Some(e) => Err(GitleaksError::Other(format!(
+                        "regular expression engine error: {e}"
+                    ))),
+                    None => {
+                        let data = Arc::new(py_utf8(&joined));
+                        drop(joined);
+                        self.run(data, config)
+                    }
+                }
             };
             if r.is_err() {
                 failed.store(true, Ordering::SeqCst);
@@ -365,7 +384,11 @@ impl Runner {
 
     /// `Gitleaks.run`: (rule id, secret, match) for every finding in `data` (what gitleaks
     /// reads on stdin).
-    fn run(&self, data: Arc<Vec<u8>>, config: Option<&Path>) -> Result<Vec<Finding>, GitleaksError> {
+    fn run(
+        &self,
+        data: Arc<Vec<u8>>,
+        config: Option<&Path>,
+    ) -> Result<Vec<Finding>, GitleaksError> {
         use GitleaksError::{Other, Scan};
         let Some((program, rest)) = self.cmd.split_first() else {
             return Err(Other("gitleaks command is empty".to_string()));
@@ -477,7 +500,8 @@ fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
     if py_chars(text.as_bytes()).all(|(_, c)| matches!(c, PyChar::Char(c) if c.is_whitespace())) {
         return Ok(Vec::new());
     }
-    let bad = || GitleaksError::Other("gitleaks wrote a report that is not JSON findings".to_string());
+    let bad =
+        || GitleaksError::Other("gitleaks wrote a report that is not JSON findings".to_string());
     // json::parse sniffs the encoding of bytes; Python parses this as a str.
     if text.starts_with('\u{feff}') || raw.iter().take(4).any(|&b| b == 0) {
         return Err(bad());
@@ -526,13 +550,13 @@ mod tests {
     #[test]
     fn short_texts_are_not_windowed() {
         let t = "abc\n\ndef".repeat(100);
-        assert!(matches!(window(t.as_bytes()), Cow::Borrowed(_)));
+        assert!(matches!(window(t.as_bytes()).unwrap(), Cow::Borrowed(_)));
     }
 
     #[test]
     fn long_stretch_becomes_overlapping_windows() {
         let t = "x".repeat(40_000);
-        let w = window(t.as_bytes()).into_owned();
+        let w = window(t.as_bytes()).unwrap().into_owned();
         let parts: Vec<&[u8]> = w.split(|&b| b == b'\n').filter(|p| !p.is_empty()).collect();
         assert!(parts.len() > 2);
         assert_eq!(parts[0].len(), WINDOW - SLACK);
