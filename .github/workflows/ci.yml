@@ -61,7 +61,8 @@ jobs:
       - name: build the module
         run: python scan/build.py --features parity
       - name: cargo test
-        run: cargo test --manifest-path scan/Cargo.toml
+        working-directory: scan
+        run: cargo test
       - name: parity tests
         shell: bash
         env:

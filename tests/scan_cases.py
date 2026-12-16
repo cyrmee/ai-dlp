@@ -103,8 +103,8 @@ def python_outcome(case: Case, gitleaks=None) -> Outcome:
 
 
 def python_result(case: Case, gitleaks=None) -> "Outcome | Exception":
-    """python_outcome, or the exception redact() raised (the proxy falls back to a simpler
-    scan then; the engine is expected to report an error for the same cases)."""
+    """python_outcome, or the exception redact() raised, so a loop over many cases can
+    report every failure instead of stopping at the first."""
     try:
         return python_outcome(case, gitleaks)
     except Exception as e:      # noqa: BLE001

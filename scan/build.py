@@ -26,12 +26,14 @@ def main(argv=None) -> int:
 
     subprocess.run([args.python, str(HERE / "gen_tables.py"), str(HERE / "src" / "pytables.rs")], check=True)
 
-    cmd = ["cargo", "build", "--release", "--manifest-path", str(HERE / "Cargo.toml")]
+    cmd = ["cargo", "build", "--release"]
     if args.features:
         cmd += ["--features", args.features]
     # An extension module must not link libpython (manylinux, and the Python it is loaded into).
     env = dict(os.environ, PYO3_BUILD_EXTENSION_MODULE="1", PYO3_PYTHON=args.python)
-    subprocess.run(cmd, check=True, env=env)
+    # From scan/, so that rustup picks up scan/rust-toolchain.toml (it looks at the current
+    # directory, not at --manifest-path).
+    subprocess.run(cmd, check=True, env=env, cwd=HERE)
 
     target = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")) / "release"
     if os.name == "nt":
