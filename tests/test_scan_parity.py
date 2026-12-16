@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
-                        KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
+                        KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
                         python_texts, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
@@ -1346,6 +1346,145 @@ class PiiParity(unittest.TestCase):
         self.assertEqual(self.p.pii_scan([], ["et-phone"], []), [])
 
 
+class LooseParity(unittest.TestCase):
+    """audit_hits: the loose patterns over a body, in Python's dict order, first hint wins."""
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @staticmethod
+    def cases():
+        return (suite_cases() + corpus_cases() + fuzz_cases(51, 500) + multipart_cases() + multipart_fuzz_cases(52, 1500)
+                + multipart_header_fuzz_cases(53, 1500) + loose_cases(9, 900))
+
+    @staticmethod
+    def python(body, ctype):
+        return [(r, wtf8(v), h) for (r, v), h in dlp.audit_hits(body, ctype).items()]
+
+    def rust(self, body, ctype):
+        return [(r, bytes(v), h) for r, v, h in self.p.audit_hits(body, wtf8(ctype))]
+
+    def run_all(self, cases):
+        """Rust equals Python, run twice (the second from the cache); Rust refuses (ValueError)
+        only for multipart headers. Returns {rule: cases with a result}, the refused ids and
+        how many results there were per rule."""
+        seen, refused = {}, []
+        for case in cases:
+            try:
+                want = self.python(case.body, case.content_type)
+            except Exception as e:      # Python raising (RecursionError ...): Rust must refuse too
+                with self.assertRaises(ValueError, msg=f"{case.id}: Python raised {e!r}"):
+                    self.rust(case.body, case.content_type)
+                continue
+            for _ in range(2):
+                try:
+                    got = self.rust(case.body, case.content_type)
+                except ValueError as e:
+                    self.assertTrue(case.content_type.lower().startswith("multipart/"), f"{case.id}: refused: {e}")
+                    refused.append(case.id)
+                    break
+                self.assertEqual(got, want, case.id)
+            for rule in {r for r, _, _ in want}:
+                seen[rule] = seen.get(rule, 0) + 1
+        return seen, refused
+
+    def test_audit_hits(self):
+        seen, refused = self.run_all(self.cases())
+        by_source = {}
+        for cid in refused:
+            by_source[cid.split(":")[0]] = by_source.get(cid.split(":")[0], 0) + 1
+        print("audit_hits cases with a result per rule:", json.dumps(seen, sort_keys=True), "refused:", json.dumps(by_source, sort_keys=True))
+        for rule in ("password-like", "token-like"):
+            self.assertGreater(seen.get(rule, 0), 100, rule)
+
+    def test_every_pattern_gives_hits(self):
+        """Each kind of hint (which pattern found it) shows up in the generated cases."""
+        kinds = {}
+        for case in loose_cases(9, 900):
+            for (rule, value), hint in dlp.audit_hits(case.body, case.content_type).items():
+                kind = ("cookie" if hint.startswith("cookie ") else "assign" if hint.endswith("= …") else "block" if hint.endswith("(block) …") else "phrase" if hint.endswith("(a phrase)")
+                        else "bearer" if hint.startswith("Authorization") else "basic" if hint.startswith("--user") else "next-line" if hint.startswith("the line after")
+                        else "random" if hint.startswith("random-looking") else "prose" if hint.startswith("the ")
+                        else "xml" if hint.startswith("<") else "cli-or-flag")
+                kinds[kind] = kinds.get(kind, 0) + 1
+        print("audit_hits hints per pattern:", json.dumps(kinds, sort_keys=True))
+        for kind in ("assign", "block", "phrase", "bearer", "basic", "next-line", "random", "cookie", "prose", "xml", "cli-or-flag"):
+            self.assertGreater(kinds.get(kind, 0), 5, kind)
+
+    def test_handmade(self):
+        pw = "Zq81" + "xy9w" + "Kd"
+        K = "\u212a"      # the Kelvin sign: matches k under IGNORECASE
+        cases = [(f"password={pw} and -p {pw} and token={pw}".encode(), "text/plain"),        # one value, three patterns: the first hint stays
+                 (json.dumps({"id": f"password={pw}", "name": [f"token={pw}"], "x": [f"secret={pw}", {"data": f"secret={pw}"}]}).encode(), "application/json"),
+                 (b'{"id": "password=Abcdef12", "id": "pwd=Qwerty987"}', "application/json"),
+                 (b'{"a": ["secret=Qwerty987", 12, null, "short"], "model": ["secret=Qwerty988"]}', ""),
+                 (f"api_{K}ey = {pw}\nse{K}ret: {pw}x".encode(), "text/plain"),
+                 (f"<add key='my_pass\ud800word' value='{pw}'/>".encode("utf-8", "surrogatepass"), "application/xml"),
+                 (f"password=%41{pw}%0Apwd={pw}+x&a=b".encode(), "text/plain"),
+                 (f"password=%41{pw}%0Apwd={pw}+x&a=b%zz".encode(), "application/x-www-form-urlencoded"),
+                 (b"\xff\xfe password=Qwerty987", "application/octet-stream"),
+                 (b"\xff\xfe password=Qwerty987", "multipart/mixed; boundary=x"),
+                 (b"", ""), (b"{}", "application/json"), (b"[]", ""), (b'"password=Qwerty987"', ""), (b"12345678", ""), (b'{"a": 1e400}', ""),
+                 (("x" * 70 + "=" + "Ab1" * 12).encode(), ""), (("A1" + "b2" * 30 + " " + "Cd3" * 10).encode(), "")]
+        seen, refused = self.run_all([type("C", (), {"id": f"handmade:{i}", "body": b, "content_type": c}) for i, (b, c) in enumerate(cases)])
+        self.assertEqual(refused, [])
+
+    def test_python_raising_multipart_header_falls_back_to_a_plain_view(self):
+        """Python's texts_of raises IndexError on this header, which audit_texts catches; the
+        view is then the plain text (or, for a binary body, its replaced decoding)."""
+        pw = "Zq81" + "xy9w" + "Kd"
+        for ct in ExtractParity.RAISING:
+            for raw in (f"--b\r\n\r\npassword={pw} and the rest\r\n--b--\r\n".encode(),
+                        f"--b\r\n\r\ntoken={pw}Xy7 x\n".encode("latin-1"),
+                        f"--b\r\n\r\npassword={pw}}} secret={pw}!\r\n".encode()):
+                with self.assertRaises(Exception):
+                    dlp.texts_of(raw, ct)
+                with self.assertRaises(self.p.PythonRaises):
+                    self.p.texts_of(raw, wtf8(ct))
+                want = self.python(raw, ct)
+                self.assertTrue(want, (ct, raw))
+                self.assertEqual(self.rust(raw, ct), want, (ct, raw))
+
+    def test_multipart_outside_the_grammar_is_refused(self):
+        """A header Rust does not read is not a Python exception: audit_hits raises, never a
+        plain view."""
+        pw = "Zq81" + "xy9w" + "Kd"
+        raw = f"--b\r\n\r\npassword={pw}\r\n--b--\r\n".encode()
+        for ct in ("multipart/mixed; boundary=(c)b", "multipart/mixed; boundary=b; x=y\\z", "multipart/mixed; boundary=b; a*0*=utf-8''x",
+                   "multipart/mixed; boundary=b; a*=\"'x\"", "multipart/mixed; boundary=b; x==?utf-8?q?x?="):
+            self.python(raw, ct)        # Python reads it
+            with self.assertRaises(ValueError, msg=ct) as got:
+                self.rust(raw, ct)
+            self.assertNotIsInstance(got.exception, self.p.PythonRaises, ct)
+        deep = b"".join(f"--b{i}\r\nContent-Type: multipart/mixed; boundary=b{i + 1}\r\n\r\n".encode() for i in range(400))
+        with self.assertRaises(ValueError) as got:
+            self.rust(deep, "multipart/mixed; boundary=b0")
+        self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
+    def test_a_regex_refusal_is_an_error_and_is_not_cached(self):
+        """A text with a lone surrogate and a real U+10F800 is outside what the regex engine
+        guarantees: audit_hits raises (a refusal, not a Python exception) every time."""
+        body = json.dumps({"t": "password=Zq81xy9wKd \udc80 \U0010f800 more"}).encode()
+        dlp._AUDIT_CACHE.clear()
+        self.assertTrue(self.python(body, ""))
+        for _ in range(3):
+            with self.assertRaises(ValueError) as got:
+                self.rust(body, "")
+            self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
+    def test_entropy_is_python_to_the_last_bit(self):
+        rng = random.Random(23)
+        alphabets = [string.ascii_letters + string.digits, "ab", "abc012_-", string.printable, "\u1230\u1231\u1232a", "a\ud800\udc80b", string.ascii_lowercase]
+        for n in range(4000):
+            abc = rng.choice(alphabets)
+            t = "".join(rng.choice(abc) for _ in range(rng.randint(1, 160)))
+            want = dlp._entropy(t)
+            got = self.p.entropy(wtf8(t))
+            self.assertEqual(struct.pack("<d", got), struct.pack("<d", want), t)
+        for t in ("a", "aa", "ab", "aab", "abcd" * 10, "a" * 100 + "b", "0123456789abcdef" * 4):
+            self.assertEqual(struct.pack("<d", self.p.entropy(wtf8(t))), struct.pack("<d", dlp._entropy(t)), t)
+
+
 class PerfParity(unittest.TestCase):
     """Big texts: Rust takes at most twice what Python takes, plus half a second. A text with
     one lone surrogate is not valid UTF-8 for the regex engine, which must not cost
@@ -1408,6 +1547,30 @@ class PerfParity(unittest.TestCase):
             self.check(name, [t],
                        lambda: sorted((r, bytes(v)) for r, v in self.p.fallback_scan(raw, [])),
                        lambda: sorted((r, wtf8(v)) for r, v in dlp.fallback_scan([t])))
+
+    def test_audit_hits_one_megabyte_of_settings(self):
+        lines = []
+        size = 0
+        while size < 1_000_000:
+            k = self.rng.choice(("password", "api_key", "db_token", "secret", "setting", "name", "region"))
+            line = f"{k}_{self.word()} = {self.word()}{self.digits(3)}{self.word().upper()}" if self.rng.random() < .5 else \
+                f"{k}: {self.word()} {self.word()} {self.digits(2)}"
+            lines.append(line)
+            size += len(line) + 1
+        text = "\n".join(lines)
+        for name, body, ctype in (("audit 1 MB json", json.dumps({"messages": [{"content": text}]}).encode(), "application/json"),
+                                  ("audit 1 MB json + surrogate", json.dumps({"messages": [{"content": text + "\udc80"}]}).encode(), "application/json"),
+                                  ("audit 1 MB text + invalid byte", text.encode() + b"\x80", "text/plain"),
+                                  ("audit 1 MB text", text.encode(), "text/plain")):
+            def python():
+                dlp._AUDIT_CACHE.clear()
+                return [(r, wtf8(v), h) for (r, v), h in dlp.audit_hits(body, ctype).items()]
+
+            def rust():
+                self.p.clear_audit_cache()
+                return [(r, bytes(v), h) for r, v, h in self.p.audit_hits(body, wtf8(ctype))]
+            self.check(name, [], rust, python)
+            self.assertTrue(python())
 
     def test_id_plausible_many_unlabelled_numbers(self):
         while True:

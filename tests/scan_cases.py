@@ -582,6 +582,211 @@ def pii_cases(seed: int = 8, n: int = 700) -> list[tuple[str, list[str]]]:
     return out
 
 
+# --- loose patterns -------------------------------------------------------------------
+
+def loose_cases(seed: int = 9, n: int = 900) -> list[Case]:
+    """n seeded bodies of every kind (JSON, form, plain, multipart, binary) holding what the
+    loose patterns look at: settings named like a credential, command-line passwords, bearer
+    and cookie headers, XML and YAML settings, "the password is" prose, passphrases and
+    random-looking strings, each with the neighbours that make the checks say no (templates,
+    versions, paths, code, words, ids, uuids, base64 sentences, SSH keys). Values are generated."""
+    import base64
+    import json
+    rng = random.Random(f"loose:{seed}")
+    M = "[" + "REDACTED" + ":"
+
+    def s(k, abc=ALNUM):
+        return "".join(rng.choice(abc) for _ in range(k))
+
+    def word():
+        return s(rng.randint(3, 9), string.ascii_lowercase)
+
+    def pw():
+        return rng.choice((lambda: s(rng.randint(6, 20)),
+                           lambda: s(rng.randint(3, 8), string.ascii_lowercase) + s(3, string.digits) + rng.choice("!$#@%^&*"),
+                           lambda: s(rng.randint(6, 12), string.ascii_letters + string.digits + "_.-/+~:@"),
+                           lambda: word() + rng.choice("-_.") + word() + s(2, string.digits),
+                           lambda: s(rng.randint(2, 6)) + "\u1230" + s(3),
+                           lambda: "q" + s(5) + "\ud800" + s(2)))()
+
+    def tok(k=None, mix=True):
+        k = k or rng.randint(24, 100)
+        if mix:
+            while True:
+                t = s(k, ALNUM + "_-~+")
+                if sum(c.isupper() for c in t) >= 2 and sum(c.islower() for c in t) >= 2 and sum(c.isdigit() for c in t) >= 2:
+                    return t
+        return s(k, ALNUM + "_-~+")
+
+    def plain_value():
+        return rng.choice((lambda: pw(), lambda: "${" + s(6, string.ascii_uppercase) + "}", lambda: "$" + s(5, string.ascii_uppercase),
+                           lambda: "{self." + word() + "}", lambda: "{{ .Values." + word() + " }}", lambda: "{" + word() + "}",
+                           lambda: rng.choice(("sha256", "HS256", "aes-256-gcm", "bcrypt", "argon2id", "base64", "utf-8", "RS256", "pbkdf2-hmac-sha256")),
+                           lambda: rng.choice(("1.2.3", "v2.0", "^9.0.2", ">=2.0.0", "1.2.3-rc.1", "2026-01-01", "2026-01-01T10:20:30Z", "2026-01-01_10:20")),
+                           lambda: rng.choice(("lambda:", ":" + word(), "@" + word(), "#{" + word() + "}", "@dmin123", "module." + word() + "(")),
+                           lambda: "/" + "/".join(word() for _ in range(rng.randint(1, 3))), lambda: "~/." + word() + "/" + tok(30),
+                           lambda: word() + "-" + word(), lambda: word() + "." + word(), lambda: word() + "." + word() + "()",
+                           lambda: M + rng.choice(("password-like", "token-like", "basic-auth")) + ":" + s(4, "0123456789abcdef") + "]",
+                           lambda: rng.choice(("changeme", "null", "none", "undefined", "required", "placeholder", "example")),
+                           lambda: pw() + rng.choice((",", ";", ")", "]", "}", ",;", "),")),
+                           lambda: pw() + "\\n" + word() + "=" + s(3), lambda: pw() + "\\n", lambda: word() + "(" + s(3) + ")", lambda: word() + "[" + s(3) + "]",
+                           lambda: s(5) + rng.choice(("\u00e9", "\u0394", "\U0001F600")) + s(3)))()
+
+    keys = ("password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "api-key", "api.key", "access_key", "private-key", "credentials",
+            "credential", "auth_key", "client_secret", "signing_key", "encryption.key", "master_key", "db_password", "MY_SECRET_TOKEN",
+            "x-api-key", "PASSPHRASE", "app.api.key", "jwt.signing.key", "Token", "tokens", "max_tokens", "password_url", "secret_file",
+            "token_count", "password_hint", "pass", "bypass", "compass", "pa\u017f\u017fword", "api_\u212aey", "se\u212aret", "t\u212aen", "\u0130")
+
+    def key():
+        k = rng.choice(keys)
+        return rng.choice((k, k.upper(), "x" + k, k + "_" + word(), word() + "_" + k, "." + k))
+
+    def assign():
+        k, v = key(), plain_value()
+        sep = rng.choice(("=", ": ", ":", " = ", "='", '="', "': '", '": "', "=", "= ", ":\t", "   :   "))
+        tail = rng.choice(("", "", "'", '"', ",", " ", "\n", " #c", "\\n"))
+        q = rng.choice(("", "", '"', "'"))
+        return f"{q}{k}{q}{sep}{v}{tail}"
+
+    def cli():
+        v = pw()
+        return rng.choice((f"mysql -u root -p{v} db", f"mysql -p {v}", f"psql --password={v}", f"x --password {v}", f"PGPASSWORD={v} psql",
+                           f"MYSQL_PWD='{v}' mysql", f"REDISCLI_AUTH={v} redis-cli", f"sshpass -p {v} ssh h", f"sshpass -p'{v}' ssh h",
+                           f"curl -u {word()}:{v} https://x.et/", f"curl --user {word()}:{v}", f"curl -u '{word()}:{v}'", "date -u +%Y-%m-%dT%H:%M",
+                           f"tool -p {v}", f"tool\u00a0-p\u00a0{v}", f"tool -p ", f"curl -u {s(70)}:{v}", f"curl -u {word()}:{s(3)}"))
+
+    def bearer():
+        v = rng.choice((tok(), pw(), s(rng.randint(8, 30)), word(), "${TOKEN}", s(5) + "\ud800" + s(5)))
+        return rng.choice((f"Authorization: Bearer {v}", f'"authorization": "Token {v}"', f"authorization='apikey {v}'", f"AUTHORIZATION = api-key {v},",
+                           f"Authorization:Bearer\t{v};", f"Authorization: Basic {v}"))
+
+    def flag():
+        v = rng.choice((pw(), tok(), s(6), s(4), word()))
+        f = rng.choice(("--token", "--api-key", "--apikey", "--api-token", "--access-token", "--auth-token", "--client-secret", "--secret-key",
+                        "--token-file", "--token-ttl", "--TOKEN"))
+        return f"run {f}{rng.choice((' ', '=', '  ', ' ' + chr(34), '=' + chr(39)))}{v}{rng.choice(('', ',', ';', ')', ' x', chr(34)))}"
+
+    def xml():
+        k, v = key(), rng.choice((pw(), tok(), s(7), word(), "x" * 3))
+        return rng.choice((f"<{k}>{v}</{k}>", f"<{rng.choice(('db', 'ns:db', 'a.b'))}.{k}>{v}</x>", f'<add key="{k}" value="{v}" />',
+                           f"<add name='{k}'   value='{v}'/>", f'<setting key="{word()}" value="{v}"/>', f"<{k}>{v} x</{k}>"))
+
+    def prose():
+        v = rng.choice((pw(), tok(20), s(rng.randint(6, 12)), "".join(rng.choice(string.digits) for _ in range(rng.randint(4, 12))),
+                        "HASH-signed", "128-bit", "base64-encoded", "my_Locked-" + s(4), s(7) + "-bytes", word()))
+        k = rng.choice(("password", "passphrase", "passcode", "pwd", "secret", "token", "api key", "api_key", "API-KEY", "apikey", "PASSWORD"))
+        return rng.choice((f"the {k} is {v}.", f"The {k} was '{v}', ok", f"{k} is {v} characters long", f"{k} is {v} {rng.choice(('bytes', 'seconds', 'days', 'long', 'x'))}",
+                           f'your {k} is "{v}"!', f"{k} is `{v}`)", f"{k}\tis\t{v}:", f"{k} is {v}"))
+
+    def phrase():
+        words = " ".join(rng.choice((word(), word(), rng.choice(("the", "your", "enter", "correct", "horse", "battery", "staple", "token", "example")))) for _ in range(rng.randint(2, 25)))
+        k = rng.choice(("password", "passphrase", "seed_phrase", "recovery-phrase", "mnemonic", "secret", "pwd", "my_passwd", "token", "name_password"))
+        q = rng.choice(('"', "'"))
+        return f"{k}{rng.choice(('=', ': ', ' = '))}{q}{words}{rng.choice((q, q, '"' if q == "'" else "'"))}"
+
+    def yaml_block():
+        ind = rng.choice(("", "  ", "\t", "    "))
+        k = key()
+        v = rng.choice((pw(), tok(20), s(7), word()))
+        ind2 = rng.choice((ind + "  ", ind + " ", ind, ind + "\t"))
+        return f"{ind}{rng.choice(('', '- ', chr(34), chr(39)))}{k}{rng.choice(('', chr(34), chr(39)))}: {rng.choice(('|', '>', '|-', '>+', '|2', ' |'))}{rng.choice(('', ' '))}{rng.choice(('\n', '\r\n'))}{ind2}{v}{rng.choice(('', ' ', '\r'))}\n{ind}next: 1"
+
+    def next_line():
+        v = rng.choice((pw(), s(8), s(6, string.digits), word() + s(2, string.digits), "x" + s(7) + ":", word()))
+        lab = rng.choice(("Password", "password", "Passphrase", "passwd", "PASSWORD"))
+        return f"{rng.choice(('', '> ', '* ', '- ', '# ', '  '))}{lab}{rng.choice(('', ' '))}:{rng.choice(('', ' '))}{rng.choice(('\n', '\r\n'))}{rng.choice(('', ' ', '\t'))}{v}{rng.choice(('', ' ', '\r'))}"
+
+    def cookie():
+        names = ("session", "sessionid", "sid", "JSESSIONID", "csrftoken", "XSRF-TOKEN", "auth", "jwt", "login", "remember_me", "secret", "theme", "lang", "a.b-c", "x" * 65)
+        pairs = "; ".join(f"{rng.choice(names)}={rng.choice((tok(rng.randint(16, 60), False), s(rng.randint(10, 30)), pw(), word(), s(16)))}" for _ in range(rng.randint(1, 4)))
+        return rng.choice((f"Cookie: {pairs}", f"Set-Cookie: {pairs}; Path=/; HttpOnly", f'"cookie": "{pairs}"', f"curl -b '{pairs}' x", f"curl --cookie {pairs} x",
+                           f"cookie : {pairs}", f"Cookie:{pairs}"))
+
+    def token():
+        t = tok()
+        b64 = base64.b64encode((" ".join(word() for _ in range(rng.randint(3, 8)))).encode()).decode().rstrip("=")
+        ssh = rng.choice(("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNz", "AAAAInNrLWVj")) + s(rng.randint(14, 60))
+        fp = "SHA256:" + s(43, ALNUM + "+/").replace("/", "A").replace("+", "B")
+        return rng.choice((lambda: t, lambda: t + rng.choice(("", "=", "==")), lambda: f"{word()}={t}", lambda: f"{word()}: {t}", lambda: f"{s(70, string.ascii_lowercase)}={t}",
+                           lambda: f"{t}.", lambda: f"{t}:", lambda: f"{t}.{s(3)}", lambda: f"x.{t}", lambda: f"'{t}'", lambda: f"({t})", lambda: f"/{t}", lambda: f"{t}/{s(3)}",
+                           lambda: "toolu_" + t[:30], lambda: "msg_" + t[:30], lambda: "sk-" + t[:30], lambda: "org-" + t[:30], lambda: "-".join(s(8, "0123456789abcdef") for _ in range(3)),
+                           lambda: s(8, "0123456789abcdef") + "-" + s(4, "0123456789abcdef") + "-" + t[:20], lambda: "0123456789abcdef" * 2,
+                           lambda: b64, lambda: f"auth: {b64}", lambda: tok(rng.choice((23, 24, 100, 101))), lambda: tok(43, True), lambda: fp, lambda: ssh,
+                           lambda: "ssh-ed25519 " + ssh + " me@host", lambda: s(30, string.ascii_lowercase), lambda: "getUserSettings" + s(2, string.digits) + "FA" + s(3, string.digits),
+                           lambda: t[:10] + "\u1230" + t[10:], lambda: t[:10] + "\ud800" + t[10:], lambda: "@" + t, lambda: "$" + t, lambda: "=" + t, lambda: f"a={b64}=",
+                           lambda: f"{t}\ud800", lambda: f"{t}\u00e9", lambda: "%" + t))()
+
+    def prose_line():
+        return " ".join(rng.choice(WORDS) for _ in range(rng.randint(2, 12)))
+
+    makers = ([assign] * 9 + [cli] * 2 + [bearer] * 2 + [flag] * 2 + [xml] * 3 + [prose] * 3 + [phrase] * 2 + [yaml_block] * 2 + [next_line] * 2
+              + [cookie] * 3 + [token] * 8 + [prose_line] * 3)
+
+    def text():
+        parts = [rng.choice(makers)() for _ in range(rng.randint(1, 8))]
+        sep = rng.choice(("\n", "\n", " ", "\r\n", "; ", "\n\n"))
+        t = sep.join(parts)
+        if rng.random() < .05:
+            t = "x" * rng.randint(60, 120) + t
+        return t
+
+    skip_keys = sorted(dlp.AUDIT_SKIP_KEYS)
+
+    def json_obj(depth=0):
+        r = rng.random()
+        if depth > 3 or r < .35:
+            return text() if rng.random() < .8 else rng.choice((1234567, 12.5, True, None, 99, ""))
+        if r < .6:
+            return [json_obj(depth + 1) for _ in range(rng.randint(0, 4))]
+        return {rng.choice(skip_keys + ["text", "content", "input", "x", "tokens", "prompt"]): json_obj(depth + 1) for _ in range(rng.randint(1, 4))}
+
+    def body(i):
+        kind = rng.randrange(10)
+        t = text()
+        if kind < 4:
+            doc = json_obj()
+            if rng.random() < .15:       # a repeated key: the last one wins
+                raw = json.dumps({"id": text(), "name": text()})[:-1] + ', "id": ' + json.dumps(text()) + "}"
+                return raw.encode(), "application/json"
+            raw = json.dumps(doc, ensure_ascii=rng.random() < .5)
+            return raw.encode("utf-8", "surrogatepass"), "application/json"
+        if kind == 4:
+            pairs = [f"{rng.choice(('password', 'token', 'q', 'data[key]', 'note', 'a'))}={quote_plus(text().replace(chr(0xd800), ''))}" for _ in range(rng.randint(1, 4))]
+            raw = "&".join(pairs).encode()
+            if rng.random() < .3:
+                raw += b"&x=%ff%fe" + rng.choice((b"", b"%e1%88", b"+y%zz"))
+            return raw, rng.choice(("application/x-www-form-urlencoded", "Application/X-WWW-Form-Urlencoded; charset=utf-8"))
+        if kind == 5:
+            raw = t.replace("\ud800", "").encode()
+            if rng.random() < .5:
+                raw = raw.replace(b"=", b"%3D").replace(b" ", b"%20") if rng.random() < .5 else raw + b" %41%3d%zz"
+            return raw, rng.choice(("text/plain", "", "application/octet-stream", "text/plain; charset=utf-8"))
+        if kind == 6:
+            b = s(12)
+            parts = "".join(f'--{b}\r\nContent-Disposition: form-data; name="{word()}"\r\n\r\n{text().replace(chr(0xd800), "")}\r\n' for _ in range(rng.randint(1, 3)))
+            ct = f"multipart/form-data; boundary={b}"
+            if rng.random() < .25:     # a header outside what Rust reads, or one that makes Python raise
+                ct += rng.choice(("; a*=\"''\"", "; name*=\"utf-8'en'\"", "; (c)", "; x=\\y"))
+            return (parts + f"--{b}--\r\n").encode(), ct
+        if kind == 7:
+            raw = bytes(rng.randrange(256) for _ in range(rng.randint(1, 80))) + t.replace("\ud800", "").encode() + bytes([rng.choice((0x80, 0xff, 0xc3))])
+            return raw, rng.choice(("application/octet-stream", "", "text/plain", "audio/wav", "multipart/mixed; boundary=zz"))
+        if kind == 8:
+            b = s(10)
+            ct = f"multipart/mixed; boundary={b}; a*=\"''\""
+            raw = f"--{b}\r\n\r\n{t}\r\n--{b}--\r\n".replace("\ud800", "").encode()
+            if rng.random() < .4:
+                raw += b"\xff"
+            return raw, ct
+        return t.replace("\ud800", "").encode(), rng.choice(("text/plain", "application/xml", ""))
+
+    out = []
+    for i in range(n):
+        b, ct = body(i)
+        out.append(Case(id=f"loose:{seed}:{i}", body=b, content_type=ct))
+    return out
+
+
 # --- multipart bodies -------------------------------------------------------------------
 
 def _png_with_text(text: str) -> bytes:

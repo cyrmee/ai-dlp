@@ -550,6 +550,42 @@ mod parity {
         hits(py, &found)
     }
 
+    /// `[(rule, value, hint)]` of `audit_hits(body, ctype)`: rule and hint are str (the hint
+    /// decoded from surrogatepass), the value bytes.
+    #[pyfunction]
+    fn audit_hits<'py>(py: Python<'py>, body: &[u8], ctype: &[u8]) -> PyResult<Bound<'py, PyList>> {
+        let found = py
+            .detach(|| rules::audit_hits(body, ctype))
+            .map_err(scan_error)?;
+        let mut items = Vec::with_capacity(found.len());
+        for ((rule, value), hint) in &found {
+            items.push(PyTuple::new(
+                py,
+                [
+                    PyString::new(py, rule).into_any(),
+                    PyBytes::new(py, value).into_any(),
+                    PyString::from_encoded_object(
+                        &PyBytes::new(py, hint),
+                        Some(c"utf-8"),
+                        Some(c"surrogatepass"),
+                    )?
+                    .into_any(),
+                ],
+            )?);
+        }
+        PyList::new(py, items)
+    }
+
+    #[pyfunction]
+    fn entropy(value: &[u8]) -> f64 {
+        rules::entropy(value)
+    }
+
+    #[pyfunction]
+    fn clear_audit_cache() {
+        rules::loose::clear_audit_cache();
+    }
+
     #[pyfunction]
     fn basic_auth_hits<'py>(py: Python<'py>, texts: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyList>> {
         let found = py
@@ -628,6 +664,9 @@ mod parity {
         m.add_function(wrap_pyfunction!(fallback_scan, &m)?)?;
         m.add_function(wrap_pyfunction!(password_rules, &m)?)?;
         m.add_function(wrap_pyfunction!(pii_scan, &m)?)?;
+        m.add_function(wrap_pyfunction!(audit_hits, &m)?)?;
+        m.add_function(wrap_pyfunction!(entropy, &m)?)?;
+        m.add_function(wrap_pyfunction!(clear_audit_cache, &m)?)?;
         m.add_function(wrap_pyfunction!(basic_auth_hits, &m)?)?;
         m.add_function(wrap_pyfunction!(encoded_hits, &m)?)?;
         m.add_function(wrap_pyfunction!(id_plausible, &m)?)?;
