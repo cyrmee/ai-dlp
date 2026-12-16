@@ -7,3 +7,4 @@ scan/target/
 scan/dist/
 scan/src/pytables.rs
 .superpowers/
+scan/src/pypatterns.rs
