@@ -955,6 +955,64 @@ class GitleaksParity(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"gitleaks finding 'r1' could not be located \(encoded secret\?\)"):
             self.scan([sys.executable, str(script)], ["some text " + uuid.uuid4().hex])
 
+    def stand_in(self, body):
+        """A python script run as gitleaks; `a` is its argv, `report` the report path."""
+        script = Path(tempfile.mkdtemp()) / "stand_in.py"
+        script.write_text("import sys\nsys.stdin.buffer.read()\na = sys.argv\n"
+                          "report = a[a.index('--report-path') + 1]\n" + body)
+        self.addCleanup(script.unlink)
+        return [sys.executable, str(script)]
+
+    def test_missing_binary_is_not_a_scan_error(self):
+        with self.assertRaisesRegex(OSError, "gitleaks could not be started") as c:
+            self.scan(["/nonexistent/gitleaks-" + uuid.uuid4().hex], ["x " + uuid.uuid4().hex])
+        self.assertNotIsInstance(c.exception, RuntimeError)
+
+    def test_empty_command_is_not_a_scan_error(self):
+        with self.assertRaises(OSError):
+            self.scan([], ["x " + uuid.uuid4().hex])
+
+    def test_malformed_report_is_not_a_scan_error(self):
+        for body in ("open(report, 'w').write('{not json')\n",
+                     "open(report, 'w').write('{}')\n",
+                     "open(report, 'w').write('[{\"Secret\": [1]}]')\n"):
+            with self.subTest(body=body), self.assertRaises(OSError):
+                self.scan(self.stand_in(body), ["m " + uuid.uuid4().hex])
+
+    def test_unreadable_report_is_not_a_scan_error(self):
+        # a directory where the report should be: a read error other than NotFound
+        with self.assertRaises(OSError):
+            self.scan(self.stand_in("import os\nos.mkdir(report)\n"), ["d " + uuid.uuid4().hex])
+
+    def test_missing_report_means_no_findings(self):
+        self.assertEqual(self.scan(self.stand_in("pass\n"), ["n " + uuid.uuid4().hex]), [])
+
+    def test_nonzero_exit_is_a_scan_error(self):
+        with self.assertRaisesRegex(RuntimeError, "gitleaks exited 7: boom"):
+            self.scan(self.stand_in("print('boom', file=sys.stderr)\nsys.exit(7)\n"), ["e " + uuid.uuid4().hex])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals and sh")
+    def test_python_sigchld_handler_does_not_break_the_wait(self):
+        import signal
+        old = signal.signal(signal.SIGCHLD, lambda *a: None)
+        self.addCleanup(signal.signal, signal.SIGCHLD, old)
+        cmd = ["/bin/sh", "-c", "sleep 0.2; cat >/dev/null", "x"]
+        t0 = time.monotonic()
+        self.assertEqual(self.scan(cmd, ["sig " + uuid.uuid4().hex], timeout=5.0), [])
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX sh")
+    def test_timeout_does_not_wait_for_a_grandchild_holding_the_pipes(self):
+        cmd = ["/bin/sh", "-c", "sleep 6 & wait", "x"]
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "gitleaks timed out"):
+            self.scan(cmd, ["gc " + uuid.uuid4().hex], timeout=1.0)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        # the permit is back: another scan runs at once
+        t0 = time.monotonic()
+        self.scan(self.stand_in("pass\n"), ["after " + uuid.uuid4().hex])
+        self.assertLess(time.monotonic() - t0, 2.5)
+
     def test_timeout(self):
         self.probe_env(AI_DLP_PROBE_SLEEP="5")
         t0 = time.monotonic()

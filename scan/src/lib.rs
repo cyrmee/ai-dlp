@@ -444,7 +444,7 @@ mod parity {
             .clone()
     }
 
-    /// `Runner::scan`; RuntimeError(message) on a ScanError.
+    /// `Runner::scan`; RuntimeError(message) for Python's ScanError cases, OSError(message) for the rest.
     #[pyfunction]
     fn gitleaks_scan<'py>(
         py: Python<'py>,
@@ -457,7 +457,10 @@ mod parity {
         let r = runner(cmd, timeout);
         let found = py
             .detach(|| r.scan(&texts, config.as_deref().map(Path::new), &stamp))
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.0))?;
+            .map_err(|e| match e {
+                gitleaks::GitleaksError::Scan(m) => pyo3::exceptions::PyRuntimeError::new_err(m),
+                gitleaks::GitleaksError::Other(m) => pyo3::exceptions::PyOSError::new_err(m),
+            })?;
         PyList::new(
             py,
             found

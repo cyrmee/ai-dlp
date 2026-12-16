@@ -6,7 +6,6 @@
 //! joined chunk, once for the whole chunk; so does `Runner`.
 
 use crate::cache::Lru;
-use crate::extract::ScanError;
 use crate::json::{self, Node};
 use crate::pypatterns as pp;
 use crate::pyre::Rx;
@@ -19,8 +18,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
-use wait_timeout::ChildExt;
+use std::time::{Duration, Instant};
 
 const STRETCH: usize = pp::GITLEAKS_STRETCH as usize;
 const WINDOW: usize = pp::GITLEAKS_WINDOW as usize;
@@ -134,6 +132,23 @@ fn contains(text: &[u8], candidate: &[u8]) -> bool {
 
 // ---------------------------------------------------------------- the process
 
+/// How a gitleaks run fails. `Scan` is Python's `ScanError` (the caller scans with the built-in
+/// rules and a note); `Other` is anything else Python would raise (OSError, JSONDecodeError, ...),
+/// which the proxy answers with its fallback redaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GitleaksError {
+    Scan(String),
+    Other(String),
+}
+
+impl std::fmt::Display for GitleaksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitleaksError::Scan(m) | GitleaksError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
 /// A counting semaphore.
 struct Limit {
     free: Mutex<usize>,
@@ -214,7 +229,7 @@ impl Runner {
         texts: &[Vec<u8>],
         config: Option<&Path>,
         stamp: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>, ScanError> {
+    ) -> Result<Vec<(String, Vec<u8>)>, GitleaksError> {
         {
             let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() != Some(stamp) {
@@ -257,7 +272,7 @@ impl Runner {
                     }
                 }
                 if !located {
-                    return Err(ScanError(format!(
+                    return Err(GitleaksError::Scan(format!(
                         "gitleaks finding '{rule}' could not be located (encoded secret?)"
                     )));
                 }
@@ -288,7 +303,7 @@ impl Runner {
         &self,
         texts: &[&[u8]],
         config: Option<&Path>,
-    ) -> Result<Vec<Finding>, ScanError> {
+    ) -> Result<Vec<Finding>, GitleaksError> {
         let mut chunks: Vec<Vec<&[u8]>> = Vec::new();
         let (mut cur, mut size): (Vec<&[u8]>, usize) = (Vec::new(), 0);
         for t in texts {
@@ -303,7 +318,7 @@ impl Runner {
         if !cur.is_empty() {
             chunks.push(cur);
         }
-        let results: Vec<Mutex<Option<Result<Vec<Finding>, ScanError>>>> =
+        let results: Vec<Mutex<Option<Result<Vec<Finding>, GitleaksError>>>> =
             chunks.iter().map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
@@ -312,18 +327,19 @@ impl Runner {
             if i >= chunks.len() || failed.load(Ordering::SeqCst) {
                 return;
             }
-            let mut joined: Vec<u8> = Vec::new();
-            for (k, t) in chunks[i].iter().enumerate() {
-                if k > 0 {
-                    joined.extend_from_slice(b"\n\n");
-                }
-                joined.extend_from_slice(&window(t));
-            }
-            let data = py_utf8(&joined);
-            drop(joined);
             let r = {
+                // The chunk is built only once a process may start: waiting workers hold none.
                 let _permit = self.limit.acquire();
-                self.run(&data, config)
+                let mut joined: Vec<u8> = Vec::new();
+                for (k, t) in chunks[i].iter().enumerate() {
+                    if k > 0 {
+                        joined.extend_from_slice(b"\n\n");
+                    }
+                    joined.extend_from_slice(&window(t));
+                }
+                let data = Arc::new(py_utf8(&joined));
+                drop(joined);
+                self.run(data, config)
             };
             if r.is_err() {
                 failed.store(true, Ordering::SeqCst);
@@ -349,14 +365,18 @@ impl Runner {
 
     /// `Gitleaks.run`: (rule id, secret, match) for every finding in `data` (what gitleaks
     /// reads on stdin).
-    fn run(&self, data: &[u8], config: Option<&Path>) -> Result<Vec<Finding>, ScanError> {
+    fn run(&self, data: Arc<Vec<u8>>, config: Option<&Path>) -> Result<Vec<Finding>, GitleaksError> {
+        use GitleaksError::{Other, Scan};
+        let Some((program, rest)) = self.cmd.split_first() else {
+            return Err(Other("gitleaks command is empty".to_string()));
+        };
         let tmp = tempfile::Builder::new()
             .prefix("ai-dlp-")
             .tempdir()
-            .map_err(|e| ScanError(format!("gitleaks could not be started: {e}")))?;
+            .map_err(|e| Other(format!("gitleaks could not be started: {e}")))?;
         let report = tmp.path().join("report.json");
-        let mut cmd = Command::new(&self.cmd[0]);
-        cmd.args(&self.cmd[1..]).args([
+        let mut cmd = Command::new(program);
+        cmd.args(rest).args([
             "stdin",
             "--no-banner",
             "--log-level",
@@ -376,44 +396,64 @@ impl Runner {
             .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
-            .map_err(|e| ScanError(format!("gitleaks could not be started: {e}")))?;
+            .map_err(|e| Other(format!("gitleaks could not be started: {e}")))?;
+        let started = Instant::now();
         let mut stdin = child.stdin.take();
         let mut stderr = child.stderr.take();
-        let (status, err) = std::thread::scope(|s| {
-            let writer = s.spawn(move || {
-                if let Some(mut w) = stdin.take() {
-                    let _ = w.write_all(data); // a process that exits early closes the pipe
-                }
-            });
-            let reader = s.spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(r) = stderr.as_mut() {
-                    let _ = r.read_to_end(&mut buf);
-                }
-                buf
-            });
-            let status = child.wait_timeout(self.timeout);
-            if !matches!(status, Ok(Some(_))) {
-                let _ = child.kill(); // it may have just exited: not an error
-                let _ = child.wait();
+        // Detached threads: a wrapper's own child can keep a pipe open long after gitleaks is
+        // gone, and nothing here may wait for that beyond the timeout.
+        std::thread::spawn(move || {
+            if let Some(mut w) = stdin.take() {
+                let _ = w.write_all(&data); // a process that exits early closes the pipe
             }
-            let _ = writer.join();
-            let err = reader.join().unwrap_or_default();
-            (status, err)
         });
-        let status = match status {
-            Ok(Some(st)) => st,
-            Ok(None) => return Err(ScanError("gitleaks timed out".to_string())),
-            Err(e) => return Err(ScanError(format!("gitleaks could not be waited for: {e}"))),
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = stderr.as_mut() {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        // Polling: wait-timeout would install a process-wide SIGCHLD handler that breaks
+        // when Python installs its own.
+        let mut pause = Duration::from_millis(2);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Other(format!("gitleaks could not be waited for: {e}")));
+                }
+            }
+            let left = self.timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Scan("gitleaks timed out".to_string()));
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(50));
+        };
+        // Python's communicate() also waits for stderr to close, within the same timeout.
+        let err = match rx.recv_timeout(self.timeout.saturating_sub(started.elapsed())) {
+            Ok(buf) => buf,
+            Err(_) => return Err(Scan("gitleaks timed out".to_string())),
         };
         if !status.success() {
             let msg: String = lossy(&err).chars().take(STDERR_CHARS).collect();
-            return Err(ScanError(format!(
+            return Err(Scan(format!(
                 "gitleaks exited {}: {msg}",
                 exit_code(&status)
             )));
         }
-        let raw = std::fs::read(&report).unwrap_or_default();
+        let raw = match std::fs::read(&report) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(Other(format!("gitleaks report could not be read: {e}"))),
+        };
         parse_report(&raw)
     }
 }
@@ -432,12 +472,12 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 
 /// What Python does with a report: read it as UTF-8 with errors replaced, `json.loads` it
 /// unless it is blank, and take `RuleID` (default "secret"), `Secret` and `Match` (default "").
-fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, ScanError> {
+fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
     let text = String::from_utf8_lossy(raw);
     if py_chars(text.as_bytes()).all(|(_, c)| matches!(c, PyChar::Char(c) if c.is_whitespace())) {
         return Ok(Vec::new());
     }
-    let bad = || ScanError("gitleaks wrote a report that is not JSON findings".to_string());
+    let bad = || GitleaksError::Other("gitleaks wrote a report that is not JSON findings".to_string());
     // json::parse sniffs the encoding of bytes; Python parses this as a str.
     if text.starts_with('\u{feff}') || raw.iter().take(4).any(|&b| b == 0) {
         return Err(bad());
@@ -464,7 +504,7 @@ fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, ScanError> {
             Some(Node::Str(s)) => s.clone(),
             Some(_) => return Err(bad()),
         };
-        let field = |key: &str| -> Result<Vec<u8>, ScanError> {
+        let field = |key: &str| -> Result<Vec<u8>, GitleaksError> {
             match get(key) {
                 None | Some(Node::Null) | Some(Node::Bool(false)) => Ok(Vec::new()),
                 Some(Node::Str(s)) => Ok(s.clone()),
