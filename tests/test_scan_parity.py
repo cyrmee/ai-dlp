@@ -17,6 +17,8 @@ import threading
 import time
 import unittest
 import uuid
+from collections import Counter
+from urllib.parse import quote_plus
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,7 +26,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
                         KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
-                        matcher_edge_cases, python_texts, suite_cases, wtf8, from_wtf8)
+                        matcher_edge_cases, python_result, python_texts, replace_edge_cases, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
@@ -1762,6 +1764,119 @@ class PresenceParity(unittest.TestCase):
                          sorted(wtf8(v) for v in dlp.present_values(["q ab\U0010f800cdefgh x1"], [from_wtf8(v) for v in values])))
 
 
+def clear_python_replace_caches():
+    """Python's presence caches and its cache of rewritten pieces."""
+    clear_python_presence_caches()
+    dlp._SEG_DONE.clear()
+    dlp._seg_bytes = 0
+
+
+class ReplaceParity(unittest.TestCase):
+    """replace_all: every encoding of each finding replaced in the raw body, byte for byte as
+    Python does it, with the same counts, marker ids off and on. Each call is made twice: the
+    second is answered from the caches (pieces, presence, matchers)."""
+
+    _found = None
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @classmethod
+    def found_cases(cls):
+        """(id, body, hits): Python's own findings for each case (redact's found list), in
+        the order _redact passes them to replace_all."""
+        if cls._found is None:
+            out = []
+            with use_parity_key():
+                for c in suite_cases() + corpus_cases() + fuzz_cases(61, 300):
+                    if c.media_text:
+                        continue
+                    r = python_result(c)
+                    if isinstance(r, Exception) or not r.found:
+                        continue
+                    out.append((c.id, c.body, dlp._by_length(set(r.found))))
+            cls._found = out
+        return cls._found
+
+    def check(self, cid, body, hits):
+        """Python and Rust on one body, marker ids off and on; the number of replacements."""
+        raw_hits = [(r, wtf8(v)) for r, v in hits]
+        n = 0
+        for ids in (False, True):
+            for k in range(2):
+                with use_parity_key(ids):
+                    counts = Counter()
+                    want = dlp.replace_all(body, hits, counts)
+                    labels = sorted(dlp.MARKER_LABELS)
+                got, got_counts = self.p.replace_all(PARITY_KEY, ids, body, raw_hits, labels)
+                self.assertEqual(bytes(got), want, (cid, ids, k, body[:300]))
+                self.assertEqual(got_counts, dict(counts), (cid, ids, k))
+                n += sum(counts.values())
+        return n
+
+    def test_replace_all_cases(self):
+        n = 0
+        for cid, body, hits in self.found_cases():
+            n += self.check(cid, body, hits)
+        self.assertGreater(n, 1000)
+
+    def test_replace_all_edges(self):
+        n = 0
+        for cid, bodies, hits in replace_edge_cases():
+            for i, body in enumerate(bodies):
+                n += self.check(f"{cid}:{i}", body, hits)
+        self.assertGreater(n, 1000)
+
+    def test_replace_all_fuzz(self):
+        """Values from a small alphabet (prefixes of each other, quotes, backslashes, Ethiopic,
+        surrogates, digits with dashes), written back to back and next to markers, in JSON
+        bodies (escaped and not), plain text and forms."""
+        r = random.Random(15)
+        abc = ["a", "b", "1", "2", " ", "-", ".", "_", "\\", '"', "[", "]", ":", "ሰ", "\ud800", "\udc80",
+               "\U0001F600", "é", "\n", "/", "%", "+"]
+        marks = [f"{M}known-secret]", f"{M}known-secret:3f9a]", f"{M}token-like]", f"{M}nope]"]
+        n = 0
+        for i in range(300):
+            values = {"".join(r.choice(abc) for _ in range(r.randint(1, 10))) for _ in range(r.randint(1, 8))}
+            values |= {"".join(r.choice("0123456789 -") for _ in range(r.randint(2, 14))).strip(" -") or "12"
+                       for _ in range(r.randint(0, 3))}
+            vs = sorted(values)
+            hits = dlp._by_length({(r.choice(("known-secret", "token-like", "fayda-fin-uin")), v) for v in vs})
+            texts = ["".join(r.choice(vs) if r.random() < .4 else r.choice(marks) if r.random() < .1 else r.choice(abc)
+                             for _ in range(r.randint(0, 30))) for _ in range(r.randint(1, 3))]
+            bodies = [json.dumps({"messages": texts, "n": [int(v) for v in vs if v.isdigit()]}, ensure_ascii=a)
+                      .encode("utf-8", "surrogatepass") for a in (True, False)]
+            bodies += [dlp._utf8(" ".join(texts)), "&".join("q=" + quote_plus(dlp._utf8(t)) for t in texts).encode()]
+            for j, body in enumerate(bodies):
+                n += self.check(f"fuzz:{i}:{j}", body, hits)
+        self.assertGreater(n, 3000)
+
+    def test_encodings(self):
+        """encodings(value): the forms of a value in a raw body."""
+        values = ["a", 'a"b\\c\n\t\x01\x7f', "éአ\U0001F600", "\ud83d", "\udc80x", "a b+c/d%e", "𐂀"]
+        for v in values:
+            self.assertEqual(sorted(map(bytes, self.p.encodings(wtf8(v)))), sorted(set(dlp.encodings(v))), v)
+
+    def test_plane16_next_to_a_surrogate_is_exact(self):
+        """The replacement matches raw bytes (a lone surrogate is three bytes like any other),
+        so a value naming plane 16 next to a lone surrogate is replaced exactly as Python does:
+        the text-mode refusal (R19) does not arise here."""
+        body = wtf8("q \udc80 ab\U0010f800cdefgh x1")
+        hits = [("known-secret", "ab\U0010f800cdefgh"), ("known-secret", "x1")]
+        n = self.check("plane 16", body, hits)
+        self.assertEqual(n, 8)
+
+    def test_refused_not_raised(self):
+        """Values nested deeper than the regex engines compile: refused (ValueError, never
+        PythonRaises), never a body."""
+        values = ["a" * k for k in range(1, 421)]
+        body = json.dumps({"t": " ".join(values[::50])}).encode()
+        hits = [(r, wtf8(v)) for r, v in dlp._by_length({("known-secret", v) for v in values})]
+        with self.assertRaises(ValueError) as got:
+            self.p.replace_all(PARITY_KEY, False, body, hits, sorted(dlp.MARKER_LABELS))
+        self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
+
 class PerfParity(unittest.TestCase):
     """Big texts: Rust takes at most twice what Python takes, plus half a second. A text with
     one lone surrogate is not valid UTF-8 for the regex engine, which must not cost
@@ -1897,6 +2012,41 @@ class PerfParity(unittest.TestCase):
             return sorted(map(bytes, self.p.present_values(raw_texts, raw_values, labels)))
         self.check("present_values 2 MB, 5,000 values", [], rust_values, python_values)
         self.assertGreater(len(python_values()), 100)
+    def test_replace_2mb_chat_5000_hits(self):
+        """replace_all on a 2 MB chat body with 5,000 findings (thousands of them in the body)
+        and one lone surrogate: cold (caches cleared on both sides) and warm (the same body
+        again, as an agent resends it each turn)."""
+        _cid, _texts, values = matcher_edge_cases()[-1]
+        picks = self.rng.sample(values, 500)
+        msgs, size = [], 0
+        while size < 2_000_000:
+            words = [self.rng.choice(picks) if self.rng.random() < .02 else self.word() for _ in range(self.rng.randint(20, 400))]
+            msgs.append({"role": self.rng.choice(("user", "assistant")), "content": " ".join(words)})
+            size += sum(len(w) + 1 for w in words) + 40
+        msgs[len(msgs) // 2]["content"] += " \udc80"
+        body = json.dumps({"model": "m", "messages": msgs}, ensure_ascii=False).encode("utf-8", "surrogatepass")
+        hits = dlp._by_length({(self.rng.choice(("known-secret", "token-like")), v) for v in values})
+        raw_hits, labels = [(r, wtf8(v)) for r, v in hits], sorted(dlp.MARKER_LABELS)
+
+        def python():
+            counts = Counter()
+            with use_parity_key(True):
+                return dlp.replace_all(body, hits, counts), dict(counts)
+
+        def rust():
+            got, counts = self.p.replace_all(PARITY_KEY, True, body, raw_hits, labels)
+            return bytes(got), counts
+
+        def cold(f, clear):
+            def run():
+                clear()
+                return f()
+            return run
+        self.check("replace_all 2 MB, 5,000 hits, cold", [], cold(rust, self.p.clear_replace_caches),
+                   cold(python, clear_python_replace_caches))
+        self.check("replace_all 2 MB, 5,000 hits, warm", [], rust, python)
+        self.assertGreater(sum(python()[1].values()), 4000)
+
     def long_values(self, n=5000):
         r = random.Random(78)
         return sorted({"".join(r.choice(string.ascii_letters + string.digits + "_-") for _ in range(r.randint(200, 400)))

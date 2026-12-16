@@ -53,6 +53,21 @@ pub fn placeholder(key: &[u8], ids: bool, rule: &str, value: Option<&[u8]>) -> V
     out
 }
 
+/// The marker key and the marker-id setting: what markers are written with. (No `Debug`:
+/// the key is secret.)
+#[derive(Clone)]
+pub struct MarkerKey {
+    pub key: Vec<u8>,
+    pub ids: bool,
+}
+
+impl MarkerKey {
+    /// `placeholder(rule, value)`.
+    pub fn placeholder(&self, rule: &str, value: Option<&[u8]>) -> Vec<u8> {
+        placeholder(&self.key, self.ids, rule, value)
+    }
+}
+
 /// The labels ai-dlp writes in markers (`MARKER_LABELS`): seeded with Python's initial set,
 /// extended as rules are seen. Keeps the compiled marker pattern of the current set.
 pub struct Labels {

@@ -15,6 +15,7 @@ pub mod pypatterns;
 pub mod present;
 pub mod pybin;
 pub mod pyre;
+pub mod replace;
 pub mod rules;
 #[rustfmt::skip]
 pub mod pytables;
@@ -88,8 +89,8 @@ impl Engine {
 #[cfg(feature = "parity")]
 mod parity {
     use super::{
-        checks, extract, gitleaks, json, marker, present, pybin, pypatterns, pyre, pytables, rules,
-        text,
+        checks, extract, gitleaks, json, marker, present, pybin, pypatterns, pyre, pytables,
+        replace, rules, text,
     };
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
@@ -798,6 +799,39 @@ mod parity {
         present::clear_caches();
     }
 
+    /// `replace_all(body, hits, Counter())` under this marker key and marker-id setting:
+    /// (the rewritten body, the counts per rule). `labels` defaults to Python's initial set.
+    #[pyfunction]
+    #[pyo3(signature = (key, ids, body, hits, labels = None))]
+    fn replace_all<'py>(
+        py: Python<'py>,
+        key: Vec<u8>,
+        ids: bool,
+        body: Vec<u8>,
+        hits: Vec<(String, Vec<u8>)>,
+        labels: Option<Vec<String>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, replace::Counts)> {
+        let labels = labels.map(labels_of).unwrap_or_default();
+        let key = marker::MarkerKey { key, ids };
+        let mut counts = replace::Counts::new();
+        let out = py
+            .detach(|| replace::replace_all(&body, &hits, &mut counts, &labels, &key))
+            .map_err(scan_error)?;
+        Ok((bytes(py, &out), counts))
+    }
+
+    #[pyfunction]
+    fn encodings<'py>(py: Python<'py>, value: &[u8]) -> PyResult<Bound<'py, PyList>> {
+        byte_set(py, replace::encodings(value))
+    }
+
+    /// The presence caches and the cache of rewritten pieces.
+    #[pyfunction]
+    fn clear_replace_caches() {
+        present::clear_caches();
+        replace::clear_cache();
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
         m.add("PythonRaises", py.get_type::<PythonRaises>())?;
@@ -857,6 +891,9 @@ mod parity {
         m.add_function(wrap_pyfunction!(matcher_finditer, &m)?)?;
         m.add_function(wrap_pyfunction!(segments, &m)?)?;
         m.add_function(wrap_pyfunction!(clear_presence_caches, &m)?)?;
+        m.add_function(wrap_pyfunction!(replace_all, &m)?)?;
+        m.add_function(wrap_pyfunction!(encodings, &m)?)?;
+        m.add_function(wrap_pyfunction!(clear_replace_caches, &m)?)?;
         m.add_function(wrap_pyfunction!(present_anywhere, &m)?)?;
         parent.add_submodule(&m)
     }

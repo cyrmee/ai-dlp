@@ -540,7 +540,8 @@ fn u_esc(out: &mut Vec<u8>, u: u32) {
     out.extend_from_slice(format!("\\u{u:04x}").as_bytes());
 }
 
-fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
+/// `json.dumps(s, ensure_ascii=ascii)` of a text, appended to `out`.
+pub(crate) fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
     out.push(b'"');
     if ascii {
         for (_, c) in py_chars(s) {

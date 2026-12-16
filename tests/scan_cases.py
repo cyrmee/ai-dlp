@@ -1000,3 +1000,116 @@ def matcher_edge_cases(seed: int = 10) -> list[tuple[str, list[str], list[str]]]
     text = " ".join(f"{s(3)} {v}" if i % 3 else f"{v}{s(2)}" for i, v in enumerate(picks))
     cases.append(("5000 values", [text, text.upper(), "\udc80 " + text[:5000]], many))
     return cases
+
+
+# --- in-place replacement -----------------------------------------------------------------
+
+def replace_edge_cases(seed: int = 11) -> list[tuple[str, list[bytes], list[tuple[str, str]]]]:
+    """(id, bodies, hits) for replace_all: the matcher edge set in raw bodies (a JSON chat
+    escaped and not, plain text, a form), and the edges of the replacement itself: schema
+    limits, bare numbers, one value found by two rules, values written right after a marker,
+    letters next to short values (raw, \\uXXXX escapes, escaped surrogate pairs), values
+    holding '"', JSON string escapes, percent-encoded forms and values equal to a marker id.
+    The hits are in the order _redact passes them (longest first). Every value is generated
+    here."""
+    import json
+    from urllib.parse import quote
+    r = random.Random(seed)
+    m = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces
+    s = lambda n, abc=ALNUM: "".join(r.choice(abc) for _ in range(n))       # noqa: E731
+    dg = lambda n: str(r.randint(1, 9)) + s(n - 1, string.digits)           # noqa: E731
+    by_length = dlp._by_length
+
+    def chat(*texts, ascii_=True):
+        msgs = [{"role": "user", "content": t} for t in texts]
+        return json.dumps({"model": "m", "messages": msgs}, ensure_ascii=ascii_).encode("utf-8", "surrogatepass")
+
+    def raw(*texts):
+        """A JSON chat (escaped and not), the texts as plain text, and as a form."""
+        return [chat(*texts), chat(*texts, ascii_=False), dlp._utf8("\n".join(texts)),
+                "&".join("q=" + quote_plus(dlp._utf8(t)) for t in texts).encode()]
+
+    def ks(*values, rule="known-secret"):
+        return [(rule, v) for v in values]
+
+    cases = []
+    for cid, texts, values in matcher_edge_cases():
+        if cid == "5000 values":
+            texts = [t[:20_000] for t in texts]
+        cases.append((f"matcher:{cid}", raw(*texts), by_length(set(ks(*values)))))
+
+    long_v, short_v, word = s(12), s(5, string.ascii_lowercase), s(4, string.ascii_lowercase)
+    fin = dg(12)
+    fin_g = f"{fin[:4]} {fin[4:8]} {fin[8:]}"
+    schema = {"type": "object", "properties": {"id": {"type": "integer", "maximum": int(fin), "minimum": 0},
+                                               "n": {"type": "integer", "default": int(fin)}}}
+    tools = [{"name": "lookup", "description": f"id {fin}", "input_schema": schema}]
+    cases.append(("schema maximum holds a FIN", [
+        json.dumps({"model": "m", "tools": tools, "messages": [{"role": "user", "content": f"my id {fin}"}], "fin": int(fin)}).encode(),
+        json.dumps({"tools": tools, "fin": int(fin)}, indent=2).encode(),
+        (f'{{"tools" : [{{"input_schema": {{"maximum" :\n {fin}, "maxLength":{fin},'
+         f' "x": [{fin}], "maximum_x": {fin}}}}}], "messages": [{fin}]}}').encode(),
+        json.dumps({"a": {"tools": tools}, "fin": int(fin)}).encode(),          # not the top-level "tools"
+        json.dumps({"tools": "none", "b": {"maximum": int(fin)}}).encode(),      # "tools" that is no list or object
+        json.dumps({"x": "tools", "tools": tools}).encode(),                     # "tools" as a value first
+        json.dumps([{"tools": tools}, int(fin)]).encode(),
+        (f'{{"tools": [{{"maximum": {fin}}}]').encode(),                         # unterminated
+    ], ks(fin, rule="fayda-fin-uin")))
+    cases.append(("bare FIN", [
+        f'{{"fin": {fin}}}'.encode(), f'{{"fin":{fin},"x":[{fin}, "{fin}", {fin}.5, -{fin}, {fin}e3]}}'.encode(),
+        f"[{fin}]".encode(), f'  \n{{"a": "x", "fin" : {fin} }}'.encode(), f'{{"a": "x {fin}'.encode(),
+        f'["x\\\\", {fin}, "\\"{fin}"]'.encode(), f'{{"a": "{fin_g}", "b": {fin}}}'.encode(), f"fin {fin} {fin_g}".encode(),
+        f"q={quote_plus(fin_g)}&r={quote(fin_g, safe='')}&s={fin}".encode(),
+    ], by_length(set(ks(fin, fin_g, rule="fayda-fin-uin")))))
+    cases.append(("one value, two rules", raw(f"tok {long_v} and {short_v} and {fin}"),
+                  by_length(set(ks(long_v, short_v, fin) + ks(long_v, short_v, rule="password-like")
+                                + ks(fin, rule="fayda-fin-uin")))))
+    cases.append(("right after a marker", raw(
+        f"{m}known-secret]{long_v} {m}known-secret]{short_v} {m}known-secret]{fin}",
+        f"{m}known-secret:3f9a]{short_v}x [x]{short_v} {m}nope]{short_v} {m}token-like]{fin}.",
+        f"{long_v}{short_v} {short_v}{long_v} {fin}{long_v} {long_v}{fin} {long_v}{long_v}{short_v}",
+        f"{long_v}{short_v}{long_v}{short_v}{fin}"), by_length(set(ks(long_v, short_v, fin)))))
+    eth = "\u12a0"      # an Ethiopic letter (escaped as \u12a0 in an ASCII body)
+    letters = [f"{eth}{short_v}", f"{short_v}{eth}", f"{eth} {short_v} {eth}", f"\u1230{short_v}\u1230",
+               f"\u1361{short_v}\u1361", f"x{short_v}", f"\u00e9{short_v} {short_v}\u00b2"]
+    hand = [f'["\\u12a0{short_v}", "{short_v}\\u12A0", "\\\\u12a0{short_v}", "\\\\\\u12a0{short_v}", '
+            f'"\\u0041{short_v}", "{short_v}\\u0041", "\\u0020{short_v}", "\\u12a{short_v}", "{short_v}\\u12a"]',
+            f'"\\u12a0{short_v}"', f'["\\u{short_v}"]']
+    cases.append(("Ethiopic around short values", raw(*letters) + [x.encode() for x in hand],
+                  by_length(set(ks(short_v, "a" + short_v[1:])))))
+    pairs = [f"\U0001F600{short_v}", f"{short_v}\U0001F600", f"\U0001D400{short_v}", f"{short_v}\U0001D400",
+             f"\ud83d{short_v}", f"{short_v}\ude00", f"\ude00{short_v}", f"{short_v}\ud835"]
+    hand = [f'["\\ud835\\udc00{short_v}", "{short_v}\\ud835\\udc00", "\\udc00{short_v}", "{short_v}\\ud835x", '
+            f'"\\ud835\\u0041{short_v}", "\\ud835{short_v}", "{short_v}\\udc00", "\\\\ud835\\udc00{short_v}"]']
+    cases.append(("escaped surrogate pairs", raw(*pairs) + [x.encode() for x in hand], ks(short_v)))
+    quoted = [f'pa"{long_v}', f'{word}"x', 'a"b']
+    cases.append(("a value holding a quote", raw(f'say "{short_v}" pa"{long_v} {word}"x {fin}', 'a"b c', f"{short_v} {long_v}")
+                  + [f'{{"a": "pa\\"{long_v}", "b": {fin}, "c": "{short_v}"}}'.encode()],
+                  by_length(set(ks(*quoted, short_v, long_v) + ks(fin, rule="fayda-fin-uin")))))
+    cases.append(("a value holding a quote, absent", raw(f"{short_v} {long_v} {fin}"),
+                  by_length(set(ks(*quoted, short_v, long_v) + ks(fin, rule="fayda-fin-uin")))))
+    nl, back = f"line\n{word}{word}", f"C:\\{word}\\{long_v}"
+    cases.append(("JSON string escapes", raw(f"x\n{short_v}\n", f'"{short_v}"', f"\\{short_v}\\", f"\t{short_v}/",
+                                             f"see {nl} and {back}", f"\\n{short_v} \\\\{short_v}"),
+                  by_length(set(ks(short_v, nl, back, "\n" + short_v)))))
+    pct = [f"{word} {long_v}\u00e9", f"{short_v[:3]} \u00e9", f"{long_v}/{word}?&=+%"]
+    cases.append(("percent-encoded forms", raw(*pct, *(quote(dlp._utf8(v), safe="") for v in pct),
+                                              *(quote_plus(dlp._utf8(v), safe="") for v in pct),
+                                              f"https://x.et/?q={quote(fin_g, safe='')}&r={quote_plus(fin_g)}"),
+                  by_length(set(ks(*pct) + ks(fin_g, rule="fayda-fin-uin")))))
+    # A value equal to the id of another value's marker (under PARITY_KEY): a hex word, a
+    # number, letters only. The marker written in the first pass must not be rewritten.
+    found = {}
+    while len(found) < 3:
+        v = s(12)
+        mid = parity_fingerprint(v)[:4]
+        kind = "digits" if mid.isdigit() else "letters" if mid.isalpha() else "hex"
+        found.setdefault(kind, (v, mid))
+    for kind, (v, mid) in sorted(found.items()):
+        cases.append((f"a value is a marker id ({kind})", raw(f"{v} {mid}", f"{mid}{v} {v}{mid}", f"{m}known-secret:{mid}] {mid}"),
+                      by_length(set(ks(v, mid)))))
+    cases.append(("odd bodies", [f'{{"a": "x {short_v}'.encode(), f'{{"a": "x\\'.encode(), f"[{fin}".encode(),
+                                 f'x {fin} "{short_v}'.encode(), f'  \n{{"a": ["{short_v}", {fin}]}}'.encode(), b"",
+                                 f'{{"a": "{short_v}\\'.encode(), b'\xff{"a": "' + short_v.encode() + b'\xff"}'],
+                  by_length(set(ks(short_v) + ks(fin, rule="fayda-fin-uin")))))
+    return cases
