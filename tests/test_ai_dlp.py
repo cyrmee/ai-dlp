@@ -1415,6 +1415,46 @@ class NotSecretTests(unittest.TestCase):
         a, b = dlp._present_each([b"nothing here", b"nor here"], {b"absent-value"}, "raw")
         self.assertIs(a, b)   # one shared empty set, not one object per piece
 
+    def test_a_short_listed_value_inside_a_non_ascii_word_is_not_a_match(self):
+        value = rnd(3).lower() + "".join(random.choice(string.digits) for _ in range(3))   # 6 characters: whole words only
+        eth, acc = chr(0x1200) + chr(0x1208) + chr(0x1230), chr(0xE9) + chr(0xF1) + chr(0xFC)
+        glued = eth + value + acc                       # part of a longer word: left alone
+        for ctype, make in (("application/json", lambda t: body_of(t)), ("text/plain", lambda t: t.encode()),
+                            ("application/x-www-form-urlencoded", lambda t: ("q=" + dlp.quote(t, safe="")).encode())):
+            body = make("x " + glued + " y")
+            out, counts = run(dlp.redact(body, [value], self.gl, ctype))
+            self.assertEqual(out, body, ctype)
+            for text in (eth + " " + value + " " + acc, chr(0x201C) + value + chr(0x201D), eth + chr(0x1361) + value + chr(0x1362),
+                         "(" + value + ")", value):   # a word of its own, also next to non-ASCII punctuation
+                out, counts = run(dlp.redact(make("a " + text + " b"), [value], self.gl, ctype))
+                self.assertEqual(counts["known-secret"], 1, (ctype, text))
+                self.assertNotIn(b"removed by ai-dlp", out)     # replaced in place, nothing else removed
+
+    def test_gitleaks_that_exits_as_it_times_out_is_a_scan_error_not_a_crash(self):
+        class Gone:
+            returncode = None
+
+            async def communicate(self, data=None):
+                await asyncio.sleep(5)
+
+            def kill(self):
+                raise ProcessLookupError()   # it had exited by the time the timeout fired
+
+        async def fake_exec(*a, **k):
+            return Gone()
+        real_exec, real_timeout = dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT
+        dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT = fake_exec, 0.05
+        try:
+            with self.assertRaises(dlp.ScanError):
+                run(dlp.Gitleaks().run("anything"))
+            notes = []
+            value = rnd(12) + "x9"
+            out, counts = run(dlp.redact(body_of("db_pass" + "word=" + value), [], dlp.Gitleaks(), notes=notes))
+        finally:
+            dlp.asyncio.create_subprocess_exec, dlp.GITLEAKS_TIMEOUT = real_exec, real_timeout
+        self.assertNotIn(value.encode(), out)                  # the built-in rules still ran
+        self.assertTrue(any("gitleaks failed" in n for n in notes), notes)
+
     def test_base64_of_a_sentence_is_not_a_token(self):
         b64 = __import__("ba" + "se64")
         enc = b64.b64encode(b"just a harmless sentence, nothing secret").decode()

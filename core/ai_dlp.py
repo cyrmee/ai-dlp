@@ -594,6 +594,15 @@ class LearnedSecrets:
             log.warning("ai-dlp: could not save learned secrets: %s", e)
 
 
+def _kill(proc) -> None:
+    """Kill a tool that ran out of time. It may have just exited (a late timeout on a busy
+    machine): that is not an error, and must not turn a scan into a scanner error."""
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 class Gitleaks:
     """Runs `gitleaks stdin` on batches of strings, caching findings per string."""
 
@@ -648,7 +657,7 @@ class Gitleaks:
                 _, err = await asyncio.wait_for(
                     proc.communicate(data.encode("utf-8", errors="surrogateescape")), GITLEAKS_TIMEOUT)
             except asyncio.TimeoutError:
-                proc.kill()
+                _kill(proc)
                 raise ScanError("gitleaks timed out")
             if proc.returncode != 0:
                 raise ScanError(f"gitleaks exited {proc.returncode}: {err.decode(errors='replace')[:300]}")
@@ -882,7 +891,7 @@ class OCR:
         try:
             out, err = await asyncio.wait_for(proc.communicate(data), OCR_TIMEOUT)
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            proc.kill()
+            _kill(proc)
             await proc.wait()
             raise ScanError(f"{Path(cmd[0]).name} timed out reading an image or PDF")
         if proc.returncode != 0:
@@ -1178,7 +1187,9 @@ def _word_rx(value: str | bytes):
     """Match value only where it is not part of a longer word (for short secrets)."""
     if isinstance(value, bytes):
         return re.compile(rb"(?:" + _ESCAPE_BEFORE + rb"|(?<![A-Za-z0-9]))" + re.escape(value) + rb"(?![A-Za-z0-9])")
-    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(value) + r"(?![A-Za-z0-9])")
+    # Letters and digits of any script: a short value glued to Ethiopic or accented letters
+    # is part of a longer word, not the value.
+    return re.compile(_WORD_BEFORE_U + re.escape(value) + _WORD_AFTER_U)
 
 
 # Labels ai-dlp writes into markers: "known-secret" plus every rule id gitleaks has
@@ -1385,6 +1396,8 @@ def _trie_rx(words) -> str:
 # such as \n right before a value, as a boundary).
 _NUM_BEFORE = r"(?<![0-9A-Za-z_.\-])"
 _NUM_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
+_WORD_BEFORE_U = r"(?<![^\W_])"    # str patterns: letters and digits of any script
+_WORD_AFTER_U = r"(?![^\W_])"
 _WORD_BEFORE = r"(?<![A-Za-z0-9])"
 _WORD_AFTER = r"(?![A-Za-z0-9])"
 _ESC_BEFORE = r'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
@@ -1410,12 +1423,12 @@ def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, marke
         num_b = f"(?:{_ESC_BEFORE}|{_NUM_BEFORE})"
         word_b = f"(?:{_ESC_BEFORE}|{_WORD_BEFORE})"
     else:
-        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE
+        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE_U
     parts = [f"({_trie_rx(long)})" if long else "((?!))",
              # Only markers ai-dlp writes (its real labels), as in _without_markers: text merely
              # shaped like one ("[REDACTED:<an ID>]") shields nothing.
              r"(\[REDACTED:(?:%s)(?::[0-9a-f]{%d})?\])" % ("|".join(map(re.escape, sorted(labels))), MARKER_ID_LEN),
-             f"{word_b}({_trie_rx(short)}){_WORD_AFTER}" if short else "((?!))",
+             f"{word_b}({_trie_rx(short)}){_WORD_AFTER if as_bytes else _WORD_AFTER_U}" if short else "((?!))",
              f"{num_b}({_trie_rx(numbers)}){_NUM_AFTER}" if numbers else "((?!))"]
     if markers_first and long:   # long values never start where a marker does
         parts[0] = f"(?!{parts[1][1:-1]})" + parts[0]
@@ -1693,10 +1706,35 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
 MAX_REPLACE_PASSES = 4
 
 
+_U_ESCAPE_END = re.compile(rb"\\u([0-9A-Fa-f]{4})$")
+_U_ESCAPE = re.compile(rb"\\u([0-9A-Fa-f]{4})")
+
+
+def _letter_at(data: bytes, pos: int, before: bool) -> bool:
+    """Is the character just before (or at) pos a letter or digit that is not ASCII: raw
+    UTF-8, or a JSON \\uXXXX escape? (ASCII neighbours are the pattern's own business.)"""
+    m = _U_ESCAPE_END.search(data, max(0, pos - 6), pos) if before else _U_ESCAPE.match(data, pos)
+    if m:
+        cp = int(m.group(1), 16)
+        return 0xD800 <= cp <= 0xDFFF or chr(cp).isalnum()   # (half of a pair: let the exact check decide)
+    for k in range(1, 5):
+        chunk = data[max(0, pos - k):pos] if before else data[pos:pos + k]
+        if len(chunk) < k:
+            break
+        try:
+            ch = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        return len(ch) == 1 and not ch.isascii() and ch.isalnum()
+    return False
+
+
 def _sub_pass(rx, data: bytes, marks, counts, bare_at, limit_at) -> bytes:
     def repl(m: re.Match[bytes]) -> bytes:
         if m.group(2) is not None:
             return m.group(2)  # one of ai-dlp's markers: never rewritten
+        if m.group(3) is not None and (_letter_at(data, m.start(3), True) or _letter_at(data, m.end(3), False)):
+            return m.group(0)  # a short value inside a longer word (see _word_rx)
         value = m.group(1) or m.group(3) or m.group(4)
         rule, mark = marks[value]
         if m.group(4) is not None and bare_at(m.start()):

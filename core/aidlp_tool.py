@@ -497,7 +497,9 @@ def summarize(events: list[dict]) -> dict:
             note = str(note)
             if "scanner error" in note or "gitleaks failed" in note:
                 degraded["scanned with the built-in rules only (scanner error)"] += 1
-            elif "without OCR" in note or "only its readable text" in note or "unscanned" in note:
+            elif "only its readable text" in note:
+                degraded["binary content: only its readable text could be scanned"] += 1
+            elif "without OCR" in note or "unscanned" in note:
                 degraded["content sent without a full scan (OCR limit, unreadable file)"] += 1
     return {"actions": actions, "rules": rules, "hosts": hosts, "redacted_hosts": redacted_hosts,
             "rejected": rejected, "days": days, "degraded": degraded}
@@ -521,7 +523,8 @@ def cmd_stats(args: list[str]) -> int:
     print(f"  requests inspected      {total}")
     share = f"  ({100 * s['actions']['redacted'] / total:.1f}%)" if total else ""
     print(f"  with redactions         {s['actions']['redacted']}{share}")
-    print(f"  values redacted         {sum(s['rules'].values())}")
+    # Agents resend the whole conversation every turn: the same value is counted each time.
+    print(f"  redactions made         {sum(s['rules'].values())}  (a value is counted every time it is sent)")
     print(f"  certificates refused    {sum(s['rejected'].values())}")
     if s["rules"]:
         print("\nRedactions by rule:")
