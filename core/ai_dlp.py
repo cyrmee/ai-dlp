@@ -616,6 +616,46 @@ class LearnedSecrets:
             log.warning("ai-dlp: could not save learned secrets: %s", e)
 
 
+# gitleaks reads its input in pieces: up to 10 KB, then on to the next blank line, but at
+# most 25 KB further. In a stretch without a blank line longer than that (a log, a CSV, a
+# minified file, one long line) it cuts wherever it is, and a secret across the cut is
+# not found: 24 of 40,000 test keys in 900 KB. Such stretches are sent as overlapping
+# windows with blank lines between them instead, so gitleaks cuts only there, and every
+# piece of text up to GITLEAKS_OVERLAP bytes long is whole in one of the windows.
+GITLEAKS_STRETCH = 20_000    # bytes without a blank line that gitleaks handles whole
+GITLEAKS_WINDOW = 16_000     # the most bytes in one window
+GITLEAKS_OVERLAP = 4_096     # bytes two neighbouring windows share: the longest secret kept whole
+_GITLEAKS_SLACK = 2_000      # a window runs on to the end of its line, at most this far
+_BLANK_LINE = re.compile(r"\n[ \t\r]*\n")
+
+
+def gitleaks_text(text: str) -> str:
+    """text as it is sent to gitleaks: as it is, except that stretches without a blank
+    line too long for gitleaks become overlapping windows (each a part of text)."""
+    if len(text) * 4 <= GITLEAKS_STRETCH:        # (a character is at most 4 bytes)
+        return text
+    out, pos, changed = [], 0, False
+    for a, b in [m.span() for m in _BLANK_LINE.finditer(text)] + [(len(text), len(text))]:
+        seg = text[pos:a]
+        width = 1 if seg.isascii() else 4
+        if len(seg) * width > GITLEAKS_STRETCH:
+            win = (GITLEAKS_WINDOW - _GITLEAKS_SLACK) // width
+            step, slack = win - GITLEAKS_OVERLAP // width, _GITLEAKS_SLACK // width
+            windows, i = [], 0
+            while True:
+                end = i + win
+                if end >= len(seg):
+                    windows.append(seg[i:])
+                    break
+                nl = seg.find("\n", end, end + slack)   # on to the end of the line, if it is near
+                windows.append(seg[i:nl + 1 if nl >= 0 else end])
+                i += step
+            seg, changed = "\n\n".join(windows), True
+        out += [seg, text[a:b]]
+        pos = b
+    return "".join(out) if changed else text
+
+
 def _kill(proc) -> None:
     """Kill a tool that ran out of time. It may have just exited (a late timeout on a busy
     machine): that is not an error, and must not turn a scan into a scanner error."""
@@ -740,7 +780,7 @@ class Gitleaks:
 
         async def one(chunk):
             async with self._limit:
-                return await self.run("\n\n".join(chunk))
+                return await self.run("\n\n".join(gitleaks_text(t) for t in chunk))
         found = []
         for part in await asyncio.gather(*(one(c) for c in chunks)):
             found += part
@@ -1960,7 +2000,7 @@ _EMAIL_SYSTEM_USERS = frozenset({"git", "root", "ubuntu", "ec2-user", "centos", 
                                  "www-data", "nobody", "mailer-daemon", "postmaster"})
 _EMAIL_NOREPLY = re.compile(r"(?i)^(?:no-?reply|do-?not-?reply|bounces?)(?:[+._\-].*)?$")
 _EMAIL_DOMAINS_EXEMPT = ("example.com", "example.org", "example.net", "example", "test", "invalid", "localhost",
-                         "local", "users.noreply.github.com", "yourdomain.com", "yourcompany.com", "domain.com")
+                         "local", "users.noreply.github.com", "gserviceaccount.com", "yourdomain.com", "yourcompany.com", "domain.com")
 
 
 def luhn_ok(digits: str) -> bool:
@@ -2026,6 +2066,8 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
                 if (m.start(1), m.start(1) + value.rindex("@")) in url_passwords:
                     continue
             digits = re.sub(r"[^0-9]", "", value)
+            if rule == "et-phone" and (_TIME_AFTER.match(text, m.end(1)) or _DATE_AND_HOUR.match(value)):
+                continue  # 07-15-2026 09:45: a date and a time
             if rule == "credit-card" and not card_ok(digits):
                 continue
             if rule == "iban" and not iban_ok(value):
@@ -2068,6 +2110,10 @@ def _url_password_spans(text: str) -> set[tuple[int, int]]:
         if not (_FALLBACK_PLACEHOLDERS.match(pw) or _FALLBACK_URLVAR.match(pw) or _FALLBACK_URL_PLACEHOLDERS.match(pw)):
             spans.add((m.start(1), m.end(1)))
     return spans
+# A date followed by a time has a phone number's digits: "09-07-2026 14:30" is 09 and eight
+# more. Left alone when a time's ":" follows, or when it is DD-MM-YYYY and an hour.
+_TIME_AFTER = re.compile(r":[0-5][0-9]")
+_DATE_AND_HOUR = re.compile(r"^[0-3][0-9][ \-][0-3][0-9][ \-](?:19|20)[0-9]{2}[ \-][0-2][0-9]$")
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
@@ -2172,7 +2218,8 @@ _NOT_SECRET_ALTS = (
     r"|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519"
     r"|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2"
     # versions (1.2.3, v2.0, 1.2.3-rc.1) and dates; a longer suffix could be a password
-    r"|v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
+    # (also as a dependency range: ^9.0.2, ~1.2.3, >=2.0.0 after "jsonwebtoken":)
+    r"|(?:[\^~]|[<>]=?)?v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
     r"|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?"
     # code and SQL placeholders: names made of letters only ("@dmin123" is a password)
     r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?"

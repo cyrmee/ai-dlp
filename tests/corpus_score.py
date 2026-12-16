@@ -75,6 +75,12 @@ class Fakes:
             if not check(v):
                 return v
 
+    def aws_key(self):
+        while True:   # gitleaks drops keys with an entropy under 3.0 (rare among random ones)
+            key = "AK" + "IA" + self.s(16, UPPER + "234567")
+            if dlp._entropy(key) >= 3.3:
+                return key
+
     def iban(self):
         bban = "37040044" + self.s(10, DIGITS)
         n = int("".join(str(int(c, 36)) for c in bban + "DE00"))
@@ -85,7 +91,7 @@ class Fakes:
             return self.cache[name]
         kind = name.rstrip(DIGITS)
         gen = {
-            "aws_key": lambda: "AK" + "IA" + self.s(16, UPPER + "234567"),
+            "aws_key": self.aws_key,
             "github_pat": lambda: "gh" + "p_" + self.s(36),
             "gitlab_pat": lambda: "gl" + "pat-" + self.s(20),
             "slack_token": lambda: "xo" + "xb-" + self.s(11, DIGITS) + "-" + self.s(12, DIGITS) + "-" + self.s(24),
