@@ -2285,20 +2285,25 @@ _AUDIT_XML_ATTR = re.compile(r"(?i)\b(?:key|name)=[\"']([^\"'<>]{0,60}(?:" + _AU
 _AUDIT_PROSE = re.compile(r"(?i)\b(pass(?:word|phrase|code)|pwd|secret|token|api[ _\-]?key)[ \t]+(?:is|was)[ \t]+[\"'`]?([^\s\"'`]{6,200})")
 
 
-# In a sentence, what follows "is" is usually a description ("the token is HASH-signed",
-# "is 128-bit", "is 200000 characters"). Only a value shaped like a password counts: 8+
-# characters of at least two kinds, and not a compound with a plain word in it.
-_PROSE_WORD_PART = re.compile(r"(?:^|[-_/.])[A-Za-z]{3,}(?:$|[-_/.])")
+# In a sentence, what follows "is" is often a description, not the value ("the token is
+# HASH-signed", "is 128-bit", "is 200000 characters"). Left alone: a compound with a
+# describing word in it, a number under 8 digits, and a number followed by a unit.
+# Everything else that passes the usual checks is a credential ("is Summer-2024!").
+_PROSE_DESCRIBES = frozenset(
+    "encoded encrypted signed hashed salted based backed bound scoped safe sensitive lived dated tested "
+    "defined generated derived issued prefixed suffixed formatted compatible compliant "
+    "bit bits byte bytes chars character characters digit digits minimum maximum".split())
+_PROSE_UNIT_AFTER = re.compile(r"[ \t]+(?:characters?|chars|bytes?|bits?|digits?|seconds?|minutes?|hours?|days?|tokens|long)\b")
+_PROSE_PART = re.compile(r"[-_/.]")
 
 
-def _prose_value_ok(value: str) -> bool:
-    kinds = sum(any(f(c) for c in value) for f in (str.islower, str.isupper, str.isdigit))
-    kinds += any(not c.isalnum() for c in value)
-    if len(value) < 8 or kinds < 2:
+def _prose_value_ok(value: str, after: str = "") -> bool:
+    if len(value) < 6 or not _named_value_ok(value):
         return False
-    if any(c in value for c in "-_/.") and _PROSE_WORD_PART.search(value):
-        return False
-    return _named_value_ok(value)
+    if value.isdigit():
+        return len(value) >= 8 and not _PROSE_UNIT_AFTER.match(after)
+    parts = _PROSE_PART.split(value)
+    return not (len(parts) > 1 and any(p.strip("0123456789").lower() in _PROSE_DESCRIBES for p in parts))
 
 
 def _named_value_ok(value: str) -> bool:
@@ -2376,7 +2381,7 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
                 out.append(("password-like", m.group(2), f"<{m.group(1)[-40:]}> …"))
     for m in _AUDIT_PROSE.finditer(text):
         value = m.group(2).rstrip(".,;:!?)")
-        if _prose_value_ok(value):
+        if _prose_value_ok(value, text[m.start(2) + len(value):m.start(2) + len(value) + 24]):
             out.append(("password-like", value, f"the {m.group(1).lower()} is …"))
     for m in _AUDIT_PHRASE.finditer(text):
         key, phrase = m.group(1), m.group(3)

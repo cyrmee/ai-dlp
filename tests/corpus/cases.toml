@@ -542,3 +542,14 @@ kind = "secret"
 text = "fyi the admin password is <fake:symbol_password> for now."
 expect = ["symbol_password"]
 
+[[case]]
+id = "prose-word-and-number-credentials"
+kind = "secret"
+text = "the password is <fake:word_year> and the wifi password is <fake:word_number>; the door code is not needed. Also the password is <fake:long_pin> today"
+expect = ["word_year", "word_number", "long_pin"]
+
+[[case]]
+id = "prose-sizes-and-units"
+kind = "clean"
+text = "the token is 86400 seconds old; the secret is 4096 bits; the token is 12345678 characters at most; the password is v2-compatible; the token is jwt-formatted"
+

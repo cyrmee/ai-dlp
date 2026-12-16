@@ -125,6 +125,11 @@ class Fakes:
                  "thunder", "pebble", "quartz", "harbor", "saddle", "ember", "walnut"], 5)),
             # Named as a credential, but not random-looking: only its context gives it away.
             "weak_secret": lambda: "".join(self.r.sample("abcdefghjkmnpqrstuvwxyz", 8)) + self.s(4, DIGITS),
+            # A word, a separator and a number: what people really pick (never a real one).
+            "word_year": lambda: self.r.choice(["Summer", "Winter", "Welcome", "Monday", "Orange", "Falcon"]) + "-"
+                                 + str(self.r.randint(2019, 2031)) + "!",
+            "word_number": lambda: self.r.choice(["Welcome", "Coffee", "Dragon", "Guitar", "Planet"]) + "_" + self.s(3, DIGITS),
+            "long_pin": lambda: str(self.r.randint(1, 9)) + self.s(7, DIGITS),
             "session_hex": lambda: self.s(32, "0123456789abcdef"),
             # Public, so never redacted: an SSH public key and a key fingerprint.
             "ssh_pubkey": lambda: "AAAAC3NzaC1lZDI1NTE5AAAAI" + self.s(43, ALNUM + "+/"),
