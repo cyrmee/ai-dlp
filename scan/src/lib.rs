@@ -528,6 +528,21 @@ mod parity {
     }
 
     #[pyfunction]
+    fn pii_scan<'py>(
+        py: Python<'py>,
+        texts: Vec<Vec<u8>>,
+        enabled: Vec<String>,
+        email_allow: Vec<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let enabled: Vec<&str> = enabled.iter().map(String::as_str).collect();
+        let allow: Vec<&str> = email_allow.iter().map(String::as_str).collect();
+        let found = py
+            .detach(|| rules::pii_scan(&texts, &enabled, &allow))
+            .map_err(scan_error)?;
+        hits(py, &found)
+    }
+
+    #[pyfunction]
     fn basic_auth_hits<'py>(py: Python<'py>, texts: Vec<Vec<u8>>) -> PyResult<Bound<'py, PyList>> {
         let found = py
             .detach(|| rules::basic_auth_hits(&texts))
@@ -603,6 +618,7 @@ mod parity {
         m.add_function(wrap_pyfunction!(gitleaks_scan, &m)?)?;
         m.add_function(wrap_pyfunction!(fallback_scan, &m)?)?;
         m.add_function(wrap_pyfunction!(password_rules, &m)?)?;
+        m.add_function(wrap_pyfunction!(pii_scan, &m)?)?;
         m.add_function(wrap_pyfunction!(basic_auth_hits, &m)?)?;
         m.add_function(wrap_pyfunction!(encoded_hits, &m)?)?;
         m.add_function(wrap_pyfunction!(id_plausible, &m)?)?;

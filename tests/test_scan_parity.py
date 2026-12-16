@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
-                        KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
+                        KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
                         python_texts, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
@@ -1219,6 +1219,71 @@ class RulesParity(unittest.TestCase):
             rng = random.Random(i)
             s = "".join(rng.choice(POOL + "\ud800\udcff\v\f") for _ in range(rng.randint(0, 20)))
             self.assertEqual(from_wtf8(self.p.escape(wtf8(s))), re.escape(s), s)
+
+
+class PiiParity(unittest.TestCase):
+    """pii_scan: the personal-data rules, with the settings options.conf can give."""
+
+    SETTINGS = (("default", dlp.PII_DEFAULT, ()),
+                ("all", dlp.PII_RULES, ()),
+                ("none", frozenset(), ()),
+                ("allow", dlp.PII_DEFAULT, ("corp.example",)),
+                ("allow-et", dlp.PII_DEFAULT, ("et", "MAIL-test.io")))
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @staticmethod
+    def cases():
+        return [(c.id, python_texts(c)) for c in suite_cases() + corpus_cases() + fuzz_cases(43, 500)] + pii_cases()
+
+    def run_all(self, cases):
+        """Compare every case under every setting; the rule ids that gave results, counted."""
+        seen = {name: {} for name, _, _ in self.SETTINGS}
+        for cid, texts in cases:
+            raw = [wtf8(t) for t in texts]
+            for name, enabled, allow in self.SETTINGS:
+                for _ in range(2):      # the second run is answered from the cache
+                    got = sorted((r, bytes(v)) for r, v in self.p.pii_scan(raw, sorted(enabled), list(allow)))
+                    want = sorted((r, wtf8(v)) for r, v in dlp.pii_scan(texts, enabled, allow))
+                    self.assertEqual(got, want, (cid, name))
+                for r, _ in want:
+                    seen[name][r] = seen[name].get(r, 0) + 1
+        return seen
+
+    def test_pii_scan(self):
+        seen = self.run_all(self.cases())
+        print("pii matches per setting and rule:", json.dumps(seen, sort_keys=True))
+        for rule in dlp.PII_RULES:
+            self.assertGreater(seen["all"].get(rule, 0), 20, rule)
+        for rule in dlp.PII_DEFAULT:
+            self.assertGreater(seen["default"].get(rule, 0), 20, rule)
+        self.assertNotIn("person-name", seen["default"])
+        self.assertEqual(seen["none"], {})
+        self.assertGreater(seen["default"]["email-address"], seen["allow-et"]["email-address"])
+        # a value two rules match is named once, by the rule that comes first in _PII_PRIORITY
+        shared = sum(len({r for r, v in dlp._pii_candidates(t) if v == val}) > 1
+                     for _, texts in self.cases() for t in texts for val in {v for _, v in dlp._pii_candidates(t)})
+        self.assertGreater(shared, 5)
+
+    def test_pii_scan_handmade(self):
+        """Edges: a value two rules match, windows around an address, lone surrogates."""
+        rng = random.Random(9)
+        digits = lambda k: "".join(rng.choice(string.digits) for _ in range(k))      # noqa: E731
+        both = "09" + digits(8)
+        cases = [f"TIN: {both} and {both}", f"{both}:45", f"passport: EP{digits(7)} tin {digits(10)}",
+                 "ssh " + "x" * 400 + " u@mail-a.et", "a" * 299 + " ssh u@mail-b.et", "\nscp u@mail-c.et:/x", 'scp "u@mail-d.et:~',
+                 "ssh -p 22 u@mail-e.et", "ssh -p u@mail-f.et", "x\u0130@mail-g.et", "U@MAIL-H.ET NoReply@X.ET BOUNCE.1@x.et",
+                 "u@corp.example u@sub.corp.example u@xcorp.example", "\ud800" + both + "\udc80", "TIN \ud800: " + digits(10),
+                 "http://u:" + digits(3) + "a@host.et/ http://u:pw1x@host.et:p@mail-i.et",
+                 "full_name: \u1230\u120d John Doe\nfirstName: Jane Doe"]
+        self.run_all([("handmade", cases)])
+
+    def test_pii_scan_empty_and_unknown_rules(self):
+        t = [wtf8("mail u@mail-j.et phone 09" + "1" * 8)]
+        self.assertEqual(self.p.pii_scan(t, [], []), [])
+        self.assertEqual(self.p.pii_scan(t, ["nonsense"], []), [])
+        self.assertEqual(self.p.pii_scan([], ["et-phone"], []), [])
 
 
 if __name__ == "__main__":

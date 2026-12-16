@@ -410,6 +410,178 @@ def fuzz_cases(seed: int, n: int | None = None) -> list[Case]:
     return [Gen(f"{seed}:{i}").case(f"fuzz:{seed}:{i}") for i in range(n)]
 
 
+# --- personal data ----------------------------------------------------------------------
+
+def pii_cases(seed: int = 8, n: int = 700) -> list[tuple[str, list[str]]]:
+    """(id, texts) for n seeded texts that hold personal data of every rule: labelled and
+    unlabelled, valid and with a wrong check digit, in the contexts the rules skip (ssh
+    logins, urls with a password, dates and times). Every value is generated here."""
+    rng = random.Random(f"pii:{seed}")
+    digits = string.digits
+
+    def d(k):
+        return "".join(rng.choice(digits) for _ in range(k))
+
+    def seps(v, groups):
+        sep = rng.choice((" ", "-", ""))
+        out, i = [], 0
+        for g in groups:
+            out.append(v[i:i + g])
+            i += g
+        return sep.join(out) + v[i:]
+
+    def luhn_fix(body):
+        for c in digits:
+            if dlp.luhn_ok(body + c):
+                return body + c
+
+    def card():
+        prefix = rng.choice(("4", "51", "55", "2221", "2500", "34", "37", "6011", "65", "644", "622130", "3530", "36",
+                             "300", "3095", "62", "9"))
+        n = rng.choice((13, 15, 16, 16, 16, 19, 14, 17))
+        body = prefix + d(max(0, n - 1 - len(prefix)))
+        v = luhn_fix(body)
+        if rng.random() < .15:
+            v = v[:-1] + str((int(v[-1]) + 1) % 10)
+        return rng.choice((v, seps(v, (4, 4, 4, 4)), seps(v, (4, 6, 5)), seps(v, (4, 4, 4)) + rng.choice(("", " 123"))))
+
+    def iban():
+        country = "".join(rng.choice(string.ascii_uppercase) for _ in range(2))
+        bban = "".join(rng.choice(string.ascii_uppercase + digits) for _ in range(rng.randint(11, 30)))
+        num = "".join(str(int(c, 36)) for c in bban + country) + "00"
+        v = country + "%02d" % (98 - int(num) % 97) + bban
+        if rng.random() < .15:
+            v = v[:5] + rng.choice(string.ascii_uppercase) + v[6:]
+        return " ".join(v[i:i + 4] for i in range(0, len(v), 4)) if rng.random() < .6 else v
+
+    def word():
+        return rng.choice(string.ascii_uppercase) + "".join(rng.choice(string.ascii_lowercase + "'-")
+                                                           for _ in range(rng.randint(1, 8)))
+
+    def ethiopic():
+        return "".join(chr(rng.randint(0x1200, 0x135A)) for _ in range(rng.randint(2, 6)))
+
+    def host():
+        return "".join(rng.choice(string.ascii_lowercase) for _ in range(rng.randint(3, 8))) + rng.choice(
+            (".com", ".et", ".org", ".co.uk", ".example", ".corp.example", ".net", ".test", ".io"))
+
+    def user():
+        return rng.choice(("git", "root", "ubuntu", "noreply", "no-reply", "do-not-reply", "bounce", "postmaster",
+                           "www-data", "alice", "bob.k", "j_doe+tag", "x", "a.b-c", "Admin")) \
+            if rng.random() < .5 else "".join(rng.choice(string.ascii_lowercase + digits + "._") for _ in range(rng.randint(3, 10))) + rng.choice("ab9")
+
+    def gap():
+        return rng.choice((": ", "=", " is ", " number ", ' = "', "# ", " no. ", " was ", "\t", "  ", ":\n", " nr ", ""))
+
+    def tin_label():
+        return rng.choice(("TIN", "tin", "Tax ID", "tax_payer_id", "TIN number", "tin-no", "TaxPayer Number", "tax identification no",
+                           "TAX_REGISTRATION_NUMBER", "tinno", "tin_num", "taxid", "Tax Registration"))
+
+    def bank_label():
+        return rng.choice(("bank account", "Bank_Acct no", "account number", "acc no", "a/c no", "account #", "acct#", "bank-acc-num",
+                           "Account", "account_id", "a/c #", "Bank Account Number"))
+
+    def phone():
+        v = d(8)
+        kind = rng.randrange(6)
+        if kind == 0:
+            return rng.choice(("09", "07")) + v
+        if kind == 1:
+            return rng.choice(("+251", "251", "00251", "(+251)", "(251)")) + rng.choice(("", " ", "-")) + rng.choice("79") + v
+        if kind == 2:
+            return rng.choice(("09", "07")) + seps(v, (2, 3, 3))
+        if kind == 3:
+            return "+251 " + rng.choice("79") + seps(v, (2, 3, 3))
+        if kind == 4:
+            return rng.choice(("08", "06", "05", "09")) + v + rng.choice(("", "1", ".5"))
+        return "+251" + rng.choice("1385") + v
+
+    def date_hour():
+        dd = rng.choice(("07", "09"))
+        sep = rng.choice((" ", "-"))
+        return dd + sep + rng.choice(("0", "1")) + d(1) + sep + rng.choice(("19", "20")) + d(2) + sep + rng.choice(("0", "1", "2")) + d(1)
+
+    def email():
+        return user() + "@" + host()
+
+    def snippet():
+        k = rng.randrange(24)
+        if k == 0:
+            return phone()
+        if k == 1:
+            return f"call {phone()} or {phone()}"
+        if k == 2:
+            return f"{phone()}{rng.choice((':45', ':5', ':61', ' 09:30', '.', ',', 'x', '-', '_', '.5'))}"
+        if k == 3:
+            return f"{date_hour()}{rng.choice(('', ':30', 'x'))}"
+        if k == 4:
+            v = d(10)
+            return f"{tin_label()}{gap()}{rng.choice((v, seps(v, (3, 3, 4)), '09' + d(8)))}"
+        if k == 5:
+            v = d(rng.randint(7, 19))
+            if rng.random() < .1:
+                v = d(1) * len(v)
+            return f"{bank_label()}{gap()}{rng.choice((v, seps(v, (4, 4, 4))))}{rng.choice(('', '.5', '-x', ' '))}"
+        if k == 6:
+            v = "".join(rng.choice(string.ascii_uppercase) for _ in range(rng.randint(1, 2))) + d(rng.randint(5, 10))
+            return f"{rng.choice(('passport', 'Passport No', 'PASSPORT_NUMBER', 'passport id', 'passport #'))}{rng.choice(('', '.'))}{gap()}{v}"
+        if k == 7:
+            return email()
+        if k == 8:
+            return f"mail {email()} and {email()}{rng.choice(('', '.', ',', '-x', '.com', ':'))}"
+        if k == 9:
+            return f"{rng.choice(('ssh ', 'ssh -p 22 ', 'sftp ', 'mosh ', 'ssh -i key.pem -o X ', 'cmd; ssh ', 'ssh-copy-id ', 'ssh -v '))}{email()}"
+        if k == 10:
+            return f"{rng.choice(('ssh://', 'git+ssh://', 'postgres://', 'http://', 'SMTP://', 'x-ssh://', 'ftp://'))}{email()}/db"
+        if k == 11:
+            quote = rng.choice(('', 'f.txt ', '"', "'"))
+            return f"{rng.choice(('scp ', 'rsync -av ', 'git clone ', 'rclone copy ', 'echo '))}{quote}" \
+                f"{email()}{rng.choice((':/srv', ':~', ':./x', ':dir/sub', ':x', ':', ''))}"
+        if k == 12:
+            pw = "".join(rng.choice(string.ascii_letters + digits) for _ in range(rng.randint(3, 9)))
+            return f"{rng.choice(('postgres', 'https', 'ftp', 'mongodb+srv', 'amqp'))}://{user()}:{pw}@{host()}/x"
+        if k == 13:
+            pw = rng.choice(("a" + d(4) + "@z", "$HOME", "changeme", "x" * 5 + "@" + host(), "${PASS}", "pw" + d(3)))
+            return f"https://{user()}:{pw}@{host()}:8080/p?q=1"
+        if k == 14:
+            return card()
+        if k == 15:
+            return f"card: {card()}{rng.choice(('', '.5', '-1', ' x'))}"
+        if k == 16:
+            return f"{rng.choice(('IBAN ', 'iban: ', '', 'to '))}{iban()}{rng.choice(('', ' ', '.', 'x', ' 12'))}"
+        if k == 17:
+            lab = rng.choice(("full_name", "firstName", "Father's name", "mother name", "account holder name", "customer-name", "NAME",
+                              "surname", "grand father's name", "holder name", "patient_name"))
+            val = " ".join(rng.choice((word(), ethiopic(), word())) for _ in range(rng.randint(1, 6)))
+            q, eq, tail = rng.choice(('', '"')), rng.choice((':', ' = ', '=', ': "', ':\t')), rng.choice(('', ' ', '"', ' ወ', 'x'))
+            return f"{lab}{q}{eq}{val}{tail}"
+        if k == 18:
+            return f"firstName: {rng.choice(('String', 'None', 'John Doe', 'Name Value', 'Jane Doe', 'Optional', 'Integer x', 'Any'))}"
+        if k == 19:
+            v = d(10)
+            return f"TIN is {v} phone {phone()} account number {d(10)} {phone()}"
+        if k == 20:
+            return f"TIN: {'09' + d(8)} passport: EP{d(7)} {email()}"
+        if k == 21:
+            return " ".join(rng.choice((phone(), card(), iban(), d(rng.randint(8, 16)))) for _ in range(rng.randint(2, 4)))
+        if k == 22:
+            return "\ud800" + rng.choice((phone(), email(), f"TIN: {d(10)}", f"tin: {d(10)}\udc80"))
+        return " ".join(rng.choice(WORDS) for _ in range(rng.randint(2, 7)))
+
+    out = []
+    for i in range(n):
+        texts = []
+        for _ in range(rng.randint(1, 3)):
+            parts = [snippet() for _ in range(rng.randint(1, 5))]
+            sep = rng.choice(("\n", " ", "\n\n", "; ", " | "))
+            text = sep.join(parts)
+            if rng.random() < .1:
+                text = "x" * rng.randint(280, 330) + rng.choice((" ", "")) + text
+            texts.append(text)
+        out.append((f"pii:{seed}:{i}", texts))
+    return out
+
+
 # --- multipart bodies -------------------------------------------------------------------
 
 def _png_with_text(text: str) -> bytes:

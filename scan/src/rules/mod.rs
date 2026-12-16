@@ -5,6 +5,7 @@
 //! depends on the set; here the order is by length (descending), then rule, then value.
 
 pub mod fallback;
+pub mod pii;
 
 use crate::cache::Lru;
 use crate::extract::{decoded_pairs, ScanError};
@@ -18,6 +19,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 pub use fallback::fallback_scan;
+pub use pii::{email_exempt, pii_scan};
 
 pub const MIN_LEN: usize = pp::MIN_LEN as usize;
 pub const AUDIT_CACHE_MAX: usize = pp::AUDIT_CACHE_MAX as usize;
@@ -76,6 +78,7 @@ pub fn password_rules_cached(texts: &[Vec<u8>]) -> Result<Vec<Hit>, ScanError> {
 /// Forget the password-rules cache (tests).
 pub fn clear_caches() {
     password_cache().clear();
+    pii::clear_pii_cache();
 }
 
 macro_rules! rx {

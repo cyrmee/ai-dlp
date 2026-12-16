@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 macro_rules! rx {
     ($name:ident, $pat:expr) => {
-        fn $name() -> &'static Rx {
+        pub(super) fn $name() -> &'static Rx {
             static R: OnceLock<Rx> = OnceLock::new();
             R.get_or_init(|| Rx::pat(&$pat).expect("the pattern compiles"))
         }
@@ -26,13 +26,13 @@ rx!(pwd, pp::_FALLBACK_PWD);
 rx!(pwd_line_start, pp::_PWD_LINE_START);
 rx!(not_secret, pp::_FALLBACK_NOT_SECRET);
 
-struct Rule {
-    name: &'static str,
-    rx: Rx,
+pub(super) struct Rule {
+    pub(super) name: &'static str,
+    pub(super) rx: Rx,
     group: Option<usize>,
 }
 
-fn rules() -> &'static [Rule] {
+pub(super) fn rules() -> &'static [Rule] {
     static R: OnceLock<Vec<Rule>> = OnceLock::new();
     R.get_or_init(|| {
         pp::_FALLBACK_RULES
