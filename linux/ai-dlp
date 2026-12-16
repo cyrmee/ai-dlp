@@ -28,6 +28,22 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp allow             mark values (one per line on stdin) as not secret
   ai-dlp reveal on|off     fill redacted values back into tool calls the model writes
                            (off by default; see the README before turning it on)
+  ai-dlp doctor            check everything ai-dlp needs, with a live test (for bug reports)
+  ai-dlp stats [--days N]  what was inspected and redacted (default: the last 7 days)
+  ai-dlp check-config      check the settings files for typos and unknown settings
+  ai-dlp pii               personal data redacted (phone, email, card, ...), per category
+  ai-dlp pii CATEGORY on|off
+  ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
+  ai-dlp containers        whether Docker/Podman containers are inspected, and how to
+                           make a container trust the CA
+  ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
+  ai-dlp team              team policy and anonymous reports: settings and last results
+  ai-dlp team policy URL KEY   apply the policy at URL, signed by KEY (an SSH public key,
+                           "ssh-ed25519 AAAA..." or a .pub file); checked every hour
+  ai-dlp team policy off
+  ai-dlp team report URL|off   send daily counts (never values) to URL
+  ai-dlp team sync         check the policy and send the report now
+  ai-dlp team check-policy FILE   (admins) check a policy file before signing it
 USAGE
 }
 
@@ -42,7 +58,12 @@ latest_version() {
 ca_trusted() {
   [[ -r $CA ]] || return 1
   local body; body=$(sed '1d;$d' "$CA" | tr -d '\n')
-  tr -d '\n' < /etc/ca-certificates/extracted/tls-ca-bundle.pem 2>/dev/null | grep -qF "$body"
+  local bundle   # Arch, Fedora, Debian/Ubuntu
+  for bundle in /etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+                /etc/ssl/certs/ca-certificates.crt; do
+    [[ -r $bundle ]] && grep -qF "$body" < <(tr -d '\n' < "$bundle") && return 0
+  done
+  return 1
 }
 
 cmd_status() {
@@ -87,6 +108,64 @@ cmd_harvest() {
   esac
 }
 
+cmd_pii() {
+  case ${1:-} in
+    "")          /usr/bin/python3 -I "$TOOL" pii /etc/ai-dlp/options.conf ;;
+    email-allow) elevate /usr/local/lib/ai-dlp/set-option email-allow "${2:-}" ;;
+    *)           [[ ${2:-} =~ ^(on|off)$ ]] || { echo "usage: ai-dlp pii CATEGORY on|off (see: ai-dlp pii)" >&2; return 2; }
+                 elevate /usr/local/lib/ai-dlp/set-option "pii-$1" "$2" ;;
+  esac
+}
+
+cmd_containers() {
+  case ${1:-} in
+    on|off) elevate /usr/local/lib/ai-dlp/set-option containers "$1" ;;
+    "")
+      if grep -qE '^\s*containers\s*=\s*on' /etc/ai-dlp/options.conf 2>/dev/null; then
+        echo "containers: inspected (HTTPS from Docker/Podman networks goes through the proxy)"
+      else
+        echo "containers: NOT inspected (turn on with: ai-dlp containers on)"
+      fi
+      cat <<EOF
+
+A container must trust the ai-dlp CA to reach the listed AI services while this is on
+(other sites are not affected). Mount the CA and point the runtime at it:
+
+  docker run -v $CA:/etc/ai-dlp/ca.pem:ro -e NODE_EXTRA_CA_CERTS=/etc/ai-dlp/ca.pem ...
+
+or, in compose.yaml:
+  volumes: ["$CA:/etc/ai-dlp/ca.pem:ro"]
+  environment: {NODE_EXTRA_CA_CERTS: /etc/ai-dlp/ca.pem}
+
+For curl, Python and other OpenSSL clients, add it to the image's trust store
+(Debian/Ubuntu images: mount it as /usr/local/share/ca-certificates/ai-dlp.crt and run
+update-ca-certificates). Without that, the container cannot reach the listed AI
+services, which also means nothing leaves unscanned.
+EOF
+      ;;
+    *) echo "usage: ai-dlp containers [on|off]" >&2; return 2 ;;
+  esac
+}
+
+cmd_team() {
+  local helper=/usr/local/lib/ai-dlp/team-set
+  case ${1:-} in
+    "")     /usr/bin/python3 -I "$TOOL" team-status /etc/ai-dlp ;;
+    policy) if [[ ${2:-} == off ]]; then elevate "$helper" policy off; return; fi
+            local url=${2:-} key=${3:-} type b64 rest
+            [[ -n $url && -n $key ]] || { echo "usage: ai-dlp team policy URL KEY|KEY.pub" >&2; return 2; }
+            [[ -f $key ]] && key=$(head -1 "$key")
+            read -r type b64 rest <<< "$key"
+            elevate "$helper" policy "$url" "$type" "${b64:-}" ;;
+    report) elevate "$helper" report "${2:-}" ;;
+    sync)   elevate systemctl start ai-dlp-team.service
+            journalctl -u ai-dlp-team -o cat --no-pager -n 8 | grep 'ai-dlp team' ;;
+    check-policy) /usr/bin/python3 -I "$TOOL" check-policy "${2:-}" /etc/ai-dlp ;;
+    *)      echo "usage: ai-dlp team [policy URL KEY|policy off|report URL|report off|sync|check-policy FILE]" >&2
+            return 2 ;;
+  esac
+}
+
 cmd_reveal() {
   case ${1:-} in
     on|off) elevate /usr/local/lib/ai-dlp/set-option reveal "$1" ;;
@@ -111,5 +190,11 @@ case ${1:-} in
   allow)   shift; [[ -t 0 ]] && { echo "Pipe the values in, one per line: ... | ai-dlp allow" >&2; exit 2; }
            elevate /usr/local/lib/ai-dlp/allow-values "$@" ;;
   reveal)  shift; cmd_reveal "$@" ;;
+  doctor)  /usr/bin/python3 -I "$TOOL" doctor /etc/ai-dlp /var/log/ai-dlp/events.jsonl --harvest "$HARVEST_CONF" ;;
+  stats)   shift; /usr/bin/python3 -I "$TOOL" stats /var/log/ai-dlp/events.jsonl "$@" ;;
+  check-config) /usr/bin/python3 -I "$TOOL" check-config /etc/ai-dlp --harvest "$HARVEST_CONF" ;;
+  pii)     shift; cmd_pii "$@" ;;
+  containers) shift; cmd_containers "$@" ;;
+  team)    shift; cmd_team "$@" ;;
   *)       usage ;;
 esac

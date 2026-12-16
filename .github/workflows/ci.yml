@@ -1,8 +1,13 @@
 name: ci
 
+# One run per change: pull requests, and main once merged. (Not every branch push as
+# well: that would run everything twice for an open pull request.) Tags run this
+# through release.yml.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -56,6 +61,16 @@ jobs:
           set -o pipefail
           AI_DLP_TEST_GITLEAKS="$RUNNER_TEMP/gitleaks/gitleaks" python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
             || { python .github/annotate.py "unit tests (real gitleaks)" test.log 80; exit 1; }
+      # Recall and false positives on the labelled corpus (tests/corpus/cases.toml): fails
+      # when a case that passed in tests/corpus/baseline.json fails now, or a rate drops.
+      - name: detection corpus (real gitleaks)
+        shell: bash
+        run: |
+          set -o pipefail
+          python -I tests/corpus_score.py --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
+              --baseline tests/corpus/baseline.json --json corpus.json 2>&1 | tee corpus.log \
+            || { python .github/annotate.py "detection corpus" corpus.log 40; exit 1; }
+          python -c "import json; s=json.load(open('corpus.json'))['summary']; print(f\"### Detection corpus\\n- recall {s['recall']:.1%} of {s['secret_cases']} secret cases\\n- clean cases unchanged {s['clean_pass']:.1%} of {s['clean_cases']}\")" >> "$GITHUB_STEP_SUMMARY"
 
   shell-scripts:
     runs-on: ubuntu-latest
@@ -64,15 +79,17 @@ jobs:
       - name: bash syntax
         run: |
           for f in linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
-                   linux/allow-values linux/set-option \
-                   macos/install.sh macos/uninstall.sh macos/ai-dlp; do
+                   linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
+                   macos/install.sh macos/uninstall.sh macos/ai-dlp \
+                   packaging/linux/*.sh packaging/macos/*.sh; do
             bash -n "$f" && echo "ok  $f"
           done
       - name: shellcheck (errors only)
         run: |
           shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
-                   linux/allow-values linux/set-option \
-                     macos/install.sh macos/uninstall.sh macos/ai-dlp
+                   linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
+                     macos/install.sh macos/uninstall.sh macos/ai-dlp \
+                     packaging/linux/*.sh packaging/macos/*.sh
 
   powershell:
     runs-on: windows-latest
@@ -82,7 +99,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          foreach ($f in Get-ChildItem windows -Filter *.ps1) {
+          foreach ($f in Get-ChildItem windows, packaging\windows -Filter *.ps1) {
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
             if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "$($f.Name): $($_.Message) (line $($_.Extent.StartLineNumber))" } }
@@ -170,3 +187,9 @@ jobs:
         run: |
           .\windows\uninstall.ps1
           if (Test-Path "$env:ProgramFiles\ai-dlp") { throw 'not removed' }
+
+  # Build and install-test every package (packaging/), unsigned: no secrets reach pull
+  # request code. For a tag, release.yml builds them instead, with the signing secrets.
+  packages:
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    uses: ./.github/workflows/packages.yml

@@ -1,0 +1,19 @@
+[Unit]
+Description=ai-dlp: apply the signed team policy and send the anonymous report
+Documentation=file:///etc/ai-dlp/aidlp_team.py
+After=network-online.target
+Wants=network-online.target
+# Nothing to do until `ai-dlp team` writes team.conf.
+ConditionPathExists=/etc/ai-dlp/team.conf
+
+[Service]
+Type=oneshot
+# Fetching, CA renewal and the report together never take this long.
+TimeoutStartSec=15min
+# Root: a policy changes files in /etc/ai-dlp and may renew the CA. Root's own traffic is
+# not routed through the proxy, so the policy server's real certificate is checked.
+ExecStart=/usr/bin/python3 -I /etc/ai-dlp/aidlp_tool.py team-sync /etc/ai-dlp /var/log/ai-dlp/events.jsonl
+StateDirectory=ai-dlp-team
+StateDirectoryMode=0700
+ProtectHome=yes
+PrivateTmp=yes

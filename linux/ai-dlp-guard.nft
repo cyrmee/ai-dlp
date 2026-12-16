@@ -1,0 +1,17 @@
+#!/usr/sbin/nft -f
+# ai-dlp: loaded with the proxy (and removed when it stops). The proxy's container
+# listener (port 18444) listens on every interface so that HTTPS redirected from
+# container networks can reach it; this table only lets in connections the routing rules
+# redirected there (ct status dnat), never direct ones: not from the network, and not
+# from a container dialing the port itself.
+
+table inet ai_dlp_guard {}
+delete table inet ai_dlp_guard
+
+table inet ai_dlp_guard {
+	chain input {
+		type filter hook input priority -10; policy accept;
+		tcp dport 18444 ct status dnat accept
+		tcp dport 18444 drop
+	}
+}

@@ -21,4 +21,5 @@ for app in com.google.Chrome com.microsoft.Edge com.brave.Browser; do
 done
 rm -rf "$CONF" /Library/Logs/ai-dlp /Library/ai-dlp
 rm -f /usr/local/bin/ai-dlp
+pkgutil --forget dev.ai-dlp.pkg >/dev/null 2>&1   # if it was installed from the .pkg
 echo "ai-dlp removed. You can also remove the Mitmproxy Redirector extension in System Settings."

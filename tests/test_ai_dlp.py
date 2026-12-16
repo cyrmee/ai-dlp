@@ -493,6 +493,61 @@ class AddonHookTests(unittest.TestCase):
     def events(self):
         return [json.loads(l) for l in EVENTS.read_text().splitlines()] if EVENTS.exists() else []
 
+    def tls_failure(self, sni):
+        from types import SimpleNamespace as NS
+        client = NS(sni=sni, peername=("127.0.0.1", 50123))
+        return NS(context=NS(client=client, server=NS(address=("192.0.2.1", 443))),
+                  conn=NS(error="client does not trust the proxy's certificate"))
+
+    def test_refused_certificate_is_recorded_once_per_host(self):
+        DOMAINS.write_text("anthropic.com\n")
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com"))
+        self.addon.tls_failed_client(self.tls_failure("api.anthropic.com"))  # the app retries
+        self.addon.tls_failed_client(self.tls_failure("example.org"))        # not listed: not ours
+        events = self.events()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["action"], "rejected")
+        self.assertEqual(events[0]["host"], "api.anthropic.com")
+        self.assertIn("does not trust", events[0]["reason"])
+        self.assertNotIn("port", events[0])  # not this account's (no socket to match): app not named
+
+    def test_slow_scan_does_not_stall_other_connections(self):
+        """The proxy relays every HTTPS connection on the machine through one event loop:
+        a long scan of one AI request must not freeze it."""
+        import time as _t
+        original = dlp.replace_all
+
+        def slow_replace_all(*args, **kwargs):  # a scan that takes a while (big body, many findings)
+            end = _t.perf_counter() + 1.0
+            while _t.perf_counter() < end:
+                pass
+            return original(*args, **kwargs)
+        dlp.replace_all = slow_replace_all
+        try:
+            async def main():
+                worst, stop = [0.0], [False]
+
+                async def other_connection():  # what every other app's traffic needs: loop turns
+                    last = _t.perf_counter()
+                    while not stop[0]:
+                        await asyncio.sleep(0.01)
+                        now = _t.perf_counter()
+                        worst[0] = max(worst[0], now - last - 0.01)
+                        last = now
+                tick = asyncio.create_task(other_connection())
+                start = _t.perf_counter()
+                await self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello"))))
+                took = _t.perf_counter() - start
+                await asyncio.sleep(0.05)
+                stop[0] = True
+                await tick
+                return took, worst[0]
+            took, worst = run(main())
+        finally:
+            dlp.replace_all = original
+        self.assertGreater(took, 1.0)       # the scan really was slow...
+        self.assertLess(worst, 0.2, f"event loop stalled for {worst:.2f} s")  # ...yet the loop kept turning
+
     def test_events_record_action_rules_and_never_values(self):
         aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
         run(self.addon.request(self.Flow(self.Req("api.anthropic.com", body_of("plain hello")))))
@@ -1033,6 +1088,90 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(make_ca.verify_ca_cert(out.read_bytes(), dlp.ca_domains(DOMAINS.read_text())), [])
 
 
+def fake_fin():
+    """A 12-digit number with a valid Verhoeff check digit (generated, never real)."""
+    while True:
+        body = str(random.randint(1, 9)) + "".join(random.choices(string.digits, k=10))
+        for c in string.digits:
+            if dlp.verhoeff_ok(body + c):
+                return body + c
+
+
+class ManyValuesTests(unittest.TestCase):
+    """Every value is replaced in one pass over the body (replace_all), not one pass per
+    value: a long conversation with many findings must stay fast."""
+
+    def test_many_ids_in_a_big_body_are_redacted_quickly(self):
+        import time as _t
+        ids = [fake_fin() for _ in range(300)]
+        filler = "def f(x):\n    return x * 2  # some code\n" * 150
+        texts = [filler + f"\nuin {ids[i]} and again {ids[(i * 7) % 300]}\n" for i in range(300)]
+        body = json.dumps({"model": "x", "messages": [{"role": "user", "content": t} for t in texts]}).encode()
+        self.assertGreater(len(body), 1_500_000)
+        start = _t.perf_counter()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        took = _t.perf_counter() - start
+        text = out.decode()
+        self.assertFalse([i for i in ids if i in text])
+        self.assertEqual(counts["fayda-fin-uin"], 600, dict(counts))
+        self.assertLess(took, 8.0, f"{took:.1f} s for 300 IDs in {len(body) // 1024} KB")  # was over 60 s
+
+    def test_values_written_back_to_back_are_all_replaced(self):
+        short, long = rnd(6), rnd(20)
+        fin = fake_fin()
+        counts = dlp.Counter()
+        out = dlp.replace_all(f"a {short}{long} b ={long}{fin}.".encode(),
+                              [("known-secret", long), ("fayda-fin-uin", fin), ("known-secret", short)], counts)
+        self.assertEqual(out, b"a [REDACTED:known-secret][REDACTED:known-secret] b "
+                              b"=[REDACTED:known-secret][REDACTED:fayda-fin-uin].")
+
+    def test_markers_already_in_the_body_are_never_rewritten(self):
+        body = b'{"t": "[REDACTED:password-like:8321] [REDACTED:known-secret] 8321 known"}'
+        out = dlp.replace_all(body, [("known-secret", "8321"), ("x", "known")], dlp.Counter())
+        self.assertEqual(out, b'{"t": "[REDACTED:password-like:8321] [REDACTED:known-secret] '
+                              b'[REDACTED:known-secret] [REDACTED:x]"}')
+
+    def test_marker_shaped_text_with_an_unknown_label_shields_nothing(self):
+        fin = fake_fin()
+        out = dlp.replace_all(f"see [REDACTED:{fin}] and [REDACTED:{fin}:abcd]".encode(),
+                              [("fayda-fin-uin", fin)], dlp.Counter())
+        self.assertNotIn(fin.encode(), out)
+        body = body_of(f"look up [REDACTED:{fin}]")
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks()))
+        self.assertNotIn(fin.encode(), out)
+
+    def test_a_fayda_number_shaped_like_a_phone_keeps_its_fayda_label(self):
+        while True:
+            fin = fake_fin()
+            fin = "2519" + fin[4:11]
+            fin = next((fin + c for c in string.digits if dlp.verhoeff_ok(fin + c)), None)
+            if fin:
+                break
+        out, counts = run(dlp.redact(body_of(f"uin {fin} please"), [], dlp.Gitleaks()))
+        self.assertEqual(json.loads(out)["messages"][0]["content"][0]["text"], "uin [REDACTED:fayda-fin-uin] please")
+
+    def test_values_sharing_a_start_are_all_found(self):
+        fin = fake_fin()
+        grouped = " ".join([fin[:4], fin[4:8], fin[8:], "1234"])  # a FAN-shaped number starting with the FIN's digits
+        short, long = rnd(5), None
+        long = short + rnd(10)
+        cases = [(f"a {long} b {short} c", [long, short]),
+                 (f"x {fin[:4]} {fin[4:8]} {fin[8:]}! y {grouped}", [grouped, f"{fin[:4]} {fin[4:8]} {fin[8:]}"]),
+                 (f"k {long}{fin} m", [long, fin])]
+        for text, values in cases:
+            want = {v for v in values if dlp.contains_secret(text, v)}
+            self.assertEqual(dlp.present_values([text], values), want, text)
+
+    def test_many_learned_values_are_checked_in_one_pass(self):
+        import time as _t
+        learned = [("password-like", rnd(14)) for _ in range(5000)]
+        body = body_of("plain text " * 50_000, "and one learned value: " + learned[1234][1])
+        start = _t.perf_counter()
+        out, counts = run(dlp.redact(body, [], dlp.Gitleaks(), learned=learned))
+        self.assertNotIn(learned[1234][1].encode(), out)
+        self.assertLess(_t.perf_counter() - start, 4.0)
+
+
 class FaydaIdTests(unittest.TestCase):
     def setUp(self):
         SECRETS.write_text("")
@@ -1548,7 +1687,7 @@ class PossibleMissTests(unittest.TestCase):
     def test_loose_finds_are_logged_for_analysis_without_values(self):
         pw = "abc123abc123"  # too plain for gitleaks: only the loose patterns catch it
         self.send(f"run it with token={pw} now")
-        lines = [json.loads(x) for x in (self.dir / "loose.jsonl").read_text().splitlines()]
+        lines = [json.loads(x) for x in (self.dir / "loose.jsonl").read_text(encoding="utf-8").splitlines()]
         line = next(x for x in lines if x["fp"] == dlp.fingerprint(pw))
         self.assertEqual((line["rule"], line["hint"]), ("password-like", "token= …"))
         self.assertEqual(line["before"], "run it with token=")
@@ -1736,7 +1875,8 @@ class WidgetHelperTests(unittest.TestCase):
         self.assertEqual(self.w.sync_loose_log(), 1)
         out = [json.loads(x)["n"] for x in (home / "loose-hits.jsonl").read_text().splitlines()]
         self.assertEqual(out, [1, 2, 3, 4])
-        self.assertEqual((home / "loose-hits.jsonl").stat().st_mode & 0o777, 0o600)
+        if os.name == "posix":  # Windows has no owner-only mode bits
+            self.assertEqual((home / "loose-hits.jsonl").stat().st_mode & 0o777, 0o600)
 
     def test_history_counts_days_rules_and_hosts(self):
         import time as _t
@@ -1746,6 +1886,7 @@ class WidgetHelperTests(unittest.TestCase):
         self.w.EVENTS.write_text("\n".join(json.dumps(e) for e in [
             {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"password-assignment": 2}},
             {"time": now, "action": "allowed", "host": "chatgpt.com", "suspects": [{"rule": "token-like", "hint": "x"}]},  # 0.3.x
+            {"time": now, "action": "rejected", "host": "api.anthropic.com", "method": "TLS"},
             {"time": now - 30 * 86400_000, "action": "redacted", "host": "old.example", "rules": {"x": 1}},
         ]))
         h = self.w.history()
@@ -1753,6 +1894,469 @@ class WidgetHelperTests(unittest.TestCase):
         self.assertEqual(h["days"][-1], {"date": h["days"][-1]["date"], "allowed": 1, "redacted": 1})
         self.assertEqual(h["rules"], [{"name": "password-assignment", "count": 2}])
         self.assertEqual({x["name"] for x in h["hosts"]}, {"api.anthropic.com"})
+
+
+def luhn_complete(prefix, length):
+    """A random card-shaped number with this prefix and a valid Luhn check digit (fake).
+    Never one whose check digit also passes as a Fayda FAN/VID (Verhoeff): that number
+    is redacted as a Fayda ID, which would make a card test fail by chance."""
+    while True:
+        body = prefix + "".join(random.choice(string.digits) for _ in range(length - len(prefix) - 1))
+        card = next(body + c for c in string.digits if dlp.luhn_ok(body + c))
+        if not dlp.verhoeff_ok(card):
+            return card
+
+
+def iban_complete(country, bban):
+    """A fake IBAN with correct check digits for this country code and account part."""
+    n = int("".join(str(int(c, 36)) for c in bban + country + "00"))
+    return f"{country}{98 - n % 97:02d}{bban}"
+
+
+class PiiTests(unittest.TestCase):
+    """Personal data: Ethiopian phone numbers, TIN, bank account and passport numbers,
+    emails, card numbers (Luhn), IBANs (mod 97) and, when turned on, names. Every value
+    is generated here, never real."""
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, pii=None):
+        out, counts = run(dlp.redact(body_of(text), [], self.gl, pii=pii))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    def digits(self, n):
+        return "".join(random.choice(string.digits) for _ in range(n))
+
+    def test_ethiopian_phone_numbers_in_every_common_format(self):
+        local = "9" + self.digits(8)
+        for written in ("0" + local, f"0{local[:3]} {local[3:6]} {local[6:]}", "+251" + local,
+                        f"+251 {local[:3]} {local[3:6]} {local[6:]}", "00251" + local,
+                        f"(+251) {local[:3]}-{local[3:5]}-{local[5:7]}-{local[7:]}", "07" + self.digits(8)):
+            text, counts = self.redact(f"call me on {written} tomorrow")
+            self.assertEqual(text, "call me on [REDACTED:et-phone] tomorrow", written)
+
+    def test_phone_look_alikes_are_left_alone(self):
+        for text in ("order 0" + "5" + self.digits(8), "ts 09" + self.digits(9), "v0.9" + self.digits(8),
+                     "uk 07" + self.digits(9)):
+            self.assertEqual(self.redact(text)[0], text)
+
+    def test_labelled_tin_bank_account_and_passport(self):
+        tin, acct, pp = self.digits(10), "1000" + self.digits(9), "EP" + self.digits(7)
+        cases = {f"TIN: {tin}": "TIN: [REDACTED:et-tin]",
+                 f"tax_id={tin}": "tax_id=[REDACTED:et-tin]",
+                 f"account number is {acct}": "account number is [REDACTED:bank-account]",
+                 f'"bank_account": "{acct}"': '"bank_account": "[REDACTED:bank-account]"',
+                 f"A/C No. {acct}": "A/C No. [REDACTED:bank-account]",
+                 f"passport no: {pp}": "passport no: [REDACTED:passport-number]"}
+        for text, want in cases.items():
+            self.assertEqual(self.redact(text)[0], want, text)
+
+    def test_unlabelled_numbers_are_not_tin_or_accounts(self):
+        # (Starting with 1: a random 09... or 07... number is a phone number.)
+        for text in (f"order 1{self.digits(9)}", f"account_id: 1{self.digits(9)}", f"tinker 1{self.digits(9)}",
+                     "account no: 00000000", f"passportfoo {self.digits(7)}"):
+            self.assertNotIn("[REDACTED:", self.redact(text)[0], text)
+
+    def test_emails_are_redacted_except_system_and_example_addresses(self):
+        person = f"{rnd(6).lower()}.{rnd(5).lower()}@corp-{rnd(4).lower()}.et"
+        self.assertEqual(self.redact(f"mail {person} today")[0], "mail [REDACTED:email-address] today")
+        self.assertEqual(self.redact(f"<mailto:{person}>")[0], "<mailto:[REDACTED:email-address]>")
+        # After ':' or '/' outside a URL's user:password@ part it is still an address.
+        self.assertEqual(self.redact(f"email:{person}")[0], "email:[REDACTED:email-address]")
+        self.assertEqual(self.redact(f"to/{person}")[0], "to/[REDACTED:email-address]")
+        for url in (f"https://x.et/?to={person}", f"https://x.et?to={person}", f"https://x.et#{person}",
+                    f"https://x.et/a;b={person}"):
+            self.assertIn("[REDACTED:email-address]", self.redact(url)[0], url)
+        # scheme://user:<local part>@host is a URL password: redacted by url-password instead.
+        for url in (f"smtp://mailer:{person}", f"https://x.et:{person}"):
+            self.assertNotIn(person.split("@")[0], self.redact(url)[0], url)
+        for kept in ("git@github.com:org/repo.git", "Co-Authored-By: x <noreply@anthropic.com>",
+                     "you@example.com", "1234+bot@users.noreply.github.com", "pkg@1.2.3",
+                     "postgres://app:" + rnd(10) + "@db.internal/app", "ssh root@build.corp.et"):  # ggignore: made-up test URL
+            self.assertNotIn("email-address", self.redact(kept)[0], kept)
+
+    def test_email_allow_domains_from_options(self):
+        addr = f"{rnd(6).lower()}@team.example-co.et"
+        enabled, allow = dlp.pii_settings(self._options("email-allow = example-co.et\n"))
+        self.assertIn("email-address", enabled)
+        self.assertEqual(self.redact(addr, (enabled, allow))[0], addr)
+
+    def test_card_numbers_need_luhn_and_a_network_prefix(self):
+        visa = luhn_complete("4", 16)
+        grouped = " ".join(visa[i:i + 4] for i in range(0, 16, 4))
+        amex = luhn_complete("37", 15)
+        for written in (visa, grouped, amex):
+            self.assertEqual(self.redact(f"card {written} exp 12/29")[0], "card [REDACTED:credit-card] exp 12/29")
+        wrong = visa[:-1] + str((int(visa[-1]) + 1) % 10)
+        self.assertNotIn("credit-card", self.redact(f"card {wrong}")[0])
+        not_a_network = luhn_complete("1", 16)  # e.g. a millisecond timestamp shape
+        self.assertNotIn("credit-card", self.redact(f"id {not_a_network}")[0])
+
+    def test_iban_needs_its_check_digits(self):
+        iban = iban_complete("DE", "37040044" + self.digits(10))
+        self.assertEqual(self.redact(f"IBAN {iban}.")[0], "IBAN [REDACTED:iban].")
+        spaced = " ".join(iban[i:i + 4] for i in range(0, len(iban), 4))
+        self.assertEqual(self.redact(f"to {spaced}")[0], "to [REDACTED:iban]")
+        broken = iban[:2] + f"{(int(iban[2:4]) + 1) % 100:02d}" + iban[4:]
+        self.assertNotIn("iban", self.redact(f"IBAN {broken}")[0])
+
+    def test_names_only_when_turned_on(self):
+        text = 'full_name: Abebe Kebede Tesfaye, father_name: "Kebede"'
+        self.assertEqual(self.redact(text)[0], text)  # off by default
+        enabled, allow = dlp.pii_settings(self._options("pii-names = on\n"))
+        out = self.redact(text, (enabled, allow))[0]
+        self.assertEqual(out, 'full_name: [REDACTED:person-name], father_name: "[REDACTED:person-name]"')
+        ethiopic = "first_name: አበበ"
+        self.assertEqual(self.redact(ethiopic, (enabled, allow))[0], "first_name: [REDACTED:person-name]")
+        for code in ("firstName: String", "last_name = Column(String)", "name: Build Docker Image"):
+            self.assertEqual(self.redact(code, (enabled, allow))[0], code)
+
+    def test_categories_can_be_turned_off(self):
+        enabled, _ = dlp.pii_settings(self._options("pii-phone = off\npii-email = off\n"))
+        self.assertNotIn("et-phone", enabled)
+        self.assertNotIn("email-address", enabled)
+        self.assertIn("credit-card", enabled)
+        text = "call 09" + self.digits(8)
+        self.assertEqual(self.redact(text, (enabled, ()))[0], text)
+
+    def _options(self, text):
+        path = TMP / f"pii-options-{rnd(6)}.conf"
+        path.write_text(text)
+        return dlp.Options(path)
+
+
+class OpsToolTests(unittest.TestCase):
+    """ai-dlp stats, check-config, doctor and pii (aidlp_tool.py)."""
+
+    def setUp(self):
+        import aidlp_tool
+        self.t = aidlp_tool
+        self.conf = TMP / f"conf-{rnd(6)}"
+        self.conf.mkdir()
+
+    def test_option_problems_name_typos_and_bad_values(self):
+        problems = dlp.option_problems({"reveal": "on", "pii-email": "maybe", "revaal": "on",
+                                        "email-allow": "corp.et, other.org", "pii-names": "off"})
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("revaal" in p for p in problems))
+        self.assertTrue(any("pii-email" in p for p in problems))
+        self.assertEqual(dlp.option_problems({"email-allow": "bad domain!"})[0][:19], "option email-allow ")
+
+    def test_check_config_flags_settings_files(self):
+        (self.conf / "options.conf").write_text("reveal = off\npii-phon = off\n")
+        (self.conf / "domains.txt").write_text("anthropic.com\nnot a domain\n")
+        (self.conf / "allow.txt").write_text("# comment\n" + "ab" * 32 + "  # 2026-01-01\nhunter2\n")
+        (self.conf / "gitleaks.toml").write_text("[[rules]]\nid = 'x'\n")
+        harvest = self.conf / "harvest.conf"
+        harvest.write_text(f"# folders\n{self.conf}\n{self.conf}/missing\n")
+        found = self.t.config_problems(self.conf, harvest)
+        text = "\n".join(f"{l} {m}" for l, m in found)
+        self.assertIn("pii-phon", text)
+        self.assertIn("'not a domain'", text)
+        self.assertIn("allow.txt:3", text)
+        self.assertIn("FAIL", text)              # the rule without a regex
+        self.assertIn("missing is not a folder", text)
+        self.assertNotIn("hunter2", text)        # a line's content is never echoed
+
+    def test_check_config_passes_a_clean_folder(self):
+        (self.conf / "options.conf").write_text("reveal = off\npii-names = on\nemail-allow = corp.et\n")
+        (self.conf / "domains.txt").write_text("anthropic.com\n")
+        self.assertEqual(self.t.config_problems(self.conf), [])
+
+    def test_stats_summary_counts_rules_hosts_and_refusals(self):
+        import time as _t
+        now = int(_t.time() * 1000)
+        events = self.conf / "events.jsonl"
+        events.write_text("\n".join(json.dumps(e) for e in [
+            {"time": now, "action": "redacted", "host": "api.anthropic.com", "rules": {"et-phone": 2}},
+            {"time": now, "action": "allowed", "host": "api.anthropic.com",
+             "notes": ["image/PDF sent without OCR: too large"]},
+            {"time": now, "action": "rejected", "host": "api.githubcopilot.com", "method": "TLS"},
+            {"time": now, "action": "redacted", "host": "x", "rules": {"y": 1}, "test": True},
+            {"time": now - 30 * 86400_000, "action": "redacted", "host": "old", "rules": {"z": 9}},
+            "not json",
+        ]))
+        s = self.t.summarize(self.t.read_events(events, now - 7 * 86400_000))
+        self.assertEqual(s["actions"]["redacted"], 1)
+        self.assertEqual(s["actions"]["allowed"], 1)
+        self.assertEqual(dict(s["rules"]), {"et-phone": 2})
+        self.assertEqual(dict(s["rejected"]), {"api.githubcopilot.com": 1})
+        self.assertEqual(sum(s["degraded"].values()), 1)
+
+    def test_pii_listing_follows_options(self):
+        import contextlib
+        import io
+        (self.conf / "options.conf").write_text("pii-email = off\npii-names = on\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.t.cmd_pii([str(self.conf / "options.conf")])
+        lines = {l.split()[0]: l.split()[1] for l in buf.getvalue().splitlines()
+                 if len(l.split()) > 1 and l.split()[1] in ("on", "off")}
+        self.assertEqual(lines["email"], "off")
+        self.assertEqual(lines["names"], "on")
+        self.assertEqual(lines["phone"], "on")
+
+
+@unittest.skipUnless(__import__("shutil").which("ssh-keygen") and os.name != "nt", "needs ssh-keygen (POSIX)")
+class TeamPolicyTests(unittest.TestCase):
+    """Signed team policies and anonymous reports (aidlp_team.py), with real ssh-keygen."""
+
+    RULES = "[[rules]]\nid = \"corp-token\"\nregex = 'corp_[a-z0-9]{32}'\n"
+
+    def setUp(self):
+        import subprocess
+        import aidlp_team
+        self.team = aidlp_team
+        self.dir = TMP / f"team-{rnd(6)}"
+        self.conf = self.dir / "etc"
+        self.conf.mkdir(parents=True)
+        (self.conf / "domains.txt").write_text("anthropic.com\n")
+        (self.conf / "gitleaks.toml").write_text((ROOT / "gitleaks.toml").read_text())
+        os.environ["STATE_DIRECTORY"] = str(self.dir / "state")
+        self.key = self.dir / "admin"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
+        self.signer = " ".join((self.dir / "admin.pub").read_text().split()[:2])
+        self.renewed = []
+        self._renew = aidlp_team.renew_ca
+        aidlp_team.renew_ca = lambda: self.renewed.append(1)
+        self.policy = self.dir / "policy.json"
+
+    def tearDown(self):
+        self.team.renew_ca = self._renew
+        os.environ.pop("STATE_DIRECTORY", None)
+
+    def publish(self, doc, key=None):
+        import subprocess
+        self.policy.write_text(json.dumps(doc))
+        (self.dir / "policy.json.sig").unlink(missing_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key or self.key), "-n", "ai-dlp-policy",
+                        str(self.policy)], check=True, capture_output=True)
+
+    def sync(self, report_url=None, policy=True):
+        lines = []
+        if policy:
+            lines += [f"policy-url = file://{self.policy}", f"policy-signer = {self.signer}"]
+        if report_url:
+            lines.append(f"report-url = {report_url}")
+        (self.conf / "team.conf").write_text("\n".join(lines) + "\n")
+        return self.team.cmd_sync(self.conf, self.dir / "events.jsonl")
+
+    def good_policy(self, serial=1):
+        return {"version": 1, "serial": serial, "domains": ["ai.example.org"], "allow": ["TEST-ID-0001"],
+                "options": {"pii-names": "on", "reveal": "off", "email-allow": "corp.example"},
+                "rules": self.RULES}
+
+    def test_signed_policy_is_applied(self):
+        self.publish(self.good_policy())
+        self.assertEqual(self.sync(), 0)
+        pdir = self.conf / "policy"
+        self.assertIn("pii-names = on", (pdir / "options.conf").read_text())
+        self.assertEqual((pdir / "allow-values.txt").read_text(), "TEST-ID-0001\n")
+        self.assertIn("corp-token", (pdir / "rules.toml").read_text())
+        domains = (self.conf / "domains.txt").read_text()
+        self.assertIn("anthropic.com\n", domains)
+        self.assertIn(self.team.BLOCK_START + "\nai.example.org\n" + self.team.BLOCK_END, domains)
+        self.assertEqual(self.renewed, [1])          # new domains: the CA is renewed
+        self.sync()
+        self.assertEqual(self.renewed, [1])          # unchanged: not renewed again
+        self.assertIsNone(self.team.load_state().get("policy_error"))
+
+    def test_policy_signed_by_another_key_is_refused(self):
+        import subprocess
+        other = self.dir / "other"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+        self.publish(self.good_policy(), key=other)
+        self.sync()
+        self.assertFalse((self.conf / "policy" / "options.conf").exists())
+        self.assertIn("signature", self.team.load_state()["policy_error"])
+
+    def test_tampered_policy_is_refused_and_the_previous_one_stays(self):
+        self.publish(self.good_policy())
+        self.sync()
+        doc = self.good_policy(2)
+        doc["options"]["pii-email"] = "off"
+        self.policy.write_text(json.dumps(doc))        # changed after signing
+        self.sync()
+        self.assertNotIn("pii-email", (self.conf / "policy" / "options.conf").read_text())
+        self.assertIn("signature", self.team.load_state()["policy_error"])
+
+    def test_older_or_reused_serial_and_expired_policies_are_refused(self):
+        self.publish(self.good_policy(5))
+        self.sync()
+        older = self.good_policy(4)
+        older["options"]["pii-email"] = "off"
+        self.publish(older)                             # an old, validly signed policy served again
+        self.sync()
+        self.assertIn("older", self.team.load_state()["policy_error"])
+        same = self.good_policy(5)
+        same["allow"] = ["OTHER"]
+        self.publish(same)                              # same serial, different content
+        self.sync()
+        self.assertIn("already applied", self.team.load_state()["policy_error"])
+        self.assertNotIn("pii-email", (self.conf / "policy" / "options.conf").read_text())
+        expired = self.good_policy(6)
+        expired["expires"] = "2020-01-01"
+        self.publish(expired)
+        self.sync()
+        self.assertIn("expired", self.team.load_state()["policy_error"])
+        newer = self.good_policy(6)
+        newer["expires"] = "2999-12-31"
+        newer["options"]["pii-email"] = "off"
+        self.publish(newer)
+        self.sync()
+        self.assertIsNone(self.team.load_state().get("policy_error"))
+        self.assertIn("pii-email = off", (self.conf / "policy" / "options.conf").read_text())
+
+    def test_event_log_that_is_a_link_or_hard_link_is_not_read(self):
+        secret_file = self.dir / "root-only.txt"
+        secret_file.write_text(json.dumps({"time": 10, "action": "redacted", "host": "leak"}) + "\n")
+        hard = self.dir / "hard.jsonl"
+        os.link(secret_file, hard)
+        self.assertEqual(self.team.read_events_nofollow(hard, 0, 100), [])
+        soft = self.dir / "soft.jsonl"
+        soft.symlink_to(secret_file)
+        self.assertEqual(self.team.read_events_nofollow(soft, 0, 100), [])
+        huge = self.dir / "huge.jsonl"
+        good = json.dumps({"time": 10, "action": "allowed", "host": "ok"})
+        huge.write_text("x" * (self.team.MAX_EVENT_LINE * 3) + "\n" + good + "\n")
+        self.assertEqual([e["host"] for e in self.team.read_events_nofollow(huge, 0, 100)], ["ok"])
+        fifo = self.dir / "fifo.jsonl"
+        os.mkfifo(fifo)
+        self.assertEqual(self.team.read_events_nofollow(fifo, 0, 100), [])  # returns, never blocks
+
+    def test_invalid_policies_are_refused(self):
+        bad = [{"version": 2},
+               {"version": 1},                              # no serial
+               {"version": 1, "serial": 1, "expires": "soon"},
+               {"version": 1, "options": {"reveal": "on"}},
+               {"version": 1, "options": {"containers": "on"}},
+               {"version": 1, "domains": ["not a domain"]},
+               {"version": 1, "rules": "[extend]\nuseDefault = false\n"},
+               {"version": 1, "rules": "[[rules]]\nid = \"url-password\"\nregex = 'x'\n"},
+               {"version": 1, "allow": ["two\nlines"]}]
+        for doc in bad:
+            policy, problems = self.team.validate_policy(doc, self.team.base_rule_ids(self.conf))
+            self.assertTrue(problems, doc)
+
+    def test_turning_the_policy_off_removes_it(self):
+        self.publish(self.good_policy())
+        self.sync()
+        self.sync(policy=False, report_url="file:///dev/null")
+        self.assertFalse((self.conf / "policy" / "options.conf").exists())
+        self.assertNotIn("ai.example.org", (self.conf / "domains.txt").read_text())
+        self.assertEqual(len(self.renewed), 2)
+
+    def test_proxy_reads_policy_options_allow_values_and_rules(self):
+        self.publish(self.good_policy())
+        self.sync()
+        pdir = self.conf / "policy"
+        local = self.dir / "options.conf"
+        local.write_text("pii-names = off\n")
+        self.assertTrue(dlp.Options(local, pdir / "options.conf").on("pii-names"))  # the policy wins
+        allow = dlp.AllowList(self.dir / "allow.txt", pdir / "allow-values.txt")
+        self.assertIn(dlp.fingerprint("TEST-ID-0001"), allow.current())
+        old = dlp.POLICY_DIR
+        dlp.POLICY_DIR = pdir
+        try:
+            token = "corp_" + rnd(32, string.ascii_lowercase + string.digits)
+            out, counts = run(dlp.redact(body_of(f"use {token} now"), [], dlp.Gitleaks()))
+            self.assertIn(b"[REDACTED:corp-token]", out)
+        finally:
+            dlp.POLICY_DIR = old
+
+    def test_report_holds_counts_only_and_is_sent_once_a_day(self):
+        import time as _t
+        now = int(_t.time() * 1000)
+        (self.dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in [
+            {"time": now - 1000, "action": "redacted", "host": "api.anthropic.com", "path": "/v1/messages",
+             "rules": {"et-phone": 1}, "notes": ["removed an image/PDF holding et-phone"]},
+            {"time": now - 2000, "action": "allowed", "host": "claude.ai", "path": "/api/x"},
+        ]) + "\n")
+        out = self.dir / "reports.jsonl"
+        state = {"report_until": now - 90_000_000}
+        self.team.send_report({"report-url": f"file://{out}"}, state, self.dir / "events.jsonl", now)
+        report = json.loads(out.read_text().splitlines()[0])
+        self.assertEqual(report["requests"], 2)
+        self.assertEqual(report["rules"], {"et-phone": 1})
+        self.assertNotIn("/v1/messages", out.read_text())   # no paths, notes or values
+        self.assertNotIn("image/PDF", out.read_text())
+        self.team.send_report({"report-url": f"file://{out}"}, state, self.dir / "events.jsonl", now + 1000)
+        self.assertEqual(len(out.read_text().splitlines()), 1)  # not again within a day
+
+
+class EncodedSecretTests(unittest.TestCase):
+    """Base64 that decodes to readable text is scanned; the encoded form is redacted."""
+
+    def setUp(self):
+        SECRETS.write_text("")
+        self.gl = dlp.Gitleaks()
+
+    def redact(self, text, known=()):
+        out, counts = run(dlp.redact(body_of(text), list(known), self.gl))
+        return json.loads(out)["messages"][0]["content"][0]["text"], counts
+
+    @staticmethod
+    def b64(text, urlsafe=False):
+        import base64 as b64
+        raw = text.encode()
+        return (b64.urlsafe_b64encode(raw) if urlsafe else b64.b64encode(raw)).decode()
+
+    def test_basic_auth_header_in_a_command(self):
+        password = rnd(14) + "#7"
+        enc = self.b64(f"deploy:{password}")
+        text, counts = self.redact(f"curl -H 'Authorization: Basic {enc}' https://x.internal\nthen {password}")
+        self.assertNotIn(enc, text)
+        self.assertNotIn(password, text)
+        self.assertIn("Basic [REDACTED:basic-auth]", text)
+        self.assertGreaterEqual(counts["basic-auth"], 2)
+
+    def test_docker_config_auth(self):
+        enc = self.b64(f"robot:{rnd(20)}")
+        text, _ = self.redact('{"auths": {"registry.internal": {"auth": "' + enc + '"}}}')
+        self.assertEqual(text, '{"auths": {"registry.internal": {"auth": "[REDACTED:basic-auth]"}}}')
+
+    def test_base64_right_after_an_equals_sign(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        enc = self.b64(f"aws_access_key_id = {aws}\n")
+        self.assertEqual(self.redact(f"CREDS={enc}")[0], "CREDS=[REDACTED:aws-access-token]")
+        cred = self.b64(f"robot:{rnd(20)}")
+        self.assertEqual(self.redact(f"auth={cred}")[0], "auth=[REDACTED:basic-auth]")
+
+    def test_placeholder_basic_auth_is_left_alone(self):
+        enc = self.b64("user:password")
+        text = f"Authorization: Basic {enc}"
+        self.assertEqual(self.redact(text)[0], text)
+
+    def test_encoded_file_holding_a_secret(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        for urlsafe in (False, True):
+            enc = self.b64(f"[default]\naws_access_key_id = {aws}\nregion = eu-west-1 ??>>\n", urlsafe)
+            text, counts = self.redact(f"kubectl data: {enc}")
+            self.assertEqual(text, "kubectl data: [REDACTED:aws-access-token]", urlsafe)
+
+    def test_encoded_listed_secret(self):
+        secret = rnd(18)
+        enc = self.b64(f"token={secret}")
+        text, _ = self.redact(f"value {enc} end", known=[secret])
+        self.assertEqual(text, "value [REDACTED:known-secret] end")
+
+    def test_binary_and_plain_identifiers_are_left_alone(self):
+        import base64 as b64
+        blob = b64.b64encode(os.urandom(96)).decode()  # over 100 characters: not token-like either
+        for text in (f"sig {blob}", "path /usr/local/lib/python3.12/site-packages/thing",
+                     "name getUserSettingsForAccountHolder", "hash " + "ab12" * 10):
+            self.assertEqual(self.redact(text)[0], text)
+
+    def test_whole_json_value_stays_valid_json(self):
+        aws = "AK" + "IA" + rnd(16, string.ascii_uppercase + "234567")
+        body = json.dumps({"messages": [{"role": "user", "content": "see file"}],
+                           "file": self.b64(f"AWS_KEY={aws}\n")}).encode()
+        out, counts = run(dlp.redact(body, [], self.gl))
+        doc = json.loads(out)
+        self.assertNotIn(aws, out.decode())
+        self.assertEqual(doc["file"], "[REDACTED:aws-access-token]")
 
 
 if __name__ == "__main__":

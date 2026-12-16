@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import threading
 import hashlib
 import hmac
 import json
@@ -47,6 +48,7 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 from collections import Counter, OrderedDict
 from pathlib import Path
 import socket
@@ -96,6 +98,10 @@ ALLOW_FILE = Path(os.environ.get("AI_DLP_ALLOW", CONFIG_DIR / "allow.txt"))
 # key = value settings, e.g. "reveal = on" (see Options).
 OPTIONS_FILE = Path(os.environ.get("AI_DLP_OPTIONS", CONFIG_DIR / "options.conf"))
 GITLEAKS_CONFIG = Path(os.environ.get("AI_DLP_GITLEAKS_CONFIG", CONFIG_DIR / "gitleaks.toml"))
+# A team policy (ai-dlp team, Linux), applied by the team sync after its signature is
+# checked: options that override options.conf, values marked not secret, extra gitleaks
+# rules. Domains go into a managed block of domains.txt instead (the CA must cover them).
+POLICY_DIR = Path(os.environ.get("AI_DLP_POLICY_DIR", CONFIG_DIR / "policy"))
 # The gitleaks command (a list, so tests can run a script through the interpreter).
 GITLEAKS_CMD = [os.environ.get("AI_DLP_GITLEAKS") or shutil.which("gitleaks") or "gitleaks"]
 GITLEAKS_TIMEOUT = 120
@@ -379,27 +385,37 @@ class SecretList:
 
 class AllowList:
     """Fingerprints (see fingerprint()) of values marked as not secret: one per line, a
-    64-character hex fingerprint optionally followed by a comment. Reloaded on change."""
+    64-character hex fingerprint optionally followed by a comment. Reloaded on change.
+    plain: an optional file of values (one per line, a team policy's), fingerprinted here."""
 
-    def __init__(self, path: Path):
-        self.path = path
-        self._mtime: float | None = None
+    def __init__(self, path: Path, plain: Path | None = None):
+        self.path, self.plain = path, plain
+        self._mtime: tuple | None = None
         self.values: frozenset[str] = frozenset()
 
-    def current(self) -> frozenset[str]:
+    @staticmethod
+    def _stamp(path: Path | None) -> float | None:
         try:
-            mtime = self.path.stat().st_mtime
+            return path.stat().st_mtime if path else None
         except OSError:
-            self._mtime, self.values = None, frozenset()
-            return self.values
+            return None
+
+    def current(self) -> frozenset[str]:
+        mtime = (self._stamp(self.path), self._stamp(self.plain))
         if mtime != self._mtime:
             self._mtime = mtime
             try:
                 lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 lines = []
-            self.values = frozenset(l.split()[0].lower() for l in lines
-                                    if l.split() and re.fullmatch(r"[0-9a-fA-F]{64}", l.split()[0]))
+            values = {l.split()[0].lower() for l in lines
+                      if l.split() and re.fullmatch(r"[0-9a-fA-F]{64}", l.split()[0])}
+            try:
+                plain = self.plain.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if self.plain else []
+            except OSError:
+                plain = []
+            values |= {fingerprint(v) for v in plain if v}
+            self.values = frozenset(values)
         return self.values
 
 
@@ -409,33 +425,71 @@ class Options:
       reveal = on    put redacted values back into tool calls the model writes (see
                      RevealStream). Off by default."""
 
-    def __init__(self, path: Path):
-        self.path = path
-        self._mtime: float | None = None
+    def __init__(self, path: Path, policy: Path | None = None):
+        self.path, self.policy = path, policy   # policy: a team policy's options, which win
+        self._mtime: tuple | None = None
         self.values: dict[str, str] = {}
 
-    def get(self, key: str, default: str = "") -> str:
+    @staticmethod
+    def _read(path: Path | None) -> dict[str, str]:
+        values = {}
         try:
-            mtime = self.path.stat().st_mtime
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if path else []:
+                line = line.split("#", 1)[0]
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    values[k.strip().lower()] = v.strip().lower()
         except OSError:
-            self._mtime, self.values = None, {}
-            return default
-        if mtime != self._mtime:
-            self._mtime = mtime
-            values = {}
+            pass
+        return values
+
+    def get(self, key: str, default: str = "") -> str:
+        stamps = []
+        for path in (self.path, self.policy):
             try:
-                for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    line = line.split("#", 1)[0]
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        values[k.strip().lower()] = v.strip().lower()
+                stamps.append(path.stat().st_mtime if path else None)
             except OSError:
-                pass
-            self.values = values
+                stamps.append(None)
+        if tuple(stamps) != self._mtime:
+            self._mtime = tuple(stamps)
+            own = self._read(self.path)
+            for problem in option_problems(own):
+                log.warning("ai-dlp: %s: %s", self.path, problem)
+            self.values = {**own, **self._read(self.policy)}
         return self.values.get(key, default)
 
     def on(self, key: str) -> bool:
         return self.get(key) in ("on", "true", "yes", "1")
+
+    def problems(self) -> list[str]:
+        """Unknown keys and bad values in the local file, so a typo does not silently do nothing."""
+        return option_problems(self._read(self.path))
+
+
+_ON_OFF = ("on", "off", "true", "false", "yes", "no", "1", "0")
+_DOMAIN_LIST_RX = re.compile(r"^\s*(?:[a-z0-9.\-]+\s*(?:[,;]\s*[a-z0-9.\-]+\s*)*)?$")
+
+
+def _known_option(key: str) -> str | None:
+    """What a valid value of this option looks like, or None if the key is unknown."""
+    if key in ("reveal", "containers") or key.startswith("pii-") and key[4:] in PII_CATEGORIES:
+        return "on|off"
+    if key == "email-allow":
+        return "a comma-separated list of domains"
+    return None
+
+
+def option_problems(values: dict[str, str]) -> list[str]:
+    out = []
+    for key, value in values.items():
+        want = _known_option(key)
+        if want is None:
+            out.append(f"unknown option {key!r} (ignored)")
+        elif want == "on|off" and value not in _ON_OFF:
+            out.append(f"option {key} = {value!r}: expected on or off")
+        elif key == "email-allow" and not _DOMAIN_LIST_RX.match(value):
+            out.append(f"option email-allow = {value!r}: expected {want}")
+    return out
 
 
 LEARN_TTL = 7 * 86400      # a value found once is redacted everywhere for this long
@@ -536,13 +590,35 @@ class Gitleaks:
         self.config = config or GITLEAKS_CONFIG
         self.cache: OrderedDict[bytes, list[tuple[str, str]]] = OrderedDict()
         self._limit: asyncio.Semaphore | None = None
-        self._config_mtime: float | None = None
+        self._config_mtime: tuple | None = None
+        self._effective: Path | None = None   # rules + a team policy's rules
 
     def _check_config(self) -> None:
-        mtime = self.config.stat().st_mtime if self.config.exists() else None
+        extra = POLICY_DIR / "rules.toml"
+        mtime = (self.config.stat().st_mtime if self.config.exists() else None,
+                 extra.stat().st_mtime if extra.exists() else None)
         if mtime != self._config_mtime:  # rules changed: old results are stale
             self._config_mtime = mtime
             self.cache.clear()
+            self._effective = self._combine(extra) if mtime[1] is not None else None
+
+    def _combine(self, extra: Path) -> Path | None:
+        """The rules plus a team policy's extra rules, as one file in the proxy's private
+        state folder (gitleaks reads a single config). None: use the rules alone."""
+        try:
+            text = self.config.read_text(encoding="utf-8") + "\n\n# --- team policy ---\n" + extra.read_text(encoding="utf-8")
+            out = STATE_DIR / "gitleaks-effective.toml"
+            tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+            tmp.unlink(missing_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, out)
+            log.info("ai-dlp: added the team policy's gitleaks rules")
+            return out
+        except OSError as e:
+            log.warning("ai-dlp: could not add the team policy's rules: %s", e)
+            return None
 
     async def run(self, data: str) -> list[tuple[str, str, str]]:
         """Return (rule id, secret, match) for every finding in data."""
@@ -550,8 +626,9 @@ class Gitleaks:
             report = Path(tmp) / "report.json"
             cmd = [*self.cmd, "stdin", "--no-banner", "--log-level", "error", "--exit-code", "0",
                    "--report-format", "json", "--report-path", str(report)]
-            if self.config.exists():
-                cmd += ["--config", str(self.config)]
+            config = self._effective or self.config
+            if config.exists():
+                cmd += ["--config", str(config)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE)
@@ -968,7 +1045,97 @@ def json_strings(obj, out: list[str], in_tools: bool = False, top: bool = True) 
 
 
 def texts_of(body: bytes, content_type: str = "") -> list[str]:
-    """Every text view of a request body that must be scanned (may raise ScanError)."""
+    """Every text view of a request body that must be scanned (may raise ScanError),
+    including the decoded text of readable base64 inside it."""
+    views = _plain_texts_of(body, content_type)
+    return views + [dec for t in views for _, dec, _ in decoded_pairs(t)]
+
+
+# --- Encoded secrets -------------------------------------------------------------------
+# Base64 that decodes to readable text (an "Authorization: Basic ..." header in a curl
+# command, a docker config "auth", a Kubernetes Secret's data, a JWT's claims) is decoded
+# and scanned too; when the decoded text holds a secret, the encoded original is redacted.
+# A run may follow '=' (KEY=<base64>, auth=<base64>); not the middle of a longer run.
+_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])([A-Za-z0-9+/_\-]{16,}={0,2})(?![A-Za-z0-9+/=_\-])")
+# What makes a run a credential by position: "Basic <run>", or an "auth" setting.
+_B64_CRED_BEFORE = re.compile(r"(?i)(?:\bbasic[ \t]+|\bauth[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?)$")
+_B64_CRED = re.compile(r"^([^:\s]{1,256}):(\S{1,256})$")
+B64_RUN_MAX = 100_000        # longer runs are files (images, archives), handled elsewhere
+B64_RUNS_PER_TEXT = 200
+_DECODED_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
+
+
+def _b64_text(run: str) -> str | None:
+    """The text a base64 (or base64url) run decodes to, if it is readable text."""
+    s = run.rstrip("=")
+    if len(s) % 4 == 1 or len(s) > B64_RUN_MAX:
+        return None
+    alt = b"-_" if ("-" in s or "_" in s) else b"+/"
+    try:
+        raw = base64.b64decode(s + "=" * (-len(s) % 4), altchars=alt, validate=True)
+        text = raw.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if len(text) < 6 or sum(c.isprintable() or c in "\n\r\t" for c in text) < len(text) * 0.95:
+        return None
+    return text
+
+
+def decoded_pairs(text: str) -> tuple[tuple[str, str, bool], ...]:
+    """(encoded run, decoded text, is a credential) for the readable base64 in text."""
+    if len(text) < 16:
+        return ()
+    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    hit = _DECODED_CACHE.get(h)
+    if hit is not None:
+        _DECODED_CACHE.move_to_end(h)
+        return hit
+    out = []
+    for m in _B64_RUN.finditer(text):
+        if len(out) >= B64_RUNS_PER_TEXT:
+            break
+        decoded = _b64_text(m.group(1))
+        if decoded is None:
+            continue
+        cred = (_B64_CRED.match(decoded) is not None
+                and _B64_CRED_BEFORE.search(text[max(0, m.start() - 40):m.start()]) is not None)
+        out.append((m.group(1), decoded, cred))
+    hit = _DECODED_CACHE[h] = tuple(out)
+    while len(_DECODED_CACHE) > CACHE_SIZE:
+        _DECODED_CACHE.popitem(last=False)
+    return hit
+
+
+def basic_auth_hits(texts: list[str]) -> list[tuple[str, str]]:
+    """Credentials sent as base64 user:password ("Basic ...", docker "auth"): the encoded
+    run and the password itself, so it is also redacted wherever it appears in clear."""
+    out = set()
+    for t in texts:
+        for run, decoded, cred in decoded_pairs(t):
+            if not cred:
+                continue
+            pw = _B64_CRED.match(decoded).group(2)
+            if _FALLBACK_PW_PLACEHOLDERS.match(pw) or _FALLBACK_VARREF.match(pw):
+                continue
+            out.add(("basic-auth", run))
+            if len(pw) >= MIN_LEN:
+                out.add(("basic-auth", pw))
+    return sorted(out)
+
+
+def encoded_hits(texts: list[str], secrets) -> list[tuple[str, str]]:
+    """(rule, encoded run) for each readable base64 run whose decoded text holds a secret."""
+    out = set()
+    for t in texts:
+        for run, decoded, _ in decoded_pairs(t):
+            rules = sorted({r for r, s in secrets if s != run and contains_secret(decoded, s)},
+                           key=lambda r: (r != "known-secret", r))  # a listed value names it first
+            if rules:
+                out.add((rules[0], run))
+    return sorted(out)
+
+
+def _plain_texts_of(body: bytes, content_type: str = "") -> list[str]:
     try:
         doc = json.loads(body, object_pairs_hook=_Pairs)
     except ValueError:
@@ -1165,27 +1332,183 @@ def _replace_number(body: bytes, secret: str, mark: bytes) -> tuple[bytes, int]:
     return body, total
 
 
+# --- Many values, one pass ----------------------------------------------------------
+# A request is checked for every listed, harvested and learned value, and rewritten for
+# every finding: thousands of values in a body of a megabyte or more. One pass per value
+# made that values x size (tens of seconds for a long conversation, resent every turn).
+# The values are built into one regex instead, shaped as a prefix tree so each position
+# costs little whatever the number of values, and the body is scanned once. Each kind
+# of value keeps its own boundaries: ID numbers stand alone, short values are whole
+# words, longer ones match anywhere. ai-dlp's own markers are matched first and left as
+# they are, and at each position the longest value wins.
+_MATCHER_CACHE: OrderedDict[tuple, "re.Pattern"] = OrderedDict()
+MATCHER_CACHE_SIZE = 64
+
+
+def _trie_rx(words) -> str:
+    """A regex (str) matching any of words, longest first, as a prefix tree."""
+    root: dict = {}
+    for w in words:
+        node = root
+        for ch in w:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def build(node) -> str:
+        # Collapse a single-child chain into one literal: keeps the nesting shallow.
+        lit = []
+        while len(node) == 1 and "" not in node:
+            ch, node = next(iter(node.items()))
+            lit.append(re.escape(ch))
+        end = "" in node
+        alts = [re.escape(ch) + build(child) for ch, child in sorted((k, v) for k, v in node.items() if k)]
+        if not alts:
+            return "".join(lit)
+        body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
+        return "".join(lit) + ("(?:" + body + ")?" if end else body)
+    return build(root) if root else "(?!)"
+
+
+# Boundaries, as in _number_rx and _word_rx (the bytes forms also accept a JSON escape
+# such as \n right before a value, as a boundary).
+_NUM_BEFORE = r"(?<![0-9A-Za-z_.\-])"
+_NUM_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
+_WORD_BEFORE = r"(?<![A-Za-z0-9])"
+_WORD_AFTER = r"(?![A-Za-z0-9])"
+_ESC_BEFORE = r'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
+
+
+def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, markers_first: bool = False):
+    """One compiled regex for three sets of str values. Groups: 1 a long value, 2 a
+    marker (skipped: tried after long values, as before, so a fake marker such as
+    "[REDACTED:<password>]" that is itself a listed value is still replaced), 3 a short
+    value, 4 a number. find_all: a zero-width lookahead, so
+    every value is found even where matches overlap (for presence checks). markers_first:
+    markers are tried before long values too (the passes after the first, so nothing is
+    replaced inside a marker the first pass inserted)."""
+    labels = frozenset(MARKER_LABELS)
+    key = (frozenset(numbers), frozenset(short), frozenset(long), as_bytes, find_all, markers_first, labels)
+    hit = _MATCHER_CACHE.get(key)
+    if hit is not None:
+        _MATCHER_CACHE.move_to_end(key)
+        return hit
+    if as_bytes:
+        enc = lambda v: v.encode("utf-8", errors="surrogateescape").decode("latin-1")  # noqa: E731
+        numbers, short, long = map(lambda vs: [enc(v) for v in vs], (numbers, short, long))
+        num_b = f"(?:{_ESC_BEFORE}|{_NUM_BEFORE})"
+        word_b = f"(?:{_ESC_BEFORE}|{_WORD_BEFORE})"
+    else:
+        num_b, word_b = _NUM_BEFORE, _WORD_BEFORE
+    parts = [f"({_trie_rx(long)})" if long else "((?!))",
+             # Only markers ai-dlp writes (its real labels), as in _without_markers: text merely
+             # shaped like one ("[REDACTED:<an ID>]") shields nothing.
+             r"(\[REDACTED:(?:%s)(?::[0-9a-f]{%d})?\])" % ("|".join(map(re.escape, sorted(labels))), MARKER_ID_LEN),
+             f"{word_b}({_trie_rx(short)}){_WORD_AFTER}" if short else "((?!))",
+             f"{num_b}({_trie_rx(numbers)}){_NUM_AFTER}" if numbers else "((?!))"]
+    if markers_first and long:   # long values never start where a marker does
+        parts[0] = f"(?!{parts[1][1:-1]})" + parts[0]
+    rx = "|".join(parts)
+    if find_all:
+        rx = f"(?=(?:{rx}))"
+    flags = re.DOTALL
+    compiled = re.compile(rx.encode("latin-1") if as_bytes else rx, flags)
+    _MATCHER_CACHE[key] = compiled
+    while len(_MATCHER_CACHE) > MATCHER_CACHE_SIZE:
+        _MATCHER_CACHE.popitem(last=False)
+    return compiled
+
+
+def _split(values):
+    """(numbers, short, long) by how each value is matched (see contains_secret)."""
+    numbers, short, long = [], [], []
+    for v in values:
+        (numbers if _is_number(v) else long if len(v) >= SHORT_LEN else short).append(v)
+    return numbers, short, long
+
+
+def _present_anywhere(text: str, forms) -> set[str]:
+    """The forms that occur in text as plain substrings (no boundaries), in one pass."""
+    if not forms:
+        return set()
+    rx = _matcher((), (), sorted(forms), as_bytes=False, find_all=True)
+    found = {m.group(1) for m in rx.finditer(text) if m.group(1) is not None}
+    # Forms inside a longer form found at the same position are checked one by one.
+    if found:
+        found |= {f for f in forms if f not in found and any(f in g for g in found) and f in text}
+    return found
+
+
+def present_values(texts, values) -> set[str]:
+    """The values contains_secret would find in any of texts: one pass per text."""
+    values = set(values)
+    numbers, short, long = _split(values)
+    if not values or not texts:
+        return set()
+    rx = _matcher(numbers, short, long, as_bytes=False, find_all=True)
+    found: set[str] = set()
+    for text in texts:
+        hits = {g for m in rx.finditer(text) for g in (m.group(1), m.group(3), m.group(4)) if g is not None}
+        # A value may also sit inside a longer one found at the same position (a FIN
+        # inside a grouped FAN, a short value inside a long one): checked one by one.
+        if hits:
+            hits |= {v for v in values - hits if any(v in h for h in hits) and contains_secret(text, v)}
+        found |= hits
+    return found
+
+
 def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> bytes:
-    """Replace every encoding of each secret in the raw body (short ones as whole words)."""
-    for rule, secret in hits:
-        found = 0
+    """Replace every encoding of each secret in the raw body (short ones as whole words,
+    numbers where they stand alone), in one pass over the body. A bare JSON number becomes
+    a quoted marker so the request stays valid JSON; a JSON-schema limit inside the
+    top-level "tools" is left alone."""
+    if not hits:
+        return body
+    marks: dict[bytes, tuple[str, bytes]] = {}   # encoded form -> (rule, marker)
+    numbers, short, long = [], [], []
+    for rule, secret in hits:  # longest first: a form two values share goes to the longer
+        mark = placeholder(rule, secret)
         if _is_number(secret):
-            body, n = _replace_number(body, secret, placeholder(rule, secret))
-            found += n
-            if found:
-                counts[rule] += found
-            continue
-        for form in encodings(secret):
-            if len(secret) >= SHORT_LEN:
-                n = body.count(form)
-                if n:
-                    body = body.replace(form, placeholder(rule, secret))
-            else:
-                body, n = _subn_outside_markers(_word_rx(form), placeholder(rule, secret), body)
-            found += n
-        if found:
-            counts[rule] += found
+            forms = {secret, quote(secret, safe=""), quote_plus(secret, safe="")}
+            bucket = numbers
+        else:
+            forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
+            bucket = long if len(secret) >= SHORT_LEN else short
+        for form in forms:
+            key = form.encode("utf-8", errors="surrogateescape")
+            if key not in marks:
+                marks[key] = (rule, mark)
+                bucket.append(form)
+    # Values written back to back ("abc123<long value>") only get their boundaries once a
+    # neighbour has been replaced, as when values were replaced one at a time: the pass
+    # is repeated while it still changes something (rarely more than twice).
+    for n_pass in range(MAX_REPLACE_PASSES):
+        before = body
+        body = _replace_pass(body, marks, numbers, short, long, counts, markers_first=n_pass > 0)
+        if body == before:
+            break
     return body
+
+
+MAX_REPLACE_PASSES = 4
+
+
+def _replace_pass(body, marks, numbers, short, long, counts, markers_first):
+    rx = _matcher(numbers, short, long, as_bytes=True, markers_first=markers_first)
+    spans = _json_string_spans(body) if numbers else None
+    tools = _tools_span(body) if spans is not None else None
+
+    def repl(m: re.Match[bytes]) -> bytes:
+        if m.group(2) is not None:
+            return m.group(2)  # one of ai-dlp's markers: never rewritten
+        value = m.group(1) or m.group(3) or m.group(4)
+        rule, mark = marks[value]
+        if m.group(4) is not None and spans is not None and not _inside(spans, m.start()):
+            if _schema_limit(body, m.start(), tools):
+                return value  # a JSON-schema limit, not data
+            mark = b'"' + mark + b'"'   # a bare JSON number: keep the JSON valid
+        counts[rule] += 1
+        return mark
+    return rx.sub(repl, body)
 
 
 # Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
@@ -1244,6 +1567,208 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                     continue
                 found.add((rule, secret))
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
+
+
+# --- Personal data ------------------------------------------------------------------
+# Built-in rules (not gitleaks rules: they need check digits and per-category settings),
+# run on every request. Each category can be turned off in options.conf
+# ("pii-email = off"); names are off unless turned on ("pii-names = on").
+PII_CATEGORIES = {  # category -> (rule id, on by default)
+    "phone": ("et-phone", True),
+    "email": ("email-address", True),
+    "card": ("credit-card", True),
+    "iban": ("iban", True),
+    "tin": ("et-tin", True),
+    "bank-account": ("bank-account", True),
+    "passport": ("passport-number", True),
+    "names": ("person-name", False),
+}
+PII_RULES = frozenset(rule for rule, _ in PII_CATEGORIES.values())
+PII_DEFAULT = frozenset(rule for rule, on in PII_CATEGORIES.values() if on)
+MARKER_LABELS.update(PII_RULES | {"basic-auth"})
+
+# Numbers stand alone: not next to letters, digits, '_', '-', '+' or '.', and not followed
+# by '.' + digit (so a decimal, a version or a longer number is never matched).
+_PII_BEFORE = r"(?<![0-9A-Za-z_.+\-])"
+_PII_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
+# Between a label and its value: quotes, ':', '=', '#', spaces, and a filler word
+# ("TIN is 0012345678", "account number: ...").
+_PII_GAP = r"[\"']?[^0-9A-Za-z\n]{0,15}(?:(?:is|was|number|no|num|nr)[^0-9A-Za-z\n]{1,5})?"
+_PII_RX = {
+    # Ethiopian mobile numbers (Ethio telecom 09, Safaricom 07): 0911 234 567,
+    # +251 911 234 567, 00251911234567, (+251) 911-23-45-67.
+    "et-phone": re.compile(_PII_BEFORE + r"((?:(?:\+|00)251|\(\+?251\)|251)[ \-]?[79](?:[ \-]?[0-9]){8}"
+                           r"|0[79](?:[ \-]?[0-9]){8})" + _PII_AFTER),
+    # Tax identification number (10 digits), only after a TIN label.
+    "et-tin": re.compile(r"(?i:\b(?:tin(?:[ _\-]?(?:no|num|number))?|tax[ _\-]?(?:payer[ _\-]?)?(?:id|number|no"
+                         r"|identification(?:[ _\-]?(?:no|number))?|registration(?:[ _\-]?(?:no|number))?))\b)"
+                         + _PII_GAP + r"((?:[0-9][ \-]?){9}[0-9])" + _PII_AFTER),
+    # Bank account numbers (8-18 digits), only after an account-number label: plain
+    # "account_id" or "account: 42" are not one.
+    "bank-account": re.compile(r"(?i:\b(?:bank[ _\-]?(?:account|acct|acc)(?:[ _\-]?(?:no|num|number))?"
+                               r"|(?:account|acct|acc|a/c)[ _\-]?(?:no|num|number)|(?:account|acct|a/c)[ _]?#))"
+                               r"\.?" + _PII_GAP + r"([0-9](?:[ \-]?[0-9]){7,17})" + _PII_AFTER),
+    # Passport numbers (EP1234567), only after a passport label.
+    "passport-number": re.compile(r"(?i:\bpassport(?:[ _\-]?(?:no|num|number|id|#))?)\.?" + _PII_GAP
+                                  + r"([A-Za-z]{1,2}[0-9]{6,9})(?![0-9A-Za-z_\-])"),
+    "email-address": re.compile(r"(?<![A-Za-z0-9._%+\-])([A-Za-z0-9](?:[A-Za-z0-9._%+\-]{0,62}[A-Za-z0-9_%+\-])?@"
+                                r"(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})"
+                                r"(?![A-Za-z0-9\-]|\.[A-Za-z0-9])"),
+    # Card numbers, kept only with a valid Luhn check digit and a card network's prefix.
+    "credit-card": re.compile(_PII_BEFORE + r"([0-9]{13,19}|[0-9]{4}(?:[ \-][0-9]{4}){2,3}(?:[ \-][0-9]{1,3})?"
+                              r"|[0-9]{4}[ \-][0-9]{6}[ \-][0-9]{4,5})" + _PII_AFTER),
+    # IBANs, kept only when the mod-97 check passes.
+    "iban": re.compile(r"(?<![0-9A-Za-z_])([A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?)(?![0-9A-Za-z_])"),
+    # Names after a person-name label (full_name, firstName, father's name: ...): one to
+    # five capitalised words, Latin or Ethiopic. Off by default.
+    "person-name": re.compile(r"(?i:\b(?:full|first|last|middle|given|family|sur|maiden|father'?s?"
+                              r"|grand[ _\-]?father'?s?|mother'?s?|person|customer|applicant|citizen|holder"
+                              r"|account[ _\-]?holder|resident|beneficiary|patient|employee|student)[ _\-]?name)"
+                              r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?"
+                              r"((?:[A-Z][a-z'\-]{1,30}|[\u1200-\u137F]{2,30})(?: (?:[A-Z][a-z'\-]{1,30}|[\u1200-\u137F]{2,30})){0,4})"
+                              r"(?![A-Za-z\u1200-\u137F])"),
+}
+# Type names and code that follow a name label in source code (firstName: String).
+_NAME_NOT = frozenset({"String", "Str", "Optional", "Text", "Varchar", "Char", "Number", "Integer", "None",
+                       "Null", "True", "False", "Required", "Field", "Column", "Unknown", "Any", "Object",
+                       "Name", "Value", "Undefined", "Nullable", "Mapped", "Type", "Example", "John Doe",
+                       "Jane Doe"})
+# Addresses that are not a person's: system accounts (git@github.com:org/repo), no-reply
+# senders, and the reserved example and test domains.
+_EMAIL_SYSTEM_USERS = frozenset({"git", "root", "ubuntu", "ec2-user", "centos", "debian", "fedora", "postgres",
+                                 "www-data", "nobody", "mailer-daemon", "postmaster"})
+_EMAIL_NOREPLY = re.compile(r"(?i)^(?:no-?reply|do-?not-?reply|bounces?)(?:[+._\-].*)?$")
+_EMAIL_DOMAINS_EXEMPT = ("example.com", "example.org", "example.net", "example", "test", "invalid", "localhost",
+                         "local", "users.noreply.github.com", "yourdomain.com", "yourcompany.com", "domain.com")
+
+
+def luhn_ok(digits: str) -> bool:
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        n = int(ch) * (2 if i % 2 else 1)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+def card_ok(digits: str) -> bool:
+    """A card number: a known network's prefix and length, and a valid Luhn check digit."""
+    n = len(digits)
+    if not 13 <= n <= 19 or not luhn_ok(digits):
+        return False
+    p2, p3, p4, p6 = int(digits[:2]), int(digits[:3]), int(digits[:4]), int(digits[:6])
+    if digits[0] == "4":
+        return n in (13, 16, 19)                                    # Visa
+    if 51 <= p2 <= 55 or 2221 <= p4 <= 2720:
+        return n == 16                                              # Mastercard
+    if p2 in (34, 37):
+        return n == 15                                              # American Express
+    if p4 == 6011 or p2 == 65 or 644 <= p3 <= 649 or 622126 <= p6 <= 622925 or p2 == 62:
+        return 16 <= n <= 19                                        # Discover, UnionPay
+    if 3528 <= p4 <= 3589:
+        return 16 <= n <= 19                                        # JCB
+    if p2 in (36, 38, 39) or 300 <= p3 <= 305 or p4 == 3095:
+        return 14 <= n <= 19                                        # Diners Club
+    return False
+
+
+def iban_ok(value: str) -> bool:
+    s = value.replace(" ", "")
+    if not 15 <= len(s) <= 34:
+        return False
+    moved = s[4:] + s[:4]
+    return int("".join(str(int(c, 36)) for c in moved)) % 97 == 1
+
+
+def email_exempt(address: str, allow_domains=()) -> bool:
+    local, _, domain = address.rpartition("@")
+    domain = domain.lower()
+    if local.lower() in _EMAIL_SYSTEM_USERS or _EMAIL_NOREPLY.match(local):
+        return True
+    return any(domain == d or domain.endswith("." + d) for d in (*_EMAIL_DOMAINS_EXEMPT, *allow_domains))
+
+
+def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
+    """(rule, value) for every personal-data match in text that passes its checks (email
+    exemptions and category settings are applied later: they depend on options)."""
+    out = []
+    url_passwords = None
+    for rule, rx in _PII_RX.items():
+        for m in rx.finditer(text):
+            value = m.group(1)
+            if rule == "email-address" and "://" in text:
+                # scheme://user:password@host: skipped only where the url-password rule
+                # itself redacts exactly this "local part" (the password), never otherwise.
+                if url_passwords is None:
+                    url_passwords = _url_password_spans(text)
+                if (m.start(1), m.start(1) + value.rindex("@")) in url_passwords:
+                    continue
+            digits = re.sub(r"[^0-9]", "", value)
+            if rule == "credit-card" and not card_ok(digits):
+                continue
+            if rule == "iban" and not iban_ok(value):
+                continue
+            if rule == "person-name" and (value in _NAME_NOT or value.split()[0] in _NAME_NOT):
+                continue
+            if rule == "bank-account" and len(set(digits)) == 1:
+                continue  # 00000000: a placeholder
+            out.append((rule, value))
+    return tuple(out)
+
+
+def _url_password_spans(text: str) -> set[tuple[int, int]]:
+    """(start, end) of every password the url-password rule redacts in text (the same
+    pattern and placeholder checks as fallback_scan and gitleaks.toml)."""
+    rx = next(r for name, r, _ in _FALLBACK_RULES if name == "url-password")
+    spans = set()
+    for m in rx.finditer(text):
+        pw = m.group(1)
+        if not (_FALLBACK_PLACEHOLDERS.match(pw) or _FALLBACK_URLVAR.match(pw) or _FALLBACK_URL_PLACEHOLDERS.match(pw)):
+            spans.add((m.start(1), m.end(1)))
+    return spans
+_PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
+
+
+def pii_scan(texts: list[str], enabled=PII_DEFAULT, email_allow=()) -> list[tuple[str, str]]:
+    """(rule, value) for the personal data in texts, for the enabled rule ids."""
+    if not enabled:
+        return []
+    found = set()
+    for text in texts:
+        h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+        hit = _PII_CACHE.get(h)
+        if hit is None:
+            hit = _PII_CACHE[h] = _pii_candidates(text)
+            while len(_PII_CACHE) > AUDIT_CACHE_MAX:
+                _PII_CACHE.popitem(last=False)
+        else:
+            _PII_CACHE.move_to_end(h)
+        for rule, value in hit:
+            if rule in enabled and not (rule == "email-address" and email_exempt(value, email_allow)):
+                found.add((rule, value))
+    # A value two rules match is named by the more specific one: a labelled TIN that is
+    # shaped like a phone number is a TIN.
+    best: dict[str, str] = {}
+    for rule, value in found:
+        if value not in best or _PII_PRIORITY.index(rule) < _PII_PRIORITY.index(best[value]):
+            best[value] = rule
+    return sorted(((r, v) for v, r in best.items()), key=lambda rs: len(rs[1]), reverse=True)
+
+
+_PII_PRIORITY = ("person-name", "passport-number", "et-tin", "bank-account", "iban", "credit-card",
+                 "email-address", "et-phone")
+
+
+def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
+    """(enabled rule ids, email domains not redacted) from options.conf:
+    "pii-<category> = on|off" and "email-allow = example.org, other.org"."""
+    enabled = set()
+    for category, (rule, default) in PII_CATEGORIES.items():
+        value = options.get(f"pii-{category}", "")
+        if (value in ("on", "true", "yes", "1")) or (default and value not in ("off", "false", "no", "0")):
+            enabled.add(rule)
+    allow = tuple(d.strip().lstrip("@.") for d in options.get("email-allow", "").replace(";", ",").split(",")
+                  if d.strip())
+    return frozenset(enabled), allow
 
 
 # --- Loose patterns -------------------------------------------------------------------
@@ -1645,7 +2170,7 @@ _LOOSE: contextvars.ContextVar = contextvars.ContextVar("ai_dlp_loose", default=
 async def redact(body: bytes, known: list[str], gitleaks: Gitleaks, content_type: str = "",
                  ocr: OCR | None = None, notes: list[str] | None = None,
                  learned=(), allow=frozenset(), found: list | None = None,
-                 loose: list | None = None) -> tuple[bytes, Counter]:
+                 loose: list | None = None, pii=None) -> tuple[bytes, Counter]:
     """Redact every secret and ID in a request. Nothing is refused: what cannot be replaced
     in place is rebuilt (JSON, forms, upload parts), images/PDFs holding a secret are
     replaced by a short note, and content that cannot be read is sent and noted.
@@ -1653,26 +2178,31 @@ async def redact(body: bytes, known: list[str], gitleaks: Gitleaks, content_type
     learned: (rule, value) pairs found in earlier requests, redacted with their rule.
     allow:   fingerprints of values marked as not secret (rule findings only).
     found:   if given, receives every (rule, value) the request was checked for.
-    loose:   if given, receives (rule, value, hint) for what only the loose patterns found."""
+    loose:   if given, receives (rule, value, hint) for what only the loose patterns found.
+    pii:     (enabled personal-data rule ids, email domains exempt); None = the defaults."""
     notes = notes if notes is not None else []
     token_notes = _NOTES.set(notes)
     token_found = _FOUND.set(found)
     token_loose = _LOOSE.set(loose)
     try:
-        return await _redact(body, known, gitleaks, content_type, ocr, notes, learned, allow)
+        return await _redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, pii)
     finally:
         _NOTES.reset(token_notes)
         _FOUND.reset(token_found)
         _LOOSE.reset(token_loose)
 
 
-async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), allow=frozenset()):
+async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), allow=frozenset(), pii=None):
     original = body
     counts: Counter = Counter()
     known_set = set(known)
     known_hits = [("known-secret", s) for s in known] + [
         (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
-    present_known = [h for h in known_hits if any(f in body for f in encodings(h[1]))]
+    # Which listed or learned values are in the body at all: one pass for all of them.
+    forms_of = {h: [f.decode("utf-8", errors="surrogateescape") for f in encodings(h[1])] for h in known_hits}
+    raw = body.decode("utf-8", errors="surrogateescape")
+    there = _present_anywhere(raw, {f for fs in forms_of.values() for f in fs})
+    present_known = [h for h in known_hits if any(f in there for f in forms_of[h])]
     body = replace_all(body, present_known, counts)
     media: list[bytes] = []
     token = _MEDIA.set(media)
@@ -1715,6 +2245,11 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     # gitleaks' built-in global allowlist skips values shaped like $name (e.g. "$uperman1"),
     # and no config can turn that off: ai-dlp's own password rules always run as well.
     hits = list(set(hits) | set(fallback_scan(scanned, PASSWORD_RULES)))
+    # Personal data (phone numbers, emails, cards, ...): ai-dlp's own rules, per settings.
+    enabled, email_allow = pii if pii is not None else (PII_DEFAULT, ())
+    hits = list(set(hits) | set(pii_scan(scanned, enabled, email_allow)))
+    # Credentials sent base64-encoded ("Basic ...", docker "auth").
+    hits = list(set(hits) | set(basic_auth_hits(texts)))
     # What the loose patterns find is redacted too, before it leaves.
     # A value a rule (or a list) already names keeps that rule's name.
     loose_hints: dict[tuple[str, str], str] = {}
@@ -1731,6 +2266,10 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     hits = {(rule, secret) for rule, secret in hits if not is_own_marker(secret)}
     # Fayda numbers: the check digit (or an ID label) must confirm them.
     hits = {(r, s) for r, s in hits if r not in CHECKSUM_RULES or id_plausible(s, scanned)}
+    # A confirmed Fayda number is a Fayda number, even when it is also shaped like a phone
+    # number (a FIN starting 2519... is "251 9XX..." without the "+").
+    fayda = {s for r, s in hits if r in CHECKSUM_RULES or r == "fayda-regid"}
+    hits = {(r, s) for r, s in hits if not (r in PII_RULES and s in fayda)}
     if allow:
         hits = {(r, s) for r, s in hits if fingerprint(s) not in allow}
     loose_out = _LOOSE.get()
@@ -1738,6 +2277,15 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         loose_out.extend((r, s, loose_hints[(r, s)]) for r, s in sorted(hits) if (r, s) in loose_hints)
     hits = sorted(hits, key=lambda rs: (-len(rs[1]), rs))
     secrets = sorted(set(known_hits) | set(hits), key=lambda rs: len(rs[1]), reverse=True)
+    # Base64 whose decoded text holds any of these: the encoded run itself is redacted.
+    # (Not in a multipart body's raw view: a part sent as base64 is replaced whole, by a
+    # base64 note, when it is rebuilt below; a bare marker there would not decode.)
+    multipart = (content_type or "").lower().startswith("multipart/")
+    encoded = [h for h in encoded_hits(texts[1:] if multipart else texts, secrets)
+               if fingerprint(h[1]) not in allow]
+    if encoded:
+        hits = sorted(set(hits) | set(encoded), key=lambda rs: (-len(rs[1]), rs))
+        secrets = sorted(set(secrets) | set(encoded), key=lambda rs: len(rs[1]), reverse=True)
     found = _FOUND.get()
     if found is not None:  # what this request held: rule findings and listed values present
         found.extend(sorted(set(hits) | set(present_known), key=lambda rs: len(rs[1]), reverse=True))
@@ -1757,7 +2305,8 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
             views = [_without_markers(t, MARKER_LABELS) for t in texts_of(b, content_type)]
         finally:
             _MEDIA.reset(token)
-        return [rule for rule, sec in secrets if any(contains_secret(v, sec) for v in views)]
+        there = present_values(views, [sec for _, sec in secrets])
+        return [rule for rule, sec in secrets if sec in there]
 
     # Fast path: replace in place (keeps the request byte-for-byte otherwise).
     if not removals:
@@ -1824,7 +2373,7 @@ def _fallback_redact(body: bytes, known: list[str]) -> tuple[bytes, Counter]:
     counts: Counter = Counter()
     try:
         text = body.decode("utf-8", errors="surrogateescape")
-        secrets = [("known-secret", s) for s in known] + fallback_scan([text])
+        secrets = [("known-secret", s) for s in known] + fallback_scan([text]) + pii_scan([text])
         return replace_all(body, secrets, counts), counts
     except Exception:
         log.exception("ai-dlp: built-in rules failed too; request body replaced by a note")
@@ -2167,18 +2716,63 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
         log.warning("ai-dlp: could not write event log: %s", e)
 
 
+class Scanner:
+    """Runs the scans on a thread of their own, with its own event loop.
+
+    mitmproxy relays every HTTPS connection on the machine through one event loop, the
+    sites it never decrypts included. Scanning a big request (a long conversation an agent
+    resends every turn) is seconds of Python work; done on that loop, it froze every
+    other connection on the machine for as long. Here the relay loop only waits for the
+    result, and keeps moving everyone else's traffic in the meantime (Python switches
+    threads every few milliseconds).
+
+    One thread runs every scan, so the scan caches (gitleaks, OCR, loose patterns,
+    personal data) are only ever used from it."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+
+    def _start(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None or self._loop.is_closed():
+                loop = asyncio.new_event_loop()
+                ready = threading.Event()
+
+                def serve():
+                    asyncio.set_event_loop(loop)
+                    loop.call_soon(ready.set)
+                    loop.run_forever()
+                threading.Thread(target=serve, name="ai-dlp-scanner", daemon=True).start()
+                ready.wait()
+                self._loop = loop
+        return self._loop
+
+    async def run(self, coro):
+        """Await coro on the scanner thread."""
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self._start()))
+
+    async def call(self, fn, *args):
+        """Run the plain function fn(*args) on the scanner thread."""
+        async def wrapped():
+            return fn(*args)
+        return await self.run(wrapped())
+
+
 VAULT_MAX = 2_000            # markers remembered per account for reveal
+REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
 
 
 class AiDLP:
     def __init__(self) -> None:
         self.secrets = SecretList(SECRETS_FILE, HARVESTED_FILE)
-        self.allow = AllowList(ALLOW_FILE)
-        self.options = Options(OPTIONS_FILE)
+        self.allow = AllowList(ALLOW_FILE, POLICY_DIR / "allow-values.txt")
+        self.options = Options(OPTIONS_FILE, POLICY_DIR / "options.conf")
         self.learned = LearnedSecrets(STATE_DIR / "learned.json")
         # marker -> value, per account, for reveal (memory only)
         self.vault: dict[int, OrderedDict] = {}
         self.gitleaks = Gitleaks()
+        self.scanner = Scanner()
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -2186,6 +2780,7 @@ class AiDLP:
         # from connections it intercepted. Used to catch connections that hide the name.
         self.ai_addresses: set[str] = set()
         self._resolver = None
+        self._rejected: dict[str, float] = {}  # host -> when a refused certificate was last recorded
 
     def _learn(self, ip: str | None) -> None:
         if ip and len(self.ai_addresses) < AI_ADDRESSES_MAX:
@@ -2243,6 +2838,34 @@ class AiDLP:
             return
         data.ignore_connection = True
 
+    def tls_failed_client(self, data) -> None:
+        """An app refused the proxy's certificate for a listed domain: it pins certificates,
+        or does not trust ai-dlp's CA. Its requests did not leave (nothing was sent
+        unscanned), but the app is broken until it trusts the CA or the domain is unlisted:
+        recorded so `ai-dlp doctor`, `ai-dlp stats` and the widget can name it."""
+        client = getattr(getattr(data, "context", None), "client", None)
+        host = (getattr(client, "sni", None) or "").lower().rstrip(".")
+        if not host or not self.domains.matches(host):
+            return
+        now = time.monotonic()
+        if now - self._rejected.get(host, -REJECTED_EVERY) < REJECTED_EVERY:
+            return  # apps retry in a loop: one event per host per REJECTED_EVERY
+        self._rejected[host] = now
+        while len(self._rejected) > 1_000:
+            self._rejected.pop(next(iter(self._rejected)))
+        error = str(getattr(getattr(data, "conn", None), "error", "") or "")[:160]
+        log.warning("ai-dlp: an app refused the certificate for %s (%s): it pins certificates or does "
+                    "not trust the ai-dlp CA", host, error or "no reason given")
+        peer = getattr(client, "peername", None)
+        port = peer[1] if isinstance(peer, tuple) and len(peer) >= 2 else None
+        # The port lets the widget name the app, for the installer's own account only.
+        conn = types.SimpleNamespace(client_conn=client, server_conn=getattr(data.context, "server", None))
+        own = port is not None and REQUESTS_UID >= 0 and client_uid(conn) == REQUESTS_UID
+        record_event("rejected", host, "", "TLS", reason=error,
+                     notes=["the app refused ai-dlp's certificate (it pins certificates or does not trust the "
+                            "CA); nothing was sent"],
+                     client_port=port if own else None)
+
     def _may_store(self, flow, uid: int | None = None) -> bool:
         """Keep a copy only of requests from the account the installer gave access to."""
         if uid is None:
@@ -2298,15 +2921,15 @@ class AiDLP:
         found: list[tuple[str, str]] = []
         loose: list[tuple[str, str, str]] = []
         try:
-            cleaned, counts = await redact(content, self.secrets.current(), self.gitleaks,
-                                           req.headers.get("content-type", ""), self.ocr, notes,
-                                           learned=self.learned.current(uid), allow=self.allow.current(),
-                                           found=found, loose=loose)
+            cleaned, counts = await self.scanner.run(redact(
+                content, self.secrets.current(), self.gitleaks, req.headers.get("content-type", ""), self.ocr, notes,
+                learned=self.learned.current(uid), allow=self.allow.current(),
+                found=found, loose=loose, pii=pii_settings(self.options)))
         except Exception as e:
             # Never refuse a request: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: %s: scanner error (%s); redacted with the built-in rules", where, type(e).__name__)
             notes.append(f"scanner error ({type(e).__name__}): redacted with ai-dlp's built-in rules only")
-            cleaned, counts = _fallback_redact(content, self.secrets.current())
+            cleaned, counts = await self.scanner.call(_fallback_redact, content, self.secrets.current())
         if cleaned != content:
             req.set_content(cleaned)
         self._remember(uid, found)
@@ -2427,14 +3050,15 @@ class AiDLP:
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
             uid = client_uid(flow)
             found: list[tuple[str, str]] = []
-            cleaned, counts = await redact(msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
-                                           learned=self.learned.current(uid), allow=self.allow.current(),
-                                           found=found)
+            cleaned, counts = await self.scanner.run(redact(
+                msg.content, self.secrets.current(), self.gitleaks, kind, self.ocr,
+                learned=self.learned.current(uid), allow=self.allow.current(),
+                found=found, pii=pii_settings(self.options)))
             self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
             log.exception("ai-dlp: websocket scanner error; redacted with the built-in rules")
-            cleaned, counts = _fallback_redact(msg.content, self.secrets.current())
+            cleaned, counts = await self.scanner.call(_fallback_redact, msg.content, self.secrets.current())
         if counts:
             msg.content = cleaned
             log.warning("ai-dlp: redacted %s in websocket %s", _summary(counts), flow.request.pretty_host)

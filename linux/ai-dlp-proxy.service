@@ -18,7 +18,13 @@ StateDirectoryMode=0700
 LogsDirectory=ai-dlp
 LogsDirectoryMode=0755
 UMask=0022
-ExecStart=/usr/bin/mitmdump --mode transparent --listen-host 127.0.0.1 --listen-port 18443 \
+# Port 18444 takes HTTPS redirected from container networks (ai-dlp containers on). It
+# listens on every interface, so the guard table admits only redirected connections
+# there; it is loaded before the proxy starts and removed after it stops.
+ExecStartPre=+/usr/bin/nft -f /etc/ai-dlp/ai-dlp-guard.nft
+ExecStopPost=+-/usr/bin/nft delete table inet ai_dlp_guard
+ExecStart=/usr/bin/mitmdump --mode transparent --mode transparent@0.0.0.0:18444 \
+    --listen-host 127.0.0.1 --listen-port 18443 \
     --set confdir=/var/lib/ai-dlp --set upstream_cert=false --set flow_detail=0 --set termlog_verbosity=info \
     -s /etc/ai-dlp/ai_dlp.py
 Restart=always

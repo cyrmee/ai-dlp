@@ -10,9 +10,9 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 ## Platforms
 
-- **Linux:** used daily on Arch (Omarchy). Packages come from pacman, routing from nftables, services from systemd.
+- **Linux:** used daily on Arch (Omarchy); the `.deb` and `.rpm` are tested on Ubuntu 24.04, Debian 12 and Fedora 43. Routing comes from nftables, services from systemd.
 - **macOS:** experimental. CI runs the installer on GitHub's macOS runners, but capture itself has not been tested on a Mac. Uses mitmproxy's local capture mode, a launchd daemon and the System keychain. Everything the root daemon runs lives in root-owned `/Library/ai-dlp`: pinned, checksum-verified downloads of uv, Python and gitleaks.
-- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. It requires an all-users Python, because the proxy runs as SYSTEM.
+- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. The MSI brings its own Python; installing from a checkout requires an all-users Python instead, because the proxy runs as SYSTEM.
 
 The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and Windows. Reports from macOS and Windows users are very welcome.
 
@@ -36,6 +36,10 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
 
    **Fayda FIN/UIN and VID check digits.** These numbers end in a Verhoeff check digit. A 12- or 16-digit number is redacted when its check digit is right, or when an ID label (`uin`, `fin`, `vid`, `fan`, `individualId`...) stands just before it. Order numbers and other numbers of the same length are left alone. RIDs have no check digit and are always redacted.
 
+   **Other personal data.** Ethiopian mobile numbers (`09...`, `07...`, `+251 ...`), email addresses, card numbers (only with a valid Luhn check digit and a card network's prefix) and IBANs (only with valid check digits) are redacted wherever they appear. TINs, bank account numbers and passport numbers are redacted only after a label (`TIN:`, `account number`, `passport no.`), because without one they look like any other number. Names are redacted only after a name label (`full_name:`, `father's name:`), Latin or Ethiopic script, and only if you turn it on. System addresses (`git@github.com`, `noreply@...`) and the reserved example domains are left alone. See and change each category with `ai-dlp pii` (for example `ai-dlp pii email off`, `ai-dlp pii names on`), and exempt your own email domains with `ai-dlp pii email-allow corp.example`.
+
+   **Encoded secrets.** Base64 that decodes to readable text is decoded and scanned too: a Kubernetes Secret's data, a file pasted as base64, a JWT's claims. When the decoded text holds a secret, the encoded text is redacted. `Authorization: Basic ...` values and docker config `auth` values are credentials themselves: they are redacted, and so is the password inside them wherever it appears in plain text.
+
    **Your secrets, collected for you (Linux).** `ai-dlp harvest add ~/source` makes ai-dlp read the `.env` files, `application.yml`/`.properties`, compose files, `.tfvars`, `.pgpass` and `.netrc` in that folder every 15 minutes, and redact the values of every password, secret, token and key setting, plus passwords in connection URLs, wherever they appear, whatever they look like. Example and template files, dependencies (`node_modules`, `vendor`...) and links are skipped; placeholders and `${VARIABLE}` references are ignored. The files are read as you, by a root service that writes only the values (never shown) to a list only the proxy can read.
 
    **A secret found once is redacted everywhere.** When a rule finds a value (`PGPASSWORD='...'` in a command), the value is remembered for your account for 7 days and redacted wherever it appears later, even where no rule would see it. Each account's values are kept apart.
@@ -49,12 +53,43 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
 7. **Loose patterns.** Beside the rules, looser patterns run before a request leaves: `password`, `token` or `key` settings (`token=`, `x-token:`), `-p`/`--password`/`PGPASSWORD=` on command lines, `user:password` in `curl -u`, and long random-looking strings. Variable references, template placeholders, code and file paths are skipped. What they find is redacted (`password-like`, `token-like`) and learned like any other finding. Anything that looks like a secret is redacted, never just reported. A false positive is let through by marking it as not a secret. Each value they catch is logged for tuning the patterns later (rule, key, shape, fingerprint and the redacted text around it, never the value), and the bar widget copies that log to `~/ai-dlp-logs/loose-hits.jsonl`.
 8. **Not a secret.** A false positive (a test ID, a sample key) can be marked as not secret from the widget, or with `... | ai-dlp allow`. Its keyed fingerprint is added to `allow.txt` and it is no longer redacted or reported. Values on your own secret lists are always redacted.
 9. **Event log.** `events.jsonl` gets one line per inspected request: outcome, host, path, rule names, notes and attachments. It never contains secret values.
+10. **Apps that refuse the certificate.** When an app aborts the connection to a listed domain because it does not accept ai-dlp's certificate (it pins certificates, or does not trust the CA), nothing was sent, but the app is broken. ai-dlp records this (at most once per domain every 10 minutes); `ai-dlp doctor`, `ai-dlp stats` and the widget's "Cert refused" tile show it.
 
 ### Reveal (optional, off by default)
 
 With reveal on, the model can use a secret without ever seeing it. When the model writes a marker into a tool call (`PGPASSWORD='[REDACTED:password-assignment:3f9a]' psql ...`), ai-dlp puts the real value back into that tool call on its way to your agent, so the command works. Only markers from your own account's requests are filled in, only inside tool-call input (never in the text you read), and only for the account that ran the installer.
 
 The risk: a model that follows instructions injected into its context (from a web page, a file, a tool result) could write the marker into a command that sends the value somewhere. ai-dlp cannot tell such a command from a legitimate one. Turn it on only if your agent asks before running commands, and read them: `ai-dlp reveal on`, `ai-dlp reveal off`.
+
+### Containers (Linux, optional, off by default)
+
+`ai-dlp containers on` also inspects HTTPS from Docker and rootful Podman containers (the `docker0`, `br-*`, `podman*` and `cni-podman*` networks); QUIC and IPv6 HTTPS from them are refused, as for your own apps. Rootless Podman needs nothing: its traffic already leaves through your own processes. A container must trust the ai-dlp CA to reach the listed AI services while this is on; `ai-dlp containers` shows how to mount it. Until it does, it cannot reach them at all, so nothing leaves unscanned. Other sites are not affected.
+
+### Team policy and reports (Linux, optional)
+
+An admin can manage many machines from one signed file:
+
+```sh
+# admin: write policy.json, check it, sign it, publish both files
+ai-dlp team check-policy policy.json
+ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ai-dlp-policy policy.json    # writes policy.json.sig
+
+# each machine: follow the policy, trusting only that key
+ai-dlp team policy https://intranet.example/ai-dlp/policy.json ~/.ssh/admin_ed25519.pub
+```
+
+```json
+{"version": 1, "serial": 3, "expires": "2027-06-30",
+ "domains": ["ai.example.org"],
+ "options": {"pii-email": "on", "email-allow": "corp.example", "reveal": "off"},
+ "allow": ["TEST-ID-0001"],
+ "rules": "[[rules]]\nid = \"corp-token\"\nregex = 'corp_[a-z0-9]{32}'\n"}
+```
+
+- Machines check the policy every hour. A policy that is unsigned, signed by another key, changed after signing, expired, malformed, or older than the one applied (a lower `serial`, or the same `serial` with different content) is refused, and the previous one stays.
+- A policy can add inspected domains (the CA is renewed to cover them), set the personal-data options, forbid reveal (never turn it on), mark values as not secret, and add gitleaks rules. Its options win over the machine's own.
+- `ai-dlp team report URL` sends one JSON report a day: requests inspected and with redactions, counts per rule, per AI service and per day, refused certificates, and requests not fully scanned, with a random id. Never values, paths, user or machine names, or the text around a redaction.
+- `ai-dlp team` shows the settings and the last results; `ai-dlp team policy off` and `ai-dlp team report off` stop them.
 
 ### The certificate authority
 
@@ -67,7 +102,19 @@ A listed domain is only intercepted once the CA covers it, so editing the list n
 
 ## Install
 
-### Linux (Arch-based)
+Each [release](https://github.com/cyrmee/ai-dlp/releases/latest) has a package for every platform. The `.deb`, `.rpm`, `.pkg` and `.msi` carry their own Python, mitmproxy and gitleaks, so nothing else needs installing first. Installing a package runs the installer described below; upgrading keeps your domain list, secret lists and settings; removing it undoes everything.
+
+- **Arch:** `yay -S ai-dlp` (AUR; see [Arch package](#arch-package)).
+- **Debian, Ubuntu:** `sudo apt install ./ai-dlp_<version>-1_amd64.deb` (or `_arm64`).
+- **Fedora, RHEL:** `sudo dnf install ./ai-dlp-<version>-1.x86_64.rpm` (or `.aarch64`).
+- **macOS:** open `ai-dlp-<version>-macos-arm64.pkg` (Apple silicon) or `-x86_64.pkg` (Intel), then run `ai-dlp on` in Terminal: it asks you to trust the CA and to allow the network extension.
+- **Windows:** run `ai-dlp-<version>-windows-x64.msi`, then open a new terminal and run `ai-dlp on`.
+
+Then check it works with `ai-dlp test --claude`. `SHA256SUMS` lists every file's checksum, and `gh attestation verify <file> -R cyrmee/ai-dlp` shows it was built by this repository's release workflow. The packages are not code-signed unless the release notes say so: macOS Gatekeeper and Windows SmartScreen warn about unsigned installers.
+
+To install from a checkout instead:
+
+### Linux
 
 ```sh
 git clone https://github.com/cyrmee/ai-dlp && cd ai-dlp
@@ -76,9 +123,11 @@ ai-dlp on                      # start routing HTTPS through the proxy
 ai-dlp test --claude           # check redaction, passthrough, and Claude Code
 ```
 
+From a checkout, the installer gets its dependencies from pacman, so it needs an Arch-based system; elsewhere, use the `.deb` or `.rpm`.
+
 The installer also:
 - sets browser policies for Chrome, Chromium, Brave and Firefox: no QUIC/HTTP3 and no Encrypted Client Hello, plus no DNS-over-HTTPS for Firefox;
-- trusts the CA system-wide;
+- trusts the CA system-wide (p11-kit on Arch and Fedora, `update-ca-certificates` on Debian and Ubuntu);
 - sets `NODE_EXTRA_CA_CERTS` in `/etc/environment`. Restart your browser and AI apps afterwards.
 
 On Linux, if the proxy stops while routing is on, HTTPS from your apps cannot connect until it restarts (automatic) or you run `ai-dlp off`. Unlisted sites are only relayed, never decrypted.
@@ -142,7 +191,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 
 ### Arch package
 
-`packaging/arch/PKGBUILD` builds an `ai-dlp` package: `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
+ai-dlp is on the AUR: `yay -S ai-dlp` (or any AUR helper). To build it from a checkout instead: `cd packaging/arch && makepkg -si`. Installing or upgrading it runs the installer for you (your domain list, secret lists and settings are kept); removing it runs the uninstaller. `ai-dlp version` shows the installed and running versions, and whether a newer release is out.
 
 ## Commands
 
@@ -158,6 +207,11 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
   - an unlisted site keeps its real certificate;
   - with `--claude`, a new Claude Code session connects.
 - `ai-dlp log`: redactions, attachments, and notes such as files removed or sent unscanned.
+- `ai-dlp doctor`: checks everything ai-dlp needs and runs the live redaction test, one PASS/WARN/FAIL line each: the service, routing, the CA (valid and trusted), the Node CA setting, gitleaks, the OCR tools, your settings, the team policy, and the last day's refused certificates and requests not fully scanned. Paste its output into a bug report.
+- `ai-dlp stats [--days N]`: requests inspected and redacted, per rule, per AI service and per day, from the event log (default: the last 7 days).
+- `ai-dlp check-config`: finds unknown settings and typos in `options.conf`, invalid lines in `domains.txt` and `allow.txt`, domains the CA does not cover yet, and errors in `gitleaks.toml`. The proxy also logs unknown settings when it loads them.
+- `ai-dlp pii [CATEGORY on|off | email-allow DOMAIN,...]`: see Other personal data above.
+- `ai-dlp containers [on|off]` and `ai-dlp team ...` (Linux): see Containers and Team policy above.
 - `ai-dlp add-secrets FILE...`: add your own secret values to the exact-match list.
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - On Linux, `--pass` also reads your `pass` store.
@@ -168,12 +222,12 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 
 ## Limits
 
-- **Pattern-based detection.** Unusual passwords, secrets that are encoded, split or disguised, and values not on your lists can get through. Harvesting and the loose patterns narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
+- **Pattern-based detection.** Unusual passwords, secrets that are split, disguised or encoded other than as base64, and values not on your lists can get through. Names are found only after a name label, and the other personal data only in the formats above. Harvesting and the loose patterns narrow the gap; they do not close it. Treat ai-dlp as a safety net behind keeping secrets out of an agent's reach (sandboxes, read-deny rules), not as a replacement.
 - **Images and PDFs:** OCR (Linux) reads printed and screenshot text well, but handwriting, tiny or distorted text, and text in other scripts can be missed. Scanned PDFs are OCR'd up to 20 pages; beyond that they are sent unscanned (noted in the widget).
 - **The domain name must be visible, or the address known.**
   - Connections without a name, or with Encrypted Client Hello, are forced through inspection when they go to an address a listed service uses; the proxy learns these from DNS and from its own connections.
   - A client that deliberately sends a different, unlisted name to a shared CDN address (domain fronting) is not caught. That is deliberate evasion, which ai-dlp does not try to stop.
-- **Not covered:** root processes on Linux, containers and VMs, and apps that pin certificates.
+- **Not covered:** root processes on Linux, VMs, containers unless `ai-dlp containers on` (Linux only), and apps that pin certificates (they cannot connect; `ai-dlp doctor` names them).
 - **Responses are not inspected**, only what is sent.
 
 ## Uninstall
@@ -193,6 +247,29 @@ AI_DLP_TEST_GITLEAKS=$(command -v gitleaks) python -I tests/test_ai_dlp.py   # w
 ```
 
 The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitleaks is needed to run them. CI runs them with the stand-in on Linux, macOS and Windows, and with the real gitleaks binary (pinned, checksum verified) on Linux.
+
+### Detection corpus
+
+```sh
+python -I tests/corpus_score.py --gitleaks $(command -v gitleaks) --baseline tests/corpus/baseline.json
+```
+
+`tests/corpus/cases.toml` holds labelled cases: text that must be redacted, and text that must pass unchanged. Values are written as placeholders (`<fake:aws_key>`, `<fake:fin>`) and filled with generated fakes; never put a real value in it. The script prints recall and the share of clean cases sent unchanged. CI fails when a case that passes in `tests/corpus/baseline.json` fails, or a rate drops. After an improvement, record it with `--write-baseline`. Add a case for every miss or false positive you fix.
+
+### Releasing
+
+1. Set the new version in `core/ai_dlp.py` (`VERSION`) and `packaging/arch/PKGBUILD` (`pkgver`, with `pkgrel=1`), and commit.
+2. Tag and push: `git tag v0.4.5 && git push origin v0.4.5`.
+
+`.github/workflows/release.yml` then checks that the tag matches both versions and runs the full CI. It builds every package and install-tests each one on a fresh machine (`.github/workflows/packages.yml`). It then creates the GitHub release with the packages, the source tarball, `SHA256SUMS` and a build provenance attestation, and publishes the PKGBUILD to the AUR with the tarball's checksum. To check a downloaded file: `gh attestation verify ai-dlp-0.4.5.tar.gz -R cyrmee/ai-dlp`.
+
+The packages are built by `packaging/linux/build.sh` (`.deb` and `.rpm`, with nfpm), `packaging/macos/build-pkg.sh` and `packaging/windows/build-msi.ps1` (WiX). The bundled versions of Python, mitmproxy and gitleaks, and of the build tools, are pinned in `packaging/runtime.env`; `macos/install.sh` and `windows/install.ps1` carry the same pins for installs from a checkout, and CI fails if they differ. Each build script builds the runtime where it will be installed (`/opt/ai-dlp`, `/Library/ai-dlp`, `C:\Program Files\ai-dlp`) and replaces whatever is there, so run them on CI runners or in a container. `packaging/linux/test-package.sh ubuntu:24.04 dist/ai-dlp_*.deb` install-tests a Linux package in a container running systemd.
+
+Signing is optional. Without these repository secrets the packages are built unsigned:
+- macOS: `MACOS_CERTS_P12` (base64 of a `.p12` holding the Developer ID Application and Developer ID Installer identities) and `MACOS_CERTS_PASSWORD`; for notarization also `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` (an app-specific password).
+- Windows: `WINDOWS_CERT_PFX` (base64 of a `.pfx` code-signing certificate) and `WINDOWS_CERT_PASSWORD`.
+
+The AUR step needs the repository secret `AUR_SSH_PRIVATE_KEY`: the private half of an SSH key whose public half is added to the maintainer's AUR account (My Account, SSH Public Key). Without it, the release is still made and the AUR step is skipped with a notice.
 
 ## License
 

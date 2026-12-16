@@ -23,7 +23,7 @@ Item {
   property bool installed: true
   property string proxy: "unknown"
   property string firewall: "unknown"
-  property var counts: ({ allowed: 0, redacted: 0, attachments: 0 })
+  property var counts: ({ allowed: 0, redacted: 0, attachments: 0, rejected: 0 })
   // Health and version: what is installed, the latest release, whether the CA is trusted.
   property string version: ""
   property string latest: ""
@@ -174,7 +174,7 @@ Item {
       var keys = Object.keys(e.rules).slice(0, 20)
       for (var i = 0; i < keys.length; i++) rules[bounded(keys[i], 64)] = Math.max(0, parseInt(e.rules[keys[i]], 10) || 0)
     }
-    var action = ["allowed", "redacted"].indexOf(e.action) >= 0 ? e.action : "allowed"
+    var action = ["allowed", "redacted", "rejected"].indexOf(e.action) >= 0 ? e.action : "allowed"
     var attachments = Array.isArray(e.attachments) ? e.attachments.slice(0, 20).map(function(a) {
       var kind = ["image", "pdf", "document", "file"].indexOf(a.kind) >= 0 ? a.kind : "file"
       return { kind: kind, media: bounded(a.media, 80), bytes: Math.max(0, Number(a.bytes) || 0),
@@ -213,7 +213,8 @@ Item {
     counts = {
       allowed: Math.max(0, parseInt(c.allowed, 10) || 0),
       redacted: Math.max(0, parseInt(c.redacted, 10) || 0),
-      attachments: Math.max(0, parseInt(c.attachments, 10) || 0)
+      attachments: Math.max(0, parseInt(c.attachments, 10) || 0),
+      rejected: Math.max(0, parseInt(c.rejected, 10) || 0)
     }
     version = bounded(parsed.version, 20)
     latest = bounded(parsed.latest, 20)
