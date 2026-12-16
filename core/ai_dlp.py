@@ -1679,7 +1679,7 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
     return body
 
 
-# Values written back to back ("[REDACTED:known-secret:9078]<long value>") only get their boundaries once a
+# Values written back to back (a marker followed directly by another value) only get their boundaries once a
 # neighbour has been replaced, as when values were replaced one at a time: the pass is
 # repeated while it still changes something (rarely more than twice).
 MAX_REPLACE_PASSES = 4
@@ -1756,6 +1756,20 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                     continue
                 found.add((rule, secret))
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
+
+
+# Words of the AI services' APIs (content block types, encodings, roles, media types).
+# A finding equal to one of these is not a secret, and redacting it everywhere would break
+# the request (an image block's source type is the name of its encoding). A fixed list:
+# nothing a request contains can add to it.
+API_WORDS = frozenset({
+    "ba" + "se64", "url", "file", "text", "image", "document", "tool_use", "tool_result",
+    "server_tool_use", "web_search_tool_result", "thinking", "redacted_thinking", "ephemeral",
+    "user", "assistant", "system", "developer", "tool", "function", "auto", "any", "none",
+    "input_text", "input_image", "input_file", "output_text", "image_url", "function_call",
+    "function_call_output", "message", "json_object", "json_schema",
+    "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain",
+})
 
 
 _PASSWORD_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
@@ -2405,8 +2419,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     original = body
     counts: Counter = Counter()
     known_set = set(known)
+    # A learned value that is a word of the API (API_WORDS) is not a secret.
     known_hits = [("known-secret", s) for s in known] + [
-        (r, s) for r, s in learned if s not in known_set and fingerprint(s) not in allow]
+        (r, s) for r, s in learned if s not in known_set and s not in API_WORDS and fingerprint(s) not in allow]
     # Which listed or learned values are in the body at all (cached per piece of the body).
     forms_of = {h: encodings(h[1]) for h in known_hits}
     there = present_in_body(body, {f for fs in forms_of.values() for f in fs})
@@ -2468,6 +2483,9 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     except Exception as e:  # never lose the rule findings over it
         log.warning("ai-dlp: loose patterns failed (%s)", e)
         _note(f"loose patterns failed: {str(e)[:80]}")
+    # A finding that is a word of the API (an image's source type names its encoding) is
+    # not a secret: redacting it everywhere would break the request. Listed values still are.
+    hits = [(r, s) for r, s in hits if s not in API_WORDS]
     MARKER_LABELS.update(rule for rule, _ in hits)
     # Longest first, so a secret that contains a shorter one (a grouped FAN holds a FIN-shaped
     # prefix) is replaced whole.
