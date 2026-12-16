@@ -327,6 +327,7 @@ _SECTION = re.compile(r"^\s*\[+\s*([A-Za-z0-9_.\-]+)\s*\]+\s*(?:#.*)?$")
 
 
 def _names_a_secret(key: str, parent: str = "") -> bool:
+    key = key.replace(".", "_")   # Spring's dotted keys: app.api.key, token.url
     if HARVEST_KEY_SKIP.search(key):
         return False
     if HARVEST_KEY.search(key):

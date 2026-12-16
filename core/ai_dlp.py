@@ -2166,10 +2166,13 @@ def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
 # a request leaves, and what they find is redacted like any other finding (password-like,
 # token-like) and learned; a false positive is let through by marking it as not a secret.
 # Nothing is checked after a request has left: what these patterns can see never leaves.
-_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
-                    r"|credentials?|auth[_-]?key|client[_-]?secret")
+# (Also with a dot between the words: Spring's app.api.key, jwt.signing.key.)
+_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_.\-]?key|access[_.\-]?key|private[_.\-]?key"
+                    r"|credentials?|auth[_.\-]?key|client[_.\-]?secret|signing[_.\-]?key|encryption[_.\-]?key"
+                    r"|master[_.\-]?key")
+# (The value ends at a written-out line break too: \n in source code, or in JSON inside JSON.)
 _AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
-                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?([^\s\"'`]{6,200})")
+                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?((?:(?!\\[nrt])[^\s\"'`]){6,200})")
 # Key names that hold counts, limits, names or locations, not credentials.
 _AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type|method|policy|length|url|uri"
                              r"|endpoint|file|path|dir|name|header|expir|ttl|timeout|enabled|required|field|label"
@@ -2266,6 +2269,25 @@ _COOKIE_PAIR = re.compile(r"(?:^|;)[ \t]*([A-Za-z0-9_.\-]{1,64})=([^;\s\"']{16,2
 _COOKIE_NAME = re.compile(r"(?i)sess|sid$|auth|token|jwt|csrf|xsrf|login|remember|secret")
 
 
+# A value named as a credential by what stands around it, however plain it looks:
+#   Authorization: Bearer <value>   /   "Authorization": "Token <value>"
+_AUDIT_BEARER = re.compile(r"(?i)\bauthorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:bearer|token|apikey|api-key)[ \t]+([^\s\"'`,;]{8,400})")
+#   --token <value>, --api-key=<value>     (--token-file, --token-ttl are other flags)
+_AUDIT_FLAG = re.compile(r"(?<=\s)--(?:token|api-?key|api-token|access-token|auth-token|client-secret|secret-key)"
+                         r"(?:=|[ \t]+)['\"]?([^\s'\"]{6,200})")
+#   <password>value</password>     (Maven settings.xml, Spring and .NET XML configuration)
+_AUDIT_XML = re.compile(r"(?i)<([A-Za-z0-9_.\-:]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]{0,60})>([^<>\s]{6,200})</")
+#   <add key="DbPassword" value="value" />
+_AUDIT_XML_ATTR = re.compile(r"(?i)\b(?:key|name)=[\"']([^\"'<>]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[^\"'<>]{0,60})[\"']"
+                             r"[ \t]+value=[\"']([^\"'<>]{6,200})[\"']")
+#   "the password is value"     (a plain word after it is prose: "the password is required")
+_AUDIT_PROSE = re.compile(r"(?i)\b(pass(?:word|phrase|code)|pwd|secret|token|api[ _\-]?key)[ \t]+(?:is|was)[ \t]+[\"'`]?([^\s\"'`]{6,200})")
+
+
+def _named_value_ok(value: str) -> bool:
+    return not _AUDIT_TEMPLATE.match(value) and _audit_value_ok(value)
+
+
 def _entropy(value: str) -> float:
     counts = Counter(value)
     return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
@@ -2324,6 +2346,21 @@ def audit_text(text: str) -> list[tuple[str, str, str]]:
     for m in _AUDIT_BASIC.finditer(text):
         if _audit_value_ok(m.group(1)):
             out.append(("password-like", m.group(1), "--user name: …"))
+    for m in _AUDIT_BEARER.finditer(text):
+        if _named_value_ok(m.group(1)):
+            out.append(("token-like", m.group(1), "Authorization: Bearer …"))
+    for m in _AUDIT_FLAG.finditer(text):
+        value = m.group(1).rstrip(",;)")
+        if len(value) >= 6 and _named_value_ok(value):
+            out.append(("password-like", value, m.group(0).split("=")[0].split()[0][:30] + " …"))
+    for rx in (_AUDIT_XML, _AUDIT_XML_ATTR):
+        for m in rx.finditer(text):
+            if not _AUDIT_KEY_SKIP.search(m.group(1)) and _named_value_ok(m.group(2)):
+                out.append(("password-like", m.group(2), f"<{m.group(1)[-40:]}> …"))
+    for m in _AUDIT_PROSE.finditer(text):
+        value = m.group(2).rstrip(".,;:!?)")
+        if len(value) >= 6 and _named_value_ok(value):
+            out.append(("password-like", value, f"the {m.group(1).lower()} is …"))
     for m in _AUDIT_PHRASE.finditer(text):
         key, phrase = m.group(1), m.group(3)
         if not _AUDIT_KEY_SKIP.search(key) and not _PHRASE_EVERYDAY.intersection(phrase.split()):

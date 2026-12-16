@@ -123,6 +123,8 @@ class Fakes:
             "passphrase": lambda: " ".join(self.r.sample(
                 ["correct", "horse", "battery", "staple", "lantern", "orbit", "velvet", "canyon", "maple",
                  "thunder", "pebble", "quartz", "harbor", "saddle", "ember", "walnut"], 5)),
+            # Named as a credential, but not random-looking: only its context gives it away.
+            "weak_secret": lambda: "".join(self.r.sample("abcdefghjkmnpqrstuvwxyz", 8)) + self.s(4, DIGITS),
             "session_hex": lambda: self.s(32, "0123456789abcdef"),
             # Public, so never redacted: an SSH public key and a key fingerprint.
             "ssh_pubkey": lambda: "AAAAC3NzaC1lZDI1NTE5AAAAI" + self.s(43, ALNUM + "+/"),

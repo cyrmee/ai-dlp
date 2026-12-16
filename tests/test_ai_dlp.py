@@ -2257,6 +2257,11 @@ class HarvestFormTests(unittest.TestCase):
         self.assertEqual(self.t.harvest_text("application.yml", yml), {v1, v2})
         self.assertEqual(self.t.harvest_text("config.toml", f"[api]\nkey = \"{v3}\"\n[server]\nkey = \"x1y2z3w4\"\n"), {v3})
 
+    def test_dotted_keys(self):
+        v1, v2 = self.value(), self.value()
+        text = f"app.api.key={v1}\njwt.signing.key={v2}\ntoken.url=https://sso.example.org/t9\napi.key.header=X-API-KEY-9"
+        self.assertEqual(self.t.harvest_text("application.properties", text), {v1, v2})
+
     def test_values_are_never_printed_by_the_harvest_command(self):
         self.assertTrue(callable(self.t.cmd_harvest_values))
 

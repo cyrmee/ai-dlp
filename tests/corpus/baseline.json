@@ -2,16 +2,20 @@
   "summary": {
     "recall": 1.0,
     "clean_pass": 1.0,
-    "secret_cases": 40,
-    "clean_cases": 32
+    "secret_cases": 46,
+    "clean_cases": 37
   },
   "passing": [
     "anthropic-key-python",
+    "authorization-bearer-and-token",
+    "authorization-placeholders",
     "bank-account",
     "basic-auth-header",
     "call-spread-over-lines",
     "card-number",
     "card-number-amex",
+    "cli-flag-references",
+    "cli-token-flags",
     "compose-environment",
     "connection-url",
     "css-and-hashes",
@@ -22,6 +26,8 @@
     "dict-of-lambdas",
     "docker-config-auth",
     "dotenv-password",
+    "dotted-key-references",
+    "dotted-property-keys",
     "email-in-log",
     "env-aws",
     "env-output-pwd",
@@ -62,6 +68,8 @@
     "plain-base64",
     "private-key",
     "prose",
+    "prose-about-credentials",
+    "prose-the-credential-is",
     "readme-url-placeholder",
     "redis-url-with-user",
     "scp-user-at-host",
@@ -76,6 +84,9 @@
     "tin-labelled",
     "unlabelled-ten-digits",
     "uuid-and-timestamps",
+    "xml-credential-element",
+    "xml-key-value-attributes",
+    "xml-references-and-limits",
     "yaml-block-password",
     "yaml-password"
   ]
