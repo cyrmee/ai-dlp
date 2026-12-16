@@ -1165,14 +1165,39 @@ class RulesParity(unittest.TestCase):
                 self.assertEqual(self.p.id_plausible(wtf8(secret), [wtf8(t)]), dlp.id_plausible(secret, [t]))
 
     def test_contains_secret(self):
-        pool = "aZ09 _-.\u0f00ሰ١é😀\ud800\udc80()[]{}*+?|^$\\#&~\t\n"
+        """Equal to Python, or an error (ValueError) that only a text with a lone surrogate
+        and a character of U+10F800..U+10FFFF (in the text or the secret) may raise."""
+        pool = "aZ09 _-.\u0f00ሰ١é😀\ud800\udc80()[]{}*+?|^$\\#&~\t\n\U0010f800\U0010fffd\U0010ffff"
+        hi = lambda s: any(ord(c) >= 0x10F800 for c in s)       # noqa: E731
+        lone = lambda s: any(0xD800 <= ord(c) <= 0xDFFF for c in s)     # noqa: E731
         rng = random.Random(8)
-        for i in range(3000):
+        errors = exact_hi = 0
+        for i in range(6000):
             secret = "".join(rng.choice(pool) for _ in range(rng.randint(1, 12)))
             if rng.random() < .25:
                 secret = "".join(rng.choice("0123456789 -") for _ in range(rng.randint(1, 14)))
             text = "".join(rng.choice(pool + secret) for _ in range(rng.randint(0, 25))) + secret + \
                 "".join(rng.choice(pool + "0123456789") for _ in range(rng.randint(0, 6)))
+            want = dlp.contains_secret(text, secret)
+            try:
+                got = self.p.contains_secret(wtf8(text), wtf8(secret))
+            except ValueError:
+                errors += 1
+                self.assertTrue(lone(text) and hi(text + secret), (text, secret))
+                continue
+            self.assertEqual(got, want, (text, secret))
+            exact_hi += hi(text + secret) and not lone(text)
+        self.assertGreater(errors, 0)
+        self.assertGreater(exact_hi, 50)
+
+    def test_contains_secret_plane16_and_surrogates(self):
+        for text, secret in [("key \U0010fffd1 and \udcff", "\U0010fffd1"), ("q\ud800 \U0010f800", "\ud800"),
+                             ("\udcff \U0010f8ff 1", "1"), ("\U0010f800 \udcff", "x\U0010ffffy")]:
+            with self.assertRaises(ValueError, msg=(text, secret)):
+                self.p.contains_secret(wtf8(text), wtf8(secret))
+        for text, secret in [("key \U0010fffd1 and x", "\U0010fffd1"), ("a \U0010f800 b", "\U0010f800"),
+                             ("a \U0010ffff b", "b"), ("1 \U0010f800 2", "2"), ("\U0010f8001", "1"),
+                             ("key \udcff and x", "\udcff"), ("k \ud800 12", "12")]:
             self.assertEqual(self.p.contains_secret(wtf8(text), wtf8(secret)), dlp.contains_secret(text, secret), (text, secret))
 
     def test_escape_like_python(self):

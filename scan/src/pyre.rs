@@ -17,9 +17,13 @@
 //! Python's `str`: each lone surrogate (and each malformed byte) is one character, matched
 //! by `.` and negated classes and by nothing else, as in Python. They are
 //! matched by mapping each to a private-use code point (U+10F800 + its offset in the
-//! surrogate block) in a copy of the subject, and offsets are mapped back. A subject that
-//! holds both such a character and a real one from U+10F800..U+10FFFF may see the two
-//! confused by a class that names either range explicitly; no pattern in ai_dlp does.
+//! surrogate block) in a copy of the subject, and offsets are mapped back. That range is
+//! then not available to real characters: when a match runs on such a copy (a subject that
+//! holds a surrogate or an escaped byte) and the subject holds a real code point in
+//! U+10F800..U+10FFFF, or the pattern names one (a literal, or a class that holds part of
+//! the range), the match is refused with an Error rather than risk a different answer from
+//! Python (callers turn it into a ScanError and Python scans). Subjects without surrogates
+//! are matched exactly, plane 16 included.
 //!
 //! Matches are found the way Python's `finditer`, `search`, `match`, `fullmatch` and `sub`
 //! find them, including Python's rule for empty matches.
@@ -1636,6 +1640,8 @@ pub struct Rx {
     names: HashMap<String, u32>,
     /// Whether the mapped style differs from the plain one (a class names surrogates).
     mapped_differs: bool,
+    /// The pattern names a code point of U+10F800..U+10FFFF (see the module comment).
+    plane16: bool,
     progs: [OnceLock<Result<Program, Error>>; 8],
 }
 
@@ -1648,6 +1654,8 @@ impl std::fmt::Debug for Rx {
 /// A subject as PCRE2 sees it: the bytes themselves, or (text mode, not UTF-8) a copy with
 /// every surrogate and escaped byte mapped to a private-use character.
 struct Subject<'a> {
+    /// A mapped copy that also holds a real code point of the mapped-to range.
+    plane16: bool,
     work: Cow<'a, [u8]>,
     /// For a mapped copy: (offset in the copy, offset in the original, original length) of
     /// every mapped character.
@@ -1708,15 +1716,18 @@ impl Subject<'_> {
 fn subject(s: &[u8], bytes: bool) -> Subject<'_> {
     if bytes || std::str::from_utf8(s).is_ok() {
         return Subject {
+            plane16: false,
             work: Cow::Borrowed(s),
             marks: None,
         };
     }
     let mut work = Vec::with_capacity(s.len() + 16);
     let mut marks = Vec::new();
+    let mut plane16 = false;
     for (off, c) in py_chars(s) {
         let mapped = match c {
             PyChar::Char(c) => {
+                plane16 |= c as u32 >= MAPPED_BASE;
                 let mut buf = [0u8; 4];
                 work.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 continue;
@@ -1735,8 +1746,27 @@ fn subject(s: &[u8], bytes: bool) -> Subject<'_> {
         );
     }
     Subject {
+        plane16,
         work: Cow::Owned(work),
         marks: Some(marks),
+    }
+}
+
+/// Does the pattern name part of U+10F800..U+10FFFF (a class holding all of it, as a negated
+/// class does, is not naming it)?
+fn names_plane16(n: &Node) -> bool {
+    match n {
+        Node::Set(s) => {
+            let range = Set(vec![(MAPPED_BASE, MAX_TEXT)]);
+            !s.intersect(&range).is_empty() && !range.minus(s).is_empty()
+        }
+        Node::Seq(v) | Node::Alt(v) => v.iter().any(names_plane16),
+        Node::Group(n) | Node::NonCap(n) | Node::Atomic(n) => names_plane16(n),
+        Node::Look { inner, .. } | Node::Repeat { inner, .. } => names_plane16(inner),
+        Node::Cond { yes, no, .. } => {
+            names_plane16(yes) || no.as_ref().is_some_and(|n| names_plane16(n))
+        }
+        Node::Backref(_) | Node::At(_) | Node::Fail => false,
     }
 }
 
@@ -1770,12 +1800,14 @@ impl Rx {
                     },
                     Variant::Search,
                 );
+        let plane16 = !bytes && names_plane16(&parsed.node);
         let rx = Rx {
             node: parsed.node,
             bytes,
             groups: parsed.groups as usize,
             names: parsed.names,
             mapped_differs,
+            plane16,
             progs: Default::default(),
         };
         rx.program(Variant::Search, false).map_err(|e| e.clone())?;
@@ -1852,6 +1884,9 @@ impl Rx {
 
     /// One match of a variant at `start` (a position in the working subject).
     fn exec(&self, sub: &Subject, v: Variant, start: usize) -> Result<Option<Caps>, Error> {
+        if sub.marks.is_some() && (sub.plane16 || self.plane16) {
+            return err("a text with a lone surrogate and a character of U+10F800..U+10FFFF");
+        }
         let prog = self.program(v, sub.marks.is_some())?;
         let mut locs = prog
             .locs
@@ -2105,5 +2140,33 @@ mod tests {
     #[test]
     fn escape_like_python() {
         assert_eq!(escape("a.b-c d"), r"a\.b\-c\ d");
+    }
+}
+
+#[cfg(test)]
+mod plane16_tests {
+    use super::*;
+
+    #[test]
+    fn refused_only_on_a_mapped_subject() {
+        let rx = Rx::text(r"b").unwrap();
+        // a lone surrogate (3 bytes) and a real U+10FFFD
+        let both = "\u{10fffd} b "
+            .as_bytes()
+            .iter()
+            .copied()
+            .chain([0xED, 0xB2, 0xBF])
+            .collect::<Vec<u8>>();
+        assert!(rx.is_match(&both).is_err());
+        assert!(rx.is_match("\u{10fffd} b".as_bytes()).unwrap());
+        // a pattern naming plane 16
+        let p = Rx::text("\u{10f800}").unwrap();
+        assert!(p.is_match(&[0xED, 0xB2, 0xBF, b'x']).is_err());
+        assert!(p.is_match("a\u{10f800}".as_bytes()).unwrap());
+        // a surrogate alone is fine, and so is a negated class on it
+        assert!(Rx::text(r"[^a]")
+            .unwrap()
+            .is_match(&[0xED, 0xB2, 0xBF])
+            .unwrap());
     }
 }
