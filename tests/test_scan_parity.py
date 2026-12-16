@@ -4,9 +4,11 @@ Run: AI_DLP_LIB_DIR=scan/dist AI_DLP_REQUIRE_SCAN=1 python3 -I tests/test_scan_p
 (scan/build.py --features parity builds the module). Without the module these tests are
 skipped, unless AI_DLP_REQUIRE_SCAN=1, which makes its absence a failure."""
 import itertools
+import json
 import random
 import re
 import string
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -430,6 +432,130 @@ class TextParity(unittest.TestCase):
                 offs = byte_offsets(t)
                 want = [py_groups(m, offs) for m in rx.finditer(t)]
                 self.assertEqual(self.p.regex_finditer(pattern, 0, b), want, (pattern, ascii(t)))
+
+class JsonParity(unittest.TestCase):
+    BS = b"\\"
+    EDGE = [b'{"a":1,"a":2}', b'[NaN,Infinity,-Infinity]', b'"\\ud83d"', b'{"t":"a\\ud83d\\ude00b"}',
+            b'"\x01"', b'[1,]', b'\xef\xbb\xbf{"a":1}', '{"a":"é"}'.encode("utf-16"), b'  [1]  ',
+            b'123456789012345678901234567890', b'-0', b'1E400', b'[1.0,0.1,1e16,1.5e-5,1e-4,-0.0]',
+            b'{"a":"\xff"}', b'',
+            b'"\xed\xa0\xbd\xed\xb8\x80"', b'"\x7f\xe2\x80\xa8"', b'["\\ud83d\\u0041","\\ude00\\ud83d"]',
+            b'\xef\xbb\xbf\xef\xbb\xbf1', b'\xff\xfe', b'\x00\x00', b'1', b'[1.]', b'[1e]', b'[01]', b'[-]',
+            b'[+1]', b'[1.5E+3,2e-2,0e0,-0e0,-0.0e1]', b'{"a":1,}', b'{,}', b'["\\x"]', b'["\\u12"]', b'["\\ud83d\\uzzzz"]',
+            b'"a\tb"', b'\x0b[1]', b'\xc2\xa0[1]', b'[1]x', b'[1] [2]', b'nul', b'[true,false,null]', b'[Infinit]',
+            b'[-Infinity,-NaN]', b'{"a":NaN,"b":-Infinity}', b'[1e5,1E5,12345678901234567890.5]',
+            b'[0.30000000000000004,5e-324,1.7976931348623157e308,1e22,1e23,123456789.123456789]',
+            b'"\\u0000\\u001f\\u007f\\u0080"', b'["\\/\\b\\f\\n\\r\\t\\"\\\\"]',
+            ("1" * 4300).encode(), ("1" * 4301).encode(), b"-" + ("1" * 4300).encode(), b"-" + ("1" * 4301).encode(),
+            b"1" + b"0" * 5000 + b".5", b'{"\\ud83d":1,"\xed\xa0\xbd":2}']
+
+    def setUp(self):
+        self.p = require_module()._parity
+
+    @staticmethod
+    def ref(body):
+        try:
+            return dlp._json_text(json.loads(body), separators=(",", ":")).encode()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def nesting(body):
+        depth = best = 0
+        in_str = esc = False
+        for c in body:
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == 0x5C:
+                    esc = True
+                elif c == 0x22:
+                    in_str = False
+            elif c == 0x22:
+                in_str = True
+            elif c in b"[{":
+                depth += 1
+                best = max(best, depth)
+            elif c in b"]}":
+                depth -= 1
+        return best
+
+    def check(self, body, msg=None):
+        self.assertEqual(self.p.json_roundtrip(body), self.ref(body), msg or body)
+
+    def test_edge_inputs(self):
+        for body in self.EDGE:
+            self.check(body)
+
+    def test_recorded_and_fuzz_bodies(self):
+        for case in suite_cases() + corpus_cases() + fuzz_cases(11, 300):
+            self.check(case.body, case.id)
+
+    def test_deep_nesting_is_an_error_not_a_crash(self):
+        with self.assertRaises(RuntimeError):
+            self.p.json_roundtrip(b"[" * 1_000_000)
+
+    def test_depth_limit(self):
+        for depth in (1, 250, 500):
+            self.check(b"[" * depth + b"1" + b"]" * depth)
+            self.check(b'{"a":' * depth + b"1" + b"}" * depth)
+        with self.assertRaises(RuntimeError):
+            self.p.json_roundtrip(b"[" * 501 + b"]" * 501)
+        with self.assertRaises(RuntimeError):
+            self.p.json_roundtrip(b'{"a":' * 501 + b"1" + b"}" * 501)
+
+    def test_encodings(self):
+        rng = random.Random(5)
+        texts = ['{"a":"é😀"}', "[1, 2.5, null]", '"x"', "[]", ""]
+        for t in texts:
+            for enc in ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"):
+                raw = t.encode(enc)
+                self.check(raw)
+                self.check(raw[:-1])
+                self.check(raw + b"\x00")
+                self.check(raw[1:])
+        # lone surrogates and arbitrary code units in UTF-16 and UTF-32
+        for _ in range(400):
+            units = [rng.choice([0xD83D, 0xDE00, 0x22, 0x5B, 0x5D, 0x41, 0x20, 0xFEFF, 0x1F600, 0x110000, 0x30, 0xDC00])
+                     for _ in range(rng.randint(0, 6))]
+            for wide, order in itertools.product((2, 4), ("little", "big")):
+                if wide == 2:
+                    units16 = [u for u in units if u < 0x10000]
+                    raw = b"".join(u.to_bytes(2, order) for u in units16)
+                else:
+                    raw = b"".join(u.to_bytes(4, order) for u in units)
+                for pre in (b"", b"[\x00" if (wide == 2 and order == "little") else b""):
+                    self.check(pre + raw)
+        for _ in range(300):
+            raw = bytes(rng.choice([0, 0, 0x22, 0x5B, 0x5D, 0x31, 0xFF, 0xFE, 0xEF, 0xBB, 0xBF, 0xED, 0xA0, 0xB0, 0x80]) for _ in range(rng.randint(0, 10)))
+            self.check(raw)
+
+    def test_grammar_fuzz(self):
+        rng = random.Random(21)
+        atoms = [b"0", b"-0", b"1", b"12", b"-3", b".", b"e", b"E", b"+", b"-", b"1.5", b"2e3", b"1e+2", b"1E-2", b"null", b"true",
+                 b"false", b"NaN", b"Infinity", b"-Infinity", b"nul", b"[", b"]", b"{", b"}", b",", b":", b" ", b"\t", b"\n", b"\r",
+                 b"\x0c", b'"a"', b'"', self.BS, self.BS + b"n", self.BS + b"u00e9", self.BS + b"ud83d", self.BS + b"ude00",
+                 self.BS + b"u", b"\xc3\xa9", b"\xed\xa0\xbd", b"\xed\xb8\x80", b"\x01"]
+        for _ in range(20000):
+            body = b"".join(rng.choice(atoms) for _ in range(rng.randint(1, 9)))
+            self.check(body)
+
+    def test_float_repr_matches_python(self):
+        rng = random.Random(7)
+        for f in (0.0, -0.0, 1.0, 0.1, 1e16, 1.5e-5, 1e-4, 1e15, 1e-5, 123456789012345680.0, 5e-324, 1.7976931348623157e308,
+                  float("inf"), float("-inf"), 2.0**53, 2.0**-1074, 1e21, 1e22, 1e23, 9007199254740993.0):
+            self.assertEqual(self.p.float_repr(f), repr(f).replace("inf", "Infinity").replace("nan", "NaN"), f)
+        for _ in range(300_000):
+            f = struct.unpack("<d", rng.getrandbits(64).to_bytes(8, "little"))[0]
+            if f != f:
+                self.assertEqual(self.p.float_repr(f), "NaN")
+                continue
+            want = repr(f).replace("inf", "Infinity")
+            self.assertEqual(self.p.float_repr(f), want, f.hex())
+        for _ in range(100_000):  # numbers of everyday size
+            f = rng.choice((1, -1)) * rng.random() * 10.0 ** rng.randint(-8, 20)
+            self.assertEqual(self.p.float_repr(f), repr(f), f.hex())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

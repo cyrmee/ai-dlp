@@ -4,6 +4,7 @@
 //! "surrogatepass")` (see text.rs).
 
 pub mod checks;
+pub mod json;
 pub mod marker;
 #[rustfmt::skip]
 pub mod pypatterns;
@@ -63,7 +64,7 @@ impl Engine {
 
 #[cfg(feature = "parity")]
 mod parity {
-    use super::{checks, marker, pypatterns, pyre, pytables, text};
+    use super::{checks, json, marker, pypatterns, pyre, pytables, text};
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::PyBytes;
@@ -281,8 +282,28 @@ mod parity {
         PyBytes::new(py, &marker::placeholder(key, ids, rule, value))
     }
 
+    #[pyfunction]
+    fn float_repr(f: f64) -> String {
+        json::py_float_repr(f)
+    }
+
+    /// `_json_text(json.loads(body), separators=(",", ":")).encode()`, or None if `json.loads`
+    /// fails; nesting deeper than `json::MAX_DEPTH` raises RuntimeError.
+    #[pyfunction]
+    fn json_roundtrip<'py>(py: Python<'py>, body: &[u8]) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        match json::parse(body) {
+            Ok(n) => Ok(Some(bytes(py, &json::write(&n.collapse_dups())))),
+            Err(json::JsonError::NotJson) => Ok(None),
+            Err(json::JsonError::TooDeep) => Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "JSON nested deeper than MAX_DEPTH",
+            )),
+        }
+    }
+
     pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
         let m = PyModule::new(py, "_parity")?;
+        m.add_function(wrap_pyfunction!(float_repr, &m)?)?;
+        m.add_function(wrap_pyfunction!(json_roundtrip, &m)?)?;
         m.add_function(wrap_pyfunction!(fingerprint, &m)?)?;
         m.add_function(wrap_pyfunction!(placeholder, &m)?)?;
         m.add_function(wrap_pyfunction!(char_table, &m)?)?;
