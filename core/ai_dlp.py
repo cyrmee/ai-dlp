@@ -136,6 +136,28 @@ EVENTS_MAX_BYTES = 20_000_000   # with events.jsonl.1: about a week of history
 log = logging.getLogger("ai-dlp")
 
 
+def _utf8(text: str) -> bytes:
+    """text as UTF-8 bytes, whatever it holds. Bytes that were not UTF-8 come back as they
+    were (surrogateescape). Half of a surrogate pair (the \\ud83d a JSON body carries when
+    text was cut in the middle of an emoji) cannot be written as UTF-8: it is encoded as it
+    stands instead of raising, which used to turn the whole request into a scanner error."""
+    try:
+        return text.encode("utf-8", errors="surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="surrogatepass")
+
+
+def _json_text(obj, **kw) -> str:
+    """obj as JSON that can always be written as UTF-8: text as it is, unless it holds half
+    of a surrogate pair, then with everything outside ASCII as \\uXXXX escapes."""
+    text = json.dumps(obj, ensure_ascii=False, **kw)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(obj, ensure_ascii=True, **kw)
+    return text
+
+
 class ScanError(Exception):
     """Content could not be scanned reliably (the caller falls back, never blocks)."""
 
@@ -175,7 +197,7 @@ def marker_key() -> bytes:
 def fingerprint(secret: str) -> str:
     """A keyed fingerprint of a value: identifies it in allow lists and the widget without
     revealing it (useless without this machine's key)."""
-    return hmac.new(marker_key(), secret.encode("utf-8", errors="surrogateescape"), hashlib.sha256).hexdigest()
+    return hmac.new(marker_key(), _utf8(secret), hashlib.sha256).hexdigest()
 
 
 def marker_id(secret: str) -> str:
@@ -243,7 +265,7 @@ def encodings(value: str) -> list[bytes]:
     """The ways a string can appear in a raw body: as-is, JSON-escaped, percent-encoded."""
     forms = {value, json.dumps(value, ensure_ascii=False)[1:-1], json.dumps(value, ensure_ascii=True)[1:-1],
              quote(value, safe=""), quote_plus(value, safe="")}
-    return [f.encode("utf-8", errors="surrogateescape") for f in forms]
+    return [_utf8(f) for f in forms]
 
 
 def _entries(text: str, relay: bool, warn=None) -> tuple[str, ...]:
@@ -655,7 +677,7 @@ class Gitleaks:
                 stderr=asyncio.subprocess.PIPE)
             try:
                 _, err = await asyncio.wait_for(
-                    proc.communicate(data.encode("utf-8", errors="surrogateescape")), GITLEAKS_TIMEOUT)
+                    proc.communicate(_utf8(data)), GITLEAKS_TIMEOUT)
             except asyncio.TimeoutError:
                 _kill(proc)
                 raise ScanError("gitleaks timed out")
@@ -668,7 +690,7 @@ class Gitleaks:
     async def scan(self, texts: list[str]) -> list[tuple[str, str]]:
         """Return the unique (rule id, literal secret text) found across texts."""
         self._check_config()
-        keyed = {hashlib.sha256(t.encode("utf-8", errors="surrogateescape")).digest(): t for t in texts}
+        keyed = {hashlib.sha256(_utf8(t)).digest(): t for t in texts}
         # Results already cached are taken now: the cache can change while this scan waits
         # (other requests evict entries; a rules change clears it).
         known = {k: self.cache[k] for k in keyed if k in self.cache}
@@ -1106,7 +1128,7 @@ def decoded_pairs(text: str) -> tuple[tuple[str, str, bool], ...]:
     """(encoded run, decoded text, is a credential) for the readable base64 in text."""
     if len(text) < 16:
         return ()
-    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    h = hashlib.sha256(_utf8(text)).digest()
     hit = _DECODED_CACHE.get(h)
     if hit is not None:
         _DECODED_CACHE.move_to_end(h)
@@ -1418,7 +1440,7 @@ def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, marke
         _MATCHER_CACHE.move_to_end(key)
         return hit
     if as_bytes:
-        enc = lambda v: v.encode("utf-8", errors="surrogateescape").decode("latin-1")  # noqa: E731
+        enc = lambda v: _utf8(v).decode("latin-1")  # noqa: E731
         numbers, short, long = map(lambda vs: [enc(v) for v in vs], (numbers, short, long))
         num_b = f"(?:{_ESC_BEFORE}|{_NUM_BEFORE})"
         word_b = f"(?:{_ESC_BEFORE}|{_WORD_BEFORE})"
@@ -1531,7 +1553,7 @@ def _canonical(forms: frozenset) -> frozenset:
 
 
 def _digest(text) -> bytes:
-    data = text if isinstance(text, bytes) else text.encode("utf-8", errors="surrogateescape")
+    data = text if isinstance(text, bytes) else _utf8(text)
     return hashlib.blake2b(data, digest_size=16).digest()
 
 
@@ -1624,7 +1646,7 @@ def replace_all(body: bytes, hits: list[tuple[str, str]], counts: Counter) -> by
             forms = {f.decode("utf-8", errors="surrogateescape") for f in encodings(secret)}
             k = "long" if len(secret) >= SHORT_LEN else "short"
         for form in forms:
-            key = form.encode("utf-8", errors="surrogateescape")
+            key = _utf8(form)
             if key not in marks:
                 marks[key], kind[key] = (rule, mark), k
     quoted = {f for f in marks if b'"' in f}
@@ -1706,17 +1728,40 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
 MAX_REPLACE_PASSES = 4
 
 
-_U_ESCAPE_END = re.compile(rb"\\u([0-9A-Fa-f]{4})$")
 _U_ESCAPE = re.compile(rb"\\u([0-9A-Fa-f]{4})")
+
+
+def _escape_at(data: bytes, i: int):
+    """The code unit of a JSON \\uXXXX escape starting at i, or None (also when the
+    backslash is itself escaped: an odd number of backslashes before it)."""
+    m = _U_ESCAPE.match(data, i) if i >= 0 else None
+    if not m:
+        return None
+    n = 0
+    while i - n - 1 >= 0 and data[i - n - 1] == 0x5C:
+        n += 1
+    return int(m.group(1), 16) if n % 2 == 0 else None
 
 
 def _letter_at(data: bytes, pos: int, before: bool) -> bool:
     """Is the character just before (or at) pos a letter or digit that is not ASCII: raw
-    UTF-8, or a JSON \\uXXXX escape? (ASCII neighbours are the pattern's own business.)"""
-    m = _U_ESCAPE_END.search(data, max(0, pos - 6), pos) if before else _U_ESCAPE.match(data, pos)
-    if m:
-        cp = int(m.group(1), 16)
-        return 0xD800 <= cp <= 0xDFFF or chr(cp).isalnum()   # (half of a pair: let the exact check decide)
+    UTF-8, or a JSON \\uXXXX escape (a surrogate pair is put together; half a pair is no
+    letter)? ASCII neighbours are the pattern's own business."""
+    cp = _escape_at(data, pos - 6) if before else _escape_at(data, pos)
+    if cp is not None:
+        if before and 0xDC00 <= cp <= 0xDFFF:
+            high = _escape_at(data, pos - 12)
+            if high is None or not 0xD800 <= high <= 0xDBFF:
+                return False
+            cp = 0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00)
+        elif not before and 0xD800 <= cp <= 0xDBFF:
+            low = _escape_at(data, pos + 6)
+            if low is None or not 0xDC00 <= low <= 0xDFFF:
+                return False
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+        elif 0xD800 <= cp <= 0xDFFF:
+            return False
+        return chr(cp).isalnum()
     for k in range(1, 5):
         chunk = data[max(0, pos - k):pos] if before else data[pos:pos + k]
         if len(chunk) < k:
@@ -2032,7 +2077,7 @@ def pii_scan(texts: list[str], enabled=PII_DEFAULT, email_allow=()) -> list[tupl
         return []
     found = set()
     for text in texts:
-        h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+        h = hashlib.sha256(_utf8(text)).digest()
         hit = _PII_CACHE.get(h)
         if hit is None:
             hit = _PII_CACHE[h] = _pii_candidates(text)
@@ -2323,7 +2368,7 @@ _AUDIT_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
 def _audit_cached(text: str) -> tuple:
-    h = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).digest()
+    h = hashlib.sha256(_utf8(text)).digest()
     hit = _AUDIT_CACHE.get(h)
     if hit is None:
         hit = _AUDIT_CACHE[h] = tuple(audit_text(text))
@@ -2410,7 +2455,7 @@ class RevealStream:
             if held:
                 self.pending[index] = held
             data["delta"]["partial_json"] = self._fill(ready)
-            lines[data_at] = b"data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+            lines[data_at] = b"data: " + _json_text(data, separators=(",", ":")).encode()
         elif kind == "content_block_stop" and index in self.pending:
             prefix = self._event("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
                 "type": "input_json_delta", "partial_json": self._fill(self.pending.pop(index))}})
@@ -2699,8 +2744,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     ctype = (content_type or "").lower()
     if _valid_json(original):
         doc = json.loads(original, object_pairs_hook=_Pairs)
-        rebuilt = json.dumps(_rebuild_json(doc, secrets, removals, counts), ensure_ascii=False,
-                             separators=(",", ":")).encode()
+        rebuilt = _json_text(_rebuild_json(doc, secrets, removals, counts), separators=(",", ":")).encode()
     elif "x-www-form-urlencoded" in ctype:
         rebuilt = _rebuild_form(original, secrets, counts)
     elif ctype.startswith("multipart/"):
@@ -2722,8 +2766,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         log.warning("ai-dlp: could not redact %s in place; removed the content holding it", ", ".join(rules))
         _note(f"removed content holding {', '.join(rules)} (it could not be redacted in place)")
         if _valid_json(rebuilt):
-            rebuilt = json.dumps(_scrub(json.loads(rebuilt), left_secrets, note), ensure_ascii=False,
-                                 separators=(",", ":")).encode()
+            rebuilt = _json_text(_scrub(json.loads(rebuilt), left_secrets, note), separators=(",", ":")).encode()
         if not _valid_json(rebuilt) or remaining(rebuilt):
             rebuilt = note.encode()
         for r in rules:
@@ -2975,7 +3018,7 @@ def _compact(obj):
 def displayable_body(body: bytes, content_type: str = "") -> tuple[str, bool]:
     """(text, truncated): the body as readable text, JSON pretty-printed."""
     try:
-        text = json.dumps(_compact(json.loads(body)), indent=2, ensure_ascii=False)
+        text = _json_text(_compact(json.loads(body)), indent=2)
     except ValueError:
         try:
             text = body.decode("utf-8")
@@ -3007,7 +3050,7 @@ def store_request(method: str, host: str, path: str, headers: list[list[str]],
         tmp = REQUESTS_DIR / f".{rid}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(record, f, ensure_ascii=False)
+            f.write(_json_text(record))
         os.replace(tmp, REQUESTS_DIR / f"{rid}.json")
         stored = sorted(REQUESTS_DIR.glob("*.json"))  # ids start with the time: oldest first
         for old in stored[:-KEEP_REQUESTS]:
@@ -3062,7 +3105,7 @@ def write_loose_log(lines: list[dict]) -> None:
             path.replace(path.with_name(path.name + ".1"))
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o640)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+            f.writelines(_json_text(line) + "\n" for line in lines)
     except OSError as e:
         log.warning("ai-dlp: could not write the loose-pattern log: %s", e)
 
@@ -3766,7 +3809,7 @@ class AiDLP:
             if isinstance(block, dict) and block.get("type") in ("tool_use", "server_tool_use") and "input" in block:
                 block["input"] = fill(block["input"])
         if filled[0]:
-            flow.response.set_content(json.dumps(doc, ensure_ascii=False).encode())
+            flow.response.set_content(_json_text(doc).encode())
             self._revealed(flow, filled[0])
 
     async def websocket_message(self, flow) -> None:

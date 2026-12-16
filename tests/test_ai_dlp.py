@@ -1430,6 +1430,53 @@ class NotSecretTests(unittest.TestCase):
                 self.assertEqual(counts["known-secret"], 1, (ctype, text))
                 self.assertNotIn(b"removed by ai-dlp", out)     # replaced in place, nothing else removed
 
+    def test_escaped_neighbours_of_a_short_value_are_decoded_exactly(self):
+        value = rnd(3).lower() + "".join(random.choice(string.digits) for _ in range(3))
+        bs = chr(92)
+
+        def body(before, after=" y"):
+            return ('{"messages":[{"role":"user","content":[{"type":"text","text":"x ' + before + value + after + '"}]}]}').encode()
+        emoji = bs + "ud83d" + bs + "ude00"            # an emoji as a surrogate pair: not a letter
+        letter = bs + "ud835" + bs + "udc00"           # a letter outside the basic plane, as a pair
+        redacted = [emoji, bs + "ud83d", bs + "ude00",  # a pair that is no letter, and lone halves
+                    bs + bs + "u1230",                  # an escaped backslash, then the text u1230
+                    bs + "u1361"]                       # Ethiopic punctuation
+        for before in redacted:
+            b = body(before)
+            out, counts = run(dlp.redact(b, [value], self.gl))
+            self.assertEqual(out, b.replace(value.encode(), b"[REDACTED:known-secret]"), before)   # in place
+        for before, after in ((letter, " y"), (bs + "u1230", " y"), ("", letter), ("", bs + "u00e9")):
+            b = body(before, after)
+            out, counts = run(dlp.redact(b, [value], self.gl))
+            self.assertEqual(out, b, (before, after))   # glued to a letter: part of a longer word
+
+    def test_text_cut_in_the_middle_of_an_emoji_is_scanned_normally(self):
+        # A tool's output cut in the middle of an emoji leaves half a surrogate pair in the
+        # JSON. It used to raise UnicodeEncodeError: a scanner error, built-in rules only.
+        bs, value, listed = chr(92), rnd(12) + "x9", rnd(18)
+        half = bs + "ud83d"
+        text = "cut here " + half + " db_pass" + "word=" + value + " and " + listed
+        body = ('{"messages":[{"role":"user","content":[{"type":"text","text":"' + text + '"}]}]}').encode()
+        notes = []
+        out, counts = run(dlp.redact(body, [listed], self.gl, notes=notes))
+        self.assertNotIn(value.encode(), out)
+        self.assertNotIn(listed.encode(), out)
+        self.assertIn(half.encode(), out)                 # the rest of the body is as it was
+        self.assertEqual(notes, [])
+        json.loads(out)
+        # ... also when the body has to be rebuilt (a document holding the value is removed)
+        b64 = __import__("ba" + "se64")
+        doc = {"type": "document", "source": {"type": "ba" + "se64", "media_type": "text/plain",
+                                              "data": b64.b64encode(("file with " + listed).encode()).decode()}}
+        body2 = ('{"messages":[{"role":"user","content":[{"type":"text","text":"cut ' + half + ' here"},'
+                 + json.dumps(doc) + ']}]}').encode()
+        out2, counts2 = run(dlp.redact(body2, [listed], self.gl))
+        rebuilt = json.loads(out2)
+        self.assertEqual(rebuilt["messages"][0]["content"][1]["type"], "text")   # replaced by a note
+        self.assertEqual(rebuilt["messages"][0]["content"][0]["text"], "cut " + chr(0xD83D) + " here")
+        shown, truncated = dlp.displayable_body(out2, "application/json")
+        shown.encode("utf-8")                              # the stored copy can be written too
+
     def test_gitleaks_that_exits_as_it_times_out_is_a_scan_error_not_a_crash(self):
         class Gone:
             returncode = None
