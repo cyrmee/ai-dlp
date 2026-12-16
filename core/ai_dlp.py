@@ -317,8 +317,9 @@ def id_plausible(secret: str, texts: list[str]) -> bool:
 
 def encodings(value: str) -> list[bytes]:
     """The ways a string can appear in a raw body: as-is, JSON-escaped, percent-encoded."""
+    raw = _utf8(value)     # percent-encode the bytes: a value holding invalid UTF-8 has no str form to quote
     forms = {value, json.dumps(value, ensure_ascii=False)[1:-1], json.dumps(value, ensure_ascii=True)[1:-1],
-             quote(value, safe=""), quote_plus(value, safe="")}
+             quote(raw, safe=""), quote_plus(raw, safe="")}
     return [_utf8(f) for f in forms]
 
 

@@ -401,6 +401,15 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(out, raw)
         self.assertTrue(any("only its readable text was scanned" in n for n in notes), notes)
 
+    def test_invalid_utf8_inside_a_found_value_does_not_crash_the_scan(self):
+        # The password runs into a byte that is not UTF-8: the value found holds a
+        # surrogateescape character, which percent-encoding used to raise on.
+        secret = rnd(10)
+        raw = b"\x00\xff\xfe junk\npassword=" + secret.encode() + b"\xcb" + rnd(4).encode() + b"\n" + os.urandom(20)
+        out, counts = run(dlp.redact(raw, [], self.gl, "application/octet-stream"))
+        self.assertNotIn(secret.encode(), out)
+        self.assertTrue(counts)
+
     def test_form_encoded_secret_is_redacted(self):
         from urllib.parse import parse_qsl
         aws = fake_aws()
