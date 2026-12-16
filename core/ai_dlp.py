@@ -147,6 +147,15 @@ def _utf8(text: str) -> bytes:
         return text.encode("utf-8", errors="surrogatepass")
 
 
+def _from_utf8(data: bytes) -> str:
+    """The inverse of _utf8: text from the bytes _utf8 wrote (half a surrogate pair as its
+    3-byte form, bytes that were not UTF-8 as they were)."""
+    try:
+        return data.decode("utf-8", errors="surrogatepass")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="surrogateescape")
+
+
 def _json_text(obj, **kw) -> str:
     """obj as JSON that can always be written as UTF-8: text as it is, unless it holds half
     of a surrogate pair, then with everything outside ASCII as \\uXXXX escapes."""
@@ -684,6 +693,15 @@ class Gitleaks:
             self._config_mtime = mtime
             self.cache.clear()
             self._effective = self._combine(extra) if mtime[1] is not None else None
+
+    def current_config(self) -> tuple[str | None, str]:
+        """(the config path to pass to gitleaks, a stamp that changes when the rules do)."""
+        self._check_config()
+        if self._effective is not None:
+            path: str | None = str(self._effective)
+        else:
+            path = str(self.config) if self.config.exists() else None
+        return path, repr(self._config_mtime)
 
     def _combine(self, extra: Path) -> Path | None:
         """The rules plus a team policy's extra rules, as one file in the proxy's private
@@ -2695,6 +2713,11 @@ _FOUND: contextvars.ContextVar = contextvars.ContextVar("ai_dlp_found", default=
 _LOOSE: contextvars.ContextVar = contextvars.ContextVar("ai_dlp_loose", default=None)
 
 
+def _by_length(pairs) -> list[tuple[str, str]]:
+    """(rule, value) pairs, longest value first; equal lengths in a fixed order."""
+    return sorted(pairs, key=lambda rv: (-len(rv[1]), rv[0], rv[1]))
+
+
 async def redact(body: bytes, known: list[str], gitleaks: Gitleaks, content_type: str = "",
                  ocr: OCR | None = None, notes: list[str] | None = None,
                  learned=(), allow=frozenset(), found: list | None = None,
@@ -2720,6 +2743,38 @@ async def redact(body: bytes, known: list[str], gitleaks: Gitleaks, content_type
         _LOOSE.reset(token_loose)
 
 
+async def ocr_media(ocr: OCR | None, media: list[bytes], notes: list[str]) -> dict[bytes, str]:
+    """Text inside images and PDFs (OCR), by sha256 of each. Limits and tool failures are
+    noted (into notes), never refused."""
+    media_text: dict[bytes, str] = {}
+    token = _NOTES.set(notes) if _NOTES.get() is not notes else None
+    try:
+        if ocr is not None and ocr.available and media:
+            todo = [raw for raw in media if ocr.cached(raw)]
+            new = [raw for raw in media if not ocr.cached(raw)]
+            if len(new) > OCR_MAX_ITEMS:
+                _note(f"{len(new) - OCR_MAX_ITEMS} images/PDFs sent without OCR (limit {OCR_MAX_ITEMS} per request)")
+                new = new[:OCR_MAX_ITEMS]
+
+            async def read_all():
+                for raw in todo + new:
+                    try:
+                        text = await ocr.text_of(raw)
+                    except ScanError as e:
+                        _note(f"image/PDF sent without OCR: {e}")
+                        continue
+                    if text:
+                        media_text[hashlib.sha256(raw).digest()] = text
+            try:
+                await asyncio.wait_for(read_all(), OCR_REQUEST_DEADLINE)
+            except asyncio.TimeoutError:
+                _note(f"OCR stopped after {OCR_REQUEST_DEADLINE} s; remaining images/PDFs sent without OCR")
+    finally:
+        if token is not None:
+            _NOTES.reset(token)
+    return media_text
+
+
 async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), allow=frozenset(), pii=None):
     original = body
     counts: Counter = Counter()
@@ -2740,27 +2795,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
         _MEDIA.reset(token)
 
     # Text inside images and PDFs (OCR). Limits and tool failures are noted, never refused.
-    media_text: dict[bytes, str] = {}
-    if ocr is not None and ocr.available and media:
-        todo = [raw for raw in media if ocr.cached(raw)]
-        new = [raw for raw in media if not ocr.cached(raw)]
-        if len(new) > OCR_MAX_ITEMS:
-            _note(f"{len(new) - OCR_MAX_ITEMS} images/PDFs sent without OCR (limit {OCR_MAX_ITEMS} per request)")
-            new = new[:OCR_MAX_ITEMS]
-
-        async def read_all():
-            for raw in todo + new:
-                try:
-                    text = await ocr.text_of(raw)
-                except ScanError as e:
-                    _note(f"image/PDF sent without OCR: {e}")
-                    continue
-                if text:
-                    media_text[hashlib.sha256(raw).digest()] = text
-        try:
-            await asyncio.wait_for(read_all(), OCR_REQUEST_DEADLINE)
-        except asyncio.TimeoutError:
-            _note(f"OCR stopped after {OCR_REQUEST_DEADLINE} s; remaining images/PDFs sent without OCR")
+    media_text = await ocr_media(ocr, media, notes)
     readable = {hashlib.sha256(raw).digest(): _readable_runs(raw) for raw in media}
 
     scanned = texts + list(media_text.values())
@@ -2807,7 +2842,7 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
     if loose_out is not None:
         loose_out.extend((r, s, loose_hints[(r, s)]) for r, s in sorted(hits) if (r, s) in loose_hints)
     hits = sorted(hits, key=lambda rs: (-len(rs[1]), rs))
-    secrets = sorted(set(known_hits) | set(hits), key=lambda rs: len(rs[1]), reverse=True)
+    secrets = _by_length(set(known_hits) | set(hits))
     # Base64 whose decoded text holds any of these: the encoded run itself is redacted.
     # (Not in a multipart body's raw view: a part sent as base64 is replaced whole, by a
     # base64 note, when it is rebuilt below; a bare marker there would not decode.)
@@ -2816,10 +2851,10 @@ async def _redact(body, known, gitleaks, content_type, ocr, notes, learned=(), a
                if fingerprint(h[1]) not in allow]
     if encoded:
         hits = sorted(set(hits) | set(encoded), key=lambda rs: (-len(rs[1]), rs))
-        secrets = sorted(set(secrets) | set(encoded), key=lambda rs: len(rs[1]), reverse=True)
+        secrets = _by_length(set(secrets) | set(encoded))
     found = _FOUND.get()
     if found is not None:  # what this request held: rule findings and listed values present
-        found.extend(sorted(set(hits) | set(present_known), key=lambda rs: len(rs[1]), reverse=True))
+        found.extend(_by_length(set(hits) | set(present_known)))
 
     # Images/PDFs holding a secret are removed (replaced by a note), not sent.
     removals: dict[bytes, set[str]] = {}

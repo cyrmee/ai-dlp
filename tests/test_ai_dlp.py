@@ -3035,5 +3035,28 @@ class EncodedSecretTests(unittest.TestCase):
         self.assertEqual(doc["file"], "[REDACTED:aws-access-token]")
 
 
+class EngineGroundworkTests(unittest.TestCase):
+    def test_from_utf8_inverts_utf8(self):
+        for s in ["plain", "ሰላም ዓለም", "\ud83d", "a\udcffb", "x😀y", ""]:
+            self.assertEqual(dlp._from_utf8(dlp._utf8(s)), s)
+
+    def test_by_length_is_total(self):
+        pairs = {("b", "xx"), ("a", "xx"), ("c", "yyy"), ("a", "zz")}
+        self.assertEqual(dlp._by_length(pairs), [("c", "yyy"), ("a", "xx"), ("a", "zz"), ("b", "xx")])
+
+    def test_current_config_stamp_follows_policy_rules(self):
+        policy = TMP / "policy-cc"; policy.mkdir(exist_ok=True)
+        old = dlp.POLICY_DIR; dlp.POLICY_DIR = policy
+        try:
+            gl = dlp.Gitleaks()
+            path1, stamp1 = gl.current_config()
+            (policy / "rules.toml").write_text('[[rules]]\nid = "x"\nregex = "x{40}"\n')
+            path2, stamp2 = gl.current_config()
+            self.assertNotEqual(stamp1, stamp2)
+            self.assertTrue(path2.endswith("gitleaks-effective.toml"))
+        finally:
+            dlp.POLICY_DIR = old
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
