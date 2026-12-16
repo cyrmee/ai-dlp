@@ -1510,6 +1510,18 @@ class NotSecretTests(unittest.TestCase):
         for start in range(0, 70_000 - 4000, 997):     # every 4000-character piece is whole in some window
             self.assertTrue(any(long[start:start + 4000] in p for p in pieces), start)
 
+    def test_a_value_holding_a_backslash_escape_is_redacted_whole(self):
+        bs = chr(92)
+        for value in ("ab" + bs + "nXy9kLm2Qw", "C:" + bs + "temp" + bs + "new9Zq", "x1" + bs + "t" + bs + "r" + "Kp7mW2zz", "Zx9qLm" + bs + "n"):
+            for text in ("api_secret=" + value + " rest", "db_token: " + value):
+                found = [v for _, v, _ in dlp.audit_text(text)]
+                self.assertIn(value.rstrip(bs + "n") if value.endswith(bs + "n") else value, found, text)
+        value = rnd(10) + "x9"
+        # ... and still ends where a written-out line break starts the next setting
+        text = "api_secret=" + value + bs + "nnext_setting=1" + bs + "n"
+        self.assertEqual([v for _, v, _ in dlp.audit_text(text)], [value])
+        self.assertEqual(dlp.audit_text("PWD=/home/app/project" + bs + "nOLDPWD=/home/app" + bs + "n"), [])
+
     def test_gitleaks_that_exits_as_it_times_out_is_a_scan_error_not_a_crash(self):
         class Gone:
             returncode = None

@@ -2170,9 +2170,10 @@ def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
 _AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_.\-]?key|access[_.\-]?key|private[_.\-]?key"
                     r"|credentials?|auth[_.\-]?key|client[_.\-]?secret|signing[_.\-]?key|encryption[_.\-]?key"
                     r"|master[_.\-]?key")
-# (The value ends at a written-out line break too: \n in source code, or in JSON inside JSON.)
+# (The value also ends at a written-out line break, \n in source code or in JSON inside JSON, when a
+# new setting or the end of the value follows it. Elsewhere a backslash is part of the value.)
 _AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
-                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?((?:(?!\\[nrt])[^\s\"'`]){6,200})")
+                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?((?:(?!(?:\\[nrt])+(?:[A-Za-z_][\w.\-]*[ \t]{0,3}[:=]|[\s\"'`]|$))[^\s\"'`]){6,200})")
 # Key names that hold counts, limits, names or locations, not credentials.
 _AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type|method|policy|length|url|uri"
                              r"|endpoint|file|path|dir|name|header|expir|ttl|timeout|enabled|required|field|label"
