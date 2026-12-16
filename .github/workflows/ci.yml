@@ -36,6 +36,39 @@ jobs:
           python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
             || { python .github/annotate.py "unit tests (${{ matrix.os }})" test.log 80; exit 1; }
 
+  # The Rust scan engine (scan/): builds the module, runs its unit tests, and checks it
+  # against the Python scanner. The `tests` job above runs without the module, so it keeps
+  # proving the Python engine works on its own.
+  scan-engine:
+    name: scan-engine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check cryptography
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: build the module
+        run: python scan/build.py --features parity
+      - name: cargo test
+        run: cargo test --manifest-path scan/Cargo.toml
+      - name: parity tests
+        shell: bash
+        env:
+          AI_DLP_LIB_DIR: scan/dist
+          AI_DLP_REQUIRE_SCAN: "1"
+        run: python -I tests/test_scan_parity.py
+
   # The same tests against the real gitleaks binary (pinned, checksum verified): the
   # stand-in above cannot reproduce gitleaks' own behaviour (its built-in allowlists, say).
   real-gitleaks:

@@ -3058,5 +3058,58 @@ class EngineGroundworkTests(unittest.TestCase):
             dlp.POLICY_DIR = old
 
 
+class ScanModuleTests(unittest.TestCase):
+    """scan_module() with stand-in modules: no build needed."""
+
+    def setUp(self):
+        import types
+        import unicodedata
+        self.types, self.unidata = types, unicodedata.unidata_version
+        self.saved = (dlp._scan_module, dlp._scan_module_tried, sys.modules.get("aidlp_scan", "absent"), list(sys.path))
+        dlp._scan_module, dlp._scan_module_tried = None, False
+
+    def tearDown(self):
+        dlp._scan_module, dlp._scan_module_tried = self.saved[:2]
+        if self.saved[2] == "absent":
+            sys.modules.pop("aidlp_scan", None)
+        else:
+            sys.modules["aidlp_scan"] = self.saved[2]
+        sys.path[:] = self.saved[3]
+
+    def fake(self, version=None, unidata=None):
+        mod = self.types.ModuleType("aidlp_scan")
+        mod.VERSION = version or dlp.VERSION
+        mod.UNIDATA_VERSION = unidata or self.unidata
+        sys.modules["aidlp_scan"] = mod
+        return mod
+
+    def test_matching_module_is_used_and_cached(self):
+        mod = self.fake()
+        self.assertIs(dlp.scan_module(), mod)
+        sys.modules["aidlp_scan"] = self.types.ModuleType("aidlp_scan")   # imported once: the first answer stays
+        self.assertIs(dlp.scan_module(), mod)
+
+    def test_other_unicode_tables_are_refused(self):
+        self.fake(unidata="1.0.0")
+        with self.assertLogs("ai-dlp", "INFO") as logs:
+            self.assertIsNone(dlp.scan_module())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Unicode 1.0.0", logs.output[0])
+
+    def test_other_version_is_refused(self):
+        self.fake(version="0.0.0")
+        with self.assertLogs("ai-dlp", "INFO") as logs:
+            self.assertIsNone(dlp.scan_module())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("version 0.0.0", logs.output[0])
+
+    def test_missing_module_is_none_with_one_line(self):
+        sys.modules["aidlp_scan"] = None      # makes the import fail
+        with self.assertLogs("ai-dlp", "INFO") as logs:
+            self.assertIsNone(dlp.scan_module())
+            self.assertIsNone(dlp.scan_module())
+        self.assertEqual(len(logs.records), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

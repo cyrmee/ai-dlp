@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 import types
+import unicodedata
 from collections import Counter, OrderedDict
 from pathlib import Path
 import socket
@@ -134,6 +135,50 @@ EVENTS_FILE = Path(os.environ.get("AI_DLP_EVENTS", LOG_DIR / "events.jsonl"))
 EVENTS_MAX_BYTES = 20_000_000   # with events.jsonl.1: about a week of history
 
 log = logging.getLogger("ai-dlp")
+
+# The compiled scan engine (aidlp_scan, scan/), installed next to the program. Optional:
+# without it, or with one built for another version or another Python's Unicode tables,
+# the Python scanner does the work.
+def _default_scan_lib_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path("/Library/ai-dlp/lib")
+    if os.name == "nt":
+        return Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ai-dlp" / "lib"
+    return Path("/usr/lib/ai-dlp")
+
+
+SCAN_LIB_DIR = Path(os.environ.get("AI_DLP_LIB_DIR") or _default_scan_lib_dir())
+_scan_module: types.ModuleType | None = None
+_scan_module_tried = False
+_scan_module_lock = threading.Lock()
+
+
+def scan_module() -> types.ModuleType | None:
+    """The aidlp_scan module (SCAN_LIB_DIR is searched first), imported once, or None with
+    one info line saying why not: missing, another version, or built for another Python's
+    Unicode tables."""
+    global _scan_module, _scan_module_tried
+    with _scan_module_lock:
+        if _scan_module_tried:
+            return _scan_module
+        _scan_module_tried = True
+        lib = str(SCAN_LIB_DIR)
+        if not sys.path or sys.path[0] != lib:
+            sys.path.insert(0, lib)
+        try:
+            import aidlp_scan
+        except ImportError as e:
+            log.info("ai-dlp: scan engine not available (%s); using the Python scanner", e)
+            return None
+        if getattr(aidlp_scan, "VERSION", None) != VERSION:
+            log.info("ai-dlp: scan engine is version %s, this is %s; using the Python scanner",
+                     getattr(aidlp_scan, "VERSION", None), VERSION)
+        elif getattr(aidlp_scan, "UNIDATA_VERSION", None) != unicodedata.unidata_version:
+            log.info("ai-dlp: scan engine was built for Unicode %s, this Python has %s; using the Python scanner",
+                     getattr(aidlp_scan, "UNIDATA_VERSION", None), unicodedata.unidata_version)
+        else:
+            _scan_module = aidlp_scan
+        return _scan_module
 
 
 def _utf8(text: str) -> bytes:
