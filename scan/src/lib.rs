@@ -51,6 +51,14 @@ pub const COST_BASE: usize = 1 << 20;
 /// `SMALL_BODY` in ai_dlp.py: smaller requests may pass waiting larger ones.
 pub const SMALL_BODY: usize = pypatterns::SMALL_BODY as usize;
 
+/// How a job on a body of `len` bytes is admitted: (its estimated cost, whether it is small).
+pub fn admission(len: usize) -> (usize, bool) {
+    (
+        COST_FACTOR.saturating_mul(len).saturating_add(COST_BASE),
+        len < SMALL_BODY,
+    )
+}
+
 /// The engine: its threads, the marker key and setting, and the gitleaks runner. Every
 /// request's work runs on the engine's threads, the GIL released while it waits.
 #[pyclass(module = "aidlp_scan", frozen)]
@@ -131,8 +139,9 @@ impl Engine {
 
     /// The images and PDFs that `texts_of(body, content_type)` finds, in Python's order:
     /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed
-    /// here, RuntimeError on an engine panic. It is quick and keeps little, so it runs on the
-    /// pool (for the stack) as a small job costing `COST_BASE`.
+    /// here, RuntimeError on an engine panic. It parses the whole body, as `redact` does, so
+    /// it is admitted to the pool as `redact` is (`admission`): an 8 MB body's parse takes
+    /// tens of MB, and charged a flat `COST_BASE` twenty of them ran at once past the budget.
     fn media_of<'py>(
         &self,
         py: Python<'py>,
@@ -142,7 +151,8 @@ impl Engine {
         entry(|| {
             let int_max = self.int_max_str_digits;
             let out = py.detach(|| {
-                self.pool.submit(COST_BASE, true, move || {
+                let (cost, small) = admission(body.len());
+                self.pool.submit(cost, small, move || {
                     json::with_int_max_str_digits(int_max, || {
                         let mut media = Vec::new();
                         let mut notes = extract::Notes::new();
@@ -188,10 +198,7 @@ impl Engine {
             for (k, v) in media_text.iter() {
                 media.push((k.extract::<Vec<u8>>()?, v.extract::<Vec<u8>>()?));
             }
-            let cost = COST_FACTOR
-                .saturating_mul(body.len())
-                .saturating_add(COST_BASE);
-            let small = body.len() < SMALL_BODY;
+            let (cost, small) = admission(body.len());
             let job = redact::Job {
                 body,
                 content_type,
@@ -1141,4 +1148,20 @@ fn aidlp_scan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "parity")]
     parity::register(m.py(), m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_admitted_by_its_body_size() {
+        assert_eq!(admission(0), (COST_BASE, true));
+        assert_eq!(admission(SMALL_BODY - 1).1, true);
+        assert_eq!(
+            admission(8 << 20),
+            (COST_FACTOR * (8 << 20) + COST_BASE, false)
+        );
+        assert_eq!(admission(usize::MAX).0, usize::MAX);
+    }
 }

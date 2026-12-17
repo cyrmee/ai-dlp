@@ -2209,6 +2209,38 @@ class RedactParity(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(eng.stats()["threads"], 1)
 
+    def test_media_of_is_admitted_by_body_size(self):
+        """media_of parses the whole body, as redact does: 12 concurrent 2 MB JSON bodies with
+        a 64 MiB budget run at most 5 at a time (each costs about 11 MiB), never all at once
+        as small jobs costing 1 MiB each."""
+        budget = 64 << 20
+        eng = self.engine(False, threads=8, budget=budget)
+        bodies = []
+        for i in range(12):
+            rng = random.Random(i)
+            msgs = [{"role": "user", "content": " ".join(rng.choice(("alpha", "beta", "gamma")) for _ in range(300))}
+                    for _ in range(1100)]
+            bodies.append(json.dumps({"messages": msgs}).encode())
+        cost = 5 * min(map(len, bodies)) + (1 << 20)
+        samples, stop = [], threading.Event()
+
+        def sample():
+            while not stop.is_set():
+                samples.append(eng.stats())
+                time.sleep(0.002)
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        try:
+            with ThreadPoolExecutor(12) as ex:
+                for _ in ex.map(lambda b: eng.media_of(b, b"application/json"), bodies):
+                    pass
+        finally:
+            stop.set()
+            sampler.join()
+        self.assertGreaterEqual(max(s["in_flight_bytes"] for s in samples), cost)
+        self.assertLessEqual(max(s["busy"] for s in samples), budget // cost)
+        self.assertEqual([s for s in samples if s["in_flight_bytes"] > budget and s["busy"] != 1], [])
+
     def test_redact_2mb_chat_cold_and_warm(self):
         """A 2 MB chat with secrets of every kind and one lone surrogate, through the whole
         redaction: cold (fresh engine and gitleaks cache, caches cleared on both sides) and warm
