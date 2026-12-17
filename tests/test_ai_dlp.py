@@ -3185,7 +3185,8 @@ class FakeEngineModule:
     """A stand-in aidlp_scan for the proxy's engine choice: its Engine records the limits it
     runs with (at creation, then each configure()) and the redact() calls. redact() returns
     reply(body) (default: the body unchanged, nothing found), or raises `fail`; `fail_at`
-    says where: "init", "media_of" or "redact"."""
+    says where: "init", "media_of" or "redact". redact() first sleeps `sleep` seconds, or
+    sleep(body) seconds when sleep is a function."""
     VERSION = dlp.VERSION
 
     def __init__(self, fail=None, fail_at="redact", reply=None, sleep=0.0):
@@ -3216,7 +3217,7 @@ class FakeEngineModule:
             def redact(self, body, content_type, known, learned, allow, pii_enabled, email_allow, media_text,
                        gitleaks_config, config_stamp, labels, ocr_notes=()):
                 mod.threads.append(("redact", threading.current_thread().name))
-                time.sleep(sleep)
+                time.sleep(sleep(body) if callable(sleep) else sleep)
                 mod.calls.append({"body": body, "content_type": content_type, "known": known, "learned": learned,
                                   "allow": allow, "pii_enabled": pii_enabled, "email_allow": email_allow,
                                   "media_text": media_text, "gitleaks_config": gitleaks_config,
@@ -3451,9 +3452,9 @@ class EngineChoiceTests(unittest.TestCase):
             self.assertTrue(name.startswith("ai-dlp-rust"), name)
 
     def test_hung_engine_meets_the_deadline_and_is_turned_off(self):
-        """An engine call that does not return in WORKER_TIMEOUT: Python scans the request,
-        and every later one without asking the engine again (until the proxy restarts), with
-        one warning. The doctor says so."""
+        """An engine call that does not return in WORKER_TIMEOUT while no other engine call
+        ends: Python scans the request, and every later one without asking the engine again
+        (until the proxy restarts), with one warning. The doctor says so."""
         import aidlp_tool
         saved = dlp.WORKER_TIMEOUT
         self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
@@ -3489,6 +3490,42 @@ class EngineChoiceTests(unittest.TestCase):
         self.send(body_of("hello again"))
         self.assertNotIn(want, list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
         time.sleep(max(0.0, hung_from + 4.2 - time.monotonic()))   # (the hung stand-in's call ends first)
+
+    def test_busy_engine_misses_the_deadline_and_stays_on(self):
+        """An engine call that waits past WORKER_TIMEOUT while other engine calls keep
+        ending (it queued behind them): Python scans that request, with its own note, and
+        the engine stays on: the next request is scanned by it. No warning."""
+        saved = dlp.WORKER_TIMEOUT
+        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
+        dlp.WORKER_TIMEOUT = 1.0
+        mod = self.use(FakeEngineModule(sleep=lambda body: 2.5 if b"slow" in body else 0.05))
+        self.options("scan-engine = rust\n")
+        listed = self.listed(rnd(18).encode())
+        slow_from = time.monotonic()
+
+        async def both():
+            slow = asyncio.ensure_future(self.addon._scan(
+                "api.anthropic.com", body_of(f"slow: use {listed} here"), "application/json", notes, found, [], None))
+            for i in range(8):           # engine calls that end while the slow one waits
+                await self.addon._scan("api.anthropic.com", body_of(f"fast {i}"), "application/json", [], [], [], None)
+                await asyncio.sleep(0.05)
+            return await slow
+        notes, found = [], []
+        with self.assertNoLogs("ai-dlp", "WARNING"):
+            cleaned, counts = run(both())
+        self.assertLess(time.monotonic() - slow_from, 2.0)          # at the deadline, not after the call
+        self.assertNotIn(listed.encode(), cleaned)                  # scanned by Python
+        self.assertEqual(counts, {"known-secret": 1})
+        self.assertIn(dlp.RUST_BUSY_NOTE, notes)
+        self.assertNotIn(dlp.RUST_HUNG_NOTE, notes)
+        self.assertFalse(self.addon._rust_hung)
+        before = len(mod.calls)
+        notes = []
+        run(self.addon._scan("api.anthropic.com", body_of("after"), "application/json", notes, [], [], None))
+        self.assertEqual(notes, [])
+        self.assertGreater(len(mod.calls), before)                  # the engine scanned it
+        self.assertEqual(mod.calls[-1]["body"], body_of("after"))
+        time.sleep(max(0.0, slow_from + 2.7 - time.monotonic()))   # (the slow stand-in's call ends first)
 
     def test_engine_that_cannot_be_made_is_retried_after_a_while(self):
         mod = self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))
