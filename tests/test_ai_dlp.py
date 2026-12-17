@@ -3450,21 +3450,45 @@ class EngineChoiceTests(unittest.TestCase):
         for name in [n for _, n in mod.threads] + loaded_on:
             self.assertTrue(name.startswith("ai-dlp-rust"), name)
 
-    def test_hung_engine_meets_the_deadline(self):
-        """An engine call that does not return in WORKER_TIMEOUT: Python scans the request."""
+    def test_hung_engine_meets_the_deadline_and_is_turned_off(self):
+        """An engine call that does not return in WORKER_TIMEOUT: Python scans the request,
+        and every later one without asking the engine again (until the proxy restarts), with
+        one warning. The doctor says so."""
+        import aidlp_tool
         saved = dlp.WORKER_TIMEOUT
         self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
-        dlp.WORKER_TIMEOUT = 0.3
-        self.use(FakeEngineModule(sleep=1.5))
-        listed = self.listed(rnd(18).encode())
+        dlp.WORKER_TIMEOUT = 2.0
+        mod = self.use(FakeEngineModule(sleep=4.0))
         self.options("scan-engine = rust\n")
-        started = time.monotonic()
-        out = self.send(body_of(f"use {listed} here"))
-        self.assertLess(time.monotonic() - started, 1.4)
-        self.assertNotIn(listed.encode(), out)
-        self.assertIn("Rust scan engine failed (TimeoutError); scanned by the Python engine",
-                      self.events()[-1]["notes"])
-        time.sleep(1.3)   # (the stand-in's sleep ends before the next test)
+        hung_from = time.monotonic()
+        with self.assertLogs("ai-dlp", "WARNING") as logs:
+            for i in range(3):
+                listed = self.listed(rnd(18).encode())
+                started = time.monotonic()
+                out = self.send(body_of(f"use {listed} here"))
+                took = time.monotonic() - started
+                self.assertNotIn(listed.encode(), out)
+                self.assertIn(dlp.RUST_HUNG_NOTE, self.events()[-1]["notes"])
+                if i == 0:
+                    self.assertLess(took, 3.5)                      # at the deadline, not after the hang
+                    calls = list(mod.threads)
+                else:
+                    self.assertLess(took, 1.0)                      # straight to Python, well under it
+                    self.assertEqual(mod.threads, calls)            # the engine was not asked
+        self.assertEqual(sum("turned off until the proxy restarts" in line for line in logs.output), 1)
+        self.assertEqual(dlp.RUST_HUNG_NOTE, "Rust scan engine failed (TimeoutError); scanned by the Python engine")
+        conf = TMP / f"conf-{rnd(6)}"
+        conf.mkdir()
+        want = ("WARN", "the Rust engine stopped answering and was turned off until the proxy restarts; "
+                        "scans run in Python")
+        self.assertIn(want, list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+        # After a restart, the next request scanned by the engine clears it.
+        self.addon = dlp.AiDLP()
+        self.addCleanup(self.addon.done)
+        self.use(FakeEngineModule())
+        self.send(body_of("hello again"))
+        self.assertNotIn(want, list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+        time.sleep(max(0.0, hung_from + 4.2 - time.monotonic()))   # (the hung stand-in's call ends first)
 
     def test_engine_that_cannot_be_made_is_retried_after_a_while(self):
         mod = self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))

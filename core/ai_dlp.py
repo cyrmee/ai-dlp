@@ -3648,6 +3648,9 @@ SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
 RUST_WAITERS = 64             # Python threads that wait for engine calls (not a limit on scans)
 RUST_RETRY = 60               # seconds before making the engine again after it could not be made
+# The note of a request the engine did not answer in time, and of every request after it:
+# a hung engine is turned off until the proxy restarts (`ai-dlp doctor` looks for it).
+RUST_HUNG_NOTE = "Rust scan engine failed (TimeoutError); scanned by the Python engine"
 _rust_missing_warned = False
 
 
@@ -3885,6 +3888,7 @@ class AiDLP:
         self._rust_lock = threading.Lock()
         self._rust_failed: tuple[float, str] | None = None   # (when, why) the engine could not be made
         self._rust_pool = None                  # the threads that wait for engine calls
+        self._rust_hung = False                 # an engine call missed the deadline: off until restart
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -3976,16 +3980,32 @@ class AiDLP:
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
         if self.options.get("scan-engine", "auto") == "rust":
+            if self._rust_hung:
+                notes.append(RUST_HUNG_NOTE)    # (the engine is not asked again)
+                return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
+                                                     learned=learned, allow=allow, found=found, loose=loose,
+                                                     pii=pii))
+            deadline = asyncio.timeout(WORKER_TIMEOUT)
             try:
                 # The same deadline as a worker's: a scan longer than this is a hung engine.
-                result = await asyncio.wait_for(self._rust_scan(content, content_type, known, learned, allow,
-                                                                pii, notes, found, loose), WORKER_TIMEOUT)
+                async with deadline:
+                    result = await self._rust_scan(content, content_type, known, learned, allow, pii, notes, found,
+                                                   loose)
             except Exception as e:
-                kind = e.kind if isinstance(e, RustEngineDown) else type(e).__name__
-                if not isinstance(e, RustEngineDown):   # (logged when it happened)
-                    log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
-                                kind, str(e)[:200])
-                notes.append(f"Rust scan engine failed ({kind}); scanned by the Python engine")
+                if deadline.expired():
+                    # A call that hangs keeps its waiter thread: asking again would use them all
+                    # up. Not transient: the engine stays off until the proxy restarts.
+                    if not self._rust_hung:
+                        self._rust_hung = True
+                        log.warning("ai-dlp: the Rust scan engine did not answer in %s s: turned off until the "
+                                    "proxy restarts; scanning with the Python engine", WORKER_TIMEOUT)
+                    notes.append(RUST_HUNG_NOTE)
+                else:
+                    kind = e.kind if isinstance(e, RustEngineDown) else type(e).__name__
+                    if not isinstance(e, RustEngineDown):   # (logged when it happened)
+                        log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
+                                    kind, str(e)[:200])
+                    notes.append(f"Rust scan engine failed ({kind}); scanned by the Python engine")
                 return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
                                                      learned=learned, allow=allow, found=found, loose=loose,
                                                      pii=pii))

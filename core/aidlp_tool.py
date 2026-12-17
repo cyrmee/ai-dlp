@@ -61,7 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
                     ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings,
-                    rust_scan_limits, scan_module, scan_worker_count, total_ram)
+                    RUST_HUNG_NOTE, rust_scan_limits, scan_module, scan_worker_count, total_ram)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -550,6 +550,7 @@ def summarize(events: list[dict]) -> dict:
     actions, rules, hosts, redacted_hosts, rejected = Counter(), Counter(), Counter(), Counter(), Counter()
     days: dict[str, Counter] = {}
     degraded = Counter()
+    rust_hung = False   # the latest request found the Rust engine turned off (it stopped answering)
     for e in events:
         action = e.get("action")
         if action not in ("allowed", "redacted", "rejected"):
@@ -564,6 +565,7 @@ def summarize(events: list[dict]) -> dict:
             continue
         actions[action] += 1
         hosts[host] += 1
+        rust_hung = RUST_HUNG_NOTE in (e.get("notes") or [])
         if action == "redacted":
             redacted_hosts[host] += 1
         for rule, n in (e.get("rules") or {}).items():
@@ -578,7 +580,7 @@ def summarize(events: list[dict]) -> dict:
             elif "without OCR" in note or "unscanned" in note:
                 degraded["content sent without a full scan (OCR limit, unreadable file)"] += 1
     return {"actions": actions, "rules": rules, "hosts": hosts, "redacted_hosts": redacted_hosts,
-            "rejected": rejected, "days": days, "degraded": degraded}
+            "rejected": rejected, "days": days, "degraded": degraded, "rust_hung": rust_hung}
 
 
 def cmd_stats(args: list[str]) -> int:
@@ -844,6 +846,9 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
                        "not trust the CA (restart them; NODE_EXTRA_CA_CERTS for Node apps)")
     for what, n in s["degraded"].items():
         yield "WARN", f"{n} request(s) in the last day: {what}"
+    if s["rust_hung"]:   # the latest request: after a restart, the next one clears it
+        yield "WARN", ("the Rust engine stopped answering and was turned off until the proxy restarts; "
+                       "scans run in Python")
     if events.exists() and not s["actions"] and routing:
         yield "WARN", "no AI requests inspected in the last day (is anything using the listed services?)"
     if linux:
