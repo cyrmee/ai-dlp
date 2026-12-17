@@ -3686,7 +3686,7 @@ class WorkerPool:
 
 
 # --- The Rust scan engine (aidlp_scan) --------------------------------------------------
-# With scan-engine = rust, requests are scanned by the compiled engine (scan/), on its own
+# With scan-engine = rust (or auto, when the module is installed and accepted), requests are scanned by the compiled engine (scan/), on its own
 # threads, as many at once as its limits allow: it gives the same result as redact() for
 # every request it accepts. Whatever it cannot do exactly as redact() does (and any other
 # error, a panic included) is an engine error, and the request is scanned by the Python
@@ -3709,8 +3709,11 @@ _rust_missing_warned = False
 
 def scan_engine_choice(setting: str, module) -> str:
     """The engine that scans: "rust" or "python", from the scan-engine option and the
-    aidlp_scan module (None: not available). auto is the Python engine for now."""
+    aidlp_scan module (None: not available). auto is the Rust engine when the module is
+    installed and accepted, else the Python engine."""
     global _rust_missing_warned
+    if setting == "auto" and module is not None:
+        return "rust"
     if setting == "rust":
         if module is not None:
             return "rust"
@@ -4019,9 +4022,30 @@ class AiDLP:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
         log.info("ai-dlp %s running", VERSION)
-        if self.options.get("scan-engine", "auto") == "rust":
-            self._waiters().submit(scan_module)   # imported now, off this loop
+        setting = self.options.get("scan-engine", "auto")
+        if setting in ("rust", "auto"):
+            future = self._waiters().submit(scan_module)   # imported now, off this loop
+            if setting == "auto":
+                # auto is Rust when the module is accepted; else the worker processes start.
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    future.add_done_callback(lambda f: loop.call_soon_threadsafe(self._auto_workers, f))
+                else:
+                    future.exception()   # (no loop to keep free: wait for the import)
+                    self._auto_workers(future)
         else:
+            self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+
+    def _auto_workers(self, future) -> None:
+        """scan-engine = auto and no usable engine module: the Python workers start."""
+        try:
+            module = future.result()
+        except Exception:
+            module = None
+        if module is None and self.options.get("scan-engine", "auto") == "auto":
             self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
 
     def done(self) -> None:
@@ -4054,12 +4078,13 @@ class AiDLP:
                 self._rust.configure(*limits)
             return self._rust
 
-    async def _rust_scan(self, content, content_type, known, learned, allow, pii, notes, found, loose, mark=None):
-        """The request scanned by the Rust engine, or None when scan-engine = rust but the
-        module is not available (the Python engine scans, as configured)."""
+    async def _rust_scan(self, content, content_type, known, learned, allow, pii, notes, found, loose, mark=None,
+                         setting="rust"):
+        """The request scanned by the Rust engine, or None when the module is not available
+        (the Python engine scans, as configured)."""
         loop = asyncio.get_running_loop()
         module = await loop.run_in_executor(self._waiters(), scan_module)
-        if scan_engine_choice("rust", module) != "rust":
+        if scan_engine_choice(setting, module) != "rust":
             return None
         self.workers.resize(0)
         limits = rust_scan_limits(self.options, os.cpu_count() or 2, total_ram())
@@ -4069,13 +4094,14 @@ class AiDLP:
 
     async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
                     loose: list | None, uid) -> tuple[bytes, Counter]:
-        """redact() by the Rust engine (scan-engine = rust), else in a worker process when
+        """redact() by the Rust engine (scan-engine = rust, or auto with the module installed), else in a worker process when
         there are workers, else on the scanner thread. On an engine error the request is
         scanned on the thread; a worker that fails is replaced, and the request is scanned on
         the thread instead."""
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
-        if self.options.get("scan-engine", "auto") == "rust":
+        setting = self.options.get("scan-engine", "auto")
+        if setting in ("rust", "auto"):
             if self._rust_hung:
                 notes.append(RUST_HUNG_NOTE)    # (the engine is not asked again)
                 return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
@@ -4088,7 +4114,7 @@ class AiDLP:
                 # The same deadline as a worker's. The request is then scanned by Python.
                 async with deadline:
                     result = await self._rust_scan(content, content_type, known, learned, allow, pii, notes, found,
-                                                   loose, mark)
+                                                   loose, mark, setting)
             except Exception as e:
                 rust = self._rust
                 others = rust.others_done(mark) if rust is not None else 0

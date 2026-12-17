@@ -2787,6 +2787,10 @@ class WorkerTests(unittest.TestCase):
         EVENTS.unlink(missing_ok=True)
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
         dlp.SCAN_WORKERS = "2"
+        # Worker processes are what auto means without the Rust engine; none is installed here.
+        saved_module = dlp.scan_module
+        self.addCleanup(setattr, dlp, "scan_module", saved_module)
+        dlp.scan_module = lambda: None
         self.addon = dlp.AiDLP()
 
     def tearDown(self):
@@ -3331,7 +3335,8 @@ class EngineChoiceTests(unittest.TestCase):
 
     def test_choice(self):
         mod = object()
-        self.assertEqual(dlp.scan_engine_choice("auto", mod), "python")
+        self.assertEqual(dlp.scan_engine_choice("auto", mod), "rust")
+        self.assertEqual(dlp.scan_engine_choice("auto", None), "python")
         self.assertEqual(dlp.scan_engine_choice("rust", mod), "rust")
         self.assertEqual(dlp.scan_engine_choice("rust", None), "python")
         self.assertEqual(dlp.scan_engine_choice("python", mod), "python")
@@ -3701,10 +3706,24 @@ class EngineChoiceTests(unittest.TestCase):
 
     def test_python_engine_is_not_asked(self):
         mod = self.use(FakeEngineModule())
-        for setting in ("", "scan-engine = python\n", "scan-engine = auto\n"):
+        self.options("scan-engine = python\n")
+        self.send(body_of("hello"))
+        self.assertEqual((mod.created, mod.calls), ([], []))
+
+    def test_auto_uses_the_engine_when_installed(self):
+        mod = self.use(FakeEngineModule())
+        for setting in ("", "scan-engine = auto\n"):
             self.options(setting)
             self.send(body_of("hello"))
-        self.assertEqual((mod.created, mod.calls), ([], []))
+        self.assertEqual(len(mod.calls), 2)
+        self.assertEqual(self.addon.workers.workers, [])   # (no worker processes with the engine)
+
+    def test_auto_without_the_module_scans_with_python(self):
+        self.use(None)
+        self.options("scan-engine = auto\n")
+        with self.assertNoLogs(dlp.log, "WARNING"):
+            out = self.send(body_of("hello"))
+        self.assertIn(b"hello", out)
 
     def test_rust_without_the_module_scans_with_python(self):
         self.use(None)
@@ -3741,7 +3760,19 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertEqual(line("scan-engine = python\nscan-workers = 2\n", FakeEngineModule()),
                          ("PASS", "scans run in 2 worker process(es) (scan-engine = python)"))
         self.assertEqual(line("scan-workers = 0\n", None),
-                         ("PASS", "scans run in the proxy itself (scan-engine = auto, scan-workers = 0)"))
+                         ("PASS", "scans run in the proxy itself (scan-engine = auto; the Rust engine is not "
+                                  "installed, scan-workers = 0)"))
+        self.assertEqual(line("scan-workers = 2\n", None),
+                         ("PASS", "scans run in 2 worker process(es) (scan-engine = auto; the Rust engine is not "
+                                  "installed)"))
+        self.assertEqual(line("scan-workers = 2\n", None, "ImportError: broken"),
+                         ("WARN", "scan-engine = auto but the Rust engine was refused (ImportError: broken): "
+                                  "scans run in Python"))
+        self.assertEqual(line("scan-workers = 3\n", FakeEngineModule()),
+                         ("PASS", "scans run in the Rust engine: up to 3 threads, %d MB for scans in progress "
+                                  "(scan-engine = auto, scan-workers = 3, scan-memory = auto)"
+                                  % (dlp.rust_scan_limits({"scan-workers": "3"}, os.cpu_count() or 2,
+                                                          dlp.total_ram())[1] >> 20)))
 
     def test_no_workers_with_rust(self):
         self.use(FakeEngineModule())

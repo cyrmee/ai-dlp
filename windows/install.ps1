@@ -112,7 +112,7 @@ if ($Bundled) {
 # linking it into a module SYSTEM loads. A module already in lib\ is left as it is: one of
 # another version is refused when it loads (the VERSION check), and scans run in Python.
 $Pyd = Join-Path $Prefix 'lib\aidlp_scan.pyd'
-Step "Rust scan engine ($Pyd, used when scan-engine = rust)"
+Step "Rust scan engine ($Pyd, used when scan-engine is auto or rust)"
 if ($Bundled) {
     if (Test-Path $Pyd) { Write-Host 'Installed by the package.' } else { Write-Host 'Not in this package: scans run in Python.' }
 } else {

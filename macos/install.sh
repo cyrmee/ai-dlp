@@ -104,7 +104,7 @@ if [[ ${AI_DLP_RUNTIME_ONLY:-} == 1 ]]; then
   exit 0
 fi
 
-step "Rust scan engine ($PREFIX/lib, used when scan-engine = rust)"
+step "Rust scan engine ($PREFIX/lib, used when scan-engine is auto or rust)"
 # The .pkg ships it built (its copy of this script has no scan/ next to it). From a checkout
 # it is built with the Rust of the checkout's owner, as that user (as root only when root
 # owns the checkout), for the Python the proxy runs.

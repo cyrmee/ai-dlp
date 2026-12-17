@@ -12,7 +12,9 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 - **Linux:** used daily on Arch (Omarchy); the `.deb` and `.rpm` are tested on Ubuntu 24.04, Debian 12 and Fedora 43. Routing comes from nftables, services from systemd.
 - **macOS:** experimental. CI runs the installer on GitHub's macOS runners, but capture itself has not been tested on a Mac. Uses mitmproxy's local capture mode, a launchd daemon and the System keychain. Everything the root daemon runs lives in root-owned `/Library/ai-dlp`: pinned, checksum-verified downloads of uv, Python and gitleaks.
-- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. The MSI brings its own Python; installing from a checkout requires an all-users Python instead, because the proxy runs as SYSTEM.
+- **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. The MSI brings its own Python; installing from a checkout requires an all-users Python instead, because the proxy runs as SYSTEM. A checkout install never builds the Rust scan engine on Windows (see How it works): use the MSI to get it.
+
+The Rust scan engine (see How it works) comes with every package. A Linux or macOS install from a checkout builds it when `cargo` is available; without `cargo`, scans run in Python.
 
 The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and Windows. Reports from macOS and Windows users are very welcome.
 
@@ -26,7 +28,7 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
    - Everything else is passed through as raw bytes, never decrypted or recorded.
 
    Nothing depends on a provider's IP addresses, so a provider moving to new addresses changes nothing. Lookalikes such as `evilanthropic.com` do not match.
-3. **Scanning.** Each inspected request body is checked two ways:
+3. **Scanning.** Scans run in a Rust engine inside the proxy (`scan-engine = auto`, the default, uses it whenever it is installed). The Python scanner is the fallback: it scans any request the engine fails on, times out on or is not installed for, and a note in the event log says so. Each inspected request body is checked two ways:
    - against your own **exact secret values**;
    - with **[gitleaks](https://github.com/gitleaks/gitleaks)**: its full default rule set (about 200 credential formats, with keyword and entropy checks) plus extra rules for passwords in URLs and `password=` lines (values of 4+ characters, any characters including `$ ) ; ,`; variable references such as `${DB_PASS}`, code such as `getPassword();` and placeholders such as `null` or `<value>` are ignored).
 
@@ -214,7 +216,10 @@ Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PR
 - `ai-dlp check-config`: finds unknown settings and typos in `options.conf`, invalid lines in `domains.txt` and `allow.txt`, domains the CA does not cover yet, and errors in `gitleaks.toml`. The proxy also logs unknown settings when it loads them.
 - `ai-dlp pii [CATEGORY on|off | email-allow DOMAIN,...]`: see Other personal data above.
 - `ai-dlp containers [on|off]` and `ai-dlp team ...` (Linux): see Containers and Team policy above.
-- `ai-dlp workers [auto|N]` (Linux; elsewhere `scan-workers = N` in `options.conf`): how many processes scan requests in parallel. The default, `auto`, is half the CPU cores, at most 6. Each conversation stays with one worker, so its earlier turns are not scanned again. Each worker uses about 35 MB when idle and about 50 MB after big requests, and `0` scans in the proxy itself. A worker that crashes or hangs is replaced, and the request is scanned in the proxy instead.
+- `ai-dlp workers [auto|N]` (Linux; elsewhere `scan-workers = N` in `options.conf`): the most scan threads the Rust engine uses, or, with the Python engine, how many processes scan requests in parallel. The Rust engine starts and stops its threads with load; `auto` is the number of CPU cores, at most 16. It needs no worker processes.
+  - Python engine only: `auto` is half the CPU cores, at most 6. Each conversation stays with one worker, so its earlier turns are not scanned again. Each worker uses about 35 MB when idle and about 50 MB after big requests, and `0` scans in the proxy itself. A worker that crashes or hangs is replaced, and the request is scanned in the proxy instead.
+- `scan-engine = auto|rust|python` in `options.conf`: `auto` (the default) is the Rust engine when it is installed and accepted, otherwise Python; `rust` is the same, but logs a warning when the engine is missing; `python` never uses the engine. `ai-dlp doctor` shows which engine scans.
+- `scan-memory = auto|SIZE` in `options.conf`: what the Rust engine may use for scans in progress. `auto` is 1/8 of the RAM, from 256 MiB to 1 GiB; or a size from `64M` to `16G` (`512M`, `2G`).
 - `ai-dlp add-secrets FILE...`: add your own secret values to the exact-match list.
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - On Linux, `--pass` also reads your `pass` store.
