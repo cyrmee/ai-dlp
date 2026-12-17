@@ -3655,11 +3655,12 @@ SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
 RUST_WAITERS = 64             # Python threads that wait for engine calls (not a limit on scans)
 RUST_RETRY = 60               # seconds before making the engine again after it could not be made
-# The note of a request the engine did not answer in time while no other engine call ended
-# either, and of every request after it: a hung engine is turned off until the proxy
+# The note of a request the engine did not answer in time while no other request's engine
+# call ended either, and of every request after it: a hung engine is turned off until the proxy
 # restarts (`ai-dlp doctor` looks for it).
 RUST_HUNG_NOTE = "Rust scan engine failed (TimeoutError); scanned by the Python engine"
-# The note of a request the engine did not answer in time while other engine calls ended:
+# The note of a request the engine did not answer in time while other requests' engine calls
+# ended:
 # the engine is busy (the request waited behind others), not hung, and stays on.
 RUST_BUSY_NOTE = "Rust scan engine too busy (TimeoutError); scanned by the Python engine"
 _rust_missing_warned = False
@@ -3766,7 +3767,8 @@ class RustEngine:
                                     gitleaks_timeout=float(GITLEAKS_TIMEOUT),
                                     int_max_str_digits=sys.get_int_max_str_digits())
         self.limits = (max_threads, budget)
-        self.last_done = 0.0      # time.monotonic() when an engine call last ended (media_of, redact)
+        self.calls_done = 0       # engine calls (media_of, redact) ended so far, however they ended
+        self._done_lock = threading.Lock()
         self._own_pool = pool is None
         self.pool = cf.ThreadPoolExecutor(RUST_WAITERS, thread_name_prefix="ai-dlp-rust") if pool is None else pool
         log.info("ai-dlp: scanning with the Rust engine (up to %d threads, %d MB for scans in progress)",
@@ -3785,14 +3787,16 @@ class RustEngine:
             self.pool.shutdown(wait=False)
 
     def _call(self, mark, fn, *args):
-        """fn(*args), an engine call, on a waiter thread: mark["since"] is when it started, and
-        last_done when it ended, however it ended (for the proxy's hung-engine rule)."""
-        if mark is not None:
-            mark["since"] = time.monotonic()
+        """fn(*args), an engine call, on a waiter thread. When it ends, however it ends, it
+        counts in calls_done, and in mark["own"] (this request's own calls), for the proxy's
+        hung-engine rule."""
         try:
             return fn(*args)
         finally:
-            self.last_done = time.monotonic()
+            with self._done_lock:
+                self.calls_done += 1
+                if mark is not None:
+                    mark["own"] += 1
 
     def _redact(self, content, content_type, known, learned, allow, pii, media_text, ocr_notes, config, stamp):
         """Engine.redact with its arguments made and its reply checked: on a waiter thread."""
@@ -3809,7 +3813,7 @@ class RustEngine:
         """redact() by the engine: the same cleaned body, counts, notes, findings and marker
         labels. Raises on any engine error; notes, found, loose and MARKER_LABELS are only
         changed once the whole reply is checked. On this loop, only awaiting and that merge.
-        mark["since"]: when this request's latest engine call started (see _call)."""
+        mark["own"] counts this request's engine calls that ended (see _call)."""
         loop = asyncio.get_running_loop()
         media = await loop.run_in_executor(self.pool, self._call, mark, self.engine.media_of, content,
                                            _wtf8(content_type))
@@ -4030,7 +4034,8 @@ class AiDLP:
                                                      learned=learned, allow=allow, found=found, loose=loose,
                                                      pii=pii))
             deadline = asyncio.timeout(WORKER_TIMEOUT)
-            mark = {"since": time.monotonic()}    # when its latest engine call started
+            # Engine calls ended before this request's, and this request's own that ended.
+            mark = {"start": self._rust.calls_done if self._rust is not None else 0, "own": 0}
             try:
                 # The same deadline as a worker's. The request is then scanned by Python.
                 async with deadline:
@@ -4038,14 +4043,15 @@ class AiDLP:
                                                    loose, mark)
             except Exception as e:
                 rust = self._rust
-                if deadline.expired() and rust is not None and rust.last_done > mark["since"]:
-                    # Other engine calls ended while this one waited: the engine is busy (this
-                    # request queued behind others), not hung. It stays on.
+                others = rust.calls_done - mark["start"] - mark["own"] if rust is not None else 0
+                if deadline.expired() and others > 0:
+                    # Other requests' engine calls ended while this request waited: the engine
+                    # is busy (this request queued behind others), not hung. It stays on.
                     log.info("ai-dlp: the Rust scan engine did not answer in %s s while busy; this request is "
                              "scanned with the Python engine", WORKER_TIMEOUT)
                     notes.append(RUST_BUSY_NOTE)
                 elif deadline.expired():
-                    # No engine call ended while this one waited: a hung engine. A call that hangs
+                    # No other engine call ended while this request waited: a hung engine. A call that hangs
                     # keeps its waiter thread, so asking again would use them all up. Not
                     # transient: the engine stays off until the proxy restarts.
                     if not self._rust_hung:

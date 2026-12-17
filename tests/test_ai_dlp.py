@@ -3186,10 +3186,10 @@ class FakeEngineModule:
     runs with (at creation, then each configure()) and the redact() calls. redact() returns
     reply(body) (default: the body unchanged, nothing found), or raises `fail`; `fail_at`
     says where: "init", "media_of" or "redact". redact() first sleeps `sleep` seconds, or
-    sleep(body) seconds when sleep is a function."""
+    sleep(body) seconds when sleep is a function; media_of() sleeps media_sleep(body)."""
     VERSION = dlp.VERSION
 
-    def __init__(self, fail=None, fail_at="redact", reply=None, sleep=0.0):
+    def __init__(self, fail=None, fail_at="redact", reply=None, sleep=0.0, media_sleep=None):
         self.limits, self.calls, self.created = [], [], []
         self.attempts = 0
         self.threads: list[tuple[str, str]] = []     # (call, thread name) of every engine call
@@ -3210,6 +3210,8 @@ class FakeEngineModule:
 
             def media_of(self, body, content_type):
                 mod.threads.append(("media_of", threading.current_thread().name))
+                if media_sleep is not None:
+                    time.sleep(media_sleep(body))
                 if fail is not None and fail_at == "media_of":
                     raise fail
                 return []
@@ -3526,6 +3528,39 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertGreater(len(mod.calls), before)                  # the engine scanned it
         self.assertEqual(mod.calls[-1]["body"], body_of("after"))
         time.sleep(max(0.0, slow_from + 2.7 - time.monotonic()))   # (the slow stand-in's call ends first)
+
+    def test_progress_counts_over_the_whole_request(self):
+        """The slow request's media_of takes 0.8 s and its redact 2.5 s, against a 1.0 s
+        deadline; 8 other requests' engine calls all end in the first 0.6 s, none after its
+        redact starts. The engine was busy during the request: it stays on."""
+        saved = dlp.WORKER_TIMEOUT
+        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
+        dlp.WORKER_TIMEOUT = 1.0
+        mod = self.use(FakeEngineModule(sleep=lambda body: 2.5 if b"slow" in body else 0.0,
+                                        media_sleep=lambda body: 0.8 if b"slow" in body else 0.0))
+        self.options("scan-engine = rust\n")
+        run(self.addon._scan("api.anthropic.com", body_of("warm up"), "application/json", [], [], [], None))
+        listed = self.listed(rnd(18).encode())
+        slow_from = time.monotonic()
+
+        async def both():
+            slow = asyncio.ensure_future(self.addon._scan(
+                "api.anthropic.com", body_of(f"slow: use {listed} here"), "application/json", notes, [], [], None))
+            for i in range(8):           # all of them end within 0.6 s
+                await self.addon._scan("api.anthropic.com", body_of(f"fast {i}"), "application/json", [], [], [], None)
+                await asyncio.sleep(0.05)
+            return await slow
+        notes = []
+        with self.assertNoLogs("ai-dlp", "WARNING"):
+            cleaned, _ = run(both())
+        self.assertLess(time.monotonic() - slow_from, 2.0)
+        self.assertNotIn(listed.encode(), cleaned)
+        self.assertIn(dlp.RUST_BUSY_NOTE, notes)
+        self.assertFalse(self.addon._rust_hung)
+        notes = []
+        run(self.addon._scan("api.anthropic.com", body_of("after"), "application/json", notes, [], [], None))
+        self.assertEqual((notes, mod.calls[-1]["body"]), ([], body_of("after")))
+        time.sleep(max(0.0, slow_from + 3.5 - time.monotonic()))   # (the slow stand-in's calls end first)
 
     def test_engine_that_cannot_be_made_is_retried_after_a_while(self):
         mod = self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))
