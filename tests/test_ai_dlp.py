@@ -3,6 +3,7 @@
 Run:  python3 -I tests/test_ai_dlp.py      (from the repository root; needs `cryptography`)
 """
 import asyncio
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -3812,6 +3813,151 @@ class EngineChoiceTests(unittest.TestCase):
                                   "(scan-engine = auto, scan-workers = 3, scan-memory = auto)"
                                   % (dlp.rust_scan_limits({"scan-workers": "3"}, os.cpu_count() or 2,
                                                           dlp.total_ram())[1] >> 20)))
+
+    def worker_processes(self, setting=""):
+        """AI_DLP_SCAN_WORKERS as given ("": the scan-workers option decides), and every
+        scan made in-process (on the scanner thread) or by a worker process, recorded as
+        ("proxy", thread name) or ("worker", thread name)."""
+        saved = dlp.SCAN_WORKERS
+        self.addCleanup(setattr, dlp, "SCAN_WORKERS", saved)
+        dlp.SCAN_WORKERS = setting
+        ran = []
+        real_redact, real_worker_scan = dlp.redact, dlp.ScanWorker.scan
+        self.addCleanup(setattr, dlp, "redact", real_redact)
+        self.addCleanup(setattr, dlp.ScanWorker, "scan", real_worker_scan)
+
+        def redact(*args, **kw):
+            ran.append(("proxy", threading.current_thread().name))
+            return real_redact(*args, **kw)
+
+        def worker_scan(worker, job):
+            ran.append(("worker", threading.current_thread().name))
+            return real_worker_scan(worker, job)
+        dlp.redact, dlp.ScanWorker.scan = redact, worker_scan
+        return ran
+
+    def test_after_a_hang_the_python_workers_scan(self):
+        """A hung engine is off until the proxy restarts: from then on the Python engine's
+        worker processes scan, as many as scan-workers asks for (auto here), not the
+        proxy's one scanner thread."""
+        ran = self.worker_processes("")
+        saved = dlp.WORKER_TIMEOUT
+        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
+        dlp.WORKER_TIMEOUT = 1.0
+        self.use(FakeEngineModule(sleep=2.5))
+        self.options("scan-engine = rust\n")
+        hung_from = time.monotonic()
+        with self.assertLogs("ai-dlp", "WARNING"):
+            self.send(body_of("this one hangs"))
+        self.assertTrue(self.addon._rust_hung)
+        dlp.WORKER_TIMEOUT = saved           # (a cold worker's first scan needs more than 1 s)
+        self.assertEqual(len(self.addon.workers.workers), dlp.scan_worker_count("auto"))
+        ran.clear()
+        listed = self.listed(rnd(18).encode())
+        out = self.send(body_of(f"use {listed} here"))
+        self.assertNotIn(listed.encode(), out)
+        self.assertIn(b"known-secret", out)
+        notes = self.events()[-1]["notes"]
+        self.assertIn(dlp.RUST_HUNG_NOTE, notes)
+        self.assertFalse([n for n in notes if "scan worker failed" in n], notes)
+        self.assertEqual([k for k, _ in ran], ["worker"], ran)
+        self.assertTrue(ran[0][1].startswith("ai-dlp-worker"), ran)
+        time.sleep(max(0.0, hung_from + 2.7 - time.monotonic()))   # (the hung stand-in's call ends first)
+
+    def test_a_request_the_engine_fails_on_is_scanned_by_a_worker(self):
+        """One request the engine fails on: a worker process is started for it, and scans
+        it; not the scanner thread."""
+        for fail, note in ((RuntimeError("engine panic: oops"),
+                            "Rust scan engine failed (RuntimeError); scanned by the Python engine"),):
+            with self.subTest(fail=type(fail).__name__):
+                ran = self.worker_processes("")
+                self.addon._rust = None
+                self.use(FakeEngineModule(fail=fail, fail_at="redact"))
+                self.options("scan-engine = rust\n")
+                listed = self.listed(rnd(18).encode())
+                EVENTS.unlink(missing_ok=True)
+                out = self.send(body_of(f"use {listed} here"))
+                self.assertNotIn(listed.encode(), out)
+                self.assertIn(b"known-secret", out)
+                self.assertEqual(self.events()[-1]["notes"], [note])
+                self.assertEqual([k for k, _ in ran], ["worker"], ran)      # never the scanner thread
+                self.assertTrue(ran[0][1].startswith("ai-dlp-worker"), ran)
+                self.assertEqual(len(self.addon.workers.workers), 1)        # one, started on demand
+
+    def test_the_fallback_worker_stops_once_the_engine_scans_again_for_a_while(self):
+        ran = self.worker_processes("")
+        self.use(FakeEngineModule(fail=RuntimeError("engine said no"), fail_at="redact"))
+        self.options("scan-engine = rust\n")
+        self.send(body_of("failed"))
+        self.assertEqual(len(self.addon.workers.workers), 1)
+        self.addon._rust = None
+        self.use(FakeEngineModule())
+        self.send(body_of("scanned by the engine"))
+        self.assertEqual(len(self.addon.workers.workers), 1)                # more may follow: kept
+        self.addon._fallback_at -= dlp.FALLBACK_WORKER_IDLE + 1
+        self.send(body_of("scanned by the engine, later"))
+        self.assertEqual(self.addon.workers.workers, [])                    # idle long enough: stopped
+        self.assertEqual([k for k, _ in ran], ["worker"])
+
+    def test_an_engine_that_cannot_be_made_leaves_the_scans_to_the_workers(self):
+        ran = self.worker_processes("")
+        self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))
+        self.options("scan-engine = rust\nscan-workers = 2\n")
+        with self.assertLogs("ai-dlp", "WARNING"):
+            for _ in range(2):
+                self.send(body_of("hello"))
+        self.assertEqual(len(self.addon.workers.workers), 2)                # as scan-workers asks
+        self.assertEqual([k for k, _ in ran], ["worker", "worker"])
+        when, why = self.addon._rust_failed
+        self.addon._rust_failed = (when - dlp.RUST_RETRY - 1, why)
+        self.use(FakeEngineModule())
+        self.send(body_of("made now"))
+        self.assertEqual(self.addon.workers.workers, [])                    # the engine scans again
+
+    def test_a_tiny_request_does_not_wait_for_a_busy_scanner_thread(self):
+        """The scanner thread busy for 4 s (a long Python scan): a small request the engine
+        scans is done well before, its gitleaks config read on a waiter thread."""
+        mod = self.use(FakeEngineModule())
+        self.options("scan-engine = rust\n")
+        self.send(body_of("warm up"))
+        config_on = []
+        real = dlp.Gitleaks.current_config
+        self.addCleanup(setattr, dlp.Gitleaks, "current_config", real)
+        dlp.Gitleaks.current_config = lambda g: config_on.append(threading.current_thread().name) or real(g)
+
+        async def both():
+            busy = asyncio.ensure_future(self.addon.scanner.call(time.sleep, 4.0))
+            await asyncio.sleep(0.2)
+            started = time.monotonic()
+            await self.addon._scan("api.anthropic.com", body_of("tiny"), "application/json", [], [], [], None)
+            took = time.monotonic() - started
+            await busy
+            return took
+        took = run(both())
+        self.assertLess(took, 1.0)
+        self.assertEqual(mod.calls[-1]["body"], body_of("tiny"))
+        self.assertEqual(len(config_on), 1)
+        self.assertTrue(config_on[0].startswith("ai-dlp-rust"), config_on)
+
+    def test_gitleaks_config_checks_from_two_threads_agree(self):
+        """current_config() on a waiter thread while the scanner thread scans: one check at a
+        time, and a rules change still clears the cache once."""
+        g = dlp.Gitleaks()
+        rules = Path(tempfile.mkdtemp(dir=TMP)) / "rules.toml"
+        rules.write_text("[extend]\nuseDefault = true\n")
+        g.config = rules
+        first = g.current_config()
+        g.cache[b"k"] = [("rule", "v")]
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(lambda _: g.current_config(), range(64)))
+        self.assertEqual(set(got), {first})
+        self.assertIn(b"k", g.cache)                                        # unchanged rules: kept
+        os.utime(rules, (self.stamp + 99, self.stamp + 99))
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(lambda _: g.current_config(), range(64)))
+        self.assertEqual(len(set(got)), 1)
+        self.assertNotEqual(got[0], first)
+        self.assertNotIn(b"k", g.cache)                                     # changed: cleared
 
     def test_no_workers_with_rust(self):
         self.use(FakeEngineModule())

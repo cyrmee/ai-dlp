@@ -816,24 +816,32 @@ class Gitleaks:
         self._limit: asyncio.Semaphore | None = None
         self._config_mtime: tuple | None = None
         self._effective: Path | None = None   # rules + a team policy's rules
+        # The Rust engine's waiter threads ask for current_config() while the scanner
+        # thread scans: one check (and one write of the combined rules) at a time.
+        self._config_lock = threading.Lock()
 
     def _check_config(self) -> None:
-        extra = POLICY_DIR / "rules.toml"
-        mtime = (self.config.stat().st_mtime if self.config.exists() else None,
-                 extra.stat().st_mtime if extra.exists() else None)
-        if mtime != self._config_mtime:  # rules changed: old results are stale
-            self._config_mtime = mtime
-            self.cache.clear()
-            self._effective = self._combine(extra) if mtime[1] is not None else None
+        with self._config_lock:
+            extra = POLICY_DIR / "rules.toml"
+            mtime = (self.config.stat().st_mtime if self.config.exists() else None,
+                     extra.stat().st_mtime if extra.exists() else None)
+            if mtime != self._config_mtime:  # rules changed: old results are stale
+                self._config_mtime = mtime
+                self.cache.clear()
+                self._effective = self._combine(extra) if mtime[1] is not None else None
 
     def current_config(self) -> tuple[str | None, str]:
-        """(the config path to pass to gitleaks, a stamp that changes when the rules do)."""
+        """(the config path to pass to gitleaks, a stamp that changes when the rules do).
+        Safe on any thread: it only stats the two files (and writes the combined rules when
+        they changed)."""
         self._check_config()
-        if self._effective is not None:
-            path: str | None = str(self._effective)
+        with self._config_lock:
+            effective, mtime = self._effective, self._config_mtime
+        if effective is not None:
+            path: str | None = str(effective)
         else:
             path = str(self.config) if self.config.exists() else None
-        return path, repr(self._config_mtime)
+        return path, repr(mtime)
 
     def _combine(self, extra: Path) -> Path | None:
         """The rules plus a team policy's extra rules, as one file in the proxy's private
@@ -882,8 +890,9 @@ class Gitleaks:
         self._check_config()
         keyed = {hashlib.sha256(_utf8(t)).digest(): t for t in texts}
         # Results already cached are taken now: the cache can change while this scan waits
-        # (other requests evict entries; a rules change clears it).
-        known = {k: self.cache[k] for k in keyed if k in self.cache}
+        # (other requests evict entries; a rules change clears it, from any thread: see
+        # current_config). Hence one lookup per key, and no KeyError below.
+        known = {k: hits for k in keyed if (hits := self.cache.get(k)) is not None}
         pending = {k: t for k, t in keyed.items() if k not in known}
         if pending:
             found = await self._run_chunked(list(pending.values()))
@@ -904,12 +913,17 @@ class Gitleaks:
             for k, hits in per_text.items():
                 self.cache[k] = hits
                 known[k] = hits
-            while len(self.cache) > CACHE_SIZE:
-                self.cache.popitem(last=False)
+            try:
+                while len(self.cache) > CACHE_SIZE:
+                    self.cache.popitem(last=False)
+            except KeyError:   # cleared meanwhile
+                pass
         results = set()
         for k in keyed:
-            if k in self.cache:
+            try:
                 self.cache.move_to_end(k)
+            except KeyError:   # evicted, or cleared meanwhile
+                pass
             results.update(known[k])
         return sorted(results, key=lambda rs: len(rs[1]), reverse=True)
 
@@ -3690,8 +3704,8 @@ class WorkerPool:
 # are scanned by the compiled engine (scan/), on its own threads, as many at once as its
 # limits allow: it gives the same result as redact() for every request it accepts.
 # Whatever it cannot do exactly as redact() does (and any other error, a panic included) is
-# an engine error, and the request is scanned by the Python engine instead, on the scanner
-# thread: nothing is sent unscanned, and nothing blocked.
+# an engine error, and the request is then scanned by the Python engine instead, in a worker
+# process (see AiDLP._scan): nothing is sent unscanned, and nothing blocked.
 MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: one per core, up to this)
 SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
@@ -3705,6 +3719,10 @@ RUST_HUNG_NOTE = "Rust scan engine failed (TimeoutError); scanned by the Python 
 # ended:
 # the engine is busy (the request waited behind others), not hung, and stays on.
 RUST_BUSY_NOTE = "Rust scan engine too busy (TimeoutError); scanned by the Python engine"
+
+# A worker process started for a request the engine declined or failed stops again once
+# the engine has scanned requests for this long without needing it.
+FALLBACK_WORKER_IDLE = 300
 _rust_missing_warned = False
 
 
@@ -3874,7 +3892,8 @@ class RustEngine:
         media_text: dict[bytes, str] = {}
         if media and ocr is not None and ocr.available:
             media_text = await scanner.run(ocr_media(ocr, list(media), ocr_notes))
-        config, stamp = await scanner.call(gitleaks.current_config)
+        # (On a waiter thread too: the scanner thread may be busy with a long Python scan.)
+        config, stamp = await loop.run_in_executor(self.pool, gitleaks.current_config)
         cleaned, counts, new_notes, new_found, new_loose, new_labels = await loop.run_in_executor(
             self.pool, self._call, mark, self._redact, content, content_type, known, learned, allow, pii, media_text,
             ocr_notes, config, stamp)
@@ -3989,6 +4008,7 @@ class AiDLP:
         self._rust_failed: tuple[float, str] | None = None   # (when, why) the engine could not be made
         self._rust_pool = None                  # the threads that wait for engine calls
         self._rust_hung = False                 # an engine call missed the deadline: off until restart
+        self._fallback_at = float("-inf")       # when a request the engine did not scan last used a worker
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -4087,27 +4107,57 @@ class AiDLP:
         module = await loop.run_in_executor(self._waiters(), scan_module)
         if scan_engine_choice(setting, module) != "rust":
             return None
-        self.workers.resize(0)
         limits = rust_scan_limits(self.options, os.cpu_count() or 2, total_ram())
         rust = await loop.run_in_executor(self._waiters(), self._rust_engine, module, limits)
-        return await rust.redact(content, content_type, known, learned, allow, pii, self.ocr, self.scanner,
-                                 self.gitleaks, notes, found, loose, mark)
+        result = await rust.redact(content, content_type, known, learned, allow, pii, self.ocr, self.scanner,
+                                   self.gitleaks, notes, found, loose, mark)
+        self._stop_idle_workers()   # the engine scans: worker processes are not needed
+        return result
+
+    def _stop_idle_workers(self) -> None:
+        """Stop the worker processes once the engine scans again: at once when they were
+        started while it could not (another engine setting, an engine that could not be
+        made), after FALLBACK_WORKER_IDLE when one was started for a request it declined
+        or failed (more such requests may follow), and never while one is scanning."""
+        if (self.workers.workers and not any(self.workers.busy)
+                and time.monotonic() - self._fallback_at >= FALLBACK_WORKER_IDLE):
+            self.workers.resize(0)
+
+    def _python_workers(self, one_off: bool) -> None:
+        """The worker processes the Python engine scans in when the Rust engine does not.
+        While it cannot (hung, or it could not be made: it stays so for a while), as many as
+        scan-workers asks for, as the Python engine has. For one request it declined or
+        failed (or did not answer in time while busy), at least one, started on demand and
+        stopped again later (_stop_idle_workers): the scanner thread is the proxy's one
+        Python thread for scans, and a long scan there holds up the next ones.
+        AI_DLP_SCAN_WORKERS=0 (tests) means no worker processes at all."""
+        if not one_off:
+            self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+            return
+        self._fallback_at = time.monotonic()
+        if SCAN_WORKERS and scan_worker_count(SCAN_WORKERS) == 0:
+            self.workers.resize(0)
+        else:
+            self.workers.resize(max(len(self.workers.workers), 1))
 
     async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
                     loose: list | None, uid) -> tuple[bytes, Counter]:
         """redact() by the Rust engine (scan-engine = rust, or auto with the module installed),
-        else in a worker process when there are workers, else on the scanner thread. On an
-        engine error the request is scanned on the thread; a worker that fails is replaced,
-        and the request is scanned on the thread instead."""
+        else in a worker process when there are workers, else on the scanner thread.
+
+        A request the Rust engine does not scan goes to the Python engine's worker processes
+        (see _python_workers); a worker that fails is replaced, and the request is scanned
+        on the scanner thread instead (and if that fails too, request() redacts it with the
+        built-in rules)."""
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
         setting = self.options.get("scan-engine", "auto")
         if setting in ("rust", "auto"):
             if self._rust_hung:
                 notes.append(RUST_HUNG_NOTE)    # (the engine is not asked again)
-                return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
-                                                     learned=learned, allow=allow, found=found, loose=loose,
-                                                     pii=pii))
+                self._python_workers(one_off=False)
+                return await self._python_scan(host, content, content_type, notes, found, loose, known, learned,
+                                               allow, pii)
             deadline = asyncio.timeout(WORKER_TIMEOUT)
             # Engine calls ended before this request's, and this request's own that ended.
             mark = {"start": self._rust.calls_done if self._rust is not None else 0, "own": 0}
@@ -4119,6 +4169,7 @@ class AiDLP:
             except Exception as e:
                 rust = self._rust
                 others = rust.others_done(mark) if rust is not None else 0
+                one_off = True
                 if deadline.expired() and others > 0:
                     # Other requests' engine calls ended while this request waited: the engine
                     # is busy (this request queued behind others), not hung. It stays on.
@@ -4134,18 +4185,27 @@ class AiDLP:
                         log.warning("ai-dlp: the Rust scan engine did not answer in %s s: turned off until the "
                                     "proxy restarts; scanning with the Python engine", WORKER_TIMEOUT)
                     notes.append(RUST_HUNG_NOTE)
+                    one_off = False
                 else:
                     kind = e.kind if isinstance(e, RustEngineDown) else type(e).__name__
                     if not isinstance(e, RustEngineDown):   # (logged when it happened)
                         log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
                                     kind, str(e)[:200])
                     notes.append(f"Rust scan engine failed ({kind}); scanned by the Python engine")
-                return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
-                                                     learned=learned, allow=allow, found=found, loose=loose,
-                                                     pii=pii))
+                    # An engine that could not be made stays so for RUST_RETRY at least.
+                    one_off = not (isinstance(e, RustEngineDown) or (self._rust is None and self._rust_failed))
+                self._python_workers(one_off)
+                return await self._python_scan(host, content, content_type, notes, found, loose, known, learned,
+                                               allow, pii)
             if result is not None:
                 return result
         self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+        return await self._python_scan(host, content, content_type, notes, found, loose, known, learned, allow, pii)
+
+    async def _python_scan(self, host, content, content_type, notes, found, loose, known, learned, allow,
+                           pii) -> tuple[bytes, Counter]:
+        """redact() in a worker process when there are workers, else (or when the worker
+        fails) on the scanner thread."""
         if self.workers.workers:
             job = {"body": content, "known": known, "content_type": content_type, "learned": learned,
                    "allow": allow, "pii": pii, "labels": sorted(MARKER_LABELS)}
