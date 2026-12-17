@@ -16,6 +16,7 @@ pub mod present;
 pub mod pybin;
 pub mod pyre;
 pub mod rebuild;
+pub mod redact;
 pub mod replace;
 pub mod rules;
 #[rustfmt::skip]

@@ -208,6 +208,11 @@ impl Runner {
         }
     }
 
+    /// (entries, bytes) of the findings cache.
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.cache.len(), self.cache.bytes())
+    }
+
     /// `Gitleaks.scan`: the unique (rule id, literal secret text) found across `texts`,
     /// longest secret first. `config` and `stamp` come from `Gitleaks.current_config()`:
     /// the config file to pass (used when it exists) and a value that changes with the rules.

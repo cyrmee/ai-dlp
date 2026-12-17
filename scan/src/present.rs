@@ -98,10 +98,13 @@ pub fn is_number(secret: &[u8]) -> Result<bool, ScanError> {
 const RX_CACHE_ENTRIES: usize = 512;
 const RX_CACHE_BYTES: usize = 64 << 20;
 
-fn cached(kind: u8, before: &str, value: &[u8], after: &str) -> Result<Arc<Rx>, ScanError> {
+fn rx_cache() -> &'static Lru<Vec<u8>, Arc<Rx>> {
     static C: OnceLock<Lru<Vec<u8>, Arc<Rx>>> = OnceLock::new();
-    let cache =
-        C.get_or_init(|| Lru::new(RX_CACHE_ENTRIES, RX_CACHE_BYTES, |k, _| k.len() * 64 + 256));
+    C.get_or_init(|| Lru::new(RX_CACHE_ENTRIES, RX_CACHE_BYTES, |k, _| k.len() * 64 + 256))
+}
+
+fn cached(kind: u8, before: &str, value: &[u8], after: &str) -> Result<Arc<Rx>, ScanError> {
+    let cache = rx_cache();
     let mut key = Vec::with_capacity(value.len() + 1);
     key.push(kind);
     key.extend_from_slice(value);
@@ -422,18 +425,38 @@ fn sorted_set(values: &[Vec<u8>]) -> Vec<Vec<u8>> {
     v
 }
 
+/// What a cached matcher weighs (see `MATCHER_CACHE_BYTES`).
+fn matcher_weight(k: &MatcherKey) -> usize {
+    let bytes: usize = [&k.numbers, &k.short, &k.long]
+        .iter()
+        .flat_map(|vs| vs.iter())
+        .map(|v| v.len() + 8)
+        .sum();
+    bytes * MATCHER_WEIGHT_PER_BYTE + 65_536
+}
+
+/// The heaviest matcher the cache takes: quick_cache admits no entry heavier than its hot
+/// share (97% of the cap, `DEFAULT_HOT_ALLOCATION`). A heavier one would be compiled again
+/// on every call (well over a second, and above 1 GB at its peak), so it is refused and
+/// Python, which caches its own, does the work.
+pub const MATCHER_MAX_WEIGHT: usize = MATCHER_CACHE_BYTES / 100 * 97;
+
 fn matchers() -> &'static Lru<MatcherKey, Arc<Matcher>> {
     static C: OnceLock<Lru<MatcherKey, Arc<Matcher>>> = OnceLock::new();
     C.get_or_init(|| {
         Lru::single_shard(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
-            let bytes: usize = [&k.numbers, &k.short, &k.long]
-                .iter()
-                .flat_map(|vs| vs.iter())
-                .map(|v| v.len() + 8)
-                .sum();
-            bytes * MATCHER_WEIGHT_PER_BYTE + 65_536
+            matcher_weight(k)
         })
     })
+}
+
+/// (entries, bytes) of the matcher, presence and compiled-pattern caches.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    vec![
+        ("matchers", matchers().len(), matchers().bytes()),
+        ("presence", presence().len(), presence().bytes()),
+        ("patterns", rx_cache().len(), rx_cache().bytes()),
+    ]
 }
 
 impl Matcher {
@@ -461,6 +484,12 @@ impl Matcher {
         };
         if let Some(m) = matchers().get(&key) {
             return Ok(m);
+        }
+        let weight = matcher_weight(&key);
+        if weight > MATCHER_MAX_WEIGHT {
+            return Err(ScanError::refused(format!(
+                "value matcher too large to cache ({weight} bytes, at most {MATCHER_MAX_WEIGHT})"
+            )));
         }
         let codes = pattern(
             &key.numbers,

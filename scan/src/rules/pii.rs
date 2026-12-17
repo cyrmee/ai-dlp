@@ -62,6 +62,11 @@ fn pii_cache() -> &'static Lru<[u8; 32], Candidates> {
     })
 }
 
+/// (entries, bytes) of the personal-data cache.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    vec![("pii", pii_cache().len(), pii_cache().bytes())]
+}
+
 /// Forget the candidates cache (tests).
 pub fn clear_pii_cache() {
     pii_cache().clear();

@@ -14,6 +14,29 @@ pub const MAX_DEPTH: usize = 500;
 /// Python's `sys.get_int_max_str_digits()` default: `json.loads` fails on longer integers.
 pub const INT_MAX_STR_DIGITS: usize = 4300;
 
+thread_local! {
+    /// The limit in force on this thread (0: none).
+    static INT_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(INT_MAX_STR_DIGITS) };
+}
+
+/// Runs `f` with the integer digit limit `n` (the Python process's
+/// `sys.get_int_max_str_digits()`, 0 for none) on this thread.
+pub fn with_int_max_str_digits<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INT_MAX.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(INT_MAX.with(|c| c.replace(n)));
+    f()
+}
+
+/// The integer digit limit in force on this thread (0: none).
+pub fn int_max_str_digits() -> usize {
+    INT_MAX.with(|c| c.get())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     Null,
@@ -323,7 +346,8 @@ impl Parser<'_> {
                 .map_err(|_| JsonError::NotJson);
         }
         let digits = &text[int_start - start..int_end - start];
-        if digits.len() > INT_MAX_STR_DIGITS {
+        let limit = int_max_str_digits();
+        if limit != 0 && digits.len() > limit {
             return Err(JsonError::NotJson);
         }
         Ok(Node::Int(if neg && digits != "0" {

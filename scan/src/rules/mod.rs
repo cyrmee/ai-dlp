@@ -77,6 +77,18 @@ pub fn password_rules_cached(texts: &[Vec<u8>]) -> Result<Vec<Hit>, ScanError> {
     Ok(by_length(found))
 }
 
+/// (entries, bytes) of the password-rules, personal-data and loose-pattern caches.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    let mut out = vec![(
+        "passwords",
+        password_cache().len(),
+        password_cache().bytes(),
+    )];
+    out.extend(pii::cache_stats());
+    out.extend(loose::cache_stats());
+    out
+}
+
 /// Forget the password-rules cache (tests).
 pub fn clear_caches() {
     password_cache().clear();

@@ -570,6 +570,11 @@ fn audit_cache() -> &'static Lru<[u8; 32], Cached> {
     })
 }
 
+/// (entries, bytes) of the loose-pattern cache.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    vec![("audit", audit_cache().len(), audit_cache().bytes())]
+}
+
 /// Forget the audit cache (tests).
 pub fn clear_audit_cache() {
     audit_cache().clear();

@@ -81,6 +81,9 @@ impl std::fmt::Display for ScanError {
 #[derive(Debug, Default, Clone)]
 pub struct Notes {
     items: Vec<Vec<u8>>,
+    /// Every text `add` was called with, in order (kept or not): what a second identical
+    /// call sequence would add again (`redact` replays the notes of `texts_of`).
+    calls: Vec<Vec<u8>>,
 }
 
 impl Notes {
@@ -91,13 +94,33 @@ impl Notes {
     /// Python adds `text[:200]` unless `text` itself is already there (so a note longer than
     /// 200 characters is added again each time), and never beyond 20.
     pub fn add(&mut self, text: &[u8]) {
+        self.calls.push(text.to_vec());
         if self.items.len() < 20 && !self.items.iter().any(|n| n == text) {
             self.items.push(py_prefix(text, 200).to_vec());
         }
     }
 
+    /// A note as another notes list stored it (`text[:200]`, already without repeats there):
+    /// what `add(text)` did. A stored note of 200 characters may stand for a longer text,
+    /// which Python never finds among the notes: it is added again.
+    pub fn add_stored(&mut self, stored: &[u8]) {
+        if py_len(stored) >= 200 {
+            self.calls.push(stored.to_vec());
+            if self.items.len() < 20 {
+                self.items.push(stored.to_vec());
+            }
+        } else {
+            self.add(stored);
+        }
+    }
+
     pub fn items(&self) -> &[Vec<u8>] {
         &self.items
+    }
+
+    /// Every text `add` was called with so far, in order.
+    pub fn calls(&self) -> &[Vec<u8>] {
+        &self.calls
     }
 
     pub fn into_items(self) -> Vec<Vec<u8>> {
@@ -599,6 +622,11 @@ pub fn decoded_pairs(text: &[u8]) -> Result<Arc<[Pair]>, ScanError> {
     let hit: Arc<[Pair]> = Arc::from(out);
     cache.insert(key, hit.clone());
     Ok(hit)
+}
+
+/// (entries, bytes) of the decoded-base64 cache.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    vec![("decoded", decoded_cache().len(), decoded_cache().bytes())]
 }
 
 /// Forget the decoded-base64 cache (tests).

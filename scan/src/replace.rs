@@ -208,6 +208,11 @@ fn piece_cache() -> &'static Lru<PieceKey, PieceDone> {
     })
 }
 
+/// (entries, bytes) of the cache of rewritten pieces.
+pub fn cache_stats() -> Vec<(&'static str, usize, usize)> {
+    vec![("pieces", piece_cache().len(), piece_cache().bytes())]
+}
+
 /// Empties the cache of rewritten pieces (tests and benchmarks).
 pub fn clear_cache() {
     piece_cache().clear();
