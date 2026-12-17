@@ -161,9 +161,22 @@ def scan_module_refusal() -> str | None:
     return _scan_refusal
 
 
-def _source_digest() -> str:
-    """sha256 (hex) of this file's bytes: what scan/gen_patterns.py read the patterns from."""
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+def _read_source_digest() -> tuple[str | None, str | None]:
+    """(sha256 hex of this file's bytes, None), or (None, the error) when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), None
+    except OSError as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+# Read once, as this file is loaded: it describes the code that is running, whatever the
+# file on disk becomes later. scan/gen_patterns.py hashes the same bytes into the module.
+_source_hash, _source_error = _read_source_digest()
+
+
+def _source_digest() -> str | None:
+    """sha256 (hex) of the bytes of this file as it was loaded."""
+    return _source_hash
 
 
 def scan_module() -> types.ModuleType | None:
@@ -200,10 +213,7 @@ def scan_module() -> types.ModuleType | None:
                 sys.path.remove(lib)   # the entry inserted above (the first one)
             except ValueError:
                 pass
-        try:
-            digest = _source_digest()
-        except OSError:
-            digest = None
+        digest = _source_digest()
         if getattr(aidlp_scan, "VERSION", None) != VERSION:
             _scan_refusal = f"engine version {getattr(aidlp_scan, 'VERSION', None)}, this is {VERSION}"
             log.info("ai-dlp: scan engine is version %s, this is %s; using the Python scanner",
@@ -213,7 +223,10 @@ def scan_module() -> types.ModuleType | None:
                              f"this Python has {unicodedata.unidata_version}")
             log.info("ai-dlp: scan engine was built for Unicode %s, this Python has %s; using the Python scanner",
                      getattr(aidlp_scan, "UNIDATA_VERSION", None), unicodedata.unidata_version)
-        elif digest is None or getattr(aidlp_scan, "SOURCE_DIGEST", None) != digest:
+        elif digest is None:
+            _scan_refusal = f"could not read ai_dlp.py: {_source_error}"
+            log.info("ai-dlp: %s; using the Python scanner", _scan_refusal)
+        elif getattr(aidlp_scan, "SOURCE_DIGEST", None) != digest:
             _scan_refusal = "built from another ai_dlp.py"
             log.info("ai-dlp: scan engine was built from another ai_dlp.py (its SOURCE_DIGEST is %s, this file's is %s); "
                      "using the Python scanner", getattr(aidlp_scan, "SOURCE_DIGEST", None), digest)

@@ -10,15 +10,21 @@ import os
 import runpy
 import sys
 import time
+import uuid
 from pathlib import Path
 
 log = os.environ.get("AI_DLP_PROBE_LOG")
+# Unique per process: Windows reuses a freed PID, and a later probe must not overwrite the
+# files of an earlier one.
+tag = f"{os.getpid()}-{uuid.uuid4().hex}"
 
 
 def note(what: str) -> None:
     if log:
-        with open(f"{log}.{os.getpid()}.{what}", "w") as f:
+        tmp = f"{log}.{tag}.{what}.tmp"
+        with open(tmp, "w") as f:
             f.write(repr(time.time()))
+        os.replace(tmp, f"{log}.{tag}.{what}")      # a reader never sees an empty file
 
 
 note("start")

@@ -904,11 +904,12 @@ class MimeDecodeParity(unittest.TestCase):
 
 
 def probe_events(log):
-    """The events tests/probe_gitleaks.py recorded for `log`: (what, pid, time) tuples."""
+    """The events tests/probe_gitleaks.py recorded for `log`: (what, tag, time) tuples."""
     out = []
     for f in glob.glob(glob.escape(log) + ".*"):
-        pid, what = f[len(log) + 1:].split(".")
-        out.append((what, int(pid), float(Path(f).read_text())))
+        tag, what = f[len(log) + 1:].split(".")
+        if what in ("start", "end"):         # (not a .tmp being written)
+            out.append((what, tag, float(Path(f).read_text())))
     return out
 
 

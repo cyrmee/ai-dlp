@@ -3162,6 +3162,23 @@ class ScanModuleTests(unittest.TestCase):
             self.assertIsNone(dlp.scan_module())
         self.assertIn("another ai_dlp.py", dlp.scan_module_refusal())
 
+    def test_unreadable_source_has_its_own_reason(self):
+        self.fake()
+        saved = dlp._source_hash, dlp._source_error
+        self.addCleanup(lambda: (setattr(dlp, "_source_hash", saved[0]), setattr(dlp, "_source_error", saved[1])))
+        dlp._source_hash, dlp._source_error = None, "OSError: boom"
+        with self.assertLogs("ai-dlp", "INFO"):
+            self.assertIsNone(dlp.scan_module())
+        self.assertEqual(dlp.scan_module_refusal(), "could not read ai_dlp.py: OSError: boom")
+
+    def test_the_digest_is_taken_at_import(self):
+        """Not re-read from the disk: a file changed since the load does not change it."""
+        before = dlp._source_digest()
+        orig = Path.read_bytes
+        self.addCleanup(setattr, Path, "read_bytes", orig)
+        Path.read_bytes = lambda _p: (_ for _ in ()).throw(AssertionError("read again"))
+        self.assertEqual(dlp._source_digest(), before)
+
     def test_the_digest_is_of_this_files_bytes(self):
         import hashlib
         self.assertEqual(dlp._source_digest(), hashlib.sha256(Path(dlp.__file__).read_bytes()).hexdigest())
@@ -3715,7 +3732,9 @@ class EngineChoiceTests(unittest.TestCase):
                                   "(scan-engine = rust, scan-workers = 3, scan-memory = 512m)"))
         self.assertEqual(line("scan-engine = rust\n", None),
                          ("WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"))
-        for why in ("built from another ai_dlp.py", "engine version 0.0.0, this is 1", "ImportError: broken"):
+        for why in ("built from another ai_dlp.py", "engine version 0.0.0, this is 1", "ImportError: broken",
+                    "built for Unicode 1.0.0, this Python has 16.0.0",
+                    "could not read ai_dlp.py: OSError: boom"):
             self.assertEqual(line("scan-engine = rust\n", None, why),
                              ("WARN", f"scan-engine = rust but the Rust engine was refused ({why}): "
                                       "scans run in Python"))
