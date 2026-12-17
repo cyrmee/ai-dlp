@@ -1,12 +1,15 @@
 #!/bin/bash
 # Root helper: set one option in /etc/ai-dlp/options.conf (ai-dlp reveal, ai-dlp pii,
-# ai-dlp containers). Only known keys and well-formed values are written.
+# ai-dlp containers, ai-dlp workers, ai-dlp engine, ai-dlp scan-memory). Only known keys and
+# well-formed values are written, always to that file.
 set -euo pipefail
 key=${1:-}; value=${2:-}
 usage() {
   echo "usage: set-option reveal|containers|pii-<category> on|off" >&2
   echo "       set-option email-allow DOMAIN[,DOMAIN...]   (empty to clear)" >&2
   echo "       set-option scan-workers auto|0-16" >&2
+  echo "       set-option scan-engine auto|rust|python" >&2
+  echo "       set-option scan-memory auto|64M-16384M|1G-16G" >&2
   exit 2
 }
 case $key in
@@ -14,6 +17,18 @@ case $key in
     [[ $value =~ ^(on|off)$ ]] || usage ;;
   scan-workers)
     [[ $value =~ ^(auto|[0-9]|1[0-6])$ ]] || usage ;;
+  scan-engine)
+    [[ $value =~ ^(auto|rust|python)$ ]] || usage ;;
+  scan-memory)
+    # auto, or megabytes (64-16384) or gigabytes (1-16) with no leading zero, written as 512M, 2G
+    if [[ $value =~ ^([1-9][0-9]{0,4})([MmGg])$ ]]; then
+      n=${BASH_REMATCH[1]}
+      unit=${BASH_REMATCH[2]^^}
+      if [[ $unit == G ]]; then (( n <= 16 )) || usage; else (( n >= 64 && n <= 16384 )) || usage; fi
+      value=$n$unit
+    else
+      [[ $value == auto ]] || usage
+    fi ;;
   email-allow)
     value=${value,,}
     [[ $value =~ ^[a-z0-9.-]*(,[a-z0-9.-]+)*$ ]] || usage ;;

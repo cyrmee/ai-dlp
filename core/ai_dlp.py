@@ -155,21 +155,27 @@ _scan_module_lock = threading.Lock()
 
 def scan_module() -> types.ModuleType | None:
     """The aidlp_scan module (SCAN_LIB_DIR is searched first), imported once, or None with
-    one info line saying why not: missing, another version, or built for another Python's
-    Unicode tables."""
+    one info line saying why not: missing, failing to load, another version, or built for
+    another Python's Unicode tables. SCAN_LIB_DIR is on sys.path for the import only, so no
+    file there can stand in for another module later."""
     global _scan_module, _scan_module_tried
     with _scan_module_lock:
         if _scan_module_tried:
             return _scan_module
         _scan_module_tried = True
         lib = str(SCAN_LIB_DIR)
-        if not sys.path or sys.path[0] != lib:
-            sys.path.insert(0, lib)
+        sys.path.insert(0, lib)
         try:
             import aidlp_scan
-        except ImportError as e:
-            log.info("ai-dlp: scan engine not available (%s); using the Python scanner", e)
+        except Exception as e:   # missing, or broken in any way: the Python scanner does the work
+            log.info("ai-dlp: scan engine not available (%s: %s); using the Python scanner",
+                     type(e).__name__, str(e)[:200])
             return None
+        finally:
+            try:
+                sys.path.remove(lib)   # the entry inserted above (the first one)
+            except ValueError:
+                pass
         if getattr(aidlp_scan, "VERSION", None) != VERSION:
             log.info("ai-dlp: scan engine is version %s, this is %s; using the Python scanner",
                      getattr(aidlp_scan, "VERSION", None), VERSION)
@@ -561,7 +567,25 @@ def _known_option(key: str) -> str | None:
         return "a comma-separated list of domains"
     if key == "scan-workers":
         return "auto, or a number of worker processes from 0 to 16"
+    if key == "scan-engine":
+        return "auto, rust or python"
+    if key == "scan-memory":
+        return "auto, or a size from 64M to 16G"
     return None
+
+
+SCAN_MEMORY_MIN = 64 << 20
+SCAN_MEMORY_MAX = 16 << 30
+
+
+def parse_size(value: str) -> int | None:
+    """A size written as a number of megabytes or gigabytes ("512M", "2G"; the letter in
+    either case, no leading zero), in bytes; None for anything else or outside 64M-16G."""
+    digits, unit = value[:-1], value[-1:].upper()
+    if unit not in ("M", "G") or not (digits.isascii() and digits.isdigit()) or digits[0] == "0" or len(digits) > 9:
+        return None
+    size = int(digits) << (20 if unit == "M" else 30)
+    return size if SCAN_MEMORY_MIN <= size <= SCAN_MEMORY_MAX else None
 
 
 def option_problems(values: dict[str, str]) -> list[str]:
@@ -576,6 +600,10 @@ def option_problems(values: dict[str, str]) -> list[str]:
             out.append(f"option email-allow = {value!r}: expected {want}")
         elif key == "scan-workers" and not (value == "auto" or value.isdigit() and int(value) <= 16):
             out.append(f"option scan-workers = {value!r}: expected {want}")
+        elif key == "scan-engine" and value not in ("auto", "rust", "python"):
+            out.append(f"option scan-engine = {value!r}: expected {want}")
+        elif key == "scan-memory" and value != "auto" and parse_size(value) is None:
+            out.append(f"option scan-memory = {value!r}: expected {want}")
     return out
 
 
@@ -3600,6 +3628,131 @@ class WorkerPool:
             busy[i] -= 1
 
 
+# --- The Rust scan engine (aidlp_scan) --------------------------------------------------
+# With scan-engine = rust, requests are scanned by the compiled engine (scan/), on its own
+# threads, as many at once as its limits allow: it gives the same result as redact() for
+# every request it accepts. Whatever it cannot do exactly as redact() does (and any other
+# error, a panic included) is an engine error, and the request is scanned by the Python
+# engine instead, on the scanner thread: nothing is sent unscanned, and nothing blocked.
+MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: one per core, up to this)
+SCAN_MEMORY_AUTO_MIN = 256 << 20
+SCAN_MEMORY_AUTO_MAX = 1 << 30
+RUST_WAITERS = 64             # Python threads that wait for engine calls (not a limit on scans)
+_rust_missing_warned = False
+
+
+def scan_engine_choice(setting: str, module) -> str:
+    """The engine that scans: "rust" or "python", from the scan-engine option and the
+    aidlp_scan module (None: not available). auto is the Python engine for now."""
+    global _rust_missing_warned
+    if setting == "rust":
+        if module is not None:
+            return "rust"
+        if not _rust_missing_warned:
+            _rust_missing_warned = True
+            log.warning("ai-dlp: scan-engine = rust but the Rust engine is not available; scanning with Python")
+    return "python"
+
+
+def total_ram() -> int:
+    """The machine's memory in bytes (8 GiB where it cannot be read)."""
+    try:
+        n = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        if n > 0:
+            return n
+    except (AttributeError, ValueError, OSError):
+        pass
+    return 8 << 30
+
+
+def rust_scan_limits(options, cpu_count: int, total_ram: int) -> tuple[int, int]:
+    """(the most engine threads, the memory budget in bytes for scans in progress), from the
+    scan-workers and scan-memory options. scan-workers auto is one thread per core, up to
+    MAX_THREADS_CAP; N is N (at least 1). scan-memory auto is an eighth of the memory,
+    256 MiB to 1 GiB. A value that is not valid counts as auto."""
+    workers = options.get("scan-workers", "auto")
+    if workers.isascii() and workers.isdigit() and len(workers) <= 2 and int(workers) <= MAX_THREADS_CAP:
+        threads = max(1, int(workers))
+    else:
+        threads = max(1, min(cpu_count, MAX_THREADS_CAP))
+    budget = parse_size(options.get("scan-memory", "auto"))
+    if budget is None:
+        budget = min(max(total_ram // 8, SCAN_MEMORY_AUTO_MIN), SCAN_MEMORY_AUTO_MAX)
+    return threads, budget
+
+
+def _wtf8(text: str) -> bytes:
+    """A text as it crosses to the engine: surrogatepass UTF-8, an exact round trip for every str."""
+    return text.encode("utf-8", "surrogatepass")
+
+
+def _from_wtf8(data: bytes) -> str:
+    return data.decode("utf-8", "surrogatepass")
+
+
+class RustEngine:
+    """The aidlp_scan Engine, and the Python threads that wait for its calls. The engine's
+    calls block their caller until done (the GIL released): they are made from these
+    threads, never from the relay loop or the scanner thread. The engine's own pool decides
+    how many scans run at once."""
+
+    def __init__(self, module, max_threads: int, budget: int):
+        import concurrent.futures as cf
+        self.engine = module.Engine(marker_key(), MARKER_IDS, GITLEAKS_CMD, max_threads, budget,
+                                    gitleaks_timeout=float(GITLEAKS_TIMEOUT),
+                                    int_max_str_digits=sys.get_int_max_str_digits())
+        self.limits = (max_threads, budget)
+        self.pool = cf.ThreadPoolExecutor(RUST_WAITERS, thread_name_prefix="ai-dlp-rust")
+        log.info("ai-dlp: scanning with the Rust engine (up to %d threads, %d MB for scans in progress)",
+                 max_threads, budget >> 20)
+
+    def configure(self, max_threads: int, budget: int) -> None:
+        """New limits, from the next scan on (only when they changed)."""
+        if (max_threads, budget) != self.limits:
+            self.engine.configure(max_threads, budget)
+            self.limits = (max_threads, budget)
+            log.info("ai-dlp: Rust engine limits: up to %d threads, %d MB for scans in progress",
+                     max_threads, budget >> 20)
+
+    def stop(self) -> None:
+        self.pool.shutdown(wait=False)
+
+    async def redact(self, content: bytes, content_type: str, known, learned, allow, pii, ocr, scanner,
+                     gitleaks, notes: list, found: list, loose: list | None) -> tuple[bytes, Counter]:
+        """redact() by the engine: the same cleaned body, counts, notes, findings and marker
+        labels. Raises on any engine error; notes, found, loose and MARKER_LABELS are only
+        changed once the reply is complete."""
+        loop = asyncio.get_running_loop()
+        ctype = _wtf8(content_type)
+        media = await loop.run_in_executor(self.pool, self.engine.media_of, content, ctype)
+        # Images and PDFs are read by the proxy's OCR, on the scanner thread (its cache lives there).
+        ocr_notes: list[str] = []
+        media_text: dict[bytes, str] = {}
+        if media and ocr is not None and ocr.available:
+            media_text = await scanner.run(ocr_media(ocr, list(media), ocr_notes))
+        config, stamp = await scanner.call(gitleaks.current_config)
+        enabled, email_allow = pii
+        labels = sorted(MARKER_LABELS)   # this request's snapshot
+        args = (content, ctype, [_wtf8(k) for k in known], [(r, _wtf8(v)) for r, v in learned], set(allow),
+                sorted(enabled), list(email_allow), {k: _wtf8(t) for k, t in media_text.items()},
+                config, stamp, labels)
+        reply = await loop.run_in_executor(self.pool, lambda: self.engine.redact(
+            *args, ocr_notes=[_wtf8(n) for n in ocr_notes]))
+        cleaned, counts = reply["cleaned"], Counter(reply["counts"])
+        if not isinstance(cleaned, bytes):
+            raise TypeError(f"engine reply: cleaned is {type(cleaned).__name__}")
+        new_notes = [str(n) for n in reply["notes"]]
+        new_found = [(r, _from_wtf8(v)) for r, v in reply["found"]]
+        new_loose = [(r, _from_wtf8(v), _from_wtf8(h)) for r, v, h in reply["loose"]]
+        new_labels = list(reply["labels"])
+        MARKER_LABELS.update(new_labels)
+        notes.extend(n for n in new_notes if n not in notes)
+        found.extend(new_found)
+        if loose is not None:
+            loose.extend(new_loose)
+        return cleaned, counts
+
+
 def _release_memory() -> None:
     """Give the memory a big request needed back to the system after it is done (glibc
     keeps freed memory for reuse otherwise, so a worker stays at its largest request's
@@ -3680,6 +3833,7 @@ class AiDLP:
         self.gitleaks = Gitleaks()
         self.scanner = Scanner()
         self.workers = WorkerPool()
+        self._rust: RustEngine | None = None   # made at the first request it scans
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -3714,18 +3868,48 @@ class AiDLP:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
         log.info("ai-dlp %s running", VERSION)
-        self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
+        if self._engine() == "python":
+            self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
 
     def done(self) -> None:
         self.learned.save(force=True)
         self.workers.stop()
+        if self._rust is not None:
+            self._rust.stop()
+
+    def _engine(self) -> str:
+        """The engine that scans now: "rust" or "python" (scan-engine; read at every request)."""
+        setting = self.options.get("scan-engine", "auto")
+        return scan_engine_choice(setting, scan_module() if setting == "rust" else None)
+
+    def _rust_engine(self) -> RustEngine:
+        """The Rust engine, made on first use, with the limits the options give now."""
+        limits = rust_scan_limits(self.options, os.cpu_count() or 2, total_ram())
+        if self._rust is None:
+            self._rust = RustEngine(scan_module(), *limits)
+        else:
+            self._rust.configure(*limits)
+        return self._rust
 
     async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
                     loose: list | None, uid) -> tuple[bytes, Counter]:
-        """redact() in a worker process when there are workers, else on the scanner thread.
-        A worker that fails is replaced, and the request is scanned on the thread instead."""
+        """redact() by the Rust engine (scan-engine = rust), else in a worker process when
+        there are workers, else on the scanner thread. On an engine error the request is
+        scanned on the thread; a worker that fails is replaced, and the request is scanned on
+        the thread instead."""
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
+        if self._engine() == "rust":
+            self.workers.resize(0)
+            try:
+                return await self._rust_engine().redact(content, content_type, known, learned, allow, pii, self.ocr,
+                                                        self.scanner, self.gitleaks, notes, found, loose)
+            except Exception as e:
+                log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
+                            type(e).__name__, str(e)[:200])
+                notes.append(f"Rust scan engine failed ({type(e).__name__}); scanned by the Python engine")
+            return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
+                                                 learned=learned, allow=allow, found=found, loose=loose, pii=pii))
         self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
         if self.workers.workers:
             job = {"body": content, "known": known, "content_type": content_type, "learned": learned,

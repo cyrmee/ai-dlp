@@ -61,7 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
                     ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings,
-                    scan_worker_count)
+                    rust_scan_limits, scan_module, scan_worker_count, total_ram)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -746,6 +746,22 @@ def gitleaks_version(reported: str) -> str:
     return "(this build does not report its version)"
 
 
+def scan_engine_line(options) -> tuple[str, str]:
+    """The doctor's line on which engine scans requests, and with what limits."""
+    engine = options.get("scan-engine", "auto")
+    workers = options.get("scan-workers", "auto")
+    if engine == "rust":
+        if scan_module() is None:
+            return "WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"
+        threads, budget = rust_scan_limits(options, os.cpu_count() or 2, total_ram())
+        return "PASS", (f"scans run in the Rust engine: up to {threads} threads, {budget >> 20} MB for scans in "
+                        f"progress (scan-engine = {engine}, scan-workers = {workers}, "
+                        f"scan-memory = {options.get('scan-memory', 'auto')})")
+    n = scan_worker_count(workers)
+    return "PASS", (f"scans run in {n} worker process(es) (scan-engine = {engine})" if n
+                    else f"scans run in the proxy itself (scan-engine = {engine}, scan-workers = 0)")
+
+
 def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: bool = True):
     """Yield (level, message): PASS, WARN, FAIL or SKIP."""
     linux = sys.platform.startswith("linux")
@@ -810,10 +826,7 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
         enabled, allow = pii_settings(Options(conf / "options.conf"))
         names = [c for c, (rule, _) in PII_CATEGORIES.items() if rule in enabled]
         yield "PASS", "personal data redacted: " + (", ".join(names) or "none")
-        setting = Options(conf / "options.conf").get("scan-workers", "auto")
-        n = scan_worker_count(setting)
-        yield "PASS", (f"scans run in {n} worker process(es) (scan-workers = {setting})" if n
-                       else "scans run in the proxy itself (scan-workers = 0)")
+        yield scan_engine_line(Options(conf / "options.conf"))
     except Exception:
         pass
     if linux:

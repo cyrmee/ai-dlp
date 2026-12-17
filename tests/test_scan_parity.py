@@ -25,7 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
-from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
+from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY, suite, FakeOCR,  # noqa: E402
                         KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
                         matcher_edge_cases, media_cases, python_outcome, python_result, python_texts, replace_edge_cases,
                         rebuild_cases, rust_outcome, suite_cases, wtf8, from_wtf8)
@@ -2482,6 +2482,131 @@ class PerfParity(unittest.TestCase):
         self.check("contains_secret 2 KB value in 2 MB of one letter", [],
                    lambda: [self.p.contains_secret(wtf8(text), f) for f in forms],
                    lambda: [dlp.contains_secret(text, f.decode()) for f in forms])
+
+
+class ProxyEngineTests(unittest.TestCase):
+    """The proxy's request hook with scan-engine = rust: requests leave exactly as with the
+    Python engine, an engine error means the Python engine scans, and a gitleaks run that
+    hangs holds up only its own request."""
+
+    def setUp(self):
+        require_module()
+        suite.SECRETS.write_text("")
+        suite.DOMAINS.write_text("anthropic.com\n")
+        suite.EVENTS.unlink(missing_ok=True)
+        dlp.http = type("http", (), {"Response": suite.AddonHookTests.FakeResponse})
+        self.addCleanup(dlp.OPTIONS_FILE.unlink, missing_ok=True)
+        labels = set(dlp.MARKER_LABELS)
+        self.addCleanup(lambda: (dlp.MARKER_LABELS.clear(), dlp.MARKER_LABELS.update(labels)))
+        self.addons = []
+        self.addCleanup(lambda: [a.done() for a in self.addons])
+
+    def addon(self, options):
+        """A new proxy addon with these options and nothing learned yet."""
+        dlp.OPTIONS_FILE.write_text(options)
+        addon = dlp.AiDLP()
+        addon.learned = dlp.LearnedSecrets(Path(tempfile.mkdtemp(dir=suite.TMP)) / "learned.json")
+        self.addons.append(addon)
+        return addon
+
+    @staticmethod
+    def flow(body, ctype="application/json"):
+        return suite.AddonHookTests.Flow(suite.AddonHookTests.Req("api.anthropic.com", body, {"content-type": ctype}))
+
+    def send(self, addon, body, ctype="application/json"):
+        f = self.flow(body, ctype)
+        asyncio.run(addon.request(f))
+        return f.request._body
+
+    @staticmethod
+    def events():
+        return [json.loads(ln) for ln in suite.EVENTS.read_text().splitlines()] if suite.EVENTS.exists() else []
+
+    def test_whole_hook_parity(self):
+        """Corpus, fuzz and media bodies through addon.request with each engine: the same
+        bodies leave, with the same counts and notes in the event log, and the same marker
+        labels after."""
+        cases = corpus_cases()[::7][:12] + fuzz_cases(71, 12) + media_cases()[:6]
+        cases = [c for c in cases if c.id not in KNOWN_DIVERGENCES]
+        self.assertEqual(len(cases), 30)
+        ocr = FakeOCR({k: v for c in cases for k, v in c.media_text.items()})
+        start = set(dlp.MARKER_LABELS)
+        runs = {}
+        for engine in ("rust", "python"):
+            dlp.MARKER_LABELS.clear()
+            dlp.MARKER_LABELS.update(start)
+            suite.EVENTS.unlink(missing_ok=True)
+            addon = self.addon(f"scan-engine = {engine}\n")
+            addon.ocr = ocr
+            bodies = [self.send(addon, c.body, c.content_type) for c in cases]
+            events = [(e["action"], e.get("rules", {}), e.get("notes", [])) for e in self.events()]
+            runs[engine] = bodies, events, sorted(dlp.MARKER_LABELS)
+            self.assertEqual(addon._rust is not None, engine == "rust")
+        (rust_bodies, rust_events, rust_labels), (py_bodies, py_events, py_labels) = runs["rust"], runs["python"]
+        self.assertEqual(len(rust_events), len(cases))
+        for i, case in enumerate(cases):
+            self.assertEqual(rust_bodies[i], py_bodies[i], case.id)
+            self.assertEqual(rust_events[i], py_events[i], case.id)
+        self.assertEqual(rust_labels, py_labels)
+        self.assertTrue(any(b != c.body for b, c in zip(rust_bodies, cases)))       # not vacuous
+        self.assertTrue(any("removed an image/PDF" in n for _, _, ns in rust_events for n in ns))
+
+    def test_deep_nesting_falls_back(self):
+        """A body the engine refuses ([ a million deep) is scanned by Python, which fails too:
+        the built-in rules redact it, and the proxy and the engine carry on."""
+        listed = "lst" + uuid.uuid4().hex
+        suite.SECRETS.write_text(listed + "\n")
+        body = b"[" * 1_000_000 + b'"' + listed.encode() + b'"'
+        addon = self.addon("scan-engine = rust\n")
+        out = self.send(addon, body)
+        self.assertEqual(out, dlp._fallback_redact(body, [listed])[0])
+        self.assertNotIn(listed.encode(), out)
+        notes = self.events()[-1]["notes"]
+        self.assertIn("Rust scan engine failed (ValueError); scanned by the Python engine", notes)
+        self.assertTrue(any(n.startswith("scanner error (RecursionError)") for n in notes), notes)
+        text = "please use " + listed
+        out = self.send(addon, suite.body_of(text))
+        self.assertNotIn(listed.encode(), out)
+        self.assertNotIn("notes", self.events()[-1])       # the engine scanned this one
+
+    def test_hung_gitleaks_does_not_stall_others(self):
+        """Request A's gitleaks run sleeps 5 s; request B, started 0.2 s later, is done in
+        under 2 s while A is still being scanned."""
+        log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False, dir=suite.TMP)
+        log.close()
+        saved_env = {k: os.environ.get(k) for k in ("AI_DLP_PROBE_LOG", "AI_DLP_PROBE_SLEEP")}
+
+        def restore_env():
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore_env)
+        os.environ.update(AI_DLP_PROBE_LOG=log.name, AI_DLP_PROBE_SLEEP="5")
+        saved = dlp.GITLEAKS_CMD, dlp.GITLEAKS_TIMEOUT
+        self.addCleanup(lambda: setattr(dlp, "GITLEAKS_CMD", saved[0]) or setattr(dlp, "GITLEAKS_TIMEOUT", saved[1]))
+        dlp.GITLEAKS_CMD, dlp.GITLEAKS_TIMEOUT = GitleaksParity.PROBE, 10
+        addon = self.addon("scan-engine = rust\nscan-workers = 4\n")
+        a = self.flow(suite.body_of("sleep-now " + uuid.uuid4().hex))
+        b = self.flow(suite.body_of("a small one " + uuid.uuid4().hex))
+
+        async def both():
+            t0 = time.monotonic()
+            first = asyncio.ensure_future(addon.request(a))
+            await asyncio.sleep(0.2)
+            t1 = time.monotonic()
+            await addon.request(b)
+            b_took, a_running = time.monotonic() - t1, not first.done()
+            await first
+            return b_took, a_running, time.monotonic() - t0
+        b_took, a_running, a_took = asyncio.run(both())
+        self.assertLess(b_took, 2.0)
+        self.assertTrue(a_running)
+        self.assertGreaterEqual(a_took, 5.0)
+        self.assertIsNotNone(addon._rust)
+        self.assertEqual([e.get("notes") for e in self.events()], [None, None])     # both scanned by the engine
+        self.assertTrue(any(ln.startswith("start ") for ln in Path(log.name).read_text().splitlines()))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

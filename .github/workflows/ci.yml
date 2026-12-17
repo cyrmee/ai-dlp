@@ -83,6 +83,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --disable-pip-version-check cryptography
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: build the scan engine module
+        run: python scan/build.py
       - name: gitleaks ${{ env.GITLEAKS_VERSION }}
         run: |
           tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
@@ -105,6 +113,18 @@ jobs:
               --baseline tests/corpus/baseline.json --json corpus.json 2>&1 | tee corpus.log \
             || { python .github/annotate.py "detection corpus" corpus.log 40; exit 1; }
           python -c "import json; s=json.load(open('corpus.json'))['summary']; print(f\"### Detection corpus\\n- recall {s['recall']:.1%} of {s['secret_cases']} secret cases\\n- clean cases unchanged {s['clean_pass']:.1%} of {s['clean_cases']}\")" >> "$GITHUB_STEP_SUMMARY"
+      # The same corpus through the Rust scan engine (scan-engine = rust): the same result
+      # for every case as the Python engine's above, not just the same rates.
+      - name: detection corpus, Rust engine (real gitleaks)
+        shell: bash
+        env:
+          AI_DLP_LIB_DIR: scan/dist
+        run: |
+          set -o pipefail
+          python -I tests/corpus_score.py --engine rust --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
+              --baseline tests/corpus/baseline.json --json corpus-rust.json 2>&1 | tee corpus-rust.log \
+            || { python .github/annotate.py "detection corpus (Rust engine)" corpus-rust.log 40; exit 1; }
+          python -c "import json, sys; a, b = (json.load(open(f))['results'] for f in ('corpus.json', 'corpus-rust.json')); sys.exit(a != b and 'the Rust engine differs from the Python engine on the corpus')"
 
   shell-scripts:
     runs-on: ubuntu-latest
@@ -118,6 +138,25 @@ jobs:
                    packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh; do
             bash -n "$f" && echo "ok  $f"
           done
+      # set-option runs as root and writes only /etc/ai-dlp/options.conf (never a path it is
+      # given): checked here on the runner's own file.
+      - name: set-option accepts and refuses scan settings
+        run: |
+          set -euo pipefail
+          f=/etc/ai-dlp/options.conf
+          sudo install -d /etc/ai-dlp
+          sudo bash linux/set-option scan-memory 512M
+          sudo bash linux/set-option scan-engine rust
+          grep -qx 'scan-memory = 512M' "$f" && grep -qx 'scan-engine = rust' "$f"
+          for bad in "scan-memory 1T" "scan-engine go" "scan-memory 63M" "scan-memory 17G"; do
+            code=0
+            sudo bash linux/set-option $bad 2> usage.txt || code=$?
+            test "$code" -eq 2 && grep -q '^usage: set-option' usage.txt || { echo "::error::set-option $bad: exit $code"; exit 1; }
+          done
+          sudo bash linux/set-option scan-memory 2g
+          grep -qx 'scan-memory = 2G' "$f" && grep -qx 'scan-engine = rust' "$f"
+          test "$(grep -c '^scan-memory' "$f")" -eq 1
+          cat "$f"
       - name: shellcheck (errors only)
         run: |
           shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
