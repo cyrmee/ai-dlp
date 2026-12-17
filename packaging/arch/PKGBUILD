@@ -6,11 +6,16 @@ pkgname=ai-dlp
 pkgver=0.5.1
 pkgrel=1
 pkgdesc="Local proxy that redacts secrets and personal IDs from traffic to AI services"
-arch=('any')
+arch=('x86_64' 'aarch64')   # the Rust scan engine is built for the machine
 url="https://github.com/cyrmee/ai-dlp"
 license=('MIT')
 depends=('python' 'mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
          'nftables' 'p11-kit' 'acl' 'polkit')
+makedepends=('rust')
+# makepkg's LTO puts -flto=auto in CFLAGS, which the C parts of the scan engine (PCRE2,
+# mimalloc) are compiled with: their objects are then GCC bitcode that the Rust link leaves
+# out, and the module fails to load (undefined symbol: mi_free).
+options=('!lto')
 optdepends=('omarchy-shell: bar widget (copy /usr/share/ai-dlp/omarchy/ai-dlp.widget to ~/.config/omarchy/plugins)'
             'openssh: checks team policy signatures (ai-dlp team)')
 install=ai-dlp.install
@@ -18,8 +23,18 @@ install=ai-dlp.install
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')  # the release workflow puts the real checksum in the AUR copy
 
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  # The Rust scan engine, for the Python the proxy runs: the module is checked against that
+  # Python's Unicode tables when it loads (it falls back to Python scans after a Python
+  # upgrade, until this package is rebuilt). PCRE2's build settings: scan/.cargo/config.toml.
+  # No bytecode: the generators import core/ai_dlp.py, which package() copies.
+  PYTHONDONTWRITEBYTECODE=1 CARGO_TARGET_DIR="$srcdir/target" /usr/bin/python3 scan/build.py --python /usr/bin/python3 --out "$srcdir/lib"
+}
+
 package() {
   cd "$srcdir/$pkgname-$pkgver"
+  install -Dm644 "$srcdir/lib/aidlp_scan.abi3.so" "$pkgdir/usr/lib/ai-dlp/aidlp_scan.abi3.so"
   install -d "$pkgdir/usr/share/ai-dlp"
   cp -r core linux omarchy README.md LICENSE "$pkgdir/usr/share/ai-dlp/"
   chmod 755 "$pkgdir/usr/share/ai-dlp/linux/"{install.sh,uninstall.sh,ai-dlp,ai-dlp-secrets,merge-secrets,harvest,allow-values,set-option,firewall-up,renew-ca,team-set}

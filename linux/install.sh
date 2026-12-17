@@ -90,6 +90,38 @@ else
   rm -f /etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf
 fi
 
+step "Rust scan engine (/usr/lib/ai-dlp, used when scan-engine is auto or rust)"
+# Packages ship it built (their copy of this script has no scan/ next to it). From a
+# checkout it is built here with the user's own Rust (as the user who ran sudo, never as
+# root when there is one) for the Python the proxy runs.
+LIBDIR=/usr/lib/ai-dlp
+if [[ ${AI_DLP_PACKAGED:-0} == 1 || ${AI_DLP_NO_PACMAN:-0} == 1 || ! -f $SRC/../scan/build.py ]]; then
+  [[ -f $LIBDIR/aidlp_scan.abi3.so ]] && echo "Installed by the package." \
+    || echo "Not in this package: scans run in Python."
+else
+  builder=${SUDO_USER:-root}
+  bhome=$(getent passwd "$builder" | cut -d: -f6)
+  as_builder() {   # rustup puts cargo in ~/.cargo/bin, which sudo's PATH leaves out
+    runuser -u "$builder" -- env -i HOME="$bhome" USER="$builder" LANG=C.UTF-8 \
+      PATH="$bhome/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  }
+  if [[ -n $bhome ]] && as_builder sh -c 'command -v cargo' >/dev/null; then
+    echo "Building it with $(as_builder cargo --version) as $builder (a few minutes the first time)"
+    out=$(as_builder mktemp -d)
+    if as_builder "$PY" -I "$SRC/../scan/build.py" --python "$PY" --out "$out" \
+       && install -Dm644 "$out/aidlp_scan.abi3.so" "$LIBDIR/aidlp_scan.abi3.so"; then
+      echo "Installed $LIBDIR/aidlp_scan.abi3.so"
+    else
+      rm -f "$LIBDIR/aidlp_scan.abi3.so"   # never an older build of another version
+      echo "WARNING: the Rust engine did not build (above): scans run in Python." >&2
+    fi
+    rm -rf "$out"
+  else
+    rm -f "$LIBDIR/aidlp_scan.abi3.so"
+    echo "Rust engine not built (no cargo): scans run in Python"
+  fi
+fi
+
 step "Chrome/Chromium: no QUIC and no Encrypted Client Hello (both would hide or skip the proxy)"
 for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
   install -Dm644 "$CORE/chrome-policy.json" "$dir/ai-dlp.json"

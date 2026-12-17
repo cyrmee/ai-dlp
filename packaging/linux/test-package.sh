@@ -4,6 +4,8 @@
 # Uses podman if present, else docker (CI). Installs the package, checks the proxy, CA,
 # routing and redaction (`ai-dlp test`, as an ordinary user), reinstalls it (the CA must be
 # kept), removes it and checks nothing is left. The container is removed afterwards.
+# The Rust scan engine (/usr/lib/ai-dlp/aidlp_scan.abi3.so) is checked with the packaged
+# Python (scan-smoke.py), and `ai-dlp doctor` must report it once scan-engine = rust.
 # SKIP_SELFTEST=1 skips `ai-dlp test`: on a machine that itself runs ai-dlp, the
 # container's traffic to Anthropic is re-signed by that host's proxy, which it does not trust.
 set -euo pipefail
@@ -11,6 +13,7 @@ set -euo pipefail
 IMAGE=${1:?usage: test-package.sh IMAGE PACKAGE}
 PKG=$(cd "$(dirname "${2:?usage: test-package.sh IMAGE PACKAGE}")" && pwd)/$(basename "$2")
 ENGINE=$(command -v podman || command -v docker)
+HERE=$(cd "$(dirname "$0")" && pwd)
 name="ai-dlp-test-$$"
 work=$(mktemp -d)
 cleanup() { "$ENGINE" rm -f "$name" >/dev/null 2>&1 || true; "$ENGINE" rmi -f "$name-img" >/dev/null 2>&1 || true; rm -rf "$work"; }
@@ -62,12 +65,20 @@ runuser -u tester -- ai-dlp check-config
 nft list table inet ai_dlp_guard >/dev/null
 /usr/local/lib/ai-dlp/set-option containers on && nft list chain inet ai_dlp prerouting_nat >/dev/null
 /usr/local/lib/ai-dlp/set-option containers off && ! nft list chain inet ai_dlp prerouting_nat >/dev/null 2>&1'
+step "the Rust scan engine, with the packaged Python"
+"$ENGINE" exec -i "$name" /opt/ai-dlp/venv/bin/python -I - /etc/ai-dlp /usr/lib/ai-dlp /opt/ai-dlp/bin/gitleaks \
+  < "$HERE/scan-smoke.py"
+run_in 'set -ex
+/usr/local/lib/ai-dlp/set-option scan-engine rust
+ai-dlp doctor > /root/doctor.txt || true   # the live test can fail here (SKIP_SELFTEST); this line cannot
+cat /root/doctor.txt
+grep -E "^ +PASS +scans run in the Rust engine: " /root/doctor.txt'
 step "reinstall keeps the CA"
 run_in "systemctl disable --now ai-dlp-firewall; sha256sum /etc/ai-dlp/ca.pem > /root/ca.sum; $reinstall$file && sha256sum -c /root/ca.sum"
 step "remove"
 run_in "$remove"
 run_in 'set -x
-left=$(ls -d /opt/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /usr/local/bin/ai-dlp /etc/systemd/system/ai-dlp* \
+left=$(ls -d /opt/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /usr/lib/ai-dlp /usr/local/bin/ai-dlp /etc/systemd/system/ai-dlp* \
              /usr/local/share/ca-certificates/ai-dlp.crt 2>/dev/null)
 test -z "$left" || { echo "left behind: $left"; exit 1; }
 if id ai-dlp 2>/dev/null; then echo "user ai-dlp left behind"; exit 1; fi

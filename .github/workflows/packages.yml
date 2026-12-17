@@ -5,6 +5,8 @@ name: packages
 #   macOS    .pkg (arm64, x86_64)
 #   Windows  .msi (x64)
 # Each package carries its own Python, mitmproxy and gitleaks (packaging/runtime.env).
+# The Linux packages also carry the Rust scan engine, built in a manylinux_2_28 container
+# (glibc 2.28) with rustup at RUST_VERSION; see packaging/linux/build-in-container.sh.
 # Called by ci.yml (pull requests and main, unsigned) and release.yml (tags, with the
 # signing secrets); can be run by hand.
 #
@@ -38,6 +40,7 @@ jobs:
           check macos/install.sh "^UV_VERSION=$UV_VERSION$" "uv $UV_VERSION"
           check windows/install.ps1 "^\\\$MitmproxyVersion = '$MITMPROXY_VERSION'" "mitmproxy $MITMPROXY_VERSION"
           check windows/install.ps1 "^\\\$GitleaksVersion  = '$GITLEAKS_VERSION'" "gitleaks $GITLEAKS_VERSION"
+          check scan/rust-toolchain.toml "^channel = \"$RUST_VERSION\"$" "rust $RUST_VERSION"
           exit $fail
 
   linux-build:
@@ -50,8 +53,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-      - name: build .deb and .rpm
-        run: sudo packaging/linux/build.sh ${{ matrix.arch }} dist
+      # build.sh runs as root in a quay.io/pypa/manylinux_2_28 container (docker, or podman
+      # when present), never on the runner: it installs Rust (RUST_VERSION) there itself and
+      # builds the scan engine against glibc 2.28, so the module loads on Debian 12.
+      - name: build .deb and .rpm (in a manylinux_2_28 container)
+        run: packaging/linux/build-in-container.sh ${{ matrix.arch }} dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
