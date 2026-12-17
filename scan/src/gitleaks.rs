@@ -7,12 +7,13 @@
 
 use crate::cache::Lru;
 use crate::json::{self, Node};
+use crate::pool::PASS_LIMIT;
 use crate::pypatterns as pp;
 use crate::pyre::Rx;
 use crate::text::{py_chars, py_len, py_utf8, PyChar};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -141,6 +142,11 @@ impl std::fmt::Display for GitleaksError {
 /// a small request's run would otherwise wait behind every chunk of the big requests in
 /// progress (tens of seconds when 20 conversations of 8 MB arrive at once), holding an
 /// engine thread all along.
+///
+/// Other acquirers are served in arrival order, and the oldest of them is owed its turn once
+/// it has waited `PASS_LIMIT` (as in the pool): then it takes the next free slot, ahead of
+/// any urgent one. A steady stream of small requests cannot keep a big one's chunks waiting
+/// (each wait counts toward the proxy's deadline for the whole request).
 struct Limit {
     state: Mutex<LimitState>,
     cv: Condvar,
@@ -149,6 +155,18 @@ struct Limit {
 struct LimitState {
     free: usize,
     urgent_waiting: usize,
+    /// The other acquirers waiting, oldest first: (ticket, since when).
+    queue: VecDeque<(u64, Instant)>,
+    next_ticket: u64,
+}
+
+impl LimitState {
+    /// The oldest non-urgent waiter has waited past `PASS_LIMIT`.
+    fn owed(&self, now: Instant) -> bool {
+        self.queue
+            .front()
+            .is_some_and(|&(_, since)| now.duration_since(since) > PASS_LIMIT)
+    }
 }
 
 struct Permit<'a>(&'a Limit);
@@ -159,6 +177,8 @@ impl Limit {
             state: Mutex::new(LimitState {
                 free: n,
                 urgent_waiting: 0,
+                queue: VecDeque::new(),
+                next_ticket: 0,
             }),
             cv: Condvar::new(),
         }
@@ -172,14 +192,35 @@ impl Limit {
         let mut st = self.lock();
         if urgent {
             st.urgent_waiting += 1;
-            while st.free == 0 {
+            while st.free == 0 || st.owed(Instant::now()) {
                 st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.urgent_waiting -= 1;
         } else {
-            while st.free == 0 || st.urgent_waiting > 0 {
-                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            let ticket = st.next_ticket;
+            st.next_ticket += 1;
+            let since = Instant::now();
+            st.queue.push_back((ticket, since));
+            loop {
+                let now = Instant::now();
+                let first = st.queue.front().is_some_and(|&(t, _)| t == ticket);
+                if first && st.free > 0 && (st.urgent_waiting == 0 || st.owed(now)) {
+                    break;
+                }
+                st = if first && !st.owed(now) {
+                    // woken when it is owed its turn, if no slot frees up before
+                    let owed_at = since + PASS_LIMIT + Duration::from_millis(1);
+                    self.cv
+                        .wait_timeout(st, owed_at.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                } else {
+                    self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+                };
             }
+            st.queue.pop_front();
+            // the next one is first now, and urgent waiters may go again
+            self.cv.notify_all();
         }
         st.free -= 1;
         Permit(self)
@@ -189,7 +230,7 @@ impl Limit {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         self.0.lock().free += 1;
-        // every waiter looks: an urgent one, if any, takes the slot
+        // every waiter looks: an urgent one, if any, takes the slot, unless an owed one does
         self.0.cv.notify_all();
     }
 }
@@ -586,6 +627,59 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(*order.lock().unwrap(), ["small", "large"]);
+    }
+
+    #[test]
+    fn urgent_waiters_cannot_starve_a_large_one() {
+        // Three threads take the only slot in turn, urgently, for 30 ms each, so an urgent
+        // waiter is always there. The large one waiting among them gets its turn once it has
+        // waited PASS_LIMIT: it acquires while the stream still runs, with urgent
+        // acquisitions after it, not only once the stream stops (after 6 s).
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let large_done = Arc::new(AtomicBool::new(false));
+        let stop_at = Instant::now() + Duration::from_secs(6);
+        let streams: Vec<_> = (0..3)
+            .map(|k| {
+                let (limit, order, done) = (limit.clone(), order.clone(), large_done.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5 * k));
+                    let mut n = 0;
+                    // a few more after the large one, to show the stream was still running
+                    while n < 200 && Instant::now() < stop_at {
+                        let _p = limit.acquire(true);
+                        order.lock().unwrap().push("small");
+                        std::thread::sleep(Duration::from_millis(30));
+                        if done.load(Ordering::SeqCst) {
+                            n += 1;
+                            if n >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = Instant::now();
+        {
+            let _p = limit.acquire(false);
+            order.lock().unwrap().push("large");
+            large_done.store(true, Ordering::SeqCst);
+        }
+        let waited = waited.elapsed();
+        for s in streams {
+            s.join().unwrap();
+        }
+        let order = order.lock().unwrap().clone();
+        let at = order.iter().position(|&o| o == "large").unwrap();
+        assert!(at > 0, "the urgent ones went first at all");
+        assert!(
+            order[at + 1..].contains(&"small"),
+            "the large one waited for the urgent stream to stop ({waited:?})"
+        );
+        assert!(waited < PASS_LIMIT * 2, "waited {waited:?}");
     }
 
     #[test]
