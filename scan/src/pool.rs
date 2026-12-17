@@ -11,9 +11,10 @@
 //!   `IDLE_EXIT` exits, down to `MIN_THREADS`. When `max_threads` is lowered, running jobs
 //!   go on; the surplus threads exit as their jobs end (and idle ones at once).
 //! - **Admission.** A job is admitted when fewer than `max_threads` jobs are admitted and
-//!   either none is, or the costs of the admitted jobs plus its own fit in the budget. A job
-//!   costing more than the whole budget thus runs alone, once nothing else runs. Nothing is
-//!   ever refused, and a caller waits for as long as it takes, with no deadline.
+//!   either none is, or the costs of the admitted jobs plus its own fit in the budget; for
+//!   a large job, in the budget less `SMALL_RESERVE`, which large jobs leave to small ones.
+//!   A job costing more than the whole budget thus runs alone, once nothing else runs.
+//!   Nothing is ever refused, and a caller waits for as long as it takes, with no deadline.
 //! - **Order.** Small jobs keep their arrival order among themselves, as large ones do. The
 //!   next job admitted is the oldest small one if it fits and the oldest large one arrived
 //!   before it is not owed its turn (below), so a free thread or free budget goes to a small
@@ -24,6 +25,12 @@
 //!   is owed its turn, and no small job passes it until it has started (the jobs admitted
 //!   drain, and it fits, or runs alone). The next large job then becomes the oldest, with
 //!   no clock yet. A small job thus waits for at most one large job's turn.
+//!   Except while the large jobs admitted alone keep it out: their costs plus its own are
+//!   over the budget (and some are admitted). Then small jobs are not what it waits for,
+//!   and they still pass it, as long as they leave a thread for it. (Otherwise, with 20
+//!   conversations of 8 MB at once, every small request waited for a large scan to end,
+//!   tens of seconds.) Once a large job ends and it would fit but for the small jobs, they
+//!   stop passing it, and it starts as soon as those admitted have drained.
 //! - **Spawn failure.** If a thread cannot be started, the admitted job waits for one of the
 //!   threads the pool has. A pool with no thread at all refuses the job with
 //!   `ScanError("could not start an engine thread: <reason>")`.
@@ -52,6 +59,10 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(60);
 pub const THREAD_STACK: usize = 16 << 20;
 /// How long small jobs may go on overtaking a large job, from the first time one passed it.
 pub const PASS_LIMIT: Duration = Duration::from_secs(1);
+/// The part of the budget large jobs leave to small ones: what 8 small jobs cost at most.
+/// Large jobs that fill the budget (6 conversations of 8 MB in 256 MiB) otherwise leave no
+/// room for a 1 MiB small one, which then waits for a large scan to end.
+pub const SMALL_RESERVE: usize = 8 * (crate::COST_FACTOR * crate::SMALL_BODY + crate::COST_BASE);
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
@@ -75,9 +86,12 @@ struct State {
     running: usize,
     /// The costs of the jobs admitted (ready or running).
     in_flight: usize,
+    /// The large jobs admitted, and their costs.
+    large_admitted: usize,
+    large_in_flight: usize,
     waiting: VecDeque<Waiting>,
-    /// Admitted jobs, with their cost, for an idle thread to take.
-    ready: VecDeque<(usize, Task)>,
+    /// Admitted jobs, with their cost and size, for an idle thread to take.
+    ready: VecDeque<(Charge, Task)>,
     spawned: usize,
     spawn_error: Option<String>,
     closed: bool,
@@ -160,11 +174,55 @@ fn spawn(st: &mut State, shared: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
-/// `in_flight` with the job at `i` admitted, if it may be: nothing admitted, or it fits.
+/// What an admitted job holds until it ends.
+#[derive(Clone, Copy)]
+struct Charge {
+    cost: usize,
+    small: bool,
+}
+
+impl State {
+    fn charge(&mut self, c: Charge) {
+        if !c.small {
+            self.large_admitted += 1;
+            self.large_in_flight += c.cost;
+        }
+    }
+
+    fn release(&mut self, c: Charge) {
+        self.in_flight -= c.cost;
+        if !c.small {
+            self.large_admitted -= 1;
+            self.large_in_flight -= c.cost;
+        }
+    }
+
+    /// The waiting large job at `l` would not fit even with no small job admitted, and a
+    /// small job admitted now leaves a thread for it.
+    fn kept_out_by_large(&self, l: usize) -> bool {
+        self.large_admitted > 0
+            && self.large_in_flight.saturating_add(self.waiting[l].cost) > self.limit(false)
+            && self.admitted() + 1 < self.max_threads
+    }
+
+    /// What the admitted jobs may cost in all once a job of this size is admitted: the
+    /// budget, less `SMALL_RESERVE` for a large one.
+    fn limit(&self, small: bool) -> usize {
+        if small {
+            self.budget
+        } else {
+            self.budget.saturating_sub(SMALL_RESERVE)
+        }
+    }
+}
+
+/// `in_flight` with the job at `i` admitted, if it may be: nothing admitted, or it fits
+/// (a large job within the budget less `SMALL_RESERVE`).
 fn fits(st: &State, i: usize) -> Option<usize> {
+    let w = &st.waiting[i];
     st.in_flight
-        .checked_add(st.waiting[i].cost)
-        .filter(|&total| st.admitted() == 0 || total <= st.budget)
+        .checked_add(w.cost)
+        .filter(|&total| st.admitted() == 0 || total <= st.limit(w.small))
 }
 
 /// Moves the waiting jobs that may start to the ready queue (see the module's doc).
@@ -176,11 +234,13 @@ fn admit(st: &mut State) {
         let (i, total) = match (small, large) {
             (None, None) => return,
             // a large job is the oldest: a small one that fits passes it, unless it is owed
+            // (and not kept out by the large jobs admitted)
             (Some(s), Some(l)) if l < s => {
                 let owed = st.waiting[l]
                     .overtaken_at
                     .is_some_and(|t| now.duration_since(t) > PASS_LIMIT);
-                match fits(st, s).filter(|_| !owed) {
+                let may_pass = !owed || st.kept_out_by_large(l);
+                match fits(st, s).filter(|_| may_pass) {
                     Some(total) => {
                         st.waiting[l].overtaken_at.get_or_insert(now);
                         (s, total)
@@ -199,7 +259,12 @@ fn admit(st: &mut State) {
         };
         let w = st.waiting.remove(i).expect("index in range");
         st.in_flight = total;
-        st.ready.push_back((w.cost, w.task));
+        let charge = Charge {
+            cost: w.cost,
+            small: w.small,
+        };
+        st.charge(charge);
+        st.ready.push_back((charge, w.task));
     }
 }
 
@@ -217,8 +282,8 @@ fn dispatch(st: &mut State, shared: &Arc<Shared>) {
         if st.threads == 0 && !st.ready.is_empty() {
             // No thread to run them: dropping a job drops its result channel, and its caller
             // gets the spawn error. The jobs waiting behind are admitted, and refused, in turn.
-            while let Some((cost, task)) = st.ready.pop_front() {
-                st.in_flight -= cost;
+            while let Some((charge, task)) = st.ready.pop_front() {
+                st.release(charge);
                 drop(task);
             }
             continue;
@@ -234,7 +299,7 @@ fn worker(shared: Arc<Shared>) {
     let mut st = shared.lock();
     loop {
         let idle_since = Instant::now();
-        let (cost, task) = loop {
+        let (charge, task) = loop {
             if let Some(job) = st.ready.pop_front() {
                 break job;
             }
@@ -267,7 +332,7 @@ fn worker(shared: Arc<Shared>) {
         let _ = catch_unwind(AssertUnwindSafe(task));
         st = shared.lock();
         st.running -= 1;
-        st.in_flight -= cost;
+        st.release(charge);
         st.idle += 1;
         // the jobs this one held back; a surplus thread exits on its way back to idle
         dispatch(&mut st, &shared);
@@ -296,6 +361,8 @@ impl Pool {
                     idle: 0,
                     running: 0,
                     in_flight: 0,
+                    large_admitted: 0,
+                    large_in_flight: 0,
                     waiting: VecDeque::new(),
                     ready: VecDeque::new(),
                     spawned: 0,
@@ -906,6 +973,61 @@ mod tests {
             pool.stats().in_flight_bytes == 0
         });
         assert_eq!(pool.submit(90 * MIB, false, || 5).unwrap(), 5);
+    }
+
+    #[test]
+    fn small_jobs_pass_a_large_one_the_large_ones_keep_out() {
+        // Two large jobs run for 3 s and a third waits for budget (3 x 40 of 100 MiB): it is
+        // owed its turn after PASS_LIMIT, but small jobs are not what keeps it out, so they
+        // go on passing it; it starts as soon as a large one ends.
+        let pool = Arc::new(Pool::new(4, 100 * MIB).unwrap());
+        let log = log();
+        let mut larges: Vec<_> = (0..2)
+            .map(|i| submit(&pool, &log, i, 40 * MIB, false, 3000))
+            .collect();
+        wait_until("2 large jobs to run", || pool.stats().busy == 2);
+        larges.push(submit(&pool, &log, 2, 40 * MIB, false, 10));
+        wait_until("the third to wait", || pool.stats().queued == 1);
+        let mut waits = Vec::new();
+        for n in 0..120 {
+            let t = Instant::now();
+            pool.submit(MIB, true, job(&log, 1000 + n, 5)).unwrap();
+            waits.push(t.elapsed());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        join_all(larges);
+        let worst = waits.iter().max().unwrap();
+        assert!(
+            *worst < Duration::from_millis(500),
+            "a small job waited {worst:?}"
+        );
+        let first_end = span(&log, 0).end.min(span(&log, 1).end);
+        let third = span(&log, 2);
+        assert!(third.start >= first_end);
+        assert!(
+            third.start - first_end < Duration::from_millis(300),
+            "the third large job started {:?} after a large one ended",
+            third.start - first_end
+        );
+    }
+
+    #[test]
+    fn large_jobs_leave_room_for_small_ones() {
+        // Two large jobs of 49.5 MiB would fill a 100 MiB budget to within 1 MiB: they run
+        // one after the other instead, and a small job starts at once.
+        let pool = Arc::new(Pool::new(4, 100 * MIB).unwrap());
+        let log = log();
+        let large = 50 * MIB - MIB / 2;
+        let a = submit(&pool, &log, 0, large, false, 600);
+        wait_until("A to start", || pool.stats().busy == 1);
+        let b = submit(&pool, &log, 1, large, false, 600);
+        wait_until("B to wait", || pool.stats().queued == 1);
+        let c = submit(&pool, &log, 2, MIB, true, 10);
+        join_all(vec![a, b, c]);
+        let (a, b, c) = (span(&log, 0), span(&log, 1), span(&log, 2));
+        assert!(c.end <= a.end, "the small job waited for a large one");
+        assert!(b.start >= a.end, "the large jobs left no room");
+        assert!(SMALL_RESERVE < 10 * MIB);
     }
 
     #[test]
