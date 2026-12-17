@@ -1,6 +1,7 @@
 <!--
   WiX v5 source for the ai-dlp MSI (built by build-msi.ps1, which passes Version and
-  PayloadDir: C:\Program Files\ai-dlp with the bundled runtime and src\).
+  PayloadDir: C:\Program Files\ai-dlp with the bundled runtime, the Rust scan engine in
+  lib\ and src\).
 
   The MSI lays the files down; windows\install.ps1 -Bundled (run as SYSTEM after the files
   are in place) makes the CA, trusts it, sets the browser policies and registers the proxy
@@ -23,14 +24,23 @@
     <Property Id="ARPNOREPAIR" Value="1" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="ai-dlp" />
+      <Directory Id="INSTALLFOLDER" Name="ai-dlp">
+        <Directory Id="SCANLIBFOLDER" Name="lib" />
+      </Directory>
     </StandardDirectory>
 
     <Feature Id="Main" Title="ai-dlp">
       <ComponentGroupRef Id="Payload" />
     </Feature>
     <ComponentGroup Id="Payload" Directory="INSTALLFOLDER">
-      <Files Include="$(PayloadDir)\**" />
+      <Files Include="$(PayloadDir)\**">
+        <Exclude Files="$(PayloadDir)\lib\aidlp_scan.pyd" />
+      </Files>
+      <!-- The Rust scan engine (scan\, built by build-msi.ps1 for the bundled Python), named
+           here so that no MSI is built without it. -->
+      <Component Id="ScanEngine" Directory="SCANLIBFOLDER">
+        <File Id="AidlpScanPyd" Source="$(PayloadDir)\lib\aidlp_scan.pyd" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <!-- Deferred, as SYSTEM, with the output in the MSI log (msiexec /l*v). -->

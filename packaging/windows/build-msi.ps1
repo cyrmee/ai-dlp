@@ -5,8 +5,10 @@
   The runtime is built where it will be installed, C:\Program Files\ai-dlp (a Python
   virtual environment cannot be moved after it is made). Whatever is there on the build
   machine is replaced: build on a CI runner, not on a machine that runs ai-dlp.
-  Needs the .NET SDK (for the WiX tool). Downloads are pinned in packaging\runtime.env and
-  checked against their release checksums.
+  Needs the .NET SDK (for the WiX tool) and the MSVC build tools (Visual Studio Build Tools,
+  "Desktop development with C++"), for the Rust scan engine it builds into lib\aidlp_scan.pyd.
+  Downloads (Rust's rustup-init included) are pinned in packaging\runtime.env and checked
+  against their release checksums.
 
   Signing (optional): set WINDOWS_CERT_PFX (path to a .pfx) and WINDOWS_CERT_PASSWORD to
   sign the MSI with signtool; without them it is built unsigned.
@@ -97,6 +99,50 @@ try {
     Expand-Archive -Path (Join-Path $work $glZip) -DestinationPath (Join-Path $Prefix 'gitleaks')
     & (Join-Path $Prefix 'gitleaks\gitleaks.exe') version
     Assert-Ok 'gitleaks version'
+
+    Step "Rust $($pins.RUST_VERSION) and the scan engine, for $py"
+    # Rust is installed into the build folder by rustup-init (pinned by version and checksum),
+    # never taken from the PATH. PCRE2's C code and the link need the MSVC build tools, which
+    # rustc and the cc crate find through the Visual Studio installer, not through the PATH.
+    $toolchain = Get-Content -Raw (Join-Path $Root 'scan\rust-toolchain.toml')
+    if ($toolchain -notmatch "(?m)^channel = `"$([regex]::Escape($pins.RUST_VERSION))`"\s*$") {
+        throw "scan\rust-toolchain.toml does not name Rust $($pins.RUST_VERSION) (packaging\runtime.env)"
+    }
+    $rustupInit = Join-Path $work 'rustup-init.exe'
+    Get-Verified "https://static.rust-lang.org/rustup/archive/$($pins.RUSTUP_VERSION)/x86_64-pc-windows-msvc/rustup-init.exe" `
+        $pins.RUSTUP_X86_64_WINDOWS_SHA256 $rustupInit
+    $env:RUSTUP_HOME = Join-Path $work 'rustup'
+    $env:CARGO_HOME = Join-Path $work 'cargo'
+    $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+    & $rustupInit -y --quiet --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc `
+        --default-toolchain $pins.RUST_VERSION | Out-Null
+    Assert-Ok 'rustup-init'
+    # A copy of the sources: scan\build.py writes its generated files into scan\src, and the
+    # checkout may hold a build for another Python.
+    $scanSrc = Join-Path $work 'src\scan'
+    New-Item -ItemType Directory -Force -Path $scanSrc | Out-Null
+    Copy-Item -Recurse (Join-Path $Root 'core') (Join-Path $work 'src')
+    Get-ChildItem -Force (Join-Path $Root 'scan') | Where-Object { $_.Name -notin 'target', 'dist', '__pycache__' } |
+        Copy-Item -Recurse -Destination $scanSrc
+    Get-ChildItem (Join-Path $work 'src') -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+    # The packaged Python runs the generators (its Unicode tables and patterns are the ones the
+    # module is checked against when it loads) and writes no bytecode into $Prefix.
+    $savedPath = $env:PATH
+    $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    try {
+        & $py (Join-Path $scanSrc 'build.py') --python $py --out (Join-Path $work 'lib')
+        Assert-Ok 'scan\build.py'
+    } finally {
+        $env:PATH = $savedPath
+        Remove-Item Env:\PYTHONDONTWRITEBYTECODE, Env:\RUSTUP_HOME, Env:\CARGO_HOME, Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    $pyd = Join-Path $work 'lib\aidlp_scan.pyd'
+    # No double quotes in the code: Windows PowerShell 5.1 does not escape them for python.exe.
+    & $py -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print(''aidlp_scan'', m.VERSION, ''Unicode'', m.UNIDATA_VERSION)' (Join-Path $work 'lib')
+    Assert-Ok 'import aidlp_scan'
+    New-Item -ItemType Directory -Path (Join-Path $Prefix 'lib') | Out-Null
+    Copy-Item $pyd (Join-Path $Prefix 'lib\aidlp_scan.pyd')
 
     Step "Staging ai-dlp $Version"
     $src = Join-Path $Prefix 'src'

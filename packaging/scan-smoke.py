@@ -1,14 +1,21 @@
-"""Smoke test of an installed Rust scan engine (aidlp_scan), run by test-package.sh with the
-packaged Python:  python -I - CORE_DIR LIB_DIR [GITLEAKS] < scan-smoke.py
+"""Smoke test of an installed Rust scan engine (aidlp_scan), run with the packaged Python:
+    python -I - CORE_DIR LIB_DIR [GITLEAKS [GITLEAKS_CONFIG]] < scan-smoke.py
+(packaging/linux/test-package.sh, in its container), or with the script's path in place of
+`-` (the macOS and Windows package tests in .github/workflows/packages.yml).
 
-CORE_DIR holds ai_dlp.py and gitleaks.toml (/etc/ai-dlp once installed); LIB_DIR holds
-aidlp_scan.abi3.so (/usr/lib/ai-dlp); GITLEAKS is the gitleaks the proxy runs (default:
-the one on the PATH). Checks that the module imports from LIB_DIR and
-passes ai_dlp's version and Unicode gates (scan_module()), that an Engine redacts a small
-body exactly as Python's redact() does, and that a matcher of 5,000 listed values compiles
-(it needs PCRE2 built with LINK_SIZE=4, scan/.cargo/config.toml). Every state, config and
-log path points into a temporary folder: nothing installed is changed. The values are made
-here at run time; no secret-shaped text is written in this file."""
+CORE_DIR holds ai_dlp.py; LIB_DIR holds the module (aidlp_scan.abi3.so, or aidlp_scan.pyd on
+Windows); GITLEAKS is the gitleaks the proxy runs (default: the one on the PATH), and
+GITLEAKS_CONFIG its rules (default: CORE_DIR/gitleaks.toml). Installed, these are
+  Linux    /etc/ai-dlp                          /usr/lib/ai-dlp
+  macOS    /Library/Application Support/ai-dlp  /Library/ai-dlp/lib
+  Windows  C:\\Program Files\\ai-dlp\\core         C:\\Program Files\\ai-dlp\\lib
+           (and the rules in C:\\ProgramData\\ai-dlp\\gitleaks.toml)
+Checks that the module imports from LIB_DIR and passes ai_dlp's version and Unicode gates
+(scan_module()), that an Engine redacts a small body exactly as Python's redact() does, and
+that a matcher of 5,000 listed values compiles (it needs PCRE2 built with LINK_SIZE=4,
+scan/.cargo/config.toml). Every state, config and log path points into a temporary folder:
+nothing installed is changed. The values are made here at run time; no secret-shaped text is
+written in this file."""
 import asyncio
 import atexit
 import logging
@@ -30,7 +37,7 @@ for name, file in (("SECRETS", "secrets.txt"), ("HARVESTED", "harvested.txt"), (
                    ("OPTIONS", "options.conf"), ("EVENTS", "events.jsonl"), ("DOMAINS", "domains.txt"),
                    ("CA", "no-ca.pem")):
     os.environ["AI_DLP_" + name] = str(tmp / file)
-os.environ["AI_DLP_GITLEAKS_CONFIG"] = str(core / "gitleaks.toml")
+os.environ["AI_DLP_GITLEAKS_CONFIG"] = sys.argv[4] if len(sys.argv) > 4 else str(core / "gitleaks.toml")
 os.environ["AI_DLP_LIB_DIR"] = str(lib)
 if len(sys.argv) > 3:
     os.environ["AI_DLP_GITLEAKS"] = sys.argv[3]
@@ -40,7 +47,8 @@ import ai_dlp as dlp  # noqa: E402
 
 mod = dlp.scan_module()
 assert mod is not None, f"aidlp_scan did not load from {lib} (the line above says why)"
-assert Path(mod.__file__).resolve() == (lib / "aidlp_scan.abi3.so").resolve(), mod.__file__
+module_file = "aidlp_scan.pyd" if os.name == "nt" else "aidlp_scan.abi3.so"
+assert Path(mod.__file__).resolve() == (lib / module_file).resolve(), mod.__file__
 assert not hasattr(mod, "_parity"), "a test build (--features parity) was packaged"
 print(f"aidlp_scan {mod.VERSION} (Unicode {mod.UNIDATA_VERSION}) from {mod.__file__}")
 

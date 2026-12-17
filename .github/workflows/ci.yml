@@ -228,6 +228,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      # install.sh builds the Rust scan engine from the checkout with its owner's cargo (the
+      # runner's rustup), as that user.
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: install
         run: |
           set -o pipefail
@@ -246,6 +252,9 @@ jobs:
             /Library/ai-dlp/venv/bin/mitmdump --version | head -1
             test "$(stat -f %Su /Library/ai-dlp/venv/bin/python)" = root
             test "$(sudo stat -f %Lp "/Library/Application Support/ai-dlp/state/mitmproxy-ca.pem")" = 600
+            grep -qx 'Installed /Library/ai-dlp/lib/aidlp_scan.abi3.so' install.log
+            test "$(stat -f %Su:%Lp /Library/ai-dlp/lib/aidlp_scan.abi3.so)" = root:644
+            test "$(stat -f %Su /Library/ai-dlp/lib)" = root
           } > check.log 2>&1 || { cat check.log; python3 .github/annotate.py "macOS checks" check.log; exit 1; }
           cat check.log
       - name: re-run is idempotent and keeps the CA
@@ -295,6 +304,9 @@ jobs:
           & "$env:ProgramFiles\ai-dlp\venv\Scripts\mitmdump.exe" --version | Select-Object -First 1
           $acl = (Get-Acl "$env:ProgramData\ai-dlp\state").Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
           if ($acl | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }) { throw "state folder ACL too open: $acl" }
+          # The runner's cargo is a per-user rustup (under C:\Users): install.ps1, elevated, must not run it.
+          if (-not (Select-String -Path install.log -Pattern 'Rust engine not built \(.*cargo\.exe' -Quiet)) { throw 'install.ps1 did not refuse the per-user cargo' }
+          if (Test-Path "$env:ProgramFiles\ai-dlp\lib\aidlp_scan.pyd") { throw 'the scan engine was built with a per-user cargo' }
       - name: uninstall
         shell: pwsh
         run: |

@@ -5,7 +5,7 @@
 # routing and redaction (`ai-dlp test`, as an ordinary user), reinstalls it (the CA must be
 # kept), removes it and checks nothing is left. The container is removed afterwards.
 # The Rust scan engine (/usr/lib/ai-dlp/aidlp_scan.abi3.so) is checked with the packaged
-# Python (scan-smoke.py), and `ai-dlp doctor` must report it once scan-engine = rust.
+# Python (packaging/scan-smoke.py), and `ai-dlp doctor` must report it once scan-engine = rust.
 # SKIP_SELFTEST=1 skips `ai-dlp test`: on a machine that itself runs ai-dlp, the
 # container's traffic to Anthropic is re-signed by that host's proxy, which it does not trust.
 set -euo pipefail
@@ -69,7 +69,7 @@ nft list table inet ai_dlp_guard >/dev/null
 /usr/local/lib/ai-dlp/set-option containers off && ! nft list chain inet ai_dlp prerouting_nat >/dev/null 2>&1'
 step "the Rust scan engine, with the packaged Python"
 "$ENGINE" exec -i "$name" /opt/ai-dlp/venv/bin/python -I - /etc/ai-dlp /usr/lib/ai-dlp /opt/ai-dlp/bin/gitleaks \
-  < "$HERE/scan-smoke.py"
+  < "$HERE/../scan-smoke.py"
 run_in 'set -ex
 /usr/local/lib/ai-dlp/set-option scan-engine rust
 ai-dlp doctor > /root/doctor.txt || true   # the live test can fail here (SKIP_SELFTEST); this line cannot

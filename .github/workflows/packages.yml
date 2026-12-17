@@ -4,9 +4,13 @@ name: packages
 #   Linux    .deb and .rpm (amd64, arm64), tested on Ubuntu 24.04, Debian 12 and Fedora 43
 #   macOS    .pkg (arm64, x86_64)
 #   Windows  .msi (x64)
-# Each package carries its own Python, mitmproxy and gitleaks (packaging/runtime.env).
-# The Linux packages also carry the Rust scan engine, built in a manylinux_2_28 container
-# (glibc 2.28) with rustup at RUST_VERSION; see packaging/linux/build-in-container.sh.
+# Each package carries its own Python, mitmproxy and gitleaks (packaging/runtime.env), and
+# the Rust scan engine, built for that Python with Rust at RUST_VERSION, installed by
+# rustup-init (pinned by version and checksum per platform in packaging/runtime.env) inside
+# the build script itself: in a manylinux_2_28 container (glibc 2.28) for Linux
+# (packaging/linux/build-in-container.sh), in the build folder for macOS (per runner CPU)
+# and Windows. Each package test checks the shipped module with the packaged Python
+# (packaging/scan-smoke.py) and that `ai-dlp doctor` reports it once scan-engine = rust.
 # Called by ci.yml (pull requests and main, unsigned) and release.yml (tags, with the
 # signing secrets); can be run by hand.
 #
@@ -53,6 +57,14 @@ jobs:
             up=$(curl -fsSL "https://quay.io/api/v1/repository/pypa/manylinux_2_28_$cpu/tag/?specificTag=$MANYLINUX_TAG&onlyActiveTags=true" \
                  | python3 -c 'import json, sys; t = json.load(sys.stdin)["tags"]; print(t[0]["manifest_digest"] if t else "")')
             same "manylinux_2_28_$cpu:$MANYLINUX_TAG digest" "${!digest_var}" "$up"
+          done
+          # rustup-init for the macOS .pkg and the Windows .msi.
+          for pin in aarch64-apple-darwin/rustup-init=RUSTUP_AARCH64_DARWIN_SHA256 \
+                     x86_64-apple-darwin/rustup-init=RUSTUP_X86_64_DARWIN_SHA256 \
+                     x86_64-pc-windows-msvc/rustup-init.exe=RUSTUP_X86_64_WINDOWS_SHA256; do
+            file=${pin%%=*} sum_var=${pin#*=}
+            up=$(curl -fsSL "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$file.sha256" | awk '{print $1}')
+            same "rustup-init $RUSTUP_VERSION ($file) sha256" "${!sum_var}" "$up"
           done
           exit $fail
 
@@ -154,6 +166,7 @@ jobs:
           - { arch: x86_64, runner: macos-15-intel }
     runs-on: ${{ matrix.runner }}
     steps:
+      - uses: actions/checkout@v5   # for packaging/scan-smoke.py
       - uses: actions/download-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
@@ -175,8 +188,21 @@ jobs:
           /Library/ai-dlp/bin/gitleaks version
           /Library/ai-dlp/venv/bin/mitmdump --version | head -1
           test "$(stat -f %Su /Library/ai-dlp/venv/bin/python)" = root
+          test "$(stat -f %Su:%Lp /Library/ai-dlp/lib)" = root:755
+          test "$(stat -f %Su:%Lp /Library/ai-dlp/lib/aidlp_scan.abi3.so)" = root:644
           test -z "$(find /Library/ai-dlp ! -type l \( ! -user root -o -perm +022 \) -print -quit)"
           pkgutil --pkg-info dev.ai-dlp.pkg
+      - name: the Rust scan engine, with the packaged Python
+        run: |
+          set -ex
+          test "$(lipo -archs /Library/ai-dlp/lib/aidlp_scan.abi3.so)" = '${{ matrix.arch }}'
+          codesign -dv /Library/ai-dlp/lib/aidlp_scan.abi3.so 2>&1 | head -4 || true
+          /Library/ai-dlp/venv/bin/python -I -B packaging/scan-smoke.py "/Library/Application Support/ai-dlp" \
+            /Library/ai-dlp/lib /Library/ai-dlp/bin/gitleaks
+          echo 'scan-engine = rust' | sudo tee -a "/Library/Application Support/ai-dlp/options.conf"
+          ai-dlp doctor > doctor.txt || true   # its live test fails here (the proxy is off); this line cannot
+          cat doctor.txt
+          grep -E '^ +PASS +scans run in the Rust engine: ' doctor.txt
       - name: uninstall
         run: |
           sudo /Library/ai-dlp/share/macos/uninstall.sh
@@ -243,6 +269,26 @@ jobs:
           $arp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'ai-dlp'
           if (-not $arp) { throw 'not listed in Settings > Apps' }
           "listed: $($arp.DisplayName) $($arp.DisplayVersion)"
+      - name: the Rust scan engine, with the packaged Python
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = Join-Path $env:ProgramFiles 'ai-dlp'
+          $pyd = Join-Path $prefix 'lib\aidlp_scan.pyd'
+          if (-not (Test-Path $pyd)) { throw "$pyd is missing" }
+          # Only SYSTEM, Administrators and TrustedInstaller may change it (Program Files' ACL).
+          $open = (Get-Acl $pyd).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4' -and
+            $_.FileSystemRights.ToString() -match 'Write|Modify|FullControl|CreateFiles|AppendData|ChangePermissions|TakeOwnership' }
+          if ($open) { throw "ordinary users can modify ${pyd}: $($open.IdentityReference)" }
+          & (Join-Path $prefix 'venv\Scripts\python.exe') -I -B packaging\scan-smoke.py (Join-Path $prefix 'core') `
+            (Join-Path $prefix 'lib') (Join-Path $prefix 'gitleaks\gitleaks.exe') (Join-Path $env:ProgramData 'ai-dlp\gitleaks.toml')
+          if ($LASTEXITCODE -ne 0) { throw "scan-smoke.py failed (exit $LASTEXITCODE)" }
+          Add-Content -Encoding ascii -Path (Join-Path $env:ProgramData 'ai-dlp\options.conf') -Value 'scan-engine = rust'
+          $doctor = & (Join-Path $prefix 'ai-dlp.ps1') doctor   # its live test fails here (the proxy is off); this line cannot
+          $doctor
+          if (-not ($doctor -match '^\s+PASS\s+scans run in the Rust engine: ')) { throw 'ai-dlp doctor does not report the Rust engine' }
+          exit 0   # not the doctor's exit code
       - name: uninstall
         shell: pwsh
         run: |

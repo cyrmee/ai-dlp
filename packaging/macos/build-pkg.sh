@@ -5,6 +5,8 @@
 # /Library/ai-dlp (a Python virtual environment cannot be moved after it is made). Whatever
 # is in /Library/ai-dlp on the build machine is replaced: build on a CI runner, not your Mac.
 # Signing then uses your login keychains; the package still installs everything as root.
+# The Rust scan engine (scan/) is built for the packaged Python, with rustup-init and Rust
+# pinned in packaging/runtime.env (installed into a temporary folder), into lib/.
 #
 # Signing (all optional; without them the package is built unsigned):
 #   MACOS_APP_IDENTITY        "Developer ID Application: ..."  signs every binary inside
@@ -50,17 +52,58 @@ find "$stage/share" -name __pycache__ -prune -exec rm -rf {} +
 printf 'Python %s, mitmproxy %s, gitleaks %s (ai-dlp %s %s package)\n' \
   "$("$PREFIX/venv/bin/python" -c 'import platform; print(platform.python_version())')" \
   "$MITMPROXY_VERSION" "$GITLEAKS_VERSION" "$VERSION" "$ARCH" > "$stage/bundled"
+
+step "Rust $RUST_VERSION and the scan engine, for $PREFIX/venv/bin/python ($ARCH)"
+# Built as you (no sudo), with a Rust installed into the build folder by rustup-init, pinned
+# by version and checksum in packaging/runtime.env, for this Mac's CPU only.
+grep -qx "channel = \"$RUST_VERSION\"" "$ROOT/scan/rust-toolchain.toml" \
+  || { echo "scan/rust-toolchain.toml does not name Rust $RUST_VERSION (packaging/runtime.env)" >&2; exit 1; }
+case $ARCH in
+  arm64) rust_cpu=aarch64; rustup_sum=$RUSTUP_AARCH64_DARWIN_SHA256 ;;
+  x86_64) rust_cpu=x86_64; rustup_sum=$RUSTUP_X86_64_DARWIN_SHA256 ;;
+  *) echo "Unsupported CPU: $ARCH" >&2; exit 1 ;;
+esac
+curl -fsSL -o "$work/rustup-init" \
+  "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$rust_cpu-apple-darwin/rustup-init"
+[[ -n $rustup_sum && $(shasum -a 256 "$work/rustup-init" | awk '{print $1}') == "$rustup_sum" ]] \
+  || { echo "Checksum mismatch for rustup-init $RUSTUP_VERSION ($rust_cpu-apple-darwin)" >&2; exit 1; }
+chmod 755 "$work/rustup-init"
+export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
+"$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
+# A copy of the sources: scan/build.py writes its generated files into scan/src, and the
+# checkout may hold a build for another Python.
+mkdir -p "$work/src"
+rsync -a --exclude /scan/target --exclude /scan/dist --exclude __pycache__ "$ROOT/scan" "$ROOT/core" "$work/src/"
+# The packaged Python runs the generators (its Unicode tables and patterns are the ones the
+# module is checked against when it loads) and writes no bytecode into $PREFIX.
+PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
+  "$PREFIX/venv/bin/python" "$work/src/scan/build.py" --python "$PREFIX/venv/bin/python" --out "$work/lib"
+so="$work/lib/aidlp_scan.abi3.so"
+strip -x "$so"   # no local symbols in the package
+codesign --force --sign - "$so"   # ad hoc again after strip (arm64 runs only signed code); signed below with an identity
+[[ $(lipo -archs "$so") == "$ARCH" ]] || { echo "aidlp_scan.abi3.so is built for $(lipo -archs "$so"), not $ARCH" >&2; exit 1; }
+"$PREFIX/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
+unset RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR
+mkdir -p "$stage/lib"
+install -m 644 "$so" "$stage/lib/aidlp_scan.abi3.so"
+chmod 755 "$stage/lib"
+
 chmod -R go-w "$work/root"   # pkgbuild --ownership recommended makes it all root:wheel
 
 if [[ -n ${MACOS_APP_IDENTITY:-} ]]; then
   step "Signing the binaries (hardened runtime)"
   # Python loads extension modules and uses ctypes/cffi: allow that under the hardened runtime.
   # mitmproxy's own network extension comes signed (as a .tar) and is left as it is.
+  # The Rust scan engine (lib/aidlp_scan.abi3.so) is signed here like every other binary.
+  # disable-library-validation lets Python load modules not signed by this Team ID (the
+  # engine is signed by it, so it would load either way). allow-jit lets the engine's PCRE2
+  # map JIT memory (MAP_JIT); without it PCRE2 falls back to its interpreter, slower.
   ents="$work/python.entitlements"
   cat > "$ents" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
   <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
   <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict></plist>

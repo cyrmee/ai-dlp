@@ -2,7 +2,9 @@
 # ai-dlp installer for macOS (EXPERIMENTAL: not yet tested on a Mac).
 #
 # No prerequisites. Run:   sudo ./macos/install.sh
-# The .pkg runs this for you, with Python, mitmproxy and gitleaks already in /Library/ai-dlp.
+# The .pkg runs this for you, with Python, mitmproxy, gitleaks and the Rust scan engine
+# already in /Library/ai-dlp. From a checkout, the scan engine is built when the checkout's
+# owner has Rust (cargo) and Xcode's command line tools; otherwise scans run in Python.
 #
 # Traffic capture uses mitmproxy's local capture mode. The first time the proxy
 # starts, macOS asks you to allow the "Mitmproxy Redirector" network extension in
@@ -100,6 +102,60 @@ done
 if [[ ${AI_DLP_RUNTIME_ONLY:-} == 1 ]]; then
   echo "Runtime ready in $PREFIX (AI_DLP_RUNTIME_ONLY=1: nothing else was installed)."
   exit 0
+fi
+
+step "Rust scan engine ($PREFIX/lib, used when scan-engine is auto or rust)"
+# The .pkg ships it built (its copy of this script has no scan/ next to it). From a checkout
+# it is built with the Rust of the checkout's owner, as that user (as root only when root
+# owns the checkout), for the Python the proxy runs.
+LIBDIR=$PREFIX/lib
+SO=$LIBDIR/aidlp_scan.abi3.so
+SCAN=$(cd "$SRC/../scan" 2>/dev/null && pwd -P) || SCAN=
+if [[ ${AI_DLP_PACKAGED:-0} == 1 || -z $SCAN || ! -f $SCAN/build.py ]]; then
+  [[ -f $SO ]] && echo "Installed by the package." \
+    || echo "Not in this package: scans run in Python."
+elif [[ -f $SO ]] && grep -qx 'pkgid: dev.ai-dlp.pkg' <<< "$(pkgutil --file-info "$SO" 2>/dev/null)"; then
+  echo "Not rebuilt: $SO belongs to the ai-dlp package (remove it to use a build from this checkout)."
+else
+  # Root writes only into a folder that is root's alone ($PREFIX is checked above).
+  [[ -L $LIBDIR || ( -e $LIBDIR && ! -d $LIBDIR ) ]] \
+    && { echo "Refusing: $LIBDIR is not a folder." >&2; exit 1; }
+  install -d -m 755 -o root -g wheel "$LIBDIR"
+  assert_root_only "$LIBDIR"
+  builder=$(stat -f %Su "$SCAN" 2>/dev/null) || builder=
+  bhome=
+  if [[ -n $builder ]]; then
+    bhome=$(dscl . -read "/Users/$builder" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p') || bhome=
+  fi
+  # rustup puts cargo in ~/.cargo/bin and Homebrew in /opt/homebrew/bin or /usr/local/bin,
+  # which this script's PATH leaves out. Those folders are the builder's to change: root
+  # (when it builds) runs nothing from them but its own ~/.cargo/bin.
+  bpath="$bhome/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+  [[ $builder == root ]] && bpath="$bhome/.cargo/bin:/usr/bin:/bin"
+  as_builder() {
+    sudo -u "$builder" env -i HOME="$bhome" USER="$builder" LANG=en_US.UTF-8 PATH="$bpath" "$@"
+  }
+  if [[ -z $bhome ]]; then
+    rm -f "$SO"   # never an older build of another version
+    echo "Rust engine not built (cannot tell who owns $SCAN): scans run in Python"
+  elif ! as_builder sh -c 'command -v cargo' >/dev/null; then
+    rm -f "$SO"
+    echo "Rust engine not built (no cargo): scans run in Python"
+  else
+    echo "Building it with $(as_builder cargo --version) as $builder, who owns $SCAN (a few minutes the first time)"
+    # The builder reads the result (cat) and root writes it to a file of its own in
+    # $LIBDIR: root opens nothing in the builder's folder, where a link could point it anywhere.
+    out='' tmp=''
+    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --python "$PY" --out "$out" \
+       && tmp=$(mktemp "$LIBDIR/.aidlp_scan.XXXXXX") && as_builder cat "$out/aidlp_scan.abi3.so" > "$tmp" \
+       && chown root:wheel "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SO"; then
+      echo "Installed $SO"
+    else
+      rm -f "$SO" ${tmp:+"$tmp"}
+      echo "WARNING: the Rust engine did not build (above): scans run in Python." >&2
+    fi
+    [[ -z $out ]] || as_builder rm -rf "$out"
+  fi
 fi
 
 step "Installing files"

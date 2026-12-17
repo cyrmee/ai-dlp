@@ -4,7 +4,8 @@ name: release
 #   1. checks that the tag matches VERSION in core/ai_dlp.py and pkgver in the PKGBUILD;
 #   2. runs the full CI (tests on Linux/macOS/Windows, the installers);
 #   3. builds the packages, signed if the secrets are set, and install-tests each one: .deb and .rpm
-#      (amd64, arm64), macOS .pkg (arm64, x86_64), Windows .msi (x64);
+#      (amd64, arm64), macOS .pkg (arm64, x86_64), Windows .msi (x64), each with the Rust scan
+#      engine (packages.yml installs Rust at RUST_VERSION in each build);
 #   4. builds the source tarball (git archive, reproducible), and creates the GitHub
 #      release with it, the packages, SHA256SUMS and a build provenance attestation;
 #   5. publishes the same files to GitHub Packages (ghcr.io/<owner>/ai-dlp), one OCI
