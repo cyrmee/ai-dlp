@@ -7,6 +7,9 @@
   machine is replaced: build on a CI runner, not on a machine that runs ai-dlp.
   Needs the .NET SDK (for the WiX tool) and the MSVC build tools (Visual Studio Build Tools,
   "Desktop development with C++"), for the Rust scan engine it builds into lib\aidlp_scan.pyd.
+  The Rust scan engine is built from a copy of scan\ in the build folder (RUNNER_TEMP on CI,
+  else -OutDir); the build refuses to run when any parent of that folder
+  holds a .cargo folder, which cargo would read as configuration in this elevated build.
   Downloads (Rust's rustup-init included) are pinned in packaging\runtime.env and checked
   against their release checksums.
 
@@ -135,8 +138,6 @@ try {
     # build folder, up to the drive root, could change the build of what is installed as SYSTEM.
     for ($dir = Split-Path -Parent $scanSrc; $dir; $dir = Split-Path -Parent $dir) {
         $dotCargo = Join-Path $dir '.cargo'
-        # The CARGO_HOME this script installed into is its own, and cargo reads its config.toml anyway.
-        if ($dotCargo -ieq $env:CARGO_HOME) { continue }
         if (Test-Path -LiteralPath $dotCargo) {
             throw "$dotCargo exists above the scan build folder ($scanSrc): cargo would read its config.toml in this elevated build. Remove it, or build in a folder (-OutDir, or RUNNER_TEMP) none of whose parents holds a .cargo folder."
         }
