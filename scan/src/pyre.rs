@@ -54,8 +54,15 @@ const MAX_REPEAT: u32 = 65_535;
 /// matcher at most 400, present.rs). PCRE2 is built for 1000 nested parentheses and about
 /// 750 nested `(?:` (scan/.cargo/config.toml); a Python `(?:...)?` is written as one group.
 const MAX_NESTING: usize = 500;
-/// Largest JIT stack one match may use.
+/// Largest JIT stack one match may use. A match that needs more (a JSON string literal of
+/// about 210,000 escapes, say: `_STR_LITERAL` keeps a 40-byte backtracking frame per
+/// escape) is run again with up to `JIT_STACK_DEEP`, on a stack of its own that is freed
+/// after that match. (Python's `re` takes about 170 bytes per escape for the same match,
+/// and PCRE2's interpreter about 550.)
 const JIT_STACK: usize = 8 << 20;
+/// The JIT stack of a match run again after it ran out of `JIT_STACK`. Only what the match
+/// touches is ever committed.
+const JIT_STACK_DEEP: usize = 1 << 30;
 /// Where a surrogate (or escaped byte) is mapped to in a text subject that is not UTF-8.
 const MAPPED_BASE: u32 = 0x10_F800;
 const SURROGATES: (u32, u32) = (0xD800, 0xDFFF);
@@ -1620,14 +1627,15 @@ fn write(node: &Node, style: Style, variant: Variant) -> String {
     w.out
 }
 
-fn compile(pattern: &str, bytes: bool) -> Result<Regex, Error> {
+/// JIT-compiled when available, with matches of up to `jit_stack` bytes of JIT stack.
+fn compile_as(pattern: &str, bytes: bool, jit_stack: usize) -> Result<Regex, Error> {
     let mut b = RegexBuilder::new();
     if !bytes {
         // UTF mode, and PCRE2_MATCH_INVALID_UTF (no UTF check on every call). UCP changes
         // only \d \s \w \b and POSIX classes, which the translation never writes.
         b.ucp(true);
     }
-    b.jit_if_available(true).max_jit_stack_size(Some(JIT_STACK));
+    b.jit_if_available(true).max_jit_stack_size(Some(jit_stack));
     b.build(pattern).map_err(|e| Error(format!("PCRE2: {e}")))
 }
 
@@ -1656,9 +1664,21 @@ impl Caps {
     }
 }
 
+/// A match's groups, as offsets of the original subject.
+fn caps_of(locs: &CaptureLocations, groups: usize, sub: &Subject) -> Caps {
+    Caps(
+        (0..=groups)
+            .map(|g| locs.get(g).map(|(s, e)| (sub.to_orig(s), sub.to_orig(e))))
+            .collect(),
+    )
+}
+
 struct Program {
     regex: Regex,
     locs: Mutex<Vec<CaptureLocations>>,
+    /// The same pattern with `JIT_STACK_DEEP`, compiled the first time a match runs out of
+    /// `JIT_STACK`.
+    deep: OnceLock<Result<Regex, Error>>,
 }
 
 /// A Python pattern compiled for PCRE2.
@@ -1680,6 +1700,9 @@ pub struct Rx {
     plane16: bool,
     progs: [OnceLock<Result<Program, Error>>; 8],
 }
+
+/// PCRE2_ERROR_JIT_STACKLIMIT: the match needed more than `JIT_STACK`.
+const JIT_STACKLIMIT: i32 = -46;
 
 impl std::fmt::Debug for Rx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1936,37 +1959,43 @@ impl Rx {
         let i = v as usize * 2 + mapped as usize;
         self.progs[i]
             .get_or_init(|| {
-                let style = Style {
-                    bytes: self.bytes,
-                    mapped,
-                    define: false,
-                };
-                let regex = self.with_node(|node| {
-                    match compile(&write(node, style, v), self.bytes) {
-                        Ok(r) => Ok(r),
-                        // Too large for PCRE2 with every class written in place: write the
-                        // large classes once and call them.
-                        Err(first) => compile(
-                            &write(
-                                node,
-                                Style {
-                                    define: true,
-                                    ..style
-                                },
-                                v,
-                            ),
-                            self.bytes,
-                        )
-                        .map_err(|e| Error(format!("{first}; with subroutines: {e}"))),
-                    }
-                })??;
                 Ok(Program {
-                    regex,
+                    regex: self.build(v, mapped, JIT_STACK)?,
                     locs: Mutex::new(Vec::new()),
+                    deep: OnceLock::new(),
                 })
             })
             .as_ref()
             .map_err(|e| e.clone())
+    }
+
+    /// A variant compiled (see `compile_as`).
+    fn build(&self, v: Variant, mapped: bool, jit_stack: usize) -> Result<Regex, Error> {
+        let style = Style {
+            bytes: self.bytes,
+            mapped,
+            define: false,
+        };
+        self.with_node(|node| {
+            match compile_as(&write(node, style, v), self.bytes, jit_stack) {
+                Ok(r) => Ok(r),
+                // Too large for PCRE2 with every class written in place: write the large
+                // classes once and call them.
+                Err(first) => compile_as(
+                    &write(
+                        node,
+                        Style {
+                            define: true,
+                            ..style
+                        },
+                        v,
+                    ),
+                    self.bytes,
+                    jit_stack,
+                )
+                .map_err(|e| Error(format!("{first}; with subroutines: {e}"))),
+            }
+        })?
     }
 
     /// One match of a variant at `start` (a position in the working subject).
@@ -1982,14 +2011,28 @@ impl Rx {
             .and_then(|mut p| p.pop())
             .unwrap_or_else(|| prog.regex.capture_locations());
         let found = prog.regex.captures_read_at(&mut locs, &sub.work, start);
+        if matches!(&found, Err(e) if e.code() == JIT_STACKLIMIT) {
+            // Out of JIT stack: again with JIT_STACK_DEEP, on match data of its own, freed
+            // with its stack once the match is done. (The match data that ran out is not
+            // pooled again either: its stack grew to JIT_STACK.)
+            drop(locs);
+            let mapped = sub.marks.is_some() && self.mapped_differs;
+            let deep = prog
+                .deep
+                .get_or_init(|| self.build(v, mapped, JIT_STACK_DEEP))
+                .as_ref()
+                .map_err(|e| e.clone())?;
+            let mut own = deep.capture_locations();
+            return match deep.captures_read_at(&mut own, &sub.work, start) {
+                Err(e) => Err(Error(format!("PCRE2 match: {e}"))),
+                Ok(None) => Ok(None),
+                Ok(Some(_)) => Ok(Some(caps_of(&own, self.groups, sub))),
+            };
+        }
         let out = match found {
             Err(e) => Err(Error(format!("PCRE2 match: {e}"))),
             Ok(None) => Ok(None),
-            Ok(Some(_)) => Ok(Some(Caps(
-                (0..=self.groups)
-                    .map(|g| locs.get(g).map(|(s, e)| (sub.to_orig(s), sub.to_orig(e))))
-                    .collect(),
-            ))),
+            Ok(Some(_)) => Ok(Some(caps_of(&locs, self.groups, sub))),
         };
         if let Ok(mut pool) = prog.locs.lock() {
             pool.push(locs);
@@ -2156,6 +2199,21 @@ mod tests {
 
     fn spans(p: &str, s: &[u8]) -> Vec<Span> {
         Rx::text(p).unwrap().find_iter(s).unwrap()
+    }
+
+    #[test]
+    fn a_match_past_the_jit_stack_runs_again_deeper() {
+        // _STR_LITERAL keeps a backtracking frame per escape: 300,000 need more than JIT_STACK.
+        let rx = Rx::pat(&crate::pypatterns::_STR_LITERAL).unwrap();
+        let mut s = b"x \"".to_vec();
+        for _ in 0..300_000 {
+            s.extend_from_slice(b"ab\\n");
+        }
+        s.extend_from_slice(b"\" y \"z\"");
+        let n = s.len();
+        assert_eq!(rx.find_iter(&s).unwrap(), vec![(2, n - 6), (n - 3, n)]);
+        // and again, now that the deeper program exists
+        assert_eq!(rx.find_iter(&s).unwrap().len(), 2);
     }
 
     #[test]

@@ -1947,6 +1947,25 @@ class RedactParity(unittest.TestCase):
             bad = self.compare(cases, self.engine(ids))
             self.assertEqual(bad, [], f"marker ids {ids}: {len(bad)} of {len(cases)} differ")
 
+    def test_string_of_many_escapes(self):
+        """JSON strings of 300,000 and 600,000 escapes, with a listed value elsewhere in the
+        body: finding the string literals takes `_STR_LITERAL` one backtracking frame per
+        escape, more than the 8 MiB JIT stack (about 210,000; it used to be an engine error,
+        and Python scanned). The match is run again with a deeper stack: the same result as
+        Python's, no engine error."""
+        rng = random.Random(14)
+        number = "4" + "".join(rng.choice(string.digits) for _ in range(9))
+        cases = []
+        for unit in ("ab\n", 'cd"', "e\u0001"):
+            body = json.dumps({"messages": [{"role": "user", "content": unit * 600_000}], "n": int(number)}).encode()
+            cases.append(dlp_case(f"escapes:{unit!r}", body, "application/json", known=(number,)))
+        value = "Wq" + uuid.uuid4().hex[:10]
+        cases.append(dlp_case("escapes:string", b'{"a": "' + b"\\n" * 300_000 + b'", "b": "' + value.encode() + b'"}',
+                              "application/json", known=(value,)))
+        bad = self.compare(cases, self.engine(False))
+        self.assertEqual(bad, [])
+        self.assertTrue(all(c.known[0].encode() not in python_outcome(c, GitleaksParity.CMD).cleaned for c in cases))
+
     def test_media_cases_remove_what_they_should(self):
         """The media cases are not vacuous: images and PDFs are removed, one way or another."""
         notes = []
@@ -2094,14 +2113,6 @@ class RedactParity(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "matcher"):
             self.engine(False).redact(body, b"application/json", [wtf8(v) for v in values], [], set(), [], [], {},
                                       None, "s", [])
-
-    def test_jit_stack_limit_is_an_engine_error(self):
-        """A JSON string of 300,000 escapes takes the regex engine past its JIT stack limit
-        (Python's re has none): an engine error naming it, never a silently different scan."""
-        value = "Wq" + uuid.uuid4().hex[:10]
-        body = b'{"a": "' + b"\\n" * 300_000 + b'", "b": "' + value.encode() + b'"}'
-        with self.assertRaisesRegex(RuntimeError, "JIT stack limit"):
-            self.engine(False).redact(body, b"application/json", [wtf8(value)], [], set(), [], [], {}, None, "s", [])
 
     def test_long_notes_repeat_as_in_python(self):
         """A note longer than 200 characters is stored cut, so Python adds it again each time
