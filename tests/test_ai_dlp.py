@@ -10,6 +10,8 @@ import random
 import string
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -62,6 +64,12 @@ def fake_aws():
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def keep_domains(test: unittest.TestCase) -> None:
+    """DOMAINS as it is now (or its absence) put back after the test."""
+    saved = DOMAINS.read_bytes() if DOMAINS.exists() else None
+    test.addCleanup(lambda: DOMAINS.write_bytes(saved) if saved is not None else DOMAINS.unlink(missing_ok=True))
 
 
 def body_of(*texts):
@@ -509,6 +517,7 @@ class AddonHookTests(unittest.TestCase):
     def setUp(self):
         SECRETS.write_text("")
         EVENTS.unlink(missing_ok=True)
+        keep_domains(self)
         dlp.http = type("http", (), {"Response": self.FakeResponse})
         self.addon = dlp.AiDLP()
 
@@ -1723,6 +1732,7 @@ class FaydaIdTests(unittest.TestCase):
 
 class HiddenNameTests(unittest.TestCase):
     def setUp(self):
+        keep_domains(self)
         DOMAINS.write_text("anthropic.com\n")
         EVENTS.unlink(missing_ok=True)
         self.addon = dlp.AiDLP()
@@ -3178,27 +3188,35 @@ class FakeEngineModule:
     says where: "init", "media_of" or "redact"."""
     VERSION = dlp.VERSION
 
-    def __init__(self, fail=None, fail_at="redact", reply=None):
+    def __init__(self, fail=None, fail_at="redact", reply=None, sleep=0.0):
         self.limits, self.calls, self.created = [], [], []
+        self.attempts = 0
+        self.threads: list[tuple[str, str]] = []     # (call, thread name) of every engine call
         mod = self
 
         class Engine:
             def __init__(self, key, ids, cmd, max_threads, budget, **kw):
+                mod.attempts += 1
+                mod.threads.append(("Engine", threading.current_thread().name))
                 if fail is not None and fail_at == "init":
                     raise fail
                 mod.created.append((key, ids, list(cmd), kw))
                 mod.limits.append((max_threads, budget))
 
             def configure(self, max_threads, budget):
+                mod.threads.append(("configure", threading.current_thread().name))
                 mod.limits.append((max_threads, budget))
 
             def media_of(self, body, content_type):
+                mod.threads.append(("media_of", threading.current_thread().name))
                 if fail is not None and fail_at == "media_of":
                     raise fail
                 return []
 
             def redact(self, body, content_type, known, learned, allow, pii_enabled, email_allow, media_text,
                        gitleaks_config, config_stamp, labels, ocr_notes=()):
+                mod.threads.append(("redact", threading.current_thread().name))
+                time.sleep(sleep)
                 mod.calls.append({"body": body, "content_type": content_type, "known": known, "learned": learned,
                                   "allow": allow, "pii_enabled": pii_enabled, "email_allow": email_allow,
                                   "media_text": media_text, "gitleaks_config": gitleaks_config,
@@ -3218,6 +3236,7 @@ class EngineChoiceTests(unittest.TestCase):
 
     def setUp(self):
         SECRETS.write_text("")
+        keep_domains(self)
         DOMAINS.write_text("anthropic.com\n")
         EVENTS.unlink(missing_ok=True)
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
@@ -3380,7 +3399,7 @@ class EngineChoiceTests(unittest.TestCase):
             with self.subTest(where=where):
                 listed = self.listed(rnd(18).encode())
                 EVENTS.unlink(missing_ok=True)
-                self.addon._rust = None
+                self.addon._rust, self.addon._rust_failed = None, None
                 if where == "reply":
                     self.use(FakeEngineModule(reply=lambda body: {"counts": {}}))
                 else:
@@ -3392,6 +3411,106 @@ class EngineChoiceTests(unittest.TestCase):
                 notes = self.events()[-1]["notes"]
                 self.assertIn(f"Rust scan engine failed ({type(fail).__name__}); scanned by the Python engine", notes)
                 self.assertEqual(self.events()[-1]["rules"], {"known-secret": 1})
+
+    def test_bad_reply_falls_back_before_any_state_changes(self):
+        """A reply of the wrong shape (a bytes label, a note that is not text, ...) is an
+        engine error: Python scans, and MARKER_LABELS never sees the bad value."""
+        good = {"cleaned": b"{}", "counts": {}, "notes": [], "found": [], "loose": [], "labels": []}
+        for field, value in (("labels", [b"bytes-label"]), ("notes", [b"bytes note"]), ("notes", [3]),
+                             ("cleaned", "text"), ("counts", {b"rule": 1}), ("counts", {"rule": "1"}),
+                             ("found", [("rule", "text, not bytes")]), ("found", [["rule", b"v"]]),
+                             ("loose", [("rule", b"v")]), ("labels", "not-a-list")):
+            with self.subTest(field=field, value=value):
+                listed = self.listed(rnd(18).encode())
+                EVENTS.unlink(missing_ok=True)
+                self.use(FakeEngineModule(reply=lambda body: {**good, field: value}))
+                self.options("scan-engine = rust\n")
+                before = set(dlp.MARKER_LABELS)
+                out = self.send(body_of(f"use {listed} here"))
+                self.assertNotIn(listed.encode(), out)
+                self.assertIn("Rust scan engine failed (TypeError); scanned by the Python engine",
+                              self.events()[-1]["notes"])
+                self.assertNotIn(b"bytes-label", dlp.MARKER_LABELS)
+                self.assertTrue(dlp.MARKER_LABELS >= before)
+                sorted(dlp.MARKER_LABELS)        # still all text
+
+    def test_engine_work_is_off_the_event_loop(self):
+        """The module's import, the Engine itself, configure, media_of and redact all run on
+        the waiter threads: never on the loop that relays every connection, nor on the
+        scanner thread."""
+        mod = self.use(FakeEngineModule())
+        loaded_on = []
+        dlp.scan_module = lambda: loaded_on.append(threading.current_thread().name) or mod
+        self.options("scan-engine = rust\nscan-workers = 2\n")
+        self.send(body_of("one"))
+        self.options("scan-engine = rust\nscan-workers = 3\n")
+        self.send(body_of("two"))
+        self.assertEqual([c for c, _ in mod.threads], ["Engine", "media_of", "redact", "configure", "media_of", "redact"])
+        self.assertTrue(loaded_on)
+        for name in [n for _, n in mod.threads] + loaded_on:
+            self.assertTrue(name.startswith("ai-dlp-rust"), name)
+
+    def test_hung_engine_meets_the_deadline(self):
+        """An engine call that does not return in WORKER_TIMEOUT: Python scans the request."""
+        saved = dlp.WORKER_TIMEOUT
+        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
+        dlp.WORKER_TIMEOUT = 0.3
+        self.use(FakeEngineModule(sleep=1.5))
+        listed = self.listed(rnd(18).encode())
+        self.options("scan-engine = rust\n")
+        started = time.monotonic()
+        out = self.send(body_of(f"use {listed} here"))
+        self.assertLess(time.monotonic() - started, 1.4)
+        self.assertNotIn(listed.encode(), out)
+        self.assertIn("Rust scan engine failed (TimeoutError); scanned by the Python engine",
+                      self.events()[-1]["notes"])
+        time.sleep(1.3)   # (the stand-in's sleep ends before the next test)
+
+    def test_engine_that_cannot_be_made_is_retried_after_a_while(self):
+        mod = self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))
+        self.options("scan-engine = rust\n")
+        with self.assertLogs("ai-dlp", "WARNING") as logs:
+            for _ in range(3):
+                listed = self.listed(rnd(18).encode())
+                EVENTS.unlink(missing_ok=True)
+                out = self.send(body_of(f"use {listed} here"))
+                self.assertNotIn(listed.encode(), out)
+                self.assertIn("Rust scan engine failed (OSError); scanned by the Python engine",
+                              self.events()[-1]["notes"])
+        self.assertEqual(mod.attempts, 1)
+        self.assertEqual(sum("no threads" in line for line in logs.output), 1)   # logged once, not per request
+        when, why = self.addon._rust_failed
+        self.addon._rust_failed = (when - dlp.RUST_RETRY - 1, why)     # the wait is over
+        self.send(body_of("again"))
+        self.assertEqual(mod.attempts, 2)
+
+    def test_odd_scan_workers_values_cost_nothing_else(self):
+        """Digits str.isdigit accepts but int() refuses or reads ("²", "٣"), and 5,000 of
+        them: a problem reported, auto used, and every other setting in the file applies."""
+        gib = 1 << 30
+        for odd in ("²", "٣", "9" * 5000):
+            with self.subTest(odd=odd[:5]):
+                self.assertTrue(dlp.option_problems({"scan-workers": odd}))
+                self.assertEqual(dlp.scan_worker_count(odd), dlp.scan_worker_count("auto"))
+                limits = dlp.rust_scan_limits(types.SimpleNamespace(get=lambda k, d="": odd if k == "scan-workers" else d),
+                                              6, 15 * gib)
+                self.assertEqual(limits, (6, gib))
+                path = TMP / f"odd-{rnd(6)}.conf"
+                path.write_text(f"scan-workers = {odd}\npii-names = on\nscan-engine = rust\n", encoding="utf-8")
+                opts = dlp.Options(path)
+                with self.assertLogs("ai-dlp", "WARNING") as logs:
+                    self.assertTrue(opts.on("pii-names"))
+                self.assertIn("option scan-workers", logs.output[0])
+                self.assertEqual(opts.get("scan-engine"), "rust")
+                mod = self.use(FakeEngineModule())
+                self.addon._rust = None
+                EVENTS.unlink(missing_ok=True)
+                self.OPTIONS.write_text(f"scan-workers = {odd}\nscan-engine = rust\n", encoding="utf-8")
+                self.stamp += 10
+                os.utime(self.OPTIONS, (self.stamp, self.stamp))
+                self.send(body_of("hello"))
+                self.assertEqual(len(mod.calls), 1)               # scan-engine = rust applied
+                self.assertNotIn("notes", self.events()[-1])      # no scanner error
 
     def test_python_engine_is_not_asked(self):
         mod = self.use(FakeEngineModule())

@@ -542,9 +542,12 @@ class Options:
         if tuple(stamps) != self._mtime:
             self._mtime = tuple(stamps)
             own = self._read(self.path)
-            for problem in option_problems(own):
-                log.warning("ai-dlp: %s: %s", self.path, problem)
             self.values = {**own, **self._read(self.policy)}
+            try:   # a warning only: an odd value never costs the other settings
+                for problem in option_problems(own):
+                    log.warning("ai-dlp: %s: %s", self.path, problem)
+            except Exception as e:
+                log.warning("ai-dlp: %s: could not check the settings (%s)", self.path, e)
         return self.values.get(key, default)
 
     def on(self, key: str) -> bool:
@@ -557,6 +560,12 @@ class Options:
 
 _ON_OFF = ("on", "off", "true", "false", "yes", "no", "1", "0")
 _DOMAIN_LIST_RX = re.compile(r"^\s*(?:[a-z0-9.\-]+\s*(?:[,;]\s*[a-z0-9.\-]+\s*)*)?$")
+
+
+def _small_number(value: str) -> bool:
+    """value is 1 or 2 ASCII digits (str.isdigit alone also accepts "²" and "٣", which int()
+    refuses or reads, and any length)."""
+    return value.isascii() and value.isdigit() and len(value) <= 2
 
 
 def _known_option(key: str) -> str | None:
@@ -598,7 +607,7 @@ def option_problems(values: dict[str, str]) -> list[str]:
             out.append(f"option {key} = {value!r}: expected on or off")
         elif key == "email-allow" and not _DOMAIN_LIST_RX.match(value):
             out.append(f"option email-allow = {value!r}: expected {want}")
-        elif key == "scan-workers" and not (value == "auto" or value.isdigit() and int(value) <= 16):
+        elif key == "scan-workers" and not (value == "auto" or _small_number(value) and int(value) <= 16):
             out.append(f"option scan-workers = {value!r}: expected {want}")
         elif key == "scan-engine" and value not in ("auto", "rust", "python"):
             out.append(f"option scan-engine = {value!r}: expected {want}")
@@ -3431,7 +3440,7 @@ _AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
 
 def scan_worker_count(setting: str) -> int:
     """How many workers the scan-workers option asks for ("auto": half the cores, 1-6)."""
-    if setting.isdigit():
+    if _small_number(setting):
         return min(int(setting), 16)
     return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
 
@@ -3638,6 +3647,7 @@ MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: on
 SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
 RUST_WAITERS = 64             # Python threads that wait for engine calls (not a limit on scans)
+RUST_RETRY = 60               # seconds before making the engine again after it could not be made
 _rust_missing_warned = False
 
 
@@ -3671,7 +3681,7 @@ def rust_scan_limits(options, cpu_count: int, total_ram: int) -> tuple[int, int]
     MAX_THREADS_CAP; N is N (at least 1). scan-memory auto is an eighth of the memory,
     256 MiB to 1 GiB. A value that is not valid counts as auto."""
     workers = options.get("scan-workers", "auto")
-    if workers.isascii() and workers.isdigit() and len(workers) <= 2 and int(workers) <= MAX_THREADS_CAP:
+    if _small_number(workers) and int(workers) <= MAX_THREADS_CAP:
         threads = max(1, int(workers))
     else:
         threads = max(1, min(cpu_count, MAX_THREADS_CAP))
@@ -3690,19 +3700,59 @@ def _from_wtf8(data: bytes) -> str:
     return data.decode("utf-8", "surrogatepass")
 
 
+class RustEngineDown(Exception):
+    """The engine could not be made a short while ago; not tried again before RUST_RETRY.
+    kind: the type name of what made it fail."""
+
+    def __init__(self, kind: str):
+        super().__init__(f"the Rust engine could not be made ({kind}); tried again later")
+        self.kind = kind
+
+
+def _checked_reply(reply) -> tuple[bytes, Counter, list[str], list, list, list[str]]:
+    """Engine.redact's reply as (cleaned, counts, notes, found, loose, labels), the found and
+    loose values back as str (surrogatepass). Raises TypeError on anything not of the shape
+    the engine documents, so a bad reply never reaches the request or MARKER_LABELS."""
+    def bad(what):
+        raise TypeError(f"engine reply: {what}")
+    if not isinstance(reply, dict):
+        bad(f"a {type(reply).__name__}, not a dict")
+    cleaned, counts, notes = reply["cleaned"], reply["counts"], reply["notes"]
+    found, loose, labels = reply["found"], reply["loose"], reply["labels"]
+    if not isinstance(cleaned, bytes):
+        bad("cleaned is not bytes")
+    if not isinstance(counts, dict) or not all(
+            isinstance(k, str) and type(v) is int and v >= 0 for k, v in counts.items()):
+        bad("counts is not {str: int}")
+    for name, items in (("notes", notes), ("labels", labels)):
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            bad(f"{name} is not a list of str")
+    if not isinstance(found, list) or not all(
+            isinstance(f, tuple) and len(f) == 2 and isinstance(f[0], str) and isinstance(f[1], bytes)
+            for f in found):
+        bad("found is not a list of (str, bytes)")
+    if not isinstance(loose, list) or not all(
+            isinstance(f, tuple) and len(f) == 3 and isinstance(f[0], str) and isinstance(f[1], bytes)
+            and isinstance(f[2], bytes) for f in loose):
+        bad("loose is not a list of (str, bytes, bytes)")
+    return (cleaned, Counter(counts), list(notes), [(r, _from_wtf8(v)) for r, v in found],
+            [(r, _from_wtf8(v), _from_wtf8(h)) for r, v, h in loose], list(labels))
+
+
 class RustEngine:
     """The aidlp_scan Engine, and the Python threads that wait for its calls. The engine's
     calls block their caller until done (the GIL released): they are made from these
-    threads, never from the relay loop or the scanner thread. The engine's own pool decides
-    how many scans run at once."""
+    threads (pool), never from the relay loop or the scanner thread. Make it, and configure
+    it, on one of them too. The engine's own pool decides how many scans run at once."""
 
-    def __init__(self, module, max_threads: int, budget: int):
+    def __init__(self, module, max_threads: int, budget: int, pool=None):
         import concurrent.futures as cf
         self.engine = module.Engine(marker_key(), MARKER_IDS, GITLEAKS_CMD, max_threads, budget,
                                     gitleaks_timeout=float(GITLEAKS_TIMEOUT),
                                     int_max_str_digits=sys.get_int_max_str_digits())
         self.limits = (max_threads, budget)
-        self.pool = cf.ThreadPoolExecutor(RUST_WAITERS, thread_name_prefix="ai-dlp-rust")
+        self._own_pool = pool is None
+        self.pool = cf.ThreadPoolExecutor(RUST_WAITERS, thread_name_prefix="ai-dlp-rust") if pool is None else pool
         log.info("ai-dlp: scanning with the Rust engine (up to %d threads, %d MB for scans in progress)",
                  max_threads, budget >> 20)
 
@@ -3715,36 +3765,34 @@ class RustEngine:
                      max_threads, budget >> 20)
 
     def stop(self) -> None:
-        self.pool.shutdown(wait=False)
+        if self._own_pool:
+            self.pool.shutdown(wait=False)
+
+    def _redact(self, content, content_type, known, learned, allow, pii, media_text, ocr_notes, config, stamp):
+        """Engine.redact with its arguments made and its reply checked: on a waiter thread."""
+        enabled, email_allow = pii
+        reply = self.engine.redact(
+            content, _wtf8(content_type), [_wtf8(k) for k in known], [(r, _wtf8(v)) for r, v in learned], set(allow),
+            sorted(enabled), list(email_allow), {k: _wtf8(t) for k, t in media_text.items()}, config, stamp,
+            sorted(MARKER_LABELS), ocr_notes=[_wtf8(n) for n in ocr_notes])   # this request's labels snapshot
+        return _checked_reply(reply)
 
     async def redact(self, content: bytes, content_type: str, known, learned, allow, pii, ocr, scanner,
                      gitleaks, notes: list, found: list, loose: list | None) -> tuple[bytes, Counter]:
         """redact() by the engine: the same cleaned body, counts, notes, findings and marker
         labels. Raises on any engine error; notes, found, loose and MARKER_LABELS are only
-        changed once the reply is complete."""
+        changed once the whole reply is checked. On this loop, only awaiting and that merge."""
         loop = asyncio.get_running_loop()
-        ctype = _wtf8(content_type)
-        media = await loop.run_in_executor(self.pool, self.engine.media_of, content, ctype)
+        media = await loop.run_in_executor(self.pool, lambda: self.engine.media_of(content, _wtf8(content_type)))
         # Images and PDFs are read by the proxy's OCR, on the scanner thread (its cache lives there).
         ocr_notes: list[str] = []
         media_text: dict[bytes, str] = {}
         if media and ocr is not None and ocr.available:
             media_text = await scanner.run(ocr_media(ocr, list(media), ocr_notes))
         config, stamp = await scanner.call(gitleaks.current_config)
-        enabled, email_allow = pii
-        labels = sorted(MARKER_LABELS)   # this request's snapshot
-        args = (content, ctype, [_wtf8(k) for k in known], [(r, _wtf8(v)) for r, v in learned], set(allow),
-                sorted(enabled), list(email_allow), {k: _wtf8(t) for k, t in media_text.items()},
-                config, stamp, labels)
-        reply = await loop.run_in_executor(self.pool, lambda: self.engine.redact(
-            *args, ocr_notes=[_wtf8(n) for n in ocr_notes]))
-        cleaned, counts = reply["cleaned"], Counter(reply["counts"])
-        if not isinstance(cleaned, bytes):
-            raise TypeError(f"engine reply: cleaned is {type(cleaned).__name__}")
-        new_notes = [str(n) for n in reply["notes"]]
-        new_found = [(r, _from_wtf8(v)) for r, v in reply["found"]]
-        new_loose = [(r, _from_wtf8(v), _from_wtf8(h)) for r, v, h in reply["loose"]]
-        new_labels = list(reply["labels"])
+        cleaned, counts, new_notes, new_found, new_loose, new_labels = await loop.run_in_executor(
+            self.pool, self._redact, content, content_type, known, learned, allow, pii, media_text, ocr_notes,
+            config, stamp)
         MARKER_LABELS.update(new_labels)
         notes.extend(n for n in new_notes if n not in notes)
         found.extend(new_found)
@@ -3834,6 +3882,9 @@ class AiDLP:
         self.scanner = Scanner()
         self.workers = WorkerPool()
         self._rust: RustEngine | None = None   # made at the first request it scans
+        self._rust_lock = threading.Lock()
+        self._rust_failed: tuple[float, str] | None = None   # (when, why) the engine could not be made
+        self._rust_pool = None                  # the threads that wait for engine calls
         self.attachments = AttachmentTracker()
         self.ocr = OCR()
         self.domains = DomainList(DOMAINS_FILE)
@@ -3868,28 +3919,53 @@ class AiDLP:
         if self._resolver is None:
             self._resolver = asyncio.ensure_future(self._resolve_loop())
         log.info("ai-dlp %s running", VERSION)
-        if self._engine() == "python":
+        if self.options.get("scan-engine", "auto") == "rust":
+            self._waiters().submit(scan_module)   # imported now, off this loop
+        else:
             self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
 
     def done(self) -> None:
         self.learned.save(force=True)
         self.workers.stop()
-        if self._rust is not None:
-            self._rust.stop()
+        if self._rust_pool is not None:
+            self._rust_pool.shutdown(wait=False)
 
-    def _engine(self) -> str:
-        """The engine that scans now: "rust" or "python" (scan-engine; read at every request)."""
-        setting = self.options.get("scan-engine", "auto")
-        return scan_engine_choice(setting, scan_module() if setting == "rust" else None)
+    def _waiters(self):
+        """The threads that make every call into the engine (and the module's import)."""
+        if self._rust_pool is None:
+            import concurrent.futures as cf
+            self._rust_pool = cf.ThreadPoolExecutor(RUST_WAITERS, thread_name_prefix="ai-dlp-rust")
+        return self._rust_pool
 
-    def _rust_engine(self) -> RustEngine:
-        """The Rust engine, made on first use, with the limits the options give now."""
+    def _rust_engine(self, module, limits: tuple[int, int]) -> RustEngine:
+        """The Rust engine with these limits: made on first use, configured after (on a waiter
+        thread). An engine that could not be made is tried again only after RUST_RETRY."""
+        with self._rust_lock:
+            if self._rust is None:
+                if self._rust_failed is not None and time.monotonic() - self._rust_failed[0] < RUST_RETRY:
+                    raise RustEngineDown(self._rust_failed[1])
+                try:
+                    self._rust = RustEngine(module, *limits, pool=self._waiters())
+                except Exception as e:
+                    self._rust_failed = (time.monotonic(), type(e).__name__)
+                    raise
+                self._rust_failed = None
+            else:
+                self._rust.configure(*limits)
+            return self._rust
+
+    async def _rust_scan(self, content, content_type, known, learned, allow, pii, notes, found, loose):
+        """The request scanned by the Rust engine, or None when scan-engine = rust but the
+        module is not available (the Python engine scans, as configured)."""
+        loop = asyncio.get_running_loop()
+        module = await loop.run_in_executor(self._waiters(), scan_module)
+        if scan_engine_choice("rust", module) != "rust":
+            return None
+        self.workers.resize(0)
         limits = rust_scan_limits(self.options, os.cpu_count() or 2, total_ram())
-        if self._rust is None:
-            self._rust = RustEngine(scan_module(), *limits)
-        else:
-            self._rust.configure(*limits)
-        return self._rust
+        rust = await loop.run_in_executor(self._waiters(), self._rust_engine, module, limits)
+        return await rust.redact(content, content_type, known, learned, allow, pii, self.ocr, self.scanner,
+                                 self.gitleaks, notes, found, loose)
 
     async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
                     loose: list | None, uid) -> tuple[bytes, Counter]:
@@ -3899,17 +3975,22 @@ class AiDLP:
         the thread instead."""
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
-        if self._engine() == "rust":
-            self.workers.resize(0)
+        if self.options.get("scan-engine", "auto") == "rust":
             try:
-                return await self._rust_engine().redact(content, content_type, known, learned, allow, pii, self.ocr,
-                                                        self.scanner, self.gitleaks, notes, found, loose)
+                # The same deadline as a worker's: a scan longer than this is a hung engine.
+                result = await asyncio.wait_for(self._rust_scan(content, content_type, known, learned, allow,
+                                                                pii, notes, found, loose), WORKER_TIMEOUT)
             except Exception as e:
-                log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
-                            type(e).__name__, str(e)[:200])
-                notes.append(f"Rust scan engine failed ({type(e).__name__}); scanned by the Python engine")
-            return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
-                                                 learned=learned, allow=allow, found=found, loose=loose, pii=pii))
+                kind = e.kind if isinstance(e, RustEngineDown) else type(e).__name__
+                if not isinstance(e, RustEngineDown):   # (logged when it happened)
+                    log.warning("ai-dlp: Rust scan engine failed (%s: %s); scanning with the Python engine",
+                                kind, str(e)[:200])
+                notes.append(f"Rust scan engine failed ({kind}); scanned by the Python engine")
+                return await self.scanner.run(redact(content, known, self.gitleaks, content_type, self.ocr, notes,
+                                                     learned=learned, allow=allow, found=found, loose=loose,
+                                                     pii=pii))
+            if result is not None:
+                return result
         self.workers.resize(scan_worker_count(SCAN_WORKERS or self.options.get("scan-workers", "auto")))
         if self.workers.workers:
             job = {"body": content, "known": known, "content_type": content_type, "learned": learned,
