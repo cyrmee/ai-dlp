@@ -3798,6 +3798,13 @@ class RustEngine:
                 if mark is not None:
                     mark["own"] += 1
 
+    def others_done(self, mark) -> int:
+        """Engine calls of other requests that ended since this request started: calls_done
+        and the request's own count read together, under the lock _call counts under (read
+        apart, the request's own call could end between the two reads and leave this one low)."""
+        with self._done_lock:
+            return self.calls_done - mark["start"] - mark["own"]
+
     def _redact(self, content, content_type, known, learned, allow, pii, media_text, ocr_notes, config, stamp):
         """Engine.redact with its arguments made and its reply checked: on a waiter thread."""
         enabled, email_allow = pii
@@ -4043,7 +4050,7 @@ class AiDLP:
                                                    loose, mark)
             except Exception as e:
                 rust = self._rust
-                others = rust.calls_done - mark["start"] - mark["own"] if rust is not None else 0
+                others = rust.others_done(mark) if rust is not None else 0
                 if deadline.expired() and others > 0:
                     # Other requests' engine calls ended while this request waited: the engine
                     # is busy (this request queued behind others), not hung. It stays on.
