@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A gitleaks stand-in that records when it runs, for the runner's tests.
 
-Appends "start <pid> <time>" and "end <pid> <time>" lines to $AI_DLP_PROBE_LOG, sleeps
+Writes one file per event, "$AI_DLP_PROBE_LOG.<pid>.start" and "...<pid>.end", each holding the
+time (appends to one shared file are not atomic on Windows), sleeps
 $AI_DLP_PROBE_SLEEP seconds when stdin contains "sleep-now", and otherwise behaves as
 fake_gitleaks.py (same arguments, run through runpy)."""
 import io
@@ -16,8 +17,8 @@ log = os.environ.get("AI_DLP_PROBE_LOG")
 
 def note(what: str) -> None:
     if log:
-        with open(log, "a") as f:
-            f.write(f"{what} {os.getpid()} {time.time()!r}\n")
+        with open(f"{log}.{os.getpid()}.{what}", "w") as f:
+            f.write(repr(time.time()))
 
 
 note("start")

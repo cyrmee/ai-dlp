@@ -6,6 +6,7 @@ skipped, unless AI_DLP_REQUIRE_SCAN=1, which makes its absence a failure. The sl
 timing tests (about 70 s of Python reference time) run only with AI_DLP_PERF=1, as CI's
 scan-engine job runs them; the other timing tests always run."""
 import asyncio
+import glob
 import itertools
 import json
 import random
@@ -892,6 +893,15 @@ class MimeDecodeParity(unittest.TestCase):
                 self.assertEqual(self.p.payload_decode(data, cte), want, (cte, data))
 
 
+def probe_events(log):
+    """The events tests/probe_gitleaks.py recorded for `log`: (what, pid, time) tuples."""
+    out = []
+    for f in glob.glob(glob.escape(log) + ".*"):
+        pid, what = f[len(log) + 1:].split(".")
+        out.append((what, int(pid), float(Path(f).read_text())))
+    return out
+
+
 class GitleaksParity(unittest.TestCase):
     """The gitleaks runner: windows, chunks, cache, parallel limit, timeout."""
     CMD = [os.environ.get("AI_DLP_TEST_GITLEAKS") or sys.executable] + (
@@ -905,6 +915,7 @@ class GitleaksParity(unittest.TestCase):
         log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
         log.close()
         self.addCleanup(os.unlink, log.name)
+        self.addCleanup(lambda: [os.unlink(f) for f in glob.glob(glob.escape(log.name) + ".*")])
         saved = {k: os.environ.get(k) for k in ("AI_DLP_PROBE_LOG", *extra)}
 
         def restore():
@@ -921,7 +932,7 @@ class GitleaksParity(unittest.TestCase):
 
     @staticmethod
     def starts(log):
-        return [ln for ln in Path(log).read_text().splitlines() if ln.startswith("start ")]
+        return [e for e in probe_events(log) if e[0] == "start"]
 
     def scan(self, cmd, texts, stamp="s", timeout=120.0):
         return self.p.gitleaks_scan(cmd, [wtf8(t) for t in texts], str(dlp.GITLEAKS_CONFIG), stamp, timeout)
@@ -1104,11 +1115,7 @@ class GitleaksParity(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
-        events = []
-        for line in Path(log).read_text().splitlines():
-            what, _pid, at = line.split()
-            if what in ("start", "end"):
-                events.append((float(at), 1 if what == "start" else -1))
+        events = [(at, 1 if what == "start" else -1) for what, _pid, at in probe_events(log)]
         self.assertEqual(sum(1 for _, d in events if d == 1), 8)
         running = most = 0
         for _, d in sorted(events):
@@ -2651,6 +2658,7 @@ class ProxyEngineTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
         self.addCleanup(restore_env)
+        self.addCleanup(lambda: [os.unlink(f) for f in glob.glob(glob.escape(log.name) + ".*")])
         os.environ.update(AI_DLP_PROBE_LOG=log.name, AI_DLP_PROBE_SLEEP="5")
         saved = dlp.GITLEAKS_CMD, dlp.GITLEAKS_TIMEOUT
         self.addCleanup(lambda: setattr(dlp, "GITLEAKS_CMD", saved[0]) or setattr(dlp, "GITLEAKS_TIMEOUT", saved[1]))
@@ -2674,7 +2682,7 @@ class ProxyEngineTests(unittest.TestCase):
         self.assertGreaterEqual(a_took, 5.0)
         self.assertIsNotNone(addon._rust)
         self.assertEqual([e.get("notes") for e in self.events()], [None, None])     # both scanned by the engine
-        self.assertTrue(any(ln.startswith("start ") for ln in Path(log.name).read_text().splitlines()))
+        self.assertTrue(any(e[0] == "start" for e in probe_events(log.name)))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
