@@ -57,11 +57,6 @@ pub const SMALL_BODY: usize = pypatterns::SMALL_BODY as usize;
 pub struct Engine {
     state: Arc<redact::EngineState>,
     pool: pool::Pool,
-    #[allow(dead_code)]
-    max_threads: usize,
-    /// The memory budget of the elastic pool (not used by the fixed pool).
-    #[allow(dead_code)]
-    memory_budget: usize,
     /// The Python process's `sys.get_int_max_str_digits()` (0: no limit).
     int_max_str_digits: usize,
 }
@@ -89,10 +84,13 @@ fn py_text<'py>(py: Python<'py>, b: &[u8]) -> PyResult<Bound<'py, PyString>> {
 
 #[pymethods]
 impl Engine {
-    /// `max_threads` engine threads (16 MiB stacks); `int_max_str_digits` is the Python
+    /// Up to `max_threads` engine threads (16 MiB stacks), started as the load needs them,
+    /// scans admitted while their estimated memory fits in `memory_budget` bytes (see
+    /// pool.rs); idle threads exit after `idle_exit_secs`. `int_max_str_digits` is the Python
     /// process's `sys.get_int_max_str_digits()`, which `json.loads` obeys.
     #[new]
-    #[pyo3(signature = (marker_key, marker_ids, gitleaks_cmd, max_threads, memory_budget, gitleaks_timeout = GITLEAKS_TIMEOUT, int_max_str_digits = json::INT_MAX_STR_DIGITS))]
+    #[pyo3(signature = (marker_key, marker_ids, gitleaks_cmd, max_threads, memory_budget, gitleaks_timeout = GITLEAKS_TIMEOUT, int_max_str_digits = json::INT_MAX_STR_DIGITS, idle_exit_secs = pool::IDLE_EXIT.as_secs_f64()))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         marker_key: Vec<u8>,
         marker_ids: bool,
@@ -101,6 +99,7 @@ impl Engine {
         memory_budget: usize,
         gitleaks_timeout: f64,
         int_max_str_digits: usize,
+        idle_exit_secs: f64,
     ) -> PyResult<Self> {
         entry(|| {
             if !gitleaks_timeout.is_finite() || gitleaks_timeout < 0.0 {
@@ -108,7 +107,11 @@ impl Engine {
                     "gitleaks_timeout must be a number of seconds",
                 ));
             }
-            let pool = pool::Pool::new(max_threads).map_err(engine_error)?;
+            let idle_exit = Duration::try_from_secs_f64(idle_exit_secs)
+                .map_err(|_| PyValueError::new_err("idle_exit_secs must be a number of seconds"))?;
+            let pool = pool::Pool::new(max_threads, memory_budget)
+                .map_err(engine_error)?
+                .with_idle_exit(idle_exit);
             Ok(Engine {
                 state: Arc::new(redact::EngineState {
                     key: marker::MarkerKey {
@@ -121,8 +124,6 @@ impl Engine {
                     ),
                 }),
                 pool,
-                max_threads,
-                memory_budget,
                 int_max_str_digits,
             })
         })
@@ -130,7 +131,8 @@ impl Engine {
 
     /// The images and PDFs that `texts_of(body, content_type)` finds, in Python's order:
     /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed
-    /// here, RuntimeError on an engine panic.
+    /// here, RuntimeError on an engine panic. It is quick and keeps little, so it runs on the
+    /// pool (for the stack) as a small job costing `COST_BASE`.
     fn media_of<'py>(
         &self,
         py: Python<'py>,
@@ -138,11 +140,9 @@ impl Engine {
         content_type: Vec<u8>,
     ) -> PyResult<Bound<'py, PyList>> {
         entry(|| {
-            let cost = COST_FACTOR * body.len() + COST_BASE;
-            let small = body.len() < SMALL_BODY;
             let int_max = self.int_max_str_digits;
             let out = py.detach(|| {
-                self.pool.submit(cost, small, move || {
+                self.pool.submit(COST_BASE, true, move || {
                     json::with_int_max_str_digits(int_max, || {
                         let mut media = Vec::new();
                         let mut notes = extract::Notes::new();
@@ -188,7 +188,9 @@ impl Engine {
             for (k, v) in media_text.iter() {
                 media.push((k.extract::<Vec<u8>>()?, v.extract::<Vec<u8>>()?));
             }
-            let cost = COST_FACTOR * body.len() + COST_BASE;
+            let cost = COST_FACTOR
+                .saturating_mul(body.len())
+                .saturating_add(COST_BASE);
             let small = body.len() < SMALL_BODY;
             let job = redact::Job {
                 body,
@@ -262,7 +264,17 @@ impl Engine {
         })
     }
 
-    /// Each cache's entries and bytes (`<name>_entries`, `<name>_bytes`), and `threads`.
+    /// New pool limits (`max_threads`, `memory_budget` in bytes), applied from the next
+    /// admission on. Lowering them never stops a running scan.
+    fn configure(&self, max_threads: usize, memory_budget: usize) -> PyResult<()> {
+        entry(|| {
+            self.pool.configure(max_threads, memory_budget);
+            Ok(())
+        })
+    }
+
+    /// Each cache's entries and bytes (`<name>_entries`, `<name>_bytes`), and the pool's
+    /// `PoolStats` fields under their names.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         entry(|| {
             let out = PyDict::new(py);
@@ -276,7 +288,18 @@ impl Engine {
                 out.set_item(format!("{name}_entries"), entries)?;
                 out.set_item(format!("{name}_bytes"), bytes)?;
             }
-            out.set_item("threads", self.pool.threads())?;
+            let p = self.pool.stats();
+            for (name, v) in [
+                ("threads", p.threads),
+                ("threads_peak", p.threads_peak),
+                ("busy", p.busy),
+                ("queued", p.queued),
+                ("in_flight_bytes", p.in_flight_bytes),
+                ("budget", p.budget),
+                ("max_threads", p.max_threads),
+            ] {
+                out.set_item(name, v)?;
+            }
             Ok(out)
         })
     }

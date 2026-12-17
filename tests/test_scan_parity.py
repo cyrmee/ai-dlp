@@ -2146,15 +2146,68 @@ class RedactParity(unittest.TestCase):
         self.assertEqual(len(notes), 2, notes)
         self.assertEqual(reply["cleaned"], cleaned)
 
+    POOL_STATS = ("threads", "threads_peak", "busy", "queued", "in_flight_bytes", "budget", "max_threads")
+
     def test_stats(self):
         eng = self.engine(False, threads=3)
         eng.redact(b"hello there friend", b"text/plain", [], [], set(), [], [], {}, None, "s", [])
         stats = eng.stats()
-        self.assertEqual(stats["threads"], 3)
+        self.assertEqual((stats["threads"], stats["max_threads"]), (1, 3))
         for name in ("matchers", "presence", "pieces", "decoded", "audit", "gitleaks"):
             self.assertIn(f"{name}_entries", stats)
             self.assertIn(f"{name}_bytes", stats)
         self.assertTrue(all(isinstance(v, int) for v in stats.values()))
+
+    def test_stats_has_every_pool_field(self):
+        eng = self.engine(False, threads=3, budget=64 << 20)
+        stats = eng.stats()
+        self.assertEqual({k: stats[k] for k in self.POOL_STATS},
+                         {"threads": 1, "threads_peak": 1, "busy": 0, "queued": 0, "in_flight_bytes": 0,
+                          "budget": 64 << 20, "max_threads": 3})
+        eng.configure(5, 128 << 20)
+        stats = eng.stats()
+        self.assertEqual((stats["max_threads"], stats["budget"]), (5, 128 << 20))
+
+    def test_budget_bounds_the_scans_in_progress(self):
+        """12 concurrent 2 MB requests with a 64 MiB budget (each costs about 11 MiB): the
+        scans in progress never cost more than the budget, unless only one runs, and the
+        threads go back to one when idle."""
+        budget = 64 << 20
+        eng = self.engine(False, threads=8, budget=budget, idle_exit_secs=0.5)
+        words = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor".split()
+        bodies = []
+        for i in range(12):
+            rng = random.Random(i)
+            text = " ".join(rng.choice(words) for _ in range(400_000))
+            bodies.append(f"request {i}: {text}"[:2_000_000].encode())
+        samples, stop = [], threading.Event()
+
+        def sample():
+            while not stop.is_set():
+                samples.append(eng.stats())
+                time.sleep(0.01)
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        try:
+            with ThreadPoolExecutor(12) as ex:
+                replies = list(ex.map(lambda b: eng.redact(b, b"text/plain", [], [], set(), [], [], {}, None, "s", []),
+                                      bodies))
+        finally:
+            stop.set()
+            sampler.join()
+        self.assertEqual(len(replies), 12)
+        over = [s for s in samples if s["in_flight_bytes"] > budget and s["busy"] != 1]
+        self.assertEqual(over, [])
+        peak = eng.stats()["threads_peak"]
+        print(f"12 x 2 MB, 64 MiB budget: {len(samples)} samples, max in_flight_bytes "
+              f"{max(s['in_flight_bytes'] for s in samples)}, max busy {max(s['busy'] for s in samples)}, "
+              f"threads_peak {peak}")
+        self.assertGreaterEqual(max(s["busy"] for s in samples), 2)     # not vacuous: scans overlapped
+        self.assertLessEqual(peak, budget // (5 * 2_000_000 + (1 << 20)))
+        deadline = time.monotonic() + 10
+        while eng.stats()["threads"] > 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(eng.stats()["threads"], 1)
 
     def test_redact_2mb_chat_cold_and_warm(self):
         """A 2 MB chat with secrets of every kind and one lone surrogate, through the whole
