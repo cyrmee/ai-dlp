@@ -129,7 +129,7 @@ pub fn word_rx(value: &[u8]) -> Result<Arc<Rx>, ScanError> {
 }
 
 /// How a value is matched (`_split`, `contains_secret`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// An ID number: stands alone (`_number_rx`).
     Number,

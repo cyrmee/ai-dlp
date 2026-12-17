@@ -1820,6 +1820,28 @@ class ReplaceParity(unittest.TestCase):
             n += self.check(cid, body, hits)
         self.assertGreater(n, 1000)
 
+    def test_a_short_values_cached_piece_is_not_reused_for_a_long_value(self):
+        """A form that is a short value's (a whole word) and then a long value's (anywhere): the
+        second call redacts on both engines, with the caches warm from the first."""
+        raw = "a" + "+" + "b" + "/" + "c"
+        form = dlp.quote(raw, safe="")
+        body = f"see x{form}x here".encode()
+        self.p.clear_replace_caches()
+        dlp._SEG_DONE.clear()
+        results = []
+        with use_parity_key(False):
+            for value in (raw, form):
+                counts = Counter()
+                want = dlp.replace_all(body, [("password-like", value)], counts)
+                got, got_counts = self.p.replace_all(PARITY_KEY, False, body, [("password-like", wtf8(value))],
+                                                     sorted(dlp.MARKER_LABELS))
+                self.assertEqual(bytes(got), want, value)
+                self.assertEqual(got_counts, dict(counts), value)
+                results.append((want, dict(counts)))
+        self.assertEqual(results[0][1], {})
+        self.assertIn("password-like", results[1][1])
+        self.assertNotIn(form.encode(), results[1][0])
+
     def test_replace_all_edges(self):
         n = 0
         for cid, bodies, hits in replace_edge_cases():

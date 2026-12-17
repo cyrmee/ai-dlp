@@ -184,11 +184,11 @@ pub fn replace_all(
 // --- per piece, cached ------------------------------------------------------------------
 
 /// What a piece's result is cached under (Python's key): the piece, its forms with their
-/// markers, the labels. (Bare pieces are never cached.)
+/// kinds and markers, the labels. (Bare pieces are never cached.)
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PieceKey {
     digest: [u8; 32],
-    marks: Vec<(Vec<u8>, Vec<u8>)>,
+    marks: Vec<(Vec<u8>, Kind, Vec<u8>)>,
     labels: Arc<[String]>,
 }
 
@@ -202,7 +202,7 @@ fn piece_cache() -> &'static Lru<PieceKey, PieceDone> {
     static C: OnceLock<Lru<PieceKey, PieceDone>> = OnceLock::new();
     C.get_or_init(|| {
         Lru::single_shard(SEG_CACHE_SIZE, SEG_CACHE_BYTES, |k, v| {
-            let key: usize = k.marks.iter().map(|(f, m)| f.len() + m.len() + 48).sum();
+            let key: usize = k.marks.iter().map(|(f, _, m)| f.len() + m.len() + 48).sum();
             v.0.len() + key + 128
         })
     })
@@ -238,7 +238,8 @@ impl Piece<'_> {
         } else {
             let mut pairs = Vec::with_capacity(there.len());
             for f in there {
-                pairs.push((f.clone(), mark_of(self.marks, f)?.mark.clone()));
+                let m = mark_of(self.marks, f)?;
+                pairs.push((f.clone(), m.kind, m.mark.clone()));
             }
             Some(PieceKey {
                 digest: Sha256::digest(piece).into(),
