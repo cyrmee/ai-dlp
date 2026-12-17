@@ -2295,6 +2295,16 @@ class HarvestFormTests(unittest.TestCase):
         v = self.value()   # a '#' inside quotes is part of the value
         self.assertEqual(self.t.harvest_text(".env", f"{self.key}='{v}#x'  # c"), {v + "#x"})
 
+    def test_a_value_starting_with_my_or_your_is_a_value_not_a_placeholder(self):
+        # Fixed prefixes, so the test does not depend on rnd() happening to start with "My".
+        for prefix in ("My", "my", "Your", "your", "MY", "YOUR"):
+            v = prefix + rnd(8) + "x9Zq"
+            self.assertEqual(self.t.harvest_text(".env", f"{self.key}='{v}',"), {v}, prefix)
+            self.assertEqual(self.t.harvest_text(".env", f"{self.key}={v}"), {v}, prefix)
+        # Real placeholder shapes are still dropped.
+        for ph in ("your_password", "my-secret", "YOUR_API_KEY", "myvalue", "<your-token>"):
+            self.assertEqual(self.t.harvest_text(".env", f"{self.key}={ph}"), set(), ph)
+
     def test_json_files_are_parsed_whatever_their_layout(self):
         v1, v2, v3 = self.value(), self.value(), self.value()
         doc = {"db": {"pass" + "word": v1, "port": 5432}, "api": {"key": v2}, "list": [{"client_secret": v3}],

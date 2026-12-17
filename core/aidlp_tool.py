@@ -272,7 +272,7 @@ HARVEST_URL_PW = re.compile(r"(?i)[a-z][a-z0-9+.\-]{1,20}://[^\s:/@\"']{1,64}:([
 HARVEST_PLACEHOLDER = re.compile(
     r"(?i)^(null|none|nil|true|false|undefined|empty|string|required|optional|changeme|change_me|password|passwd"
     r"|secret|example|placeholder|redacted|todo|xxx+|\*+|\.+|<[^>]*>|\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*"
-    r"|\$\([^)]*\)|\{\{.*\}\}|%\([^)]*\)s|(your|my)[_-]?.*|\[REDACTED:[^\]]*\]|[0-9]{1,5})$")
+    r"|\$\([^)]*\)|\{\{.*\}\}|%\([^)]*\)s|(your|my)[_-]?(password|passwd|pass|secret|token|key|api[_-]?key|value)|\[REDACTED:[^\]]*\]|[0-9]{1,5})$")
 HARVEST_FILES = re.compile(
     r"^(\.env(\.[A-Za-z0-9_-]+)?|.*\.env|.*\.properties|application[A-Za-z0-9_.-]*\.ya?ml|bootstrap[A-Za-z0-9_.-]*\.ya?ml"
     r"|docker-compose[A-Za-z0-9_.-]*\.ya?ml|compose[A-Za-z0-9_.-]*\.ya?ml|values[A-Za-z0-9_.-]*\.ya?ml"
