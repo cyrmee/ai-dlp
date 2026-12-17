@@ -27,7 +27,12 @@ $Prefix  = Join-Path $env:ProgramFiles 'ai-dlp'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir  = (Resolve-Path $OutDir).Path
 $Msi     = Join-Path $OutDir "ai-dlp-$Version-windows-x64.msi"
-$work    = Join-Path $env:TEMP ("ai-dlp-build-" + [guid]::NewGuid())
+# The build folder is not under %TEMP%: that is inside the user profile, and the profile holds a
+# .cargo of its own (rustup's default CARGO_HOME, on the GitHub runner C:\Users\runneradmin\.cargo),
+# which the guard below refuses. RUNNER_TEMP (D:\a\_temp on GitHub) is outside the profile; without
+# it the output folder is used, which the caller chose.
+$buildBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $OutDir }
+$work    = Join-Path $buildBase ("ai-dlp-build-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $work | Out-Null
 
 function Step($Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
@@ -129,8 +134,11 @@ try {
     # directory (scan\.cargo itself is the project's own and is wanted): a .cargo above the
     # build folder, up to the drive root, could change the build of what is installed as SYSTEM.
     for ($dir = Split-Path -Parent $scanSrc; $dir; $dir = Split-Path -Parent $dir) {
-        if (Test-Path -LiteralPath (Join-Path $dir '.cargo')) {
-            throw "$(Join-Path $dir '.cargo') exists above the scan build folder ($scanSrc): cargo would read its config.toml in this elevated build. Remove it, or set TEMP to a folder none of whose parents holds a .cargo folder."
+        $dotCargo = Join-Path $dir '.cargo'
+        # The CARGO_HOME this script installed into is its own, and cargo reads its config.toml anyway.
+        if ($dotCargo -ieq $env:CARGO_HOME) { continue }
+        if (Test-Path -LiteralPath $dotCargo) {
+            throw "$dotCargo exists above the scan build folder ($scanSrc): cargo would read its config.toml in this elevated build. Remove it, or build in a folder (-OutDir, or RUNNER_TEMP) none of whose parents holds a .cargo folder."
         }
     }
     New-Item -ItemType Directory -Force -Path $scanSrc | Out-Null
