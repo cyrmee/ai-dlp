@@ -163,6 +163,13 @@ def scan_module() -> types.ModuleType | None:
         if _scan_module_tried:
             return _scan_module
         _scan_module_tried = True
+        # The engine's allocator (mimalloc) gives freed memory back to the system at once,
+        # not a second later (an engine thread that goes idle after a big scan otherwise
+        # keeps it: 90 MB more after 30 turns of 6 conversations), and commits its arenas
+        # as they are used (75 MB less at the peak of 20 conversations of 8 MB). Read when
+        # the module loads.
+        os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
+        os.environ.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
         lib = str(SCAN_LIB_DIR)
         sys.path.insert(0, lib)
         try:
@@ -3750,6 +3757,7 @@ class RustEngine:
 
     def __init__(self, module, max_threads: int, budget: int, pool=None):
         import concurrent.futures as cf
+        _fixed_mmap_threshold()
         self.engine = module.Engine(marker_key(), MARKER_IDS, GITLEAKS_CMD, max_threads, budget,
                                     gitleaks_timeout=float(GITLEAKS_TIMEOUT),
                                     int_max_str_digits=sys.get_int_max_str_digits())
@@ -3802,6 +3810,24 @@ class RustEngine:
         if loose is not None:
             loose.extend(new_loose)
         return cleaned, counts
+
+
+MMAP_THRESHOLD = 1 << 20     # allocations from this size up are mapped, and unmapped when freed
+
+
+def _fixed_mmap_threshold() -> None:
+    """Python objects of MMAP_THRESHOLD bytes or more get memory of their own, given back
+    when they are freed (Linux with glibc; elsewhere nothing happens). glibc otherwise raises
+    that threshold to the largest block freed, so the request bodies and cleaned bodies of
+    many megabytes that the Rust engine's waiter threads handle stay in glibc's per-thread
+    arenas after use: with 20 conversations of 8 MB at once, about 115 MB more, kept after
+    the last request. (The scan workers trim their memory after each request; the engine
+    runs in the proxy itself.)"""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-3, MMAP_THRESHOLD)   # M_MMAP_THRESHOLD
+    except (OSError, AttributeError):
+        pass
 
 
 def _release_memory() -> None:

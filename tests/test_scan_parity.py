@@ -2565,6 +2565,22 @@ class ProxyEngineTests(unittest.TestCase):
     def events():
         return [json.loads(ln) for ln in suite.EVENTS.read_text().splitlines()] if suite.EVENTS.exists() else []
 
+    def test_engine_memory_is_given_back(self):
+        """The module is loaded with mimalloc purging freed memory at once and committing
+        its arenas as used, unless the environment says otherwise; the engine keeps no reference
+        to a body it was lent (read in place, never copied) once the call returns."""
+        self.assertEqual(os.environ.get("MIMALLOC_PURGE_DELAY"), "0")
+        self.assertEqual(os.environ.get("MIMALLOC_ARENA_EAGER_COMMIT"), "0")
+        eng = dlp.RustEngine(dlp.scan_module(), 2, 64 << 20)
+        self.addCleanup(eng.stop)
+        body = json.dumps({"messages": [{"role": "user", "content": "hello " * 1000}]}).encode()
+        refs = sys.getrefcount(body)
+        notes, found, loose = [], [], []
+        cleaned, _ = asyncio.run(eng.redact(body, "application/json", [], [], set(), (dlp.PII_DEFAULT, ()), None,
+                                            dlp.Scanner(), dlp.Gitleaks(), notes, found, loose))
+        self.assertEqual(cleaned, body)
+        self.assertEqual(sys.getrefcount(body), refs)
+
     def test_whole_hook_parity(self):
         """Corpus, fuzz and media bodies through addon.request with each engine: the same
         bodies leave, with the same counts and notes in the event log, and the same marker
