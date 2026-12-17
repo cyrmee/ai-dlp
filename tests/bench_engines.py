@@ -32,7 +32,7 @@ uses the first.
 Measured: the sum of VmRSS over the scenario's process and its worker children (gitleaks
 not included) at the end and its peak, sampled every 100 ms (the same sum of PSS beside it,
 which counts the workers' shared pages once; the scenario process's RSS in mimalloc arenas,
-peak); p50 and p95 latency per turn;
+peak, read once a second); p50 and p95 latency per turn;
 for rust, Engine.stats() sampled every 100 ms; the most gitleaks processes (descendants of
 the scenario's process, zombies not counted) alive at once. Every request's cleaned body is
 hashed, and the two engines' hashes are compared for sessions and huge-body. The JSON also
@@ -135,9 +135,10 @@ def rss(pid: int) -> int:
 
 class Sampler(threading.Thread):
     """Every SAMPLE_EVERY seconds: the RSS of this process alone, the sum over it and its
-    worker children (gitleaks not included), the same sum of PSS, this process's RSS in
-    mimalloc's arenas (the engine's heap), the gitleaks processes alive among its
-    descendants, and the engine's stats (rust)."""
+    worker children (gitleaks not included), the same sum of PSS, the gitleaks processes
+    alive among its descendants, and the engine's stats (rust). Every tenth sample (once a
+    second) also reads smaps: this process's RSS in mimalloc's arenas (the engine's heap),
+    for its peak and the timeline."""
 
     def __init__(self, stats=None):
         super().__init__(daemon=True, name="bench-sampler")
@@ -165,21 +166,21 @@ class Sampler(threading.Thread):
             else:
                 total += rss(pid)
                 total_pss += pss(pid)
-        kinds = rss_by_kind(self.me)
-        s = {"self": own, "sum": total, "pss": total_pss, "mimalloc": kinds["mimalloc"], "gitleaks": leaks}
+        s = {"self": own, "sum": total, "pss": total_pss, "gitleaks": leaks}
         if self.stats_fn is not None:
             st = dict(self.stats_fn())
             s["stats"] = st
             for k, v in st.items():
                 self.stats_max[k] = max(self.stats_max.get(k, 0), v)
             self.cache_sum_max = max(self.cache_sum_max, cache_bytes(st))
-        if self.samples % 10 == 0:          # a timeline, one point a second
+        if self.samples % 10 == 0:          # a timeline, one point a second (smaps is slow to read)
+            kinds = rss_by_kind(self.me)
+            self.peak_mimalloc = max(self.peak_mimalloc, kinds["mimalloc"])
             self.timeline.append([round(time.monotonic() - self.t0, 1), own >> 20, total >> 20, leaks]
                                  + [kinds[k] >> 20 for k in ("mimalloc", "heap", "anon")]
                                  + ([s["stats"][k] for k in TIMELINE_STATS] if "stats" in s else []))
         self.peak_sum = max(self.peak_sum, total)
         self.peak_pss = max(self.peak_pss, total_pss)
-        self.peak_mimalloc = max(self.peak_mimalloc, kinds["mimalloc"])
         self.peak_self = max(self.peak_self, own)
         self.gitleaks_max = max(self.gitleaks_max, leaks)
         self.samples += 1
@@ -552,6 +553,7 @@ def child(args) -> dict:
         loop.close()
     out.update({
         "requests": len(lat), "p50": pct(lat, 50), "p95": pct(lat, 95), "max": max(lat, default=0),
+        "latencies": [round(x, 3) for x in lat],
         "peak_rss": sampler.peak_sum, "peak_self_rss": sampler.peak_self, "gitleaks_max": sampler.gitleaks_max,
         "peak_pss": sampler.peak_pss, "peak_mimalloc_rss": sampler.peak_mimalloc,
         "samples": sampler.samples, "digests": digests, "timeline": sampler.timeline,
