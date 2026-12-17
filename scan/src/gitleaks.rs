@@ -816,6 +816,43 @@ mod tests {
     }
 
     #[test]
+    fn a_request_gives_its_slot_up_to_an_urgent_run() {
+        // One slot. Request A runs three chunks; an urgent run arrives during A's first
+        // chunk: A's worker gives the slot up before its second chunk, the urgent run goes,
+        // then A's other chunks (it keeps the slot again once no urgent run waits).
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let a = {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                let turn = limit.turn(false);
+                let mut permit = limit.acquire(&turn);
+                for k in 0..3 {
+                    if k > 0 {
+                        permit = limit.again(permit, &turn);
+                    }
+                    order.lock().unwrap().push("A");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                drop(permit);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let urgent = {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                let _p = limit.acquire(&limit.turn(true));
+                order.lock().unwrap().push("urgent");
+                std::thread::sleep(Duration::from_millis(40));
+            })
+        };
+        a.join().unwrap();
+        urgent.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["A", "urgent", "A", "A"]);
+    }
+
+    #[test]
     fn short_texts_are_not_windowed() {
         let t = "abc\n\ndef".repeat(100);
         assert!(matches!(window(t.as_bytes()).unwrap(), Cow::Borrowed(_)));
