@@ -10,7 +10,7 @@ arch=('x86_64' 'aarch64')   # the Rust scan engine is built for the machine
 url="https://github.com/cyrmee/ai-dlp"
 license=('MIT')
 depends=('python' 'mitmproxy' 'gitleaks' 'python-cryptography' 'tesseract' 'tesseract-data-eng' 'poppler'
-         'nftables' 'p11-kit' 'acl' 'polkit')
+         'nftables' 'p11-kit' 'acl' 'polkit' 'gcc-libs' 'glibc')
 makedepends=('rust')
 # makepkg's LTO puts -flto=auto in CFLAGS, which the C parts of the scan engine (PCRE2,
 # mimalloc) are compiled with: their objects are then GCC bitcode that the Rust link leaves
@@ -23,13 +23,36 @@ install=ai-dlp.install
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')  # the release workflow puts the real checksum in the AUR copy
 
+prepare() {
+  cd "$srcdir/$pkgname-$pkgver/scan"
+  # The crates in Cargo.lock, downloaded here; build() then works offline.
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
 build() {
   cd "$srcdir/$pkgname-$pkgver"
   # The Rust scan engine, for the Python the proxy runs: the module is checked against that
   # Python's Unicode tables when it loads (it falls back to Python scans after a Python
   # upgrade, until this package is rebuilt). PCRE2's build settings: scan/.cargo/config.toml.
   # No bytecode: the generators import core/ai_dlp.py, which package() copies.
-  PYTHONDONTWRITEBYTECODE=1 CARGO_TARGET_DIR="$srcdir/target" /usr/bin/python3 scan/build.py --python /usr/bin/python3 --out "$srcdir/lib"
+  # build.py runs `cargo build --locked`; offline, that is --frozen.
+  PYTHONDONTWRITEBYTECODE=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$srcdir/target" \
+    /usr/bin/python3 scan/build.py --python /usr/bin/python3 --out "$srcdir/lib"
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  # The proxy's own checks (ai_dlp.scan_module: this version, this Python's Unicode tables),
+  # with every ai-dlp path in a temporary folder (scan/gen_patterns.py).
+  AI_DLP_LIB_DIR="$srcdir/lib" /usr/bin/python3 -I -B -c '
+import logging, os, sys
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+sys.path.insert(0, "scan")
+from gen_patterns import load_ai_dlp
+m = load_ai_dlp().scan_module()
+assert m is not None, "aidlp_scan fails the proxy'"'"'s checks (the line above says why)"
+assert os.path.dirname(m.__file__) == os.environ["AI_DLP_LIB_DIR"], m.__file__
+print("aidlp_scan", m.VERSION, "Unicode", m.UNIDATA_VERSION, "loads with /usr/bin/python3")'
 }
 
 package() {

@@ -4,14 +4,19 @@
 #
 # Runs as root because the runtime is built where it will be installed, /opt/ai-dlp: a
 # Python virtual environment cannot be moved after it is made. /opt/ai-dlp on the build
-# machine is replaced. Downloads (uv, gitleaks, nfpm, the Rust toolchain) are pinned in
-# packaging/runtime.env and checked against their release checksums (rustup-init, which
-# installs the toolchain, is the current one, checked against its published checksum).
+# machine is replaced: so it runs only in that container (AI_DLP_BUILD_CONTAINER=1, set by
+# the wrapper, and the image's AUDITWHEEL_PLAT), and refuses before touching anything
+# elsewhere. Downloads (uv, gitleaks, rustup-init and Rust, nfpm) and the image are pinned in
+# packaging/runtime.env and checked against their release checksums.
 # The Rust scan engine (scan/) is built for the packaged Python and must not need a glibc
 # newer than GLIBC_FLOOR (Debian 12 has 2.36): the build fails otherwise.
 set -euo pipefail
 
 ARCH=${1:?usage: build.sh amd64|arm64 OUTDIR}
+if [[ ${AI_DLP_BUILD_CONTAINER:-} != 1 || ${AUDITWHEEL_PLAT:-} != manylinux_2_28_* ]]; then
+  echo "Run it through packaging/linux/build-in-container.sh (build.sh replaces /opt/ai-dlp where it runs)." >&2
+  exit 1
+fi
 OUT=$(mkdir -p "${2:?usage: build.sh amd64|arm64 OUTDIR}" && cd "$2" && pwd)
 [[ $EUID -eq 0 ]] || { echo "Run as root (it builds /opt/ai-dlp)." >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -78,8 +83,9 @@ install -m 755 "$work/gitleaks" "$RUNTIME/bin/gitleaks"
 step "Rust $RUST_VERSION and the scan engine, for $RUNTIME/venv/bin/python"
 grep -qx "channel = \"$RUST_VERSION\"" "$ROOT/scan/rust-toolchain.toml" \
   || { echo "scan/rust-toolchain.toml does not name Rust $RUST_VERSION (packaging/runtime.env)" >&2; exit 1; }
-rustup_url="https://static.rust-lang.org/rustup/dist/$uv_arch-unknown-linux-gnu/rustup-init"
-fetch "$rustup_url" "$(curl -fsSL "$rustup_url.sha256" | awk '{print $1}')" "$work/rustup-init"
+rustup_sum=RUSTUP_${uv_arch^^}_SHA256
+fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$uv_arch-unknown-linux-gnu/rustup-init" \
+  "${!rustup_sum}" "$work/rustup-init"
 chmod 755 "$work/rustup-init"
 export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
 "$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
@@ -92,6 +98,7 @@ tar -C "$ROOT" --exclude=scan/target --exclude=scan/dist --exclude=__pycache__ -
 PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
   "$RUNTIME/venv/bin/python" "$work/src/scan/build.py" --python "$RUNTIME/venv/bin/python" --out "$work/lib"
 so="$work/lib/aidlp_scan.abi3.so"
+strip --strip-unneeded "$so"   # as makepkg does: no symbol table in the package
 glibc=$(objdump -T "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
 echo "aidlp_scan.abi3.so needs glibc $glibc (at most $GLIBC_FLOOR)"
 [[ $(printf '%s\n' "$glibc" "$GLIBC_FLOOR" | sort -V | tail -1) == "$GLIBC_FLOOR" ]] \

@@ -55,6 +55,8 @@ ai-dlp domains | grep -q "inspected      anthropic.com"
 grep -q "^ExecStart=/opt/ai-dlp/venv/bin/mitmdump" /etc/systemd/system/ai-dlp-proxy.service
 grep -q "AI_DLP_GITLEAKS=/opt/ai-dlp/bin/gitleaks" /etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf
 test "$(stat -c %U:%a /var/lib/ai-dlp)" = ai-dlp:700
+test "$(stat -c %U:%G:%a /usr/lib/ai-dlp)" = root:root:755
+test "$(stat -c %U:%G:%a /usr/lib/ai-dlp/aidlp_scan.abi3.so)" = root:root:644
 test -z "$(find /opt/ai-dlp ! -type l \( ! -user root -o -perm /022 \) -print -quit)"'
 step "routing on, and the self-test as an ordinary user (root bypasses the proxy)"
 run_in 'set -ex

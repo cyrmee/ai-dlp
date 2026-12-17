@@ -41,6 +41,19 @@ jobs:
           check windows/install.ps1 "^\\\$MitmproxyVersion = '$MITMPROXY_VERSION'" "mitmproxy $MITMPROXY_VERSION"
           check windows/install.ps1 "^\\\$GitleaksVersion  = '$GITLEAKS_VERSION'" "gitleaks $GITLEAKS_VERSION"
           check scan/rust-toolchain.toml "^channel = \"$RUST_VERSION\"$" "rust $RUST_VERSION"
+          # The rustup-init checksums and the build container's digests, against their sources.
+          same() {   # same WHAT PINNED UPSTREAM
+            if [ -n "$2" ] && [ "$2" = "$3" ]; then echo "ok    $1"; else echo "::error file=packaging/runtime.env::$1: pinned '$2', upstream '$3'"; fail=1; fi
+          }
+          for cpu in x86_64 aarch64; do
+            CPU=$(echo "$cpu" | tr a-z A-Z)
+            sum_var=RUSTUP_${CPU}_SHA256 digest_var=MANYLINUX_${CPU}_DIGEST
+            up=$(curl -fsSL "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$cpu-unknown-linux-gnu/rustup-init.sha256" | awk '{print $1}')
+            same "rustup-init $RUSTUP_VERSION ($cpu) sha256" "${!sum_var}" "$up"
+            up=$(curl -fsSL "https://quay.io/api/v1/repository/pypa/manylinux_2_28_$cpu/tag/?specificTag=$MANYLINUX_TAG&onlyActiveTags=true" \
+                 | python3 -c 'import json, sys; t = json.load(sys.stdin)["tags"]; print(t[0]["manifest_digest"] if t else "")')
+            same "manylinux_2_28_$cpu:$MANYLINUX_TAG digest" "${!digest_var}" "$up"
+          done
           exit $fail
 
   linux-build:

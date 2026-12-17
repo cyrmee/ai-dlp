@@ -3,7 +3,7 @@
 
     python3 scan/build.py [--out DIR] [--features parity] [--python PATH]
 
-Runs `cargo build --release` and copies the library to DIR/aidlp_scan.abi3.so (Linux, macOS)
+Runs `cargo build --release --locked` and copies the library to DIR/aidlp_scan.abi3.so (Linux, macOS)
 or DIR\\aidlp_scan.pyd (Windows). The default DIR is scan/dist. --python is the interpreter
 the module is for (default: the one running this script): the tables the scanner needs from
 Python (scan/gen_tables.py) and the patterns and constants of core/ai_dlp.py
@@ -28,7 +28,8 @@ def main(argv=None) -> int:
     for gen, out in (("gen_tables.py", "pytables.rs"), ("gen_patterns.py", "pypatterns.rs")):
         subprocess.run([args.python, str(HERE / gen), str(HERE / "src" / out)], check=True)
 
-    cmd = ["cargo", "build", "--release"]
+    # --locked: the crate versions in Cargo.lock, never newer ones resolved at build time.
+    cmd = ["cargo", "build", "--release", "--locked"]
     if args.features:
         cmd += ["--features", args.features]
     # An extension module must not link libpython (manylinux, and the Python it is loaded into).
