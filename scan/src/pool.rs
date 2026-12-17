@@ -14,12 +14,16 @@
 //!   either none is, or the costs of the admitted jobs plus its own fit in the budget. A job
 //!   costing more than the whole budget thus runs alone, once nothing else runs. Nothing is
 //!   ever refused, and a caller waits for as long as it takes, with no deadline.
-//! - **Order.** Waiting jobs are admitted in arrival order, except that a `small` job that
-//!   fits may pass waiting jobs that are not small and do not fit. Small jobs keep their
-//!   order among themselves, as large ones do.
-//! - **No starvation.** Once small jobs have first passed a large job, they may go on
-//!   overtaking it for `PASS_LIMIT` (1 s). After that, nothing passes it until it has started:
-//!   the jobs admitted drain, and it fits (or runs alone).
+//! - **Order.** Small jobs keep their arrival order among themselves, as large ones do. The
+//!   next job admitted is the oldest small one if it fits and the oldest large one arrived
+//!   before it is not owed its turn (below), so a free thread or free budget goes to a small
+//!   job ahead of waiting large ones, whichever of the two is what large jobs wait for.
+//!   Otherwise it is the oldest job, if it fits; if not, admission stops.
+//! - **No starvation.** Only the oldest waiting large job keeps a clock: it starts when a
+//!   small job first passes it. Once it is more than `PASS_LIMIT` (1 s) old, the large job
+//!   is owed its turn, and no small job passes it until it has started (the jobs admitted
+//!   drain, and it fits, or runs alone). The next large job then becomes the oldest, with
+//!   no clock yet. A small job thus waits for at most one large job's turn.
 //! - **Spawn failure.** If a thread cannot be started, the admitted job waits for one of the
 //!   threads the pool has. A pool with no thread at all refuses the job with
 //!   `ScanError("could not start an engine thread: <reason>")`.
@@ -55,7 +59,7 @@ type Task = Box<dyn FnOnce() + Send + 'static>;
 struct Waiting {
     cost: usize,
     small: bool,
-    /// When a small job first passed this one.
+    /// When a small job first passed this one (kept for the oldest large job only).
     overtaken_at: Option<Instant>,
     task: Task,
 }
@@ -156,35 +160,46 @@ fn spawn(st: &mut State, shared: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
+/// `in_flight` with the job at `i` admitted, if it may be: nothing admitted, or it fits.
+fn fits(st: &State, i: usize) -> Option<usize> {
+    st.in_flight
+        .checked_add(st.waiting[i].cost)
+        .filter(|&total| st.admitted() == 0 || total <= st.budget)
+}
+
 /// Moves the waiting jobs that may start to the ready queue (see the module's doc).
 fn admit(st: &mut State) {
     let now = Instant::now();
-    // The jobs before `i` stay; once one does, only small jobs may pass it.
-    let mut overtaking = false;
-    let mut i = 0;
-    while i < st.waiting.len() && st.admitted() < st.max_threads {
-        let w = &st.waiting[i];
-        let fits = st.admitted() == 0 || st.in_flight.saturating_add(w.cost) <= st.budget;
-        if fits && (!overtaking || w.small) {
-            if overtaking {
-                for o in st.waiting.range_mut(..i) {
-                    o.overtaken_at.get_or_insert(now);
+    while st.admitted() < st.max_threads {
+        let small = st.waiting.iter().position(|w| w.small);
+        let large = st.waiting.iter().position(|w| !w.small);
+        let (i, total) = match (small, large) {
+            (None, None) => return,
+            // a large job is the oldest: a small one that fits passes it, unless it is owed
+            (Some(s), Some(l)) if l < s => {
+                let owed = st.waiting[l]
+                    .overtaken_at
+                    .is_some_and(|t| now.duration_since(t) > PASS_LIMIT);
+                match fits(st, s).filter(|_| !owed) {
+                    Some(total) => {
+                        st.waiting[l].overtaken_at.get_or_insert(now);
+                        (s, total)
+                    }
+                    None => match fits(st, l) {
+                        Some(total) => (l, total),
+                        None => return,
+                    },
                 }
             }
-            let w = st.waiting.remove(i).expect("index in range");
-            // fits: no overflow (in_flight is 0 when nothing is admitted)
-            st.in_flight += w.cost;
-            st.ready.push_back((w.cost, w.task));
-            continue;
-        }
-        let starved = w
-            .overtaken_at
-            .is_some_and(|t| now.duration_since(t) > PASS_LIMIT);
-        if w.small || starved {
-            break;
-        }
-        overtaking = true;
-        i += 1;
+            // otherwise the oldest job, if it fits
+            (Some(i), _) | (None, Some(i)) => match fits(st, i) {
+                Some(total) => (i, total),
+                None => return,
+            },
+        };
+        let w = st.waiting.remove(i).expect("index in range");
+        st.in_flight = total;
+        st.ready.push_back((w.cost, w.task));
     }
 }
 
@@ -393,7 +408,7 @@ impl Drop for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Weak;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -612,6 +627,200 @@ mod tests {
         let (a, b, c) = (span(&log, 0), span(&log, 1), span(&log, 2));
         assert!(c.end <= b.start, "C did not pass B");
         assert!(b.start >= a.end, "B ran during A");
+    }
+
+    #[test]
+    fn small_job_takes_the_next_free_thread() {
+        // The thread limit binds, not the budget: when a thread frees up, the small job
+        // takes it ahead of the large jobs queued before it.
+        let pool = Arc::new(Pool::new(2, GIB).unwrap());
+        let log = log();
+        let mut handles: Vec<_> = (0..2)
+            .map(|i| submit(&pool, &log, i, 80 * MIB, false, 300))
+            .collect();
+        wait_until("2 jobs to run", || pool.stats().busy == 2);
+        for i in 2..6 {
+            handles.push(submit(&pool, &log, i, 80 * MIB, false, 300));
+        }
+        wait_until("4 jobs to wait", || pool.stats().queued == 4);
+        handles.push(submit(&pool, &log, 9, MIB, true, 10));
+        wait_until("the small job to wait", || pool.stats().queued == 5);
+        join_all(handles);
+        let spans = spans(&log);
+        let small = span(&log, 9);
+        let first_free = spans[..2].iter().map(|s| s.end).min().unwrap();
+        assert!(small.start >= first_free);
+        for queued in &spans[2..6] {
+            assert!(
+                small.start < queued.end,
+                "the small job waited for queued large job {}",
+                queued.id
+            );
+        }
+    }
+
+    #[test]
+    fn small_jobs_wait_for_one_large_turn_at_most() {
+        // 4 large jobs queued behind a steady stream of small ones: each large job gets its
+        // turn, and no small job waits through the turns of two large ones.
+        let pool = Arc::new(Pool::new(4, 100 * MIB).unwrap());
+        let log = log();
+        let larges_done = Arc::new(AtomicUsize::new(0));
+        let stop_at = Instant::now() + Duration::from_secs(30);
+        let waits = Arc::new(Mutex::new(Vec::new())); // (submitted, id) of each small job
+        let streams: Vec<_> = (0..3)
+            .map(|k| {
+                let (pool, log, done, waits) = (
+                    pool.clone(),
+                    log.clone(),
+                    larges_done.clone(),
+                    waits.clone(),
+                );
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(40 * k));
+                    let mut n = 0;
+                    while done.load(Ordering::SeqCst) < 4 && Instant::now() < stop_at {
+                        let id = 1000 + 1000 * k as usize + n;
+                        waits.lock().unwrap().push((Instant::now(), id));
+                        pool.submit(30 * MIB, true, job(&log, id, 120)).unwrap();
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        wait_until("the small jobs to run", || pool.stats().busy >= 2);
+        let larges: Vec<_> = (0..4)
+            .map(|i| {
+                let (pool, j, done) = (pool.clone(), job(&log, i, 200), larges_done.clone());
+                std::thread::spawn(move || {
+                    let r = pool.submit(80 * MIB, false, j);
+                    done.fetch_add(1, Ordering::SeqCst);
+                    r
+                })
+            })
+            .collect();
+        join_all(larges);
+        for s in streams {
+            s.join().unwrap();
+        }
+        let spans = spans(&log);
+        let large_starts: Vec<Instant> =
+            spans.iter().filter(|s| s.id < 4).map(|s| s.start).collect();
+        assert_eq!(large_starts.len(), 4);
+        assert!(
+            large_starts.iter().all(|&t| t < stop_at),
+            "a large job starved"
+        );
+        let waits = waits.lock().unwrap().clone();
+        let mut passes = 0;
+        for (submitted, id) in waits {
+            let Some(small) = spans.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            let turns = large_starts
+                .iter()
+                .filter(|&&t| submitted < t && t < small.start)
+                .count();
+            assert!(
+                turns <= 1,
+                "small job {id} waited through {turns} large turns"
+            );
+            passes += (turns == 0 && large_starts.iter().any(|&t| t > small.start)) as usize;
+        }
+        assert!(passes > 0, "no small job passed a large one");
+    }
+
+    #[test]
+    fn a_cost_near_usize_max_never_overflows() {
+        let pool = Arc::new(Pool::new(4, usize::MAX).unwrap());
+        let log = log();
+        let (tx, rx) = mpsc::channel();
+        let big = {
+            let (pool, j) = (pool.clone(), job(&log, 0, 200));
+            std::thread::spawn(move || {
+                pool.submit(usize::MAX, false, move || {
+                    tx.send(()).unwrap();
+                    j()
+                })
+            })
+        };
+        rx.recv().unwrap();
+        let one = submit(&pool, &log, 1, 1, true, 10);
+        join_all(vec![big, one]);
+        assert!(span(&log, 1).start >= span(&log, 0).end);
+        wait_until("the cost to be released", || {
+            pool.stats().in_flight_bytes == 0
+        });
+    }
+
+    #[test]
+    fn random_load_keeps_the_limits() {
+        // 8 callers, 150 jobs each: random costs (some above the budget), small or not,
+        // 0-3 ms, 2% panics; max_threads changed at random. Every job ends, the admitted
+        // costs never exceed the budget unless one job runs, and nothing is left behind.
+        let budget = 64 * MIB;
+        let pool = Arc::new(Pool::new(4, budget).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let (pool, stop) = (pool.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut seed = 99u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let s = pool.stats();
+                    assert!(s.in_flight_bytes <= budget || s.busy == 1, "{s:?}");
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    if seed >> 60 == 0 {
+                        pool.configure(1 + (seed >> 33) as usize % 8, budget);
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+            })
+        };
+        let callers: Vec<_> = (0..8u64)
+            .map(|k| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    let mut seed = k + 1;
+                    let mut next = move || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed
+                    };
+                    for _ in 0..150 {
+                        let r = next();
+                        let cost = match r % 10 {
+                            0 => 100 * MIB,
+                            1..=3 => (r >> 8) as usize % (40 * MIB),
+                            _ => (r >> 8) as usize % (2 * MIB),
+                        };
+                        let small = r % 3 == 0;
+                        let ms = (r >> 40) % 4;
+                        let panics = r % 50 == 7;
+                        let out = pool.submit(cost, small, move || {
+                            std::thread::sleep(Duration::from_millis(ms));
+                            if panics {
+                                panic!("random panic");
+                            }
+                            1
+                        });
+                        assert_eq!(out.is_err(), panics);
+                    }
+                })
+            })
+            .collect();
+        for c in callers {
+            c.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        sampler.join().unwrap();
+        wait_until("the pool to drain", || {
+            let s = pool.stats();
+            (s.busy, s.queued, s.in_flight_bytes) == (0, 0, 0)
+        });
+        assert!(!pool.shared.state.is_poisoned());
     }
 
     #[test]
