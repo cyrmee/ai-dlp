@@ -701,7 +701,7 @@ mod parity {
     ) -> PyResult<Bound<'py, PyList>> {
         let r = runner(cmd, timeout);
         let found = py
-            .detach(|| r.scan(&texts, config.as_deref().map(Path::new), &stamp))
+            .detach(|| r.scan(&texts, config.as_deref().map(Path::new), &stamp, false))
             .map_err(|e| match e {
                 gitleaks::GitleaksError::Scan(m) => pyo3::exceptions::PyRuntimeError::new_err(m),
                 gitleaks::GitleaksError::Other(m) => pyo3::exceptions::PyOSError::new_err(m),

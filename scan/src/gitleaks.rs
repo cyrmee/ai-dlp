@@ -136,10 +136,19 @@ impl std::fmt::Display for GitleaksError {
     }
 }
 
-/// A counting semaphore.
+/// A counting semaphore whose urgent waiters go first: a free slot goes to a waiting urgent
+/// acquirer (a small request's run) before any other. With one limit for the whole engine,
+/// a small request's run would otherwise wait behind every chunk of the big requests in
+/// progress (tens of seconds when 20 conversations of 8 MB arrive at once), holding an
+/// engine thread all along.
 struct Limit {
-    free: Mutex<usize>,
+    state: Mutex<LimitState>,
     cv: Condvar,
+}
+
+struct LimitState {
+    free: usize,
+    urgent_waiting: usize,
 }
 
 struct Permit<'a>(&'a Limit);
@@ -147,25 +156,41 @@ struct Permit<'a>(&'a Limit);
 impl Limit {
     fn new(n: usize) -> Limit {
         Limit {
-            free: Mutex::new(n),
+            state: Mutex::new(LimitState {
+                free: n,
+                urgent_waiting: 0,
+            }),
             cv: Condvar::new(),
         }
     }
 
-    fn acquire(&self) -> Permit<'_> {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        while *free == 0 {
-            free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
+    fn lock(&self) -> std::sync::MutexGuard<'_, LimitState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn acquire(&self, urgent: bool) -> Permit<'_> {
+        let mut st = self.lock();
+        if urgent {
+            st.urgent_waiting += 1;
+            while st.free == 0 {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.urgent_waiting -= 1;
+        } else {
+            while st.free == 0 || st.urgent_waiting > 0 {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
-        *free -= 1;
+        st.free -= 1;
         Permit(self)
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.cv.notify_one();
+        self.0.lock().free += 1;
+        // every waiter looks: an urgent one, if any, takes the slot
+        self.0.cv.notify_all();
     }
 }
 
@@ -216,11 +241,13 @@ impl Runner {
     /// `Gitleaks.scan`: the unique (rule id, literal secret text) found across `texts`,
     /// longest secret first. `config` and `stamp` come from `Gitleaks.current_config()`:
     /// the config file to pass (used when it exists) and a value that changes with the rules.
+    /// `urgent`: a small request's, whose runs start ahead of the others waiting (`Limit`).
     pub fn scan(
         &self,
         texts: &[Vec<u8>],
         config: Option<&Path>,
         stamp: &str,
+        urgent: bool,
     ) -> Result<Vec<(String, Vec<u8>)>, GitleaksError> {
         {
             let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,7 +272,7 @@ impl Runner {
         let pending: Vec<usize> = (0..keyed.len()).filter(|&i| known[i].is_none()).collect();
         if !pending.is_empty() {
             let ptexts: Vec<&[u8]> = pending.iter().map(|&i| keyed[i].1.as_slice()).collect();
-            let found = self.run_chunked(&ptexts, config)?;
+            let found = self.run_chunked(&ptexts, config, urgent)?;
             let mut per_text: Vec<Vec<(String, Vec<u8>)>> = vec![Vec::new(); pending.len()];
             for (rule, secret, matched) in found {
                 let mut located = false;
@@ -295,6 +322,7 @@ impl Runner {
         &self,
         texts: &[&[u8]],
         config: Option<&Path>,
+        urgent: bool,
     ) -> Result<Vec<Finding>, GitleaksError> {
         let mut chunks: Vec<Vec<&[u8]>> = Vec::new();
         let (mut cur, mut size): (Vec<&[u8]>, usize) = (Vec::new(), 0);
@@ -321,7 +349,7 @@ impl Runner {
             }
             let r = {
                 // The chunk is built only once a process may start: waiting workers hold none.
-                let _permit = self.limit.acquire();
+                let _permit = self.limit.acquire(urgent);
                 let mut joined: Vec<u8> = Vec::new();
                 let mut refused = None;
                 for (k, t) in chunks[i].iter().enumerate() {
@@ -535,6 +563,30 @@ fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_urgent_waiter_takes_the_next_slot() {
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let held = limit.acquire(false);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for (name, urgent) in [("large", false), ("small", true)] {
+            let (limit, order) = (limit.clone(), order.clone());
+            threads.push(std::thread::spawn(move || {
+                let _p = limit.acquire(urgent);
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+            }));
+            // the large one waits first
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["small", "large"]);
+    }
 
     #[test]
     fn short_texts_are_not_windowed() {

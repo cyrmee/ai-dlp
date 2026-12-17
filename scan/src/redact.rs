@@ -219,6 +219,7 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
             &scanned,
             job.gitleaks_config.as_deref().map(Path::new),
             &job.config_stamp,
+            original.len() < crate::SMALL_BODY,
         ) {
             Ok(found) => hits.extend(found),
             Err(GitleaksError::Scan(msg)) => {
