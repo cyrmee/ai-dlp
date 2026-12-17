@@ -266,7 +266,7 @@ python -I tests/corpus_score.py --gitleaks $(command -v gitleaks) --baseline tes
 
 ### Releasing
 
-1. Set the new version in `core/ai_dlp.py` (`VERSION`) and `packaging/arch/PKGBUILD` (`pkgver`, with `pkgrel=1`), and commit.
+1. Set the new version in `core/ai_dlp.py` (`VERSION`) and `packaging/arch/PKGBUILD` (`pkgver`, with `pkgrel=1`), and commit. The Rust engine takes its version from `core/ai_dlp.py` when it is built; the `version` in `scan/Cargo.toml` (and `Cargo.lock`) is not used and need not change.
 2. Optionally, write the release's highlights in `.github/release-notes/vX.Y.Z.md`: they come before GitHub's generated list of changes.
 3. Tag and push: `git tag v0.5.1 && git push origin v0.5.1`.
 

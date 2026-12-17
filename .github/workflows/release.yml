@@ -1,7 +1,8 @@
 name: release
 
 # Push a tag vX.Y.Z to publish a release:
-#   1. checks that the tag matches VERSION in core/ai_dlp.py and pkgver in the PKGBUILD;
+#   1. checks that the tag matches VERSION in core/ai_dlp.py and pkgver in the PKGBUILD (the Rust
+#      engine takes its VERSION from core/ai_dlp.py when built; scan/Cargo.toml's is not used);
 #   2. runs the full CI (tests on Linux/macOS/Windows, the installers);
 #   3. builds the packages, signed if the secrets are set, and install-tests each one: .deb and .rpm
 #      (amd64, arm64), macOS .pkg (arm64, x86_64), Windows .msi (x64), each with the Rust scan

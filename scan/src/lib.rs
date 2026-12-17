@@ -40,8 +40,9 @@ pub use pytables::UNIDATA_VERSION;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Must equal `ai_dlp.VERSION`; the import path refuses a module of another version.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `ai_dlp.VERSION`, taken from core/ai_dlp.py by gen_patterns.py (Cargo.toml's version is
+/// not used): the import path refuses a module of another version.
+pub const VERSION: &str = pypatterns::VERSION;
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;
