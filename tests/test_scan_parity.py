@@ -907,10 +907,26 @@ def probe_events(log):
     """The events tests/probe_gitleaks.py recorded for `log`: (what, tag, time) tuples."""
     out = []
     for f in glob.glob(glob.escape(log) + ".*"):
-        tag, what = f[len(log) + 1:].split(".")
-        if what in ("start", "end"):         # (not a .tmp being written)
-            out.append((what, tag, float(Path(f).read_text())))
+        parts = f[len(log) + 1:].split(".")
+        if len(parts) != 2 or parts[1] not in ("start", "end"):      # (a .tmp being written)
+            continue
+        try:
+            out.append((parts[1], parts[0], float(Path(f).read_text())))
+        except FileNotFoundError:
+            pass
     return out
+
+
+class ProbeEventsTests(unittest.TestCase):
+    def test_a_temp_file_is_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = str(Path(d) / "probe.log")
+            Path(f"{log}.1-aa.start").write_text("1.5")
+            Path(f"{log}.1-aa.end").write_text("2.5")
+            Path(f"{log}.2-bb.start.tmp").write_text("")        # between open and replace
+            Path(f"{log}.2-bb.start").write_text("3.5")         # (a name of two parts only)
+            os.unlink(f"{log}.2-bb.start")
+            self.assertEqual(sorted(probe_events(log)), [("end", "1-aa", 2.5), ("start", "1-aa", 1.5)])
 
 
 class GitleaksParity(unittest.TestCase):
