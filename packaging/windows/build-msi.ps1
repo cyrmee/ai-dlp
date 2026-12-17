@@ -125,6 +125,14 @@ try {
     # A copy of the sources: scan\build.py writes its generated files into scan\src, and the
     # checkout may hold a build for another Python.
     $scanSrc = Join-Path $work 'src\scan'
+    # This runs elevated, and cargo reads a .cargo\config.toml from every folder above its working
+    # directory (scan\.cargo itself is the project's own and is wanted): a .cargo above the
+    # build folder, up to the drive root, could change the build of what is installed as SYSTEM.
+    for ($dir = Split-Path -Parent $scanSrc; $dir; $dir = Split-Path -Parent $dir) {
+        if (Test-Path -LiteralPath (Join-Path $dir '.cargo')) {
+            throw "$(Join-Path $dir '.cargo') exists above the scan build folder ($scanSrc): cargo would read its config.toml in this elevated build. Remove it, or set TEMP to a folder none of whose parents holds a .cargo folder."
+        }
+    }
     New-Item -ItemType Directory -Force -Path $scanSrc | Out-Null
     Copy-Item -Recurse (Join-Path $Root 'core') (Join-Path $work 'src')
     Get-ChildItem -Force (Join-Path $Root 'scan') | Where-Object { $_.Name -notin 'target', 'dist', '__pycache__' } |
