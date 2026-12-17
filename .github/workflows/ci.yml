@@ -68,6 +68,7 @@ jobs:
         env:
           AI_DLP_LIB_DIR: scan/dist
           AI_DLP_REQUIRE_SCAN: "1"
+          AI_DLP_PERF: "1"
         run: python -I tests/test_scan_parity.py
 
   # The same tests against the real gitleaks binary (pinned, checksum verified): the

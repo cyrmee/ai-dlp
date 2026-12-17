@@ -2,7 +2,9 @@
 
 Run: AI_DLP_LIB_DIR=scan/dist AI_DLP_REQUIRE_SCAN=1 python3 -I tests/test_scan_parity.py
 (scan/build.py --features parity builds the module). Without the module these tests are
-skipped, unless AI_DLP_REQUIRE_SCAN=1, which makes its absence a failure."""
+skipped, unless AI_DLP_REQUIRE_SCAN=1, which makes its absence a failure. The slowest
+timing tests (about 70 s of Python reference time) run only with AI_DLP_PERF=1, as CI's
+scan-engine job runs them; the other timing tests always run."""
 import asyncio
 import itertools
 import json
@@ -32,6 +34,8 @@ from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY, suite, 
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
+# The slowest timing tests: each costs 10-20 s of Python reference time.
+slow_perf = unittest.skipUnless(os.environ.get("AI_DLP_PERF") == "1", "slow timing test (AI_DLP_PERF=1 runs it)")
 
 
 class MarkerParity(unittest.TestCase):
@@ -2252,6 +2256,7 @@ class RedactParity(unittest.TestCase):
         self.assertLessEqual(max(s["busy"] for s in samples), budget // cost)
         self.assertEqual([s for s in samples if s["in_flight_bytes"] > budget and s["busy"] != 1], [])
 
+    @slow_perf
     def test_redact_2mb_chat_cold_and_warm(self):
         """A 2 MB chat with secrets of every kind and one lone surrogate, through the whole
         redaction: cold (fresh engine and gitleaks cache, caches cleared on both sides) and warm
@@ -2352,6 +2357,7 @@ class PerfParity(unittest.TestCase):
         self.pii("pii 300 KB + surrogate", self.phones_and_emails(300_000, "\n") + "\udc80")
         self.pii("pii 300 KB, surrogate first", "\udc80" + self.phones_and_emails(300_000, " "))
 
+    @slow_perf
     def test_pii_one_long_line(self):
         self.pii("pii 1 MB one line", self.phones_and_emails(1_000_000, " "))
         self.pii("pii 1 MB one line + surrogate", self.phones_and_emails(1_000_000, " ") + "\udc80")
@@ -2403,6 +2409,7 @@ class PerfParity(unittest.TestCase):
                        lambda: self.p.id_plausible(wtf8(secret), raw),
                        lambda: dlp.id_plausible(secret, [t]))
 
+    @slow_perf
     def test_presence_2mb_chat_5000_values(self):
         """A 2 MB chat body, 5,000 listed values and one lone surrogate: present_in_body and
         present_values, caches cleared first on both sides (the compile is part of the time)."""
@@ -2439,6 +2446,8 @@ class PerfParity(unittest.TestCase):
             return sorted(map(bytes, self.p.present_values(raw_texts, raw_values, labels)))
         self.check("present_values 2 MB, 5,000 values", [], rust_values, python_values)
         self.assertGreater(len(python_values()), 100)
+
+    @slow_perf
     def test_replace_2mb_chat_5000_hits(self):
         """replace_all on a 2 MB chat body with 5,000 findings (thousands of them in the body)
         and one lone surrogate: cold (caches cleared on both sides) and warm (the same body
