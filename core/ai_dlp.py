@@ -3686,11 +3686,12 @@ class WorkerPool:
 
 
 # --- The Rust scan engine (aidlp_scan) --------------------------------------------------
-# With scan-engine = rust (or auto, when the module is installed and accepted), requests are scanned by the compiled engine (scan/), on its own
-# threads, as many at once as its limits allow: it gives the same result as redact() for
-# every request it accepts. Whatever it cannot do exactly as redact() does (and any other
-# error, a panic included) is an engine error, and the request is scanned by the Python
-# engine instead, on the scanner thread: nothing is sent unscanned, and nothing blocked.
+# With scan-engine = rust (or auto, when the module is installed and accepted), requests
+# are scanned by the compiled engine (scan/), on its own threads, as many at once as its
+# limits allow: it gives the same result as redact() for every request it accepts.
+# Whatever it cannot do exactly as redact() does (and any other error, a panic included) is
+# an engine error, and the request is scanned by the Python engine instead, on the scanner
+# thread: nothing is sent unscanned, and nothing blocked.
 MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: one per core, up to this)
 SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
@@ -4094,10 +4095,10 @@ class AiDLP:
 
     async def _scan(self, host: str, content: bytes, content_type: str, notes: list, found: list,
                     loose: list | None, uid) -> tuple[bytes, Counter]:
-        """redact() by the Rust engine (scan-engine = rust, or auto with the module installed), else in a worker process when
-        there are workers, else on the scanner thread. On an engine error the request is
-        scanned on the thread; a worker that fails is replaced, and the request is scanned on
-        the thread instead."""
+        """redact() by the Rust engine (scan-engine = rust, or auto with the module installed),
+        else in a worker process when there are workers, else on the scanner thread. On an
+        engine error the request is scanned on the thread; a worker that fails is replaced,
+        and the request is scanned on the thread instead."""
         known, learned, allow = self.secrets.current(), self.learned.current(uid), self.allow.current()
         pii = pii_settings(self.options)
         setting = self.options.get("scan-engine", "auto")

@@ -3731,9 +3731,38 @@ class EngineChoiceTests(unittest.TestCase):
     def test_auto_without_the_module_scans_with_python(self):
         self.use(None)
         self.options("scan-engine = auto\n")
-        with self.assertNoLogs(dlp.log, "WARNING"):
-            out = self.send(body_of("hello"))
-        self.assertIn(b"hello", out)
+        listed = self.listed(rnd(18).encode())
+        with self.assertLogs(dlp.log, "WARNING") as logs:   # (the redaction itself is logged)
+            out = self.send(body_of(f"use {listed} here"))
+        self.assertFalse([m for m in logs.output if "engine" in m], logs.output)
+        self.assertNotIn(listed.encode(), out)
+        self.assertNotIn("notes", self.events()[-1])   # (not installed is no engine failure: no note)
+
+    def running_under_auto(self, mod):
+        """running() called inside a running event loop (as mitmproxy does), scan-engine = auto."""
+        saved = dlp.SCAN_WORKERS
+        self.addCleanup(setattr, dlp, "SCAN_WORKERS", saved)
+        dlp.SCAN_WORKERS = "2"
+        self.use(mod)
+        self.options("scan-engine = auto\n")
+        self.addon._resolver = object()   # (no DNS lookups in tests)
+
+        async def main():
+            self.addon.running()
+            await asyncio.sleep(0.5)   # (the module's import finishes on a waiter thread)
+            if mod is None:
+                deadline = time.time() + 10
+                while time.time() < deadline and len(self.addon.workers.workers) < 2:
+                    await asyncio.sleep(0.05)
+        asyncio.run(main())
+
+    def test_auto_running_without_the_module_starts_workers(self):
+        self.running_under_auto(None)
+        self.assertEqual(len(self.addon.workers.workers), 2)
+
+    def test_auto_running_with_the_module_starts_no_workers(self):
+        self.running_under_auto(FakeEngineModule())
+        self.assertEqual(self.addon.workers.workers, [])
 
     def test_rust_without_the_module_scans_with_python(self):
         self.use(None)

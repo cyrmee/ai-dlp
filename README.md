@@ -28,7 +28,7 @@ The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and
    - Everything else is passed through as raw bytes, never decrypted or recorded.
 
    Nothing depends on a provider's IP addresses, so a provider moving to new addresses changes nothing. Lookalikes such as `evilanthropic.com` do not match.
-3. **Scanning.** Scans run in a Rust engine inside the proxy (`scan-engine = auto`, the default, uses it whenever it is installed). The Python scanner is the fallback: it scans any request the engine fails on, times out on or is not installed for, and a note in the event log says so. Each inspected request body is checked two ways:
+3. **Scanning.** Scans run in a Rust engine inside the proxy (`scan-engine = auto`, the default, uses it whenever it is installed). The Python scanner is the fallback: it scans any request the engine fails on or times out on, and a note in the event log says so. Where the engine is not installed, Python simply scans; `ai-dlp doctor` shows which engine is in use. Each inspected request body is checked two ways:
    - against your own **exact secret values**;
    - with **[gitleaks](https://github.com/gitleaks/gitleaks)**: its full default rule set (about 200 credential formats, with keyword and entropy checks) plus extra rules for passwords in URLs and `password=` lines (values of 4+ characters, any characters including `$ ) ; ,`; variable references such as `${DB_PASS}`, code such as `getPassword();` and placeholders such as `null` or `<value>` are ignored).
 
