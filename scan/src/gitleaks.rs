@@ -143,10 +143,14 @@ impl std::fmt::Display for GitleaksError {
 /// progress (tens of seconds when 20 conversations of 8 MB arrive at once), holding an
 /// engine thread all along.
 ///
-/// Other acquirers are served in arrival order, and the oldest of them is owed its turn once
-/// it has waited `PASS_LIMIT` (as in the pool): then it takes the next free slot, ahead of
-/// any urgent one. A steady stream of small requests cannot keep a big one's chunks waiting
-/// (each wait counts toward the proxy's deadline for the whole request).
+/// Other acquirers are served in arrival order, and as in the pool only the oldest of them
+/// keeps a clock: it starts when an urgent acquirer first takes a slot ahead of it. Once it
+/// has run `PASS_LIMIT`, that waiter is owed its turn and takes the next free slot ahead of
+/// any urgent one; the next oldest then starts with no clock. So a steady stream of small
+/// requests cannot keep a big one's chunks waiting (each wait counts toward the proxy's
+/// deadline for the whole request), and a small one waits for at most one such turn. (A clock
+/// from arrival instead made every queued chunk owed under load: small requests then waited
+/// behind all of them again, p95 13.7 s in the crowd benchmark.)
 struct Limit {
     state: Mutex<LimitState>,
     cv: Condvar,
@@ -155,17 +159,18 @@ struct Limit {
 struct LimitState {
     free: usize,
     urgent_waiting: usize,
-    /// The other acquirers waiting, oldest first: (ticket, since when).
-    queue: VecDeque<(u64, Instant)>,
+    /// The other acquirers waiting, oldest first, by ticket.
+    queue: VecDeque<u64>,
     next_ticket: u64,
+    /// When an urgent acquirer first took a slot ahead of the oldest other waiter.
+    passed_at: Option<Instant>,
 }
 
 impl LimitState {
-    /// The oldest non-urgent waiter has waited past `PASS_LIMIT`.
+    /// The oldest non-urgent waiter is owed its turn.
     fn owed(&self, now: Instant) -> bool {
-        self.queue
-            .front()
-            .is_some_and(|&(_, since)| now.duration_since(since) > PASS_LIMIT)
+        self.passed_at
+            .is_some_and(|t| now.duration_since(t) > PASS_LIMIT)
     }
 }
 
@@ -179,6 +184,7 @@ impl Limit {
                 urgent_waiting: 0,
                 queue: VecDeque::new(),
                 next_ticket: 0,
+                passed_at: None,
             }),
             cv: Condvar::new(),
         }
@@ -196,30 +202,36 @@ impl Limit {
                 st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.urgent_waiting -= 1;
+            if !st.queue.is_empty() && st.passed_at.is_none() {
+                // passing the oldest other waiter: its clock starts (it waits for it)
+                st.passed_at = Some(Instant::now());
+                self.cv.notify_all();
+            }
         } else {
             let ticket = st.next_ticket;
             st.next_ticket += 1;
-            let since = Instant::now();
-            st.queue.push_back((ticket, since));
+            st.queue.push_back(ticket);
             loop {
                 let now = Instant::now();
-                let first = st.queue.front().is_some_and(|&(t, _)| t == ticket);
+                let first = st.queue.front() == Some(&ticket);
                 if first && st.free > 0 && (st.urgent_waiting == 0 || st.owed(now)) {
                     break;
                 }
-                st = if first && !st.owed(now) {
+                st = match st.passed_at.filter(|_| first && !st.owed(now)) {
                     // woken when it is owed its turn, if no slot frees up before
-                    let owed_at = since + PASS_LIMIT + Duration::from_millis(1);
-                    self.cv
-                        .wait_timeout(st, owed_at.saturating_duration_since(now))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0
-                } else {
-                    self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+                    Some(t) => {
+                        let owed_at = t + PASS_LIMIT + Duration::from_millis(1);
+                        self.cv
+                            .wait_timeout(st, owed_at.saturating_duration_since(now))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    }
+                    None => self.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
                 };
             }
             st.queue.pop_front();
-            // the next one is first now, and urgent waiters may go again
+            st.passed_at = None;
+            // the next one is first now (no clock yet), and urgent waiters may go again
             self.cv.notify_all();
         }
         st.free -= 1;
@@ -680,6 +692,40 @@ mod tests {
             "the large one waited for the urgent stream to stop ({waited:?})"
         );
         assert!(waited < PASS_LIMIT * 2, "waited {waited:?}");
+    }
+
+    #[test]
+    fn long_waiting_large_ones_owe_no_turn_until_passed() {
+        // Five large acquirers have waited 1.3 s when an urgent one comes: none of them has
+        // been passed yet, so none is owed a turn, and the urgent one takes the next slot.
+        // (Owed from their arrival, all five went first.)
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let held = limit.acquire(false);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for (name, urgent, after) in [
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("small", true, 1300),
+        ] {
+            let (limit, order) = (limit.clone(), order.clone());
+            threads.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(after));
+                let _p = limit.acquire(urgent);
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(1400));
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(order.lock().unwrap()[0], "small");
     }
 
     #[test]
