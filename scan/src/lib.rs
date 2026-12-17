@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 pub use pytables::UNIDATA_VERSION;
@@ -142,25 +143,30 @@ impl Engine {
     /// here, RuntimeError on an engine panic. It parses the whole body, as `redact` does, so
     /// it is admitted to the pool as `redact` is (`admission`): an 8 MB body's parse takes
     /// tens of MB, and charged a flat `COST_BASE` twenty of them ran at once past the budget.
+    /// The body is read in place, never copied (as in `redact`).
     fn media_of<'py>(
         &self,
         py: Python<'py>,
-        body: Vec<u8>,
+        body: PyBackedBytes,
         content_type: Vec<u8>,
     ) -> PyResult<Bound<'py, PyList>> {
         entry(|| {
             let int_max = self.int_max_str_digits;
+            // (Released here, attached: see `redact`.)
+            let body = Arc::new(body);
+            let lent = body.clone();
             let out = py.detach(|| {
                 let (cost, small) = admission(body.len());
                 self.pool.submit(cost, small, move || {
                     json::with_int_max_str_digits(int_max, || {
                         let mut media = Vec::new();
                         let mut notes = extract::Notes::new();
-                        extract::texts_of(&body, &content_type, Some(&mut media), &mut notes)
+                        extract::texts_of(&lent, &content_type, Some(&mut media), &mut notes)
                             .map(|_| media)
                     })
                 })
             });
+            drop(body);
             let media = match out {
                 Ok(Ok(media)) => media,
                 Ok(Err(e)) => return Err(PyValueError::new_err(e.message)),
@@ -180,7 +186,7 @@ impl Engine {
     fn redact<'py>(
         &self,
         py: Python<'py>,
-        body: Vec<u8>,
+        body: PyBackedBytes,
         content_type: Vec<u8>,
         known: Vec<Vec<u8>>,
         learned: Vec<(String, Vec<u8>)>,
@@ -199,6 +205,10 @@ impl Engine {
                 media.push((k.extract::<Vec<u8>>()?, v.extract::<Vec<u8>>()?));
             }
             let (cost, small) = admission(body.len());
+            // The caller keeps its reference: the last one to the Python object is dropped
+            // here, attached, never on an engine thread.
+            let body: redact::Body = Arc::new(body);
+            let keep = body.clone();
             let job = redact::Job {
                 body,
                 content_type,
@@ -223,6 +233,7 @@ impl Engine {
                 })
                 .and_then(|r| r)
                 .map_err(engine_error)?;
+            drop(keep);
             if !reply.log.is_empty() {
                 let logger = py
                     .import("logging")?

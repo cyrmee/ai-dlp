@@ -39,10 +39,13 @@ use crate::rules::{
 /// colon, so it is not a marker.
 const NOTE: &str = concat!("[", "REDACTED", ": ");
 
+/// The bytes of a request body: the caller's own object where it can lend it (a Python
+/// `bytes`, never copied), else a copy.
+pub type Body = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// One request, as `Engine.redact` takes it. Texts are in surrogatepass form.
-#[derive(Default)]
 pub struct Job {
-    pub body: Vec<u8>,
+    pub body: Body,
     pub content_type: Vec<u8>,
     /// The listed values (`known`).
     pub known: Vec<Vec<u8>>,
@@ -137,7 +140,7 @@ fn audit_reads_texts_of(body: &[u8], ctype_lower: &[u8], is_json: bool) -> bool 
 /// `redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, found, loose, pii)`.
 pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
     let key = &eng.key;
-    let original = job.body.as_slice();
+    let original: &[u8] = (*job.body).as_ref();
     let ctype = job.content_type.as_slice();
     let ctype_lower = py_lower(ctype);
     let labels = Labels::new(job.labels.iter().cloned());
@@ -209,8 +212,12 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
             readable.push((k, readable_runs(raw)?));
         }
     }
-    let mut scanned: Vec<Vec<u8>> = texts.clone();
+    // The texts and the OCR texts, the texts moved in, not copied (a request's texts are
+    // about as big as its body).
+    let n_texts = texts.len();
+    let mut scanned: Vec<Vec<u8>> = texts;
     scanned.extend(job.media_text.iter().map(|(_, t)| t.clone()));
+    let texts: &[Vec<u8>] = &scanned[..n_texts];
 
     // 4. gitleaks; when it fails (Python's ScanError), the built-in rules.
     let mut hits: BTreeSet<Hit> = BTreeSet::new();
@@ -389,9 +396,14 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
         log,
     };
 
+    // The texts are done with: what follows reads the body again (memory: a request's texts
+    // are about as big as its body).
+    drop(scanned);
+
     // 9. Fast path: replace in place (keeps the request byte for byte otherwise).
     if removals.is_empty() {
         let fast = replace_all(&body, &hits, &mut counts, &labels, key)?;
+        drop(body);
         if (!is_json || valid_json(&fast)?) && remaining(&fast, &mut notes)?.is_empty() {
             return Ok(reply(fast, counts, notes, log));
         }
