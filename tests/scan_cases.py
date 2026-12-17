@@ -56,22 +56,29 @@ class Case:
     media_text: dict[bytes, str] = dataclasses.field(default_factory=dict)   # sha256 digest -> OCR text
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class Outcome:
     cleaned: bytes
     counts: dict[str, int]
     notes: list[str]
     found: list[tuple[str, str]]
     loose: list[tuple[str, str, str]]
+    labels: tuple[str, ...] = ()     # MARKER_LABELS after the call (sorted)
 
     def normalised(self):
         """What must be equal: found and loose are compared as sorted lists."""
-        return (self.cleaned, dict(self.counts), list(self.notes), sorted(self.found), sorted(self.loose))
+        return (self.cleaned, dict(self.counts), list(self.notes), sorted(self.found), sorted(self.loose),
+                tuple(sorted(self.labels)))
 
     def diff(self, other: "Outcome") -> list[str]:
         """The fields in which the two differ (empty when they agree)."""
-        return [name for name, a, b in zip(("cleaned", "counts", "notes", "found", "loose"),
+        return [name for name, a, b in zip(("cleaned", "counts", "notes", "found", "loose", "labels"),
                                            self.normalised(), other.normalised()) if a != b]
+
+    def __eq__(self, other):
+        return isinstance(other, Outcome) and self.normalised() == other.normalised()
+
+    __hash__ = None
 
 
 @contextlib.contextmanager
@@ -85,30 +92,102 @@ def use_parity_key(ids: bool = False):
         dlp._marker_key, dlp.MARKER_IDS = saved
 
 
+@contextlib.contextmanager
+def _marker_setting(key: bytes | None, ids: bool | None):
+    """The marker key and marker-id setting for the duration (None: as they are now)."""
+    saved = dlp._marker_key, dlp.MARKER_IDS
+    if key is not None:
+        dlp._marker_key = key
+    if ids is not None:
+        dlp.MARKER_IDS = ids
+    try:
+        yield
+    finally:
+        dlp._marker_key, dlp.MARKER_IDS = saved
+
+
 def parity_fingerprint(value: str) -> str:
     return hmac.new(PARITY_KEY, dlp._utf8(value), hashlib.sha256).hexdigest()
 
 
-def python_outcome(case: Case, gitleaks=None) -> Outcome:
-    """The Python scanner's result for a case (call inside use_parity_key())."""
-    if case.media_text:
-        raise NotImplementedError("media_text is supplied to the Rust engine; Python reads images itself (OCR)")
+class FakeOCR:
+    """OCR for both engines in the parity tests: the text of each image or PDF, by the
+    sha256 digest of its bytes (a Case's media_text). Every image counts as cached, so no
+    per-request limit applies."""
+    available = True
+
+    def __init__(self, texts: dict[bytes, str]):
+        self.texts = dict(texts)
+
+    def cached(self, raw: bytes) -> bool:
+        return True
+
+    async def text_of(self, raw: bytes) -> str | None:
+        return self.texts.get(hashlib.sha256(raw).digest())
+
+
+_GITLEAKS: dict[tuple, "dlp.Gitleaks"] = {}
+
+
+def _gitleaks(cmd=None) -> "dlp.Gitleaks":
+    """One Gitleaks per command, so its cache is warm across cases (as the proxy's is)."""
+    cmd = tuple(cmd or dlp.GITLEAKS_CMD)
+    g = _GITLEAKS.get(cmd)
+    if g is None:
+        g = _GITLEAKS[cmd] = dlp.Gitleaks(list(cmd))
+    return g
+
+
+def python_outcome(case: Case, gitleaks=None, key: bytes | None = None, ids: bool | None = None) -> Outcome:
+    """The Python scanner's result for a case, its images and PDFs read by FakeOCR(case.media_text).
+    gitleaks: a Gitleaks, or the command of one (default dlp.GITLEAKS_CMD; one shared Gitleaks
+    per command). key, ids: the marker key and marker-id setting (default: as set now)."""
+    g = gitleaks if isinstance(gitleaks, dlp.Gitleaks) else _gitleaks(gitleaks)
+    g._limit = None     # its semaphore belongs to one event loop, and each asyncio.run() makes a new one
     notes: list = []
     found: list = []
     loose: list = []
-    cleaned, counts = asyncio.run(dlp.redact(
-        case.body, list(case.known), gitleaks or dlp.Gitleaks(), case.content_type, None, notes,
-        learned=case.learned, allow=case.allow, found=found, loose=loose, pii=case.pii))
-    return Outcome(cleaned, dict(counts), list(notes), list(found), list(loose))
+    with _marker_setting(key, ids):
+        cleaned, counts = asyncio.run(dlp.redact(
+            case.body, list(case.known), g, case.content_type, FakeOCR(case.media_text), notes,
+            learned=case.learned, allow=case.allow, found=found, loose=loose, pii=case.pii))
+    return Outcome(cleaned, dict(counts), list(notes), list(found), list(loose), tuple(sorted(dlp.MARKER_LABELS)))
 
 
-def python_result(case: Case, gitleaks=None) -> "Outcome | Exception":
+def python_result(case: Case, gitleaks=None, key: bytes | None = None, ids: bool | None = None) -> "Outcome | Exception":
     """python_outcome, or the exception redact() raised, so a loop over many cases can
     report every failure instead of stopping at the first."""
     try:
-        return python_outcome(case, gitleaks)
+        return python_outcome(case, gitleaks, key, ids)
     except Exception as e:      # noqa: BLE001
         return e
+
+
+def rust_outcome(case: Case, engine, gitleaks=None, labels=None) -> Outcome:
+    """The engine's result for a case, the way the proxy gets it: Engine.media_of lists the
+    images and PDFs, FakeOCR(case.media_text) reads them (Python's ocr_media), Engine.redact
+    does the rest. gitleaks: the command whose config path and stamp are passed (default
+    dlp.GITLEAKS_CMD; the engine runs its own command). labels: the marker labels to start
+    from (default: dlp.MARKER_LABELS as it is now, which this does not change). Raises
+    RuntimeError on an engine error (the proxy then scans with Python)."""
+    ctype = wtf8(case.content_type)
+    try:
+        media = engine.media_of(case.body, ctype)
+    except ValueError as e:
+        raise RuntimeError(f"media_of: {e}") from e
+    ocr_notes: list[str] = []
+    media_text = asyncio.run(dlp.ocr_media(FakeOCR(case.media_text), list(media), ocr_notes))
+    config, stamp = _gitleaks(gitleaks).current_config()
+    enabled, email_allow = case.pii if case.pii is not None else (dlp.PII_DEFAULT, ())
+    reply = engine.redact(
+        case.body, ctype, [wtf8(k) for k in case.known], [(r, wtf8(v)) for r, v in case.learned],
+        set(case.allow), sorted(enabled), list(email_allow), {k: wtf8(t) for k, t in media_text.items()},
+        config, stamp, sorted(dlp.MARKER_LABELS if labels is None else labels),
+        ocr_notes=[wtf8(n) for n in ocr_notes])
+    return Outcome(reply["cleaned"], dict(reply["counts"]), list(reply["notes"]),
+                   [(r, from_wtf8(v)) for r, v in reply["found"]],
+                   [(r, from_wtf8(v), from_wtf8(h)) for r, v, h in reply["loose"]],
+                   tuple(sorted(reply["labels"])))
 
 
 def require_module():
@@ -1113,3 +1192,140 @@ def replace_edge_cases(seed: int = 11) -> list[tuple[str, list[bytes], list[tupl
                                  f'{{"a": "{short_v}\\'.encode(), b'\xff{"a": "' + short_v.encode() + b'\xff"}'],
                   by_length(set(ks(short_v) + ks(fin, rule="fayda-fin-uin")))))
     return cases
+
+
+# --- images and PDFs ------------------------------------------------------------------------
+
+def media_cases() -> list[Case]:
+    """Bodies with images and PDFs, each with the OCR text FakeOCR gives (Case.media_text):
+    OCR text holding a listed value, a gitleaks-shaped token, or nothing; a PNG whose own
+    readable text holds the value; a bare base64 source with an extra member; a PDF upload
+    in a multipart body; a raw PNG body. Every value is generated here."""
+    import base64
+    import json
+    r = random.Random("media")
+    s = lambda n, abc=ALNUM: "".join(r.choice(abc) for _ in range(n))       # noqa: E731
+    listed = "Zq" + s(10)
+    token = "gh" + "p_" + s(36)
+    png = _png_with_text("hello world " + s(6, string.ascii_lowercase))
+    png_listed = _png_with_text("note " + listed)
+    png_other = _png_with_text("another picture " + s(6, string.ascii_lowercase))
+    pdf = (b"%PDF-1.4\n%" + bytes(r.randrange(128, 256) for _ in range(6)) + b"\n1 0 obj << /Type /Catalog >> endobj\n"
+           + s(24).encode() + b"\n%%EOF\n")
+
+    def digest(raw):
+        return hashlib.sha256(raw).digest()
+
+    def b64(raw):
+        return base64.b64encode(raw).decode()
+
+    def source(raw, media):
+        return {"type": "base64", "media_type": media, "data": b64(raw)}
+
+    def image(raw):
+        return {"type": "image", "source": source(raw, "image/png")}
+
+    def document(raw):
+        return {"type": "document", "source": source(raw, "application/pdf")}
+
+    def chat(*blocks, text="please have a look"):
+        return json.dumps({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": text}, *blocks]}]}).encode()
+
+    j = "application/json"
+    # A tool result holding a bare base64 source with one more member (written by hand: its
+    # duplicate key). When it is removed, Python keeps the other members as they were parsed.
+    bare = ('{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1",'
+            '"content":[{"type":"base64","media_type":"image/png","data":"%s","meta":{"k":1,"k":[2,{"x":"y"}]}}]}]}]}'
+            % b64(png_other)).encode()
+    # The same with a repeated key next to "data": not read as media (its keys are not
+    # unique), but rebuilt when another image forces a rebuild; the note keeps dict order.
+    bare_dups = ('{"model":"m","messages":[{"role":"user","content":[%s,{"type":"tool_result","tool_use_id":"t2",'
+                 '"content":[{"type":"base64","k":1,"media_type":"image/png","data":"%s","k":{"z":[1,{"y":2}]}}]}]}]}'
+                 % (json.dumps(image(png)), b64(png_listed))).encode()
+    boundary = s(16)
+    multipart = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nassistants\r\n"
+                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n"
+                 f"Content-Type: application/pdf\r\n\r\n").encode() + pdf + f"\r\n--{boundary}--\r\n".encode()
+    return [
+        Case("media:ocr-listed", chat(image(png)), j, known=(listed,), media_text={digest(png): f"the code is {listed} ok"}),
+        Case("media:ocr-gitleaks", chat(document(pdf)), j, media_text={digest(pdf): f"token {token} here"}),
+        Case("media:ocr-clean", chat(image(png), document(pdf)), j,
+             media_text={digest(png): "a cat on a mat", digest(pdf): "quarterly report"}),
+        Case("media:readable-runs", chat(image(png_listed)), j, known=(listed,)),
+        Case("media:text-and-clean-image", chat(image(png), text=f"my key is {listed}"), j, known=(listed,),
+             media_text={digest(png): "nothing to see"}),
+        Case("media:bare-source", bare, j, media_text={digest(png_other): f"key {token}"}),
+        Case("media:bare-source-dups", bare_dups, j, known=(listed,), media_text={digest(png): f"see {listed}"}),
+        Case("media:multipart-pdf", multipart, f"multipart/form-data; boundary={boundary}", known=(listed,),
+             media_text={digest(pdf): f"listed {listed} inside"}),
+        Case("media:raw-png", png, "image/png", known=(listed,), media_text={digest(png): f"value {listed}"}),
+        Case("media:two-same-rule", chat(image(png), image(png_other)), j, known=(listed,),
+             media_text={digest(png): f"one {listed}", digest(png_other): f"two {listed}"}),
+    ]
+
+
+# --- rebuilding -------------------------------------------------------------------------------
+
+def rebuild_cases() -> list[Case]:
+    """Bodies that in-place replacement cannot clean, so redact() rebuilds them: a value
+    percent-encoded in lower case (a form, and plain text), a base64 upload part, a JSON
+    value written with \\u escapes (with duplicate keys, ID numbers, schema limits and a
+    media block around it), and a base64 string that is no media payload (the last-resort
+    scrub). Every value is generated here."""
+    import base64
+    import json
+    from urllib.parse import quote
+    r = random.Random("rebuild")
+    s = lambda n, abc=ALNUM: "".join(r.choice(abc) for _ in range(n))       # noqa: E731
+    v = s(5) + "/" + s(4) + ":" + s(3) + "!"           # a value whose percent-encoding has letters
+    short = s(3, string.ascii_lowercase) + "/" + s(2)
+    word = s(4, string.ascii_lowercase)
+    marker = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces
+    fin = Gen("rebuild-fin").fayda(True)
+    low = "%".join(p if i == 0 else p[:2].lower() + p[2:] for i, p in enumerate(quote(v, safe="").split("%")))
+    esc = "".join(f"\\u{ord(c):04x}" if c.isalpha() else c for c in v)
+    b64v = base64.b64encode(f"the key is {v} here".encode()).decode()
+    png = _png_with_text("picture " + s(8, string.ascii_lowercase))
+    boundary = s(14)
+    form = "application/x-www-form-urlencoded"
+    j = "application/json"
+
+    def part(name, content, extra=""):
+        return f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n{extra}\r\n{content}\r\n"
+    multipart = (part("note", "plain words") + part("blob", base64.b64encode(f"inside {v} end".encode()).decode(),
+                                                   "Content-Transfer-Encoding: base64\r\n")
+                 + part("other", f"a {short} b") + f"--{boundary}--\r\n").encode()
+    tools = [{"name": "t", "input_schema": {"type": "object", "properties": {"n": {"type": "integer", "maximum": int(fin)}}}}]
+    doc = ('{"model":"m","tools":%s,"messages":[{"role":"user","content":[{"type":"text","text":"key %s and %s"},'
+           '{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}]}],'
+           '"id":%s,"k":"a","k":"%s","n":[%s,{"x":%s}]}' % (json.dumps(tools), esc, short, base64.b64encode(png).decode(),
+                                                          fin, esc, fin, fin)).encode()
+    return [
+        Case("rebuild:form", f"a=1&q={low}&&b&c=%zz{quote(short, safe='')}&d=x+y".encode(), form, known=(v, short)),
+        Case("rebuild:form-pct-name", f"{low}=1&r=%E1%88%B0+{low}".encode(), form, known=(v,)),
+        Case("rebuild:form-bytes", f"q={low}&r=".encode() + b"\xff\xed\xa0\x80\xe1\x88+%ff%ED%A0%80&s=\xc3(",
+             form, known=(v,)),
+        Case("rebuild:plain", f"see {low} there".encode(), "text/plain", known=(v,)),
+        Case("rebuild:multipart", multipart, f"multipart/form-data; boundary={boundary}", known=(v, short)),
+        Case("rebuild:json", doc, j, known=(v, short, fin)),
+        Case("rebuild:json-ids", doc, j, known=(v,), learned=(("fayda-fin-uin", fin),)),
+        Case("rebuild:scrub", json.dumps({"messages": [{"role": "user", "content": "see attachment"}],
+                                          "blob": b64v, "x": esc}).encode().replace(b"\\\\u", b"\\u"), j, known=(v,)),
+        Case("rebuild:scrub-plain", json.dumps({"blob": b64v}).encode(), j, known=(v,)),
+        # A short value inside text shaped like a marker whose label is no rule, and an image
+        # holding it (so the body is rebuilt): the rebuild leaves markers alone, but the check
+        # after it sees the value: the last resort.
+        Case("rebuild:scrub-marker", json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": f"see {marker}zz-{word}] and {word} too"}, {"type": "text", "text": "fine"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()}}]}],
+            "n": 1}).encode(), j, known=(word,), media_text={hashlib.sha256(png).digest(): f"x {word} y"}),
+        # Base64 that decodes to a value, the run itself allowed (so not a finding): the
+        # last resort reads the decoded text of each string.
+        Case("rebuild:scrub-base64", json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "attached"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()}}]}],
+            "blob": b64v}).encode(), j, known=(v,), allow=frozenset({parity_fingerprint(b64v)}),
+            media_text={hashlib.sha256(png).digest(): f"x {v} y"}),
+        Case("rebuild:scrub-marker-plain", f"see {marker}zz-{word}] and {word}".encode(), "text/plain", known=(word,)),
+    ]

@@ -10,6 +10,7 @@ pub mod gitleaks;
 pub mod json;
 pub mod marker;
 pub mod mime;
+pub mod pool;
 #[rustfmt::skip]
 pub mod pypatterns;
 pub mod present;
@@ -23,10 +24,20 @@ pub mod rules;
 pub mod pytables;
 pub mod text;
 
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
 pub use pytables::UNIDATA_VERSION;
+
+/// Rust's allocations (the engine's, not Python's) go to mimalloc: freed memory returns to
+/// the system sooner than with glibc's malloc under many threads.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Must equal `ai_dlp.VERSION`; the import path refuses a module of another version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,26 +45,54 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;
 
-#[pyclass(module = "aidlp_scan")]
+/// What a scan is estimated to cost in memory: `COST_FACTOR` times the body, plus `COST_BASE`.
+pub const COST_FACTOR: usize = 5;
+pub const COST_BASE: usize = 1 << 20;
+/// `SMALL_BODY` in ai_dlp.py: smaller requests may pass waiting larger ones.
+pub const SMALL_BODY: usize = pypatterns::SMALL_BODY as usize;
+
+/// The engine: its threads, the marker key and setting, and the gitleaks runner. Every
+/// request's work runs on the engine's threads, the GIL released while it waits.
+#[pyclass(module = "aidlp_scan", frozen)]
 pub struct Engine {
-    #[allow(dead_code)]
-    marker_key: Vec<u8>,
-    #[allow(dead_code)]
-    marker_ids: bool,
-    #[allow(dead_code)]
-    gitleaks_cmd: Vec<String>,
+    state: Arc<redact::EngineState>,
+    pool: pool::Pool,
     #[allow(dead_code)]
     max_threads: usize,
+    /// The memory budget of the elastic pool (not used by the fixed pool).
     #[allow(dead_code)]
     memory_budget: usize,
-    #[allow(dead_code)]
-    gitleaks_timeout: f64,
+    /// The Python process's `sys.get_int_max_str_digits()` (0: no limit).
+    int_max_str_digits: usize,
+}
+
+fn engine_error(e: extract::ScanError) -> PyErr {
+    PyRuntimeError::new_err(e.message)
+}
+
+/// An entry point's body, inside `catch_unwind`: a panic is RuntimeError("engine panic: ..."),
+/// never PyO3's PanicException (a BaseException, which the proxy's fallback would not catch).
+fn entry<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => Err(PyRuntimeError::new_err(format!(
+            "engine panic: {}",
+            pool::panic_message(&*p)
+        ))),
+    }
+}
+
+/// A text from surrogatepass bytes.
+fn py_text<'py>(py: Python<'py>, b: &[u8]) -> PyResult<Bound<'py, PyString>> {
+    PyString::from_encoded_object(&PyBytes::new(py, b), Some(c"utf-8"), Some(c"surrogatepass"))
 }
 
 #[pymethods]
 impl Engine {
+    /// `max_threads` engine threads (16 MiB stacks); `int_max_str_digits` is the Python
+    /// process's `sys.get_int_max_str_digits()`, which `json.loads` obeys.
     #[new]
-    #[pyo3(signature = (marker_key, marker_ids, gitleaks_cmd, max_threads, memory_budget, gitleaks_timeout = GITLEAKS_TIMEOUT))]
+    #[pyo3(signature = (marker_key, marker_ids, gitleaks_cmd, max_threads, memory_budget, gitleaks_timeout = GITLEAKS_TIMEOUT, int_max_str_digits = json::INT_MAX_STR_DIGITS))]
     fn new(
         marker_key: Vec<u8>,
         marker_ids: bool,
@@ -61,30 +100,185 @@ impl Engine {
         max_threads: usize,
         memory_budget: usize,
         gitleaks_timeout: f64,
-    ) -> Self {
-        Engine {
-            marker_key,
-            marker_ids,
-            gitleaks_cmd,
-            max_threads,
-            memory_budget,
-            gitleaks_timeout,
-        }
+        int_max_str_digits: usize,
+    ) -> PyResult<Self> {
+        entry(|| {
+            if !gitleaks_timeout.is_finite() || gitleaks_timeout < 0.0 {
+                return Err(PyValueError::new_err(
+                    "gitleaks_timeout must be a number of seconds",
+                ));
+            }
+            let pool = pool::Pool::new(max_threads).map_err(engine_error)?;
+            Ok(Engine {
+                state: Arc::new(redact::EngineState {
+                    key: marker::MarkerKey {
+                        key: marker_key,
+                        ids: marker_ids,
+                    },
+                    gitleaks: gitleaks::Runner::new(
+                        gitleaks_cmd,
+                        Duration::from_secs_f64(gitleaks_timeout),
+                    ),
+                }),
+                pool,
+                max_threads,
+                memory_budget,
+                int_max_str_digits,
+            })
+        })
     }
 
     /// The images and PDFs that `texts_of(body, content_type)` finds, in Python's order:
-    /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed here.
+    /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed
+    /// here, RuntimeError on an engine panic.
     fn media_of<'py>(
         &self,
         py: Python<'py>,
-        body: &[u8],
-        content_type: &[u8],
+        body: Vec<u8>,
+        content_type: Vec<u8>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let mut media = Vec::new();
-        let mut notes = extract::Notes::new();
-        extract::texts_of(body, content_type, Some(&mut media), &mut notes)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.message))?;
-        PyList::new(py, media.iter().map(|m| PyBytes::new(py, m)))
+        entry(|| {
+            let cost = COST_FACTOR * body.len() + COST_BASE;
+            let small = body.len() < SMALL_BODY;
+            let int_max = self.int_max_str_digits;
+            let out = py.detach(|| {
+                self.pool.submit(cost, small, move || {
+                    json::with_int_max_str_digits(int_max, || {
+                        let mut media = Vec::new();
+                        let mut notes = extract::Notes::new();
+                        extract::texts_of(&body, &content_type, Some(&mut media), &mut notes)
+                            .map(|_| media)
+                    })
+                })
+            });
+            let media = match out {
+                Ok(Ok(media)) => media,
+                Ok(Err(e)) => return Err(PyValueError::new_err(e.message)),
+                Err(e) => return Err(engine_error(e)),
+            };
+            PyList::new(py, media.iter().map(|m| PyBytes::new(py, m)))
+        })
+    }
+
+    /// `redact()` of one request (see redact.rs). Texts are surrogatepass bytes, `labels` the
+    /// caller's `MARKER_LABELS`, `media_text` the OCR text by sha256 digest (in `ocr_media`'s
+    /// order) and `ocr_notes` the notes `ocr_media` wrote. Returns {"cleaned": bytes,
+    /// "counts": {rule: n}, "notes": [str], "found": [(rule, bytes)], "loose": [(rule, bytes,
+    /// bytes)], "labels": [str]}. Any error is RuntimeError: the proxy then scans with Python.
+    #[pyo3(signature = (body, content_type, known, learned, allow, pii_enabled, email_allow, media_text, gitleaks_config, config_stamp, labels, ocr_notes = Vec::new()))]
+    #[allow(clippy::too_many_arguments)]
+    fn redact<'py>(
+        &self,
+        py: Python<'py>,
+        body: Vec<u8>,
+        content_type: Vec<u8>,
+        known: Vec<Vec<u8>>,
+        learned: Vec<(String, Vec<u8>)>,
+        allow: HashSet<String>,
+        pii_enabled: Vec<String>,
+        email_allow: Vec<String>,
+        media_text: &Bound<'py, PyDict>,
+        gitleaks_config: Option<String>,
+        config_stamp: String,
+        labels: Vec<String>,
+        ocr_notes: Vec<Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        entry(|| {
+            let mut media = Vec::with_capacity(media_text.len());
+            for (k, v) in media_text.iter() {
+                media.push((k.extract::<Vec<u8>>()?, v.extract::<Vec<u8>>()?));
+            }
+            let cost = COST_FACTOR * body.len() + COST_BASE;
+            let small = body.len() < SMALL_BODY;
+            let job = redact::Job {
+                body,
+                content_type,
+                known,
+                learned,
+                allow,
+                pii_enabled,
+                email_allow,
+                media_text: media,
+                ocr_notes,
+                gitleaks_config,
+                config_stamp,
+                labels,
+            };
+            let state = self.state.clone();
+            let int_max = self.int_max_str_digits;
+            let reply = py
+                .detach(|| {
+                    self.pool.submit(cost, small, move || {
+                        json::with_int_max_str_digits(int_max, || redact::redact(&job, &state))
+                    })
+                })
+                .and_then(|r| r)
+                .map_err(engine_error)?;
+            if !reply.log.is_empty() {
+                let logger = py
+                    .import("logging")?
+                    .call_method1("getLogger", ("ai-dlp",))?;
+                for line in &reply.log {
+                    logger.call_method1("warning", ("%s", line))?;
+                }
+            }
+            let out = PyDict::new(py);
+            out.set_item("cleaned", PyBytes::new(py, &reply.cleaned))?;
+            let counts = PyDict::new(py);
+            for (rule, n) in &reply.counts {
+                counts.set_item(rule, n)?;
+            }
+            out.set_item("counts", counts)?;
+            let notes = PyList::empty(py);
+            for n in &reply.notes {
+                notes.append(py_text(py, n)?)?;
+            }
+            out.set_item("notes", notes)?;
+            let found = PyList::empty(py);
+            for (rule, v) in &reply.found {
+                found.append(PyTuple::new(
+                    py,
+                    [
+                        PyString::new(py, rule).into_any(),
+                        PyBytes::new(py, v).into_any(),
+                    ],
+                )?)?;
+            }
+            out.set_item("found", found)?;
+            let loose = PyList::empty(py);
+            for (rule, v, hint) in &reply.loose {
+                loose.append(PyTuple::new(
+                    py,
+                    [
+                        PyString::new(py, rule).into_any(),
+                        PyBytes::new(py, v).into_any(),
+                        PyBytes::new(py, hint).into_any(),
+                    ],
+                )?)?;
+            }
+            out.set_item("loose", loose)?;
+            out.set_item("labels", PyList::new(py, &reply.labels)?)?;
+            Ok(out)
+        })
+    }
+
+    /// Each cache's entries and bytes (`<name>_entries`, `<name>_bytes`), and `threads`.
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        entry(|| {
+            let out = PyDict::new(py);
+            let mut all = present::cache_stats();
+            all.extend(replace::cache_stats());
+            all.extend(extract::cache_stats());
+            all.extend(rules::cache_stats());
+            let (n, b) = self.state.gitleaks.cache_stats();
+            all.push(("gitleaks", n, b));
+            for (name, entries, bytes) in all {
+                out.set_item(format!("{name}_entries"), entries)?;
+                out.set_item(format!("{name}_bytes"), bytes)?;
+            }
+            out.set_item("threads", self.pool.threads())?;
+            Ok(out)
+        })
     }
 }
 
@@ -796,6 +990,19 @@ mod parity {
         byte_set(py, found)
     }
 
+    /// Runs a job that panics on one of the engine's threads.
+    #[pyfunction]
+    fn panic_in_pool(py: Python<'_>, engine: &Bound<'_, super::Engine>) -> PyResult<()> {
+        let e = engine.get();
+        py.detach(|| e.pool.submit(0, true, || -> () { panic!("a test panic") }))
+            .map_err(super::engine_error)
+    }
+
+    #[pyfunction]
+    fn clear_decoded_cache() {
+        extract::clear_caches();
+    }
+
     #[pyfunction]
     fn clear_presence_caches() {
         present::clear_caches();
@@ -893,6 +1100,8 @@ mod parity {
         m.add_function(wrap_pyfunction!(matcher_finditer, &m)?)?;
         m.add_function(wrap_pyfunction!(segments, &m)?)?;
         m.add_function(wrap_pyfunction!(clear_presence_caches, &m)?)?;
+        m.add_function(wrap_pyfunction!(panic_in_pool, &m)?)?;
+        m.add_function(wrap_pyfunction!(clear_decoded_cache, &m)?)?;
         m.add_function(wrap_pyfunction!(replace_all, &m)?)?;
         m.add_function(wrap_pyfunction!(encodings, &m)?)?;
         m.add_function(wrap_pyfunction!(clear_replace_caches, &m)?)?;

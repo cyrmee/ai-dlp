@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from urllib.parse import quote_plus
 from pathlib import Path
@@ -26,7 +27,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "scan"))
 from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY,  # noqa: E402
                         KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
-                        matcher_edge_cases, python_result, python_texts, replace_edge_cases, suite_cases, wtf8, from_wtf8)
+                        matcher_edge_cases, media_cases, python_outcome, python_result, python_texts, replace_edge_cases,
+                        rebuild_cases, rust_outcome, suite_cases, wtf8, from_wtf8)
 from gen_patterns import iter_patterns  # noqa: E402
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
@@ -1897,6 +1899,313 @@ class ReplaceParity(unittest.TestCase):
         with self.assertRaises(ValueError) as got:
             self.p.replace_all(PARITY_KEY, False, body, hits, sorted(dlp.MARKER_LABELS))
         self.assertNotIsInstance(got.exception, self.p.PythonRaises)
+
+
+class RedactParity(unittest.TestCase):
+    """The whole redaction (Engine.redact, its images read by the same OCR stand-in) against
+    Python's redact(): the same cleaned bytes, counts, notes, findings, loose findings and
+    marker labels, or an engine error (RuntimeError) where Python raises."""
+
+    def setUp(self):
+        self.mod = require_module()
+        self.key = PARITY_KEY
+        keeper = use_parity_key()
+        keeper.__enter__()
+        self.addCleanup(keeper.__exit__, None, None, None)
+
+    def engine(self, ids, threads=2, budget=1 << 30, cmd=None, **kw):
+        return self.mod.Engine(self.key, ids, cmd or GitleaksParity.CMD, threads, budget, **kw)
+
+    def compare(self, cases, eng, cmd=None):
+        """Every case through both engines (Rust first, from the same marker labels); the
+        mismatches, as (case id, what differs)."""
+        cmd = cmd or GitleaksParity.CMD
+        bad = []
+        for case in cases:
+            if case.id in KNOWN_DIVERGENCES:
+                continue
+            labels = sorted(dlp.MARKER_LABELS)
+            try:
+                got = rust_outcome(case, eng, cmd, labels)
+            except RuntimeError as e:
+                got = e
+            want = python_result(case, cmd)
+            if isinstance(want, Exception):
+                if not isinstance(got, RuntimeError):
+                    bad.append((case.id, f"Python raised {want!r}, Rust did not"))
+            elif isinstance(got, Exception):
+                bad.append((case.id, f"engine error: {got}"))
+            elif got != want:
+                bad.append((case.id, got.diff(want)))
+        return bad
+
+    def test_every_case_both_marker_modes(self):
+        cases = (suite_cases() + corpus_cases() + fuzz_cases(51, int(os.environ.get("AI_DLP_FUZZ_N", 500)))
+                 + media_cases() + rebuild_cases())
+        for ids in (False, True):
+            dlp.MARKER_IDS = ids
+            bad = self.compare(cases, self.engine(ids))
+            self.assertEqual(bad, [], f"marker ids {ids}: {len(bad)} of {len(cases)} differ")
+
+    def test_media_cases_remove_what_they_should(self):
+        """The media cases are not vacuous: images and PDFs are removed, one way or another."""
+        notes = []
+        for case in media_cases():
+            notes += python_outcome(case, GitleaksParity.CMD).notes
+        self.assertGreaterEqual(sum("removed an image/PDF" in n for n in notes), 6, notes)
+
+    def test_rebuild_cases_rebuild(self):
+        """The rebuild cases are not vacuous: Python rebuilds each of them, by each way."""
+        calls = Counter()
+        saved = {n: getattr(dlp, n) for n in ("_rebuild_json", "_rebuild_form", "_rebuild_multipart", "_scrub")}
+
+        def counted(name):
+            def f(*a, **k):
+                calls[name] += 1
+                return saved[name](*a, **k)
+            return f
+        for n in saved:
+            setattr(dlp, n, counted(n))
+        try:
+            for case in rebuild_cases():
+                python_outcome(case, GitleaksParity.CMD)
+        finally:
+            for n, f in saved.items():
+                setattr(dlp, n, f)
+        self.assertTrue(all(calls[n] for n in saved), calls)
+
+    def test_half_surrogate_and_invalid_utf8_parity(self):
+        marker = M + "password-like:d28d]"
+        value = "Vq" + uuid.uuid4().hex[:10]
+        bodies = [(b'{"t":"key ' + b'\\ud83d' + b' AKIA"}', "application/json"),
+                  (b"password=" + marker.encode() + b" next", "text/plain"),
+                  (b"\xc3(" * 50 + b" token=abc", ""),
+                  (b"\xed\xa0\x80 and \xed\xb2\x80 and \xff", "text/plain"),
+                  (b"%ff%fe+x%e1%88%b0 %zz %", "application/x-www-form-urlencoded")]
+        cases = []
+        for i, (body, ctype) in enumerate(bodies):
+            with_value = body[:-2] + b" " + value.encode() + body[-2:] if ctype == "application/json" else \
+                body + b" " + value.encode()
+            cases += [dlp_case(f"odd:{i}", body, ctype), dlp_case(f"odd:{i}:listed", with_value, ctype, known=(value,))]
+        for ids in (False, True):
+            dlp.MARKER_IDS = ids
+            self.assertEqual(self.compare(cases, self.engine(ids)), [])
+
+    def test_concurrent_equals_serial(self):
+        eng = self.engine(True, threads=6)
+        dlp.MARKER_IDS = True
+        cases = fuzz_cases(52, 200)
+        labels = sorted(dlp.MARKER_LABELS)
+        serial = [rust_outcome(c, eng, labels=labels) for c in cases]
+        with ThreadPoolExecutor(16) as ex:
+            parallel = list(ex.map(lambda c: rust_outcome(c, eng, labels=labels), cases * 3))
+        self.assertEqual(parallel, serial * 3)
+
+    def test_deep_nesting_raises(self):
+        with self.assertRaises(RuntimeError):
+            self.engine(False).redact(b"[" * 1_000_000, b"application/json", [], [], set(), [], [], {}, None, "s", [])
+        with self.assertRaises(ValueError):
+            self.engine(False).media_of(b"[" * 1_000_000, b"application/json")
+
+    def test_panic_becomes_runtime_error(self):
+        eng = self.engine(False)
+        with self.assertRaisesRegex(RuntimeError, "engine panic"):
+            self.mod._parity.panic_in_pool(eng)
+        # the pool's threads survive it
+        out = eng.redact(b"hello there", b"text/plain", [], [], set(), [], [], {}, None, "s", [])
+        self.assertEqual(out["cleaned"], b"hello there")
+
+    def stand_in(self, body):
+        """A python script run as gitleaks; `a` is its argv, `data` its input, `report` the report path."""
+        folder = Path(tempfile.mkdtemp())
+        script = folder / "stand_in.py"
+        script.write_text("import sys, json, re\ndata = sys.stdin.buffer.read().decode('utf-8', 'surrogateescape')\n"
+                          "a = sys.argv\nreport = a[a.index('--report-path') + 1]\n" + body)
+        self.addCleanup(lambda: (script.unlink(), folder.rmdir()))
+        return [sys.executable, str(script)]
+
+    def test_gitleaks_failure_uses_the_built_in_rules(self):
+        """gitleaks exiting non-zero is Python's ScanError: the built-in rules run instead, with
+        Python's note and log line."""
+        cmd = self.stand_in("print('boom ' * 40, file=sys.stderr)\nsys.exit(7)\n")
+        pw = "Kx" + uuid.uuid4().hex[:10] + "9!"
+        case = dlp_case("gitleaks-fails", json.dumps({"messages": [{"role": "user", "content": f"db password={pw} ok"}]}).encode(),
+                        "application/json")
+        labels = sorted(dlp.MARKER_LABELS)
+        with self.assertLogs("ai-dlp", "WARNING") as logs:
+            got = rust_outcome(case, self.engine(False, cmd=cmd), cmd, labels)
+        self.assertIn("ai-dlp: gitleaks failed (gitleaks exited 7: boom", logs.output[0])
+        want = python_outcome(case, cmd)
+        self.assertEqual(got, want, got.diff(want))
+        note = "scanned with ai-dlp's built-in rules (gitleaks failed: " + ("gitleaks exited 7: " + "boom " * 40)[:80] + ")"
+        self.assertIn(note, got.notes)
+        self.assertIn(pw, [v for _, v in got.found])      # found by the built-in rules
+
+    def test_missing_gitleaks_is_an_engine_error(self):
+        cmd = ["/nonexistent/gitleaks-" + uuid.uuid4().hex]
+        case = dlp_case("no-gitleaks", b"some text " + uuid.uuid4().hex.encode(), "text/plain")
+        with self.assertRaisesRegex(RuntimeError, "gitleaks could not be started"):
+            rust_outcome(case, self.engine(False, cmd=cmd), cmd)
+        self.assertIsInstance(python_result(case, cmd), OSError)      # Python raises too: the proxy's fallback
+
+    def test_a_new_rule_label_counts_from_the_update_on(self):
+        """MARKER_LABELS grows by the rules found, before the findings are filtered: a marker
+        of a rule first seen in this request is "own" (left alone), as in Python."""
+        rule = "rule-" + uuid.uuid4().hex[:8]
+        self.assertNotIn(rule, dlp.MARKER_LABELS)
+        cmd = self.stand_in(
+            f"rule = {rule!r}\nfound = []\n"
+            "for m in re.finditer(r'tok_[A-Za-z0-9]{20}', data):\n"
+            "    found.append({'RuleID': rule, 'Secret': m.group(0), 'Match': m.group(0)})\n"
+            "for m in re.finditer(re.escape('[' + 'REDACTED:' + rule + ']'), data):\n"
+            "    found.append({'RuleID': rule, 'Secret': m.group(0), 'Match': m.group(0)})\n"
+            "open(report, 'w').write(json.dumps(found))\n")
+        tok = "tok_" + uuid.uuid4().hex[:20]
+        mark = M + rule + "]"
+        body = json.dumps({"messages": [{"role": "user", "content": f"use {tok} as before; it was {mark} last time"}]}).encode()
+        case = dlp_case("new-label", body, "application/json")
+        labels = sorted(dlp.MARKER_LABELS)
+        got = rust_outcome(case, self.engine(False, cmd=cmd), cmd, labels)
+        want = python_outcome(case, cmd)
+        self.assertEqual(got, want, got.diff(want))
+        self.assertIn(rule, got.labels)
+        self.assertIn(mark.encode(), got.cleaned)        # the marker was "own": not redacted again
+        self.assertNotIn(tok.encode(), got.cleaned)
+
+    def test_int_max_str_digits_is_python_s(self):
+        """A JSON body with a 5,000-digit number is not JSON under Python's default limit of
+        4300 digits, and is JSON under a limit of 6000: the engine follows the limit it is given."""
+        big = "9" * 5000
+        case = dlp_case("big-int", ('{"n": ' + big + ', "t": "password=Zz' + uuid.uuid4().hex[:8] + '!"}').encode(),
+                        "application/json")
+        saved = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, saved)
+        for limit in (4300, 6000):
+            sys.set_int_max_str_digits(limit)
+            dlp.MARKER_IDS = False
+            self.assertEqual(self.compare([case], self.engine(False, int_max_str_digits=limit)), [], limit)
+
+    def test_huge_matcher_is_an_engine_error(self):
+        """A value matcher too heavy for its cache would be compiled again on every call:
+        refused, so Python scans."""
+        rng = random.Random(12)
+        values = ["".join(rng.choice(string.ascii_letters) for _ in range(25_000)) for _ in range(300)]
+        body = json.dumps({"messages": [{"role": "user", "content": values[0][:100]}]}).encode()
+        with self.assertRaisesRegex(RuntimeError, "matcher"):
+            self.engine(False).redact(body, b"application/json", [wtf8(v) for v in values], [], set(), [], [], {},
+                                      None, "s", [])
+
+    def test_jit_stack_limit_is_an_engine_error(self):
+        """A JSON string of 300,000 escapes takes the regex engine past its JIT stack limit
+        (Python's re has none): an engine error naming it, never a silently different scan."""
+        value = "Wq" + uuid.uuid4().hex[:10]
+        body = b'{"a": "' + b"\\n" * 300_000 + b'", "b": "' + value.encode() + b'"}'
+        with self.assertRaisesRegex(RuntimeError, "JIT stack limit"):
+            self.engine(False).redact(body, b"application/json", [wtf8(value)], [], set(), [], [], {}, None, "s", [])
+
+    def test_long_notes_repeat_as_in_python(self):
+        """A note longer than 200 characters is stored cut, so Python adds it again each time
+        it is written: by texts_of, again by the loose patterns' texts_of, again by remaining()."""
+        ctype = "application/x-" + "a" * 220
+        value = "Lp" + uuid.uuid4().hex[:10]
+        cases = [dlp_case("long-note", b"\xff\xfe binary " + value.encode() + b" tail", ctype, known=(value,)),
+                 dlp_case("long-note-clean", b"\xff\xfe binary words only", ctype)]
+        for ids in (False, True):
+            dlp.MARKER_IDS = ids
+            self.assertEqual(self.compare(cases, self.engine(ids)), [])
+        notes = python_outcome(cases[0], GitleaksParity.CMD).notes
+        self.assertGreaterEqual(len(notes), 2, notes)
+        self.assertEqual(len(set(notes)), 1, notes)
+
+    def test_ocr_notes_follow_those_of_the_body(self):
+        """ocr_media's notes come after texts_of's, before gitleaks': an image too large to
+        read, next to a binary body part."""
+        import base64
+        big = b"\x89PNG\r\n\x1a\n" + bytes(dlp.OCR_MAX_BYTES + 10)
+
+        class Refusing:
+            available = True
+            def cached(self, raw):
+                return False
+            async def text_of(self, raw):
+                raise dlp.ScanError(f"image or PDF of {len(raw) // 1_000_000} MB is too large to check for secrets")
+        body = json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(big).decode()}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/x-thing",
+                                            "data": base64.b64encode(b"\xff\xfe odd bytes here").decode()}}]}]}).encode()
+        notes, found, loose = [], [], []
+        cleaned, counts = asyncio.run(dlp.redact(body, [], dlp.Gitleaks(GitleaksParity.CMD), "application/json",
+                                                 Refusing(), notes, found=found, loose=loose))
+        eng = self.engine(False)
+        media = eng.media_of(body, b"application/json")
+        ocr_notes = []
+        media_text = asyncio.run(dlp.ocr_media(Refusing(), list(media), ocr_notes))
+        reply = eng.redact(body, b"application/json", [], [], set(), sorted(dlp.PII_DEFAULT), [], media_text,
+                           None, "s", sorted(dlp.MARKER_LABELS), ocr_notes=[wtf8(n) for n in ocr_notes])
+        self.assertEqual(reply["notes"], notes)
+        self.assertEqual(len(notes), 2, notes)
+        self.assertEqual(reply["cleaned"], cleaned)
+
+    def test_stats(self):
+        eng = self.engine(False, threads=3)
+        eng.redact(b"hello there friend", b"text/plain", [], [], set(), [], [], {}, None, "s", [])
+        stats = eng.stats()
+        self.assertEqual(stats["threads"], 3)
+        for name in ("matchers", "presence", "pieces", "decoded", "audit", "gitleaks"):
+            self.assertIn(f"{name}_entries", stats)
+            self.assertIn(f"{name}_bytes", stats)
+        self.assertTrue(all(isinstance(v, int) for v in stats.values()))
+
+    def test_redact_2mb_chat_cold_and_warm(self):
+        """A 2 MB chat with secrets of every kind and one lone surrogate, through the whole
+        redaction: cold (fresh engine and gitleaks cache, caches cleared on both sides) and warm
+        (the same body again). Rust takes at most twice Python's time plus half a second."""
+        rng = random.Random(78)
+        gen = fuzz_gen(78)
+        msgs, size = [], 0
+        while size < 2_000_000:
+            text = gen.text() if rng.random() < .3 else " ".join(gen.filler() for _ in range(rng.randint(5, 40)))
+            msgs.append({"role": rng.choice(("user", "assistant")), "content": text.replace("\ue000", "")})
+            size += len(text) + 40
+        msgs[len(msgs) // 2]["content"] += " \udc80"
+        body = json.dumps({"model": "m", "messages": msgs}).encode()
+        case = dlp_case("2mb", body, "application/json", known=tuple(gen.vals[:20]))
+        dlp.MARKER_IDS = True
+        labels = sorted(dlp.MARKER_LABELS)
+
+        def clear():
+            clear_python_presence_caches()
+            clear_python_replace_caches()
+            dlp._DECODED_CACHE.clear()
+            dlp._AUDIT_CACHE.clear()
+            p = self.mod._parity
+            p.clear_replace_caches()
+            p.clear_audit_cache()
+            p.clear_decoded_cache()
+        clear()
+        eng = self.engine(True)
+        g = dlp.Gitleaks(GitleaksParity.CMD)
+        for run in ("cold", "warm"):
+            t = time.perf_counter()
+            want = python_outcome(case, g)
+            py_t = time.perf_counter() - t
+            t = time.perf_counter()
+            got = rust_outcome(case, eng, labels=labels)
+            rs_t = time.perf_counter() - t
+            print(f"redact 2 MB chat, {run}: python {py_t:.3f}s rust {rs_t:.3f}s")
+            self.assertEqual(got, want, got.diff(want))
+            self.assertLessEqual(rs_t, 2 * py_t + 0.5, run)
+        self.assertGreater(sum(want.counts.values()), 20)
+
+
+def dlp_case(id_, body, ctype, **kw):
+    from scan_cases import Case
+    return Case(id=id_, body=body, content_type=ctype, **kw)
+
+
+def fuzz_gen(seed):
+    from scan_cases import Gen
+    return Gen(f"perf:{seed}")
 
 
 class PerfParity(unittest.TestCase):
