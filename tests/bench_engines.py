@@ -26,9 +26,13 @@ conversation draws from its own seed, so both engines scan exactly the same bodi
 order their turns end in. The known and learned lists hold 200 and 50 of the generated
 values. A conversation's first request is made before the RSS at start is read: a client
 holds its request before the proxy scans it, and each turn's body then replaces the last.
+The RSS before those requests are built is recorded too (start_rss_before_bodies); --check
+uses the first.
 
 Measured: the sum of VmRSS over the scenario's process and its worker children (gitleaks
-not included) at the end and its peak, sampled every 100 ms; p50 and p95 latency per turn;
+not included) at the end and its peak, sampled every 100 ms (the same sum of PSS beside it,
+which counts the workers' shared pages once; the scenario process's RSS in mimalloc arenas,
+peak); p50 and p95 latency per turn;
 for rust, Engine.stats() sampled every 100 ms; the most gitleaks processes (descendants of
 the scenario's process, zombies not counted) alive at once. Every request's cleaned body is
 hashed, and the two engines' hashes are compared for sessions and huge-body. The JSON also
@@ -104,6 +108,19 @@ def descendants(root: int, table) -> list[int]:
     return out
 
 
+def pss(pid: int) -> int:
+    """Pss of a process in bytes (its own pages, plus its share of pages it shares with
+    others, such as the Python workers' common code; 0 when it is gone)."""
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "rb") as f:
+            for line in f:
+                if line.startswith(b"Pss:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
 def rss(pid: int) -> int:
     """VmRSS of a process in bytes (0 when it is gone)."""
     try:
@@ -118,7 +135,8 @@ def rss(pid: int) -> int:
 
 class Sampler(threading.Thread):
     """Every SAMPLE_EVERY seconds: the RSS of this process alone, the sum over it and its
-    worker children (gitleaks not included), the gitleaks processes alive among its
+    worker children (gitleaks not included), the same sum of PSS, this process's RSS in
+    mimalloc's arenas (the engine's heap), the gitleaks processes alive among its
     descendants, and the engine's stats (rust)."""
 
     def __init__(self, stats=None):
@@ -126,7 +144,7 @@ class Sampler(threading.Thread):
         self.stats_fn = stats
         self.stop_ev = threading.Event()
         self.me = os.getpid()
-        self.peak_sum = self.peak_self = 0
+        self.peak_sum = self.peak_self = self.peak_pss = self.peak_mimalloc = 0
         self.gitleaks_max = 0
         self.stats_max: dict[str, int] = {}
         self.cache_sum_max = 0
@@ -138,7 +156,7 @@ class Sampler(threading.Thread):
     def sample(self) -> dict:
         table = _proc_table()
         own = rss(self.me)
-        total, leaks = own, 0
+        total, leaks, total_pss = own, 0, pss(self.me)
         for pid in descendants(self.me, table):
             _ppid, comm, state = table[pid]
             if comm == "gitleaks":
@@ -146,7 +164,9 @@ class Sampler(threading.Thread):
                     leaks += 1
             else:
                 total += rss(pid)
-        s = {"self": own, "sum": total, "gitleaks": leaks}
+                total_pss += pss(pid)
+        kinds = rss_by_kind(self.me)
+        s = {"self": own, "sum": total, "pss": total_pss, "mimalloc": kinds["mimalloc"], "gitleaks": leaks}
         if self.stats_fn is not None:
             st = dict(self.stats_fn())
             s["stats"] = st
@@ -154,11 +174,12 @@ class Sampler(threading.Thread):
                 self.stats_max[k] = max(self.stats_max.get(k, 0), v)
             self.cache_sum_max = max(self.cache_sum_max, cache_bytes(st))
         if self.samples % 10 == 0:          # a timeline, one point a second
-            kinds = rss_by_kind(self.me)
             self.timeline.append([round(time.monotonic() - self.t0, 1), own >> 20, total >> 20, leaks]
                                  + [kinds[k] >> 20 for k in ("mimalloc", "heap", "anon")]
                                  + ([s["stats"][k] for k in TIMELINE_STATS] if "stats" in s else []))
         self.peak_sum = max(self.peak_sum, total)
+        self.peak_pss = max(self.peak_pss, total_pss)
+        self.peak_mimalloc = max(self.peak_mimalloc, kinds["mimalloc"])
         self.peak_self = max(self.peak_self, own)
         self.gitleaks_max = max(self.gitleaks_max, leaks)
         self.samples += 1
@@ -490,13 +511,16 @@ def child(args) -> dict:
 
     eng = PythonEngine(dlp) if args.engine == "python" else RustBench(dlp, args.budget)
     if args.scenario in ("sessions", "crowd"):      # (in memory as the engine will have it)
+        # Also recorded: the RSS before the first requests are built (not what --check uses).
+        before = Sampler().sample()
+        out["start_rss_before_bodies"], out["start_self_rss_before_bodies"] = before["sum"], before["self"]
         for conv, _turns in convs:
             conv.first()
     if args.engine == "rust":
         out["max_threads"], out["budget"] = eng.limits
     sampler = Sampler(eng.stats if args.engine == "rust" else None)
     start = sampler.sample()
-    out["start_rss"], out["start_self_rss"] = start["sum"], start["self"]
+    out["start_rss"], out["start_self_rss"], out["start_pss"] = start["sum"], start["self"], start["pss"]
     out["start_rss_by_kind"] = rss_by_kind()
     sampler.start()
     t_all = time.perf_counter()
@@ -515,7 +539,7 @@ def child(args) -> dict:
         out["wall"] = time.perf_counter() - t_all
         time.sleep(SETTLE)
         end = sampler.sample()
-        out["end_rss"], out["end_self_rss"] = end["sum"], end["self"]
+        out["end_rss"], out["end_self_rss"], out["end_pss"] = end["sum"], end["self"], end["pss"]
         out["end_rss_by_kind"] = rss_by_kind()
         if args.scenario == "crowd":
             out["stats_after_load"] = end.get("stats")
@@ -529,6 +553,7 @@ def child(args) -> dict:
     out.update({
         "requests": len(lat), "p50": pct(lat, 50), "p95": pct(lat, 95), "max": max(lat, default=0),
         "peak_rss": sampler.peak_sum, "peak_self_rss": sampler.peak_self, "gitleaks_max": sampler.gitleaks_max,
+        "peak_pss": sampler.peak_pss, "peak_mimalloc_rss": sampler.peak_mimalloc,
         "samples": sampler.samples, "digests": digests, "timeline": sampler.timeline,
     })
     if args.engine == "rust":
@@ -621,15 +646,18 @@ def summary(results: dict) -> str:
     lines = []
     for name, r in results.items():
         line = (f"{name:18} end {r['end_rss'] / MB:6.0f} MB  peak {r['peak_rss'] / MB:6.0f} MB  "
+                f"(PSS end {r['end_pss'] / MB:.0f} peak {r['peak_pss'] / MB:.0f})  "
                 f"p50 {r['p50']:6.2f} s  p95 {r['p95']:6.2f} s  gitleaks max {r['gitleaks_max']}")
         if r["engine"] == "rust":
             line += (f"  cache {r['cache_bytes_end'] / MB:.0f} MB (max {r['cache_bytes_max'] / MB:.0f})"
                      f"  threads_peak {r['threads_peak']}  in_flight max {r['in_flight_max'] / MB:.0f} MB"
-                     f"  fallbacks {len(r['fallbacks'])}")
+                     f"  fallbacks {len(r['fallbacks'])}  mimalloc peak {r['peak_mimalloc_rss'] / MB:.0f} MB")
         if "small_p95" in r:
             line += (f"  small p50 {r['small_p50']:.3f} s p95 {r['small_p95']:.3f} s"
                      f"  start {r['start_self_rss'] / MB:.0f} MB  peak self {r['peak_self_rss'] / MB:.0f} MB"
-                     f"  idle threads {r['idle_threads']}")
+                     f"  idle threads {r['idle_threads']}"
+                     f"  (start before the first requests {r['start_self_rss_before_bodies'] / MB:.0f} MB:"
+                     f" peak - that {(r['peak_self_rss'] - r['start_self_rss_before_bodies']) / MB:.0f} MB)")
         lines.append(line)
     for scen in ("sessions", "huge-body"):
         a, b = results.get(f"{scen}/python"), results.get(f"{scen}/rust")
