@@ -61,7 +61,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
                     ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings,
-                    RUST_HUNG_NOTE, rust_scan_limits, scan_module, scan_worker_count, total_ram)
+                    RUST_HUNG_NOTE, rust_scan_limits, scan_module, scan_module_refusal,
+                    scan_worker_count, total_ram)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -754,6 +755,9 @@ def scan_engine_line(options) -> tuple[str, str]:
     workers = options.get("scan-workers", "auto")
     if engine == "rust":
         if scan_module() is None:
+            why = scan_module_refusal()
+            if why:
+                return "WARN", f"scan-engine = rust but the Rust engine was refused ({why}): scans run in Python"
             return "WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"
         threads, budget = rust_scan_limits(options, os.cpu_count() or 2, total_ram())
         return "PASS", (f"scans run in the Rust engine: up to {threads} threads, {budget >> 20} MB for scans in "

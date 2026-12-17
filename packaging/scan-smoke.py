@@ -10,7 +10,7 @@ GITLEAKS_CONFIG its rules (default: CORE_DIR/gitleaks.toml). Installed, these ar
   macOS    /Library/Application Support/ai-dlp  /Library/ai-dlp/lib
   Windows  C:\\Program Files\\ai-dlp\\core         C:\\Program Files\\ai-dlp\\lib
            (and the rules in C:\\ProgramData\\ai-dlp\\gitleaks.toml)
-Checks that the module imports from LIB_DIR and passes ai_dlp's version and Unicode gates
+Checks that the module imports from LIB_DIR and passes ai_dlp's version, Unicode and source-digest gates
 (scan_module()), that an Engine redacts a small body exactly as Python's redact() does, and
 that a matcher of 5,000 listed values compiles (it needs PCRE2 built with LINK_SIZE=4,
 scan/.cargo/config.toml). Every state, config and log path points into a temporary folder:

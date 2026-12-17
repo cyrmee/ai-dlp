@@ -42,7 +42,7 @@ build() {
 
 check() {
   cd "$srcdir/$pkgname-$pkgver"
-  # The proxy's own checks (ai_dlp.scan_module: this version, this Python's Unicode tables),
+  # The proxy's own checks (ai_dlp.scan_module: this version, this Python's Unicode tables, this ai_dlp.py's digest),
   # with every ai-dlp path in a temporary folder (scan/gen_patterns.py).
   AI_DLP_LIB_DIR="$srcdir/lib" /usr/bin/python3 -I -B -c '
 import logging, os, sys

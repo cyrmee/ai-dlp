@@ -3106,20 +3106,23 @@ class ScanModuleTests(unittest.TestCase):
         import unicodedata
         self.types, self.unidata = types, unicodedata.unidata_version
         self.saved = (dlp._scan_module, dlp._scan_module_tried, sys.modules.get("aidlp_scan", "absent"), list(sys.path))
-        dlp._scan_module, dlp._scan_module_tried = None, False
+        self.saved_refusal = dlp._scan_refusal
+        dlp._scan_module, dlp._scan_module_tried, dlp._scan_refusal = None, False, None
 
     def tearDown(self):
         dlp._scan_module, dlp._scan_module_tried = self.saved[:2]
+        dlp._scan_refusal = self.saved_refusal
         if self.saved[2] == "absent":
             sys.modules.pop("aidlp_scan", None)
         else:
             sys.modules["aidlp_scan"] = self.saved[2]
         sys.path[:] = self.saved[3]
 
-    def fake(self, version=None, unidata=None):
+    def fake(self, version=None, unidata=None, digest=None):
         mod = self.types.ModuleType("aidlp_scan")
         mod.VERSION = version or dlp.VERSION
         mod.UNIDATA_VERSION = unidata or self.unidata
+        mod.SOURCE_DIGEST = digest or dlp._source_digest()
         sys.modules["aidlp_scan"] = mod
         return mod
 
@@ -3143,12 +3146,44 @@ class ScanModuleTests(unittest.TestCase):
         self.assertEqual(len(logs.records), 1)
         self.assertIn("version 0.0.0", logs.output[0])
 
+    def test_module_built_from_another_ai_dlp_is_refused(self):
+        """Same VERSION, other patterns: it would scan differently from Python."""
+        self.fake(digest="0" * 64)
+        with self.assertLogs("ai-dlp", "INFO") as logs:
+            self.assertIsNone(dlp.scan_module())
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("another ai_dlp.py", logs.output[0])
+        self.assertIn("another ai_dlp.py", dlp.scan_module_refusal())
+
+    def test_module_without_a_digest_is_refused(self):
+        mod = self.fake()
+        del mod.SOURCE_DIGEST
+        with self.assertLogs("ai-dlp", "INFO"):
+            self.assertIsNone(dlp.scan_module())
+        self.assertIn("another ai_dlp.py", dlp.scan_module_refusal())
+
+    def test_the_digest_is_of_this_files_bytes(self):
+        import hashlib
+        self.assertEqual(dlp._source_digest(), hashlib.sha256(Path(dlp.__file__).read_bytes()).hexdigest())
+
+    def test_refusals_keep_their_reason(self):
+        self.fake(version="0.0.0")
+        with self.assertLogs("ai-dlp", "INFO"):
+            dlp.scan_module()
+        self.assertIn("0.0.0", dlp.scan_module_refusal())
+        dlp._scan_module_tried = False
+        self.fake(unidata="1.0.0")
+        with self.assertLogs("ai-dlp", "INFO"):
+            dlp.scan_module()
+        self.assertIn("Unicode 1.0.0", dlp.scan_module_refusal())
+
     def test_missing_module_is_none_with_one_line(self):
         sys.modules["aidlp_scan"] = None      # makes the import fail
         with self.assertLogs("ai-dlp", "INFO") as logs:
             self.assertIsNone(dlp.scan_module())
             self.assertIsNone(dlp.scan_module())
         self.assertEqual(len(logs.records), 1)
+        self.assertIsNone(dlp.scan_module_refusal())      # absent, not refused
 
     def lib_dir(self, source):
         """SCAN_LIB_DIR as a folder holding an aidlp_scan.py with this source."""
@@ -3169,12 +3204,14 @@ class ScanModuleTests(unittest.TestCase):
             self.assertIsNone(dlp.scan_module())
         self.assertEqual(len(logs.records), 1)
         self.assertIn("broken build", logs.output[0])
+        self.assertIn("broken build", dlp.scan_module_refusal())
         self.assertNotIn(str(folder), sys.path)
 
     def test_lib_dir_is_searched_only_for_the_import(self):
         """The folder is on sys.path for the import only: no other module can be shadowed by
         a file there for the rest of the proxy's life."""
-        folder = self.lib_dir(f"VERSION = {dlp.VERSION!r}\nUNIDATA_VERSION = {self.unidata!r}\n")
+        folder = self.lib_dir(f"VERSION = {dlp.VERSION!r}\nUNIDATA_VERSION = {self.unidata!r}\n"
+                               f"SOURCE_DIGEST = {dlp._source_digest()!r}\n")
         mod = dlp.scan_module()
         self.assertIsNotNone(mod)
         self.assertEqual(Path(mod.__file__).parent, folder)
@@ -3662,20 +3699,26 @@ class EngineChoiceTests(unittest.TestCase):
 
     def test_doctor_says_which_engine_scans(self):
         import aidlp_tool
-        saved = aidlp_tool.scan_module
-        self.addCleanup(setattr, aidlp_tool, "scan_module", saved)
+        saved = aidlp_tool.scan_module, aidlp_tool.scan_module_refusal
+        self.addCleanup(lambda: [setattr(aidlp_tool, "scan_module", saved[0]),
+                                 setattr(aidlp_tool, "scan_module_refusal", saved[1])])
         conf = TMP / f"conf-{rnd(6)}"
         conf.mkdir()
 
-        def line(text, mod):
+        def line(text, mod, why=None):
             (conf / "options.conf").write_text(text)
             aidlp_tool.scan_module = lambda: mod
+            aidlp_tool.scan_module_refusal = lambda: why
             return aidlp_tool.scan_engine_line(dlp.Options(conf / "options.conf"))
         self.assertEqual(line("scan-engine = rust\nscan-workers = 3\nscan-memory = 512M\n", FakeEngineModule()),
                          ("PASS", "scans run in the Rust engine: up to 3 threads, 512 MB for scans in progress "
                                   "(scan-engine = rust, scan-workers = 3, scan-memory = 512m)"))
         self.assertEqual(line("scan-engine = rust\n", None),
                          ("WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"))
+        for why in ("built from another ai_dlp.py", "engine version 0.0.0, this is 1", "ImportError: broken"):
+            self.assertEqual(line("scan-engine = rust\n", None, why),
+                             ("WARN", f"scan-engine = rust but the Rust engine was refused ({why}): "
+                                      "scans run in Python"))
         self.assertEqual(line("scan-engine = python\nscan-workers = 2\n", FakeEngineModule()),
                          ("PASS", "scans run in 2 worker process(es) (scan-engine = python)"))
         self.assertEqual(line("scan-workers = 0\n", None),

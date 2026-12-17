@@ -26,6 +26,7 @@ bool -> bool, str -> &str, bytes -> &[u8], pattern -> Pat.
 Skipped (listed as comments in the file): values of another type (paths, caches, context
 variables), empty containers (no element type), str values holding surrogates, and the
 settings in RUNTIME, which come from the environment rather than from the source."""
+import hashlib
 import os
 import re
 import sys
@@ -256,6 +257,11 @@ def generate(module) -> str:
             lines.append(f"// skipped {name}: {why}")
             continue
         lines.append(f"pub const {name}: {t} = {e};")
+    lines.append("")
+    lines.append("/// sha256 (hex) of the bytes of the core/ai_dlp.py these were read from; the module exports it")
+    lines.append("/// and the proxy refuses a module whose digest differs from its own ai_dlp.py's.")
+    digest = hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+    lines.append(f'pub const SOURCE_DIGEST: &str = "{digest}";')
     lines.append("")
     lines.append("/// Every pattern, under its Python expression (see iter_patterns in gen_patterns.py).")
     lines.append("pub const ALL_PATTERNS: &[(&str, Pat)] = &[")

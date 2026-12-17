@@ -39,6 +39,16 @@ M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no mar
 slow_perf = unittest.skipUnless(os.environ.get("AI_DLP_PERF") == "1", "slow timing test (AI_DLP_PERF=1 runs it)")
 
 
+class SourceDigestParity(unittest.TestCase):
+    def test_module_digest_is_of_the_checkouts_ai_dlp(self):
+        """The module embeds the patterns of the ai_dlp.py it was built from; scan_module()
+        refuses it unless this digest equals the running file's."""
+        import hashlib
+        want = hashlib.sha256((Path(dlp.__file__)).read_bytes()).hexdigest()
+        self.assertEqual(require_module().SOURCE_DIGEST, want)
+        self.assertEqual(want, dlp._source_digest())
+
+
 class MarkerParity(unittest.TestCase):
     def setUp(self):
         self.mod = require_module()

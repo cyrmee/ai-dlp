@@ -150,15 +150,30 @@ def _default_scan_lib_dir() -> Path:
 SCAN_LIB_DIR = Path(os.environ.get("AI_DLP_LIB_DIR") or _default_scan_lib_dir())
 _scan_module: types.ModuleType | None = None
 _scan_module_tried = False
+_scan_refusal: str | None = None
 _scan_module_lock = threading.Lock()
+
+
+def scan_module_refusal() -> str | None:
+    """Why scan_module() returned None when a module was there but not used (another
+    version, other Unicode tables, another ai_dlp.py, or a failure while loading it); None
+    when it is used, or really absent, or scan_module() has not run."""
+    return _scan_refusal
+
+
+def _source_digest() -> str:
+    """sha256 (hex) of this file's bytes: what scan/gen_patterns.py read the patterns from."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 def scan_module() -> types.ModuleType | None:
     """The aidlp_scan module (SCAN_LIB_DIR is searched first), imported once, or None with
-    one info line saying why not: missing, failing to load, another version, or built for
-    another Python's Unicode tables. SCAN_LIB_DIR is on sys.path for the import only, so no
-    file there can stand in for another module later."""
-    global _scan_module, _scan_module_tried
+    one info line saying why not: missing, failing to load, another version, built for
+    another Python's Unicode tables, or built from another ai_dlp.py (its SOURCE_DIGEST
+    differs from this file's: it would scan with other patterns than the Python scanner).
+    SCAN_LIB_DIR is on sys.path for the import only, so no file there can stand in for
+    another module later."""
+    global _scan_module, _scan_module_tried, _scan_refusal
     with _scan_module_lock:
         if _scan_module_tried:
             return _scan_module
@@ -175,6 +190,8 @@ def scan_module() -> types.ModuleType | None:
         try:
             import aidlp_scan
         except Exception as e:   # missing, or broken in any way: the Python scanner does the work
+            if not (isinstance(e, ModuleNotFoundError) and e.name == "aidlp_scan"):
+                _scan_refusal = f"{type(e).__name__}: {str(e)[:200]}"
             log.info("ai-dlp: scan engine not available (%s: %s); using the Python scanner",
                      type(e).__name__, str(e)[:200])
             return None
@@ -183,12 +200,23 @@ def scan_module() -> types.ModuleType | None:
                 sys.path.remove(lib)   # the entry inserted above (the first one)
             except ValueError:
                 pass
+        try:
+            digest = _source_digest()
+        except OSError:
+            digest = None
         if getattr(aidlp_scan, "VERSION", None) != VERSION:
+            _scan_refusal = f"engine version {getattr(aidlp_scan, 'VERSION', None)}, this is {VERSION}"
             log.info("ai-dlp: scan engine is version %s, this is %s; using the Python scanner",
                      getattr(aidlp_scan, "VERSION", None), VERSION)
         elif getattr(aidlp_scan, "UNIDATA_VERSION", None) != unicodedata.unidata_version:
+            _scan_refusal = (f"built for Unicode {getattr(aidlp_scan, 'UNIDATA_VERSION', None)}, "
+                             f"this Python has {unicodedata.unidata_version}")
             log.info("ai-dlp: scan engine was built for Unicode %s, this Python has %s; using the Python scanner",
                      getattr(aidlp_scan, "UNIDATA_VERSION", None), unicodedata.unidata_version)
+        elif digest is None or getattr(aidlp_scan, "SOURCE_DIGEST", None) != digest:
+            _scan_refusal = "built from another ai_dlp.py"
+            log.info("ai-dlp: scan engine was built from another ai_dlp.py (its SOURCE_DIGEST is %s, this file's is %s); "
+                     "using the Python scanner", getattr(aidlp_scan, "SOURCE_DIGEST", None), digest)
         else:
             _scan_module = aidlp_scan
         return _scan_module

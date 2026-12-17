@@ -1155,6 +1155,7 @@ mod parity {
 fn aidlp_scan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("VERSION", VERSION)?;
     m.add("UNIDATA_VERSION", UNIDATA_VERSION)?;
+    m.add("SOURCE_DIGEST", pypatterns::SOURCE_DIGEST)?;
     m.add_class::<Engine>()?;
     #[cfg(feature = "parity")]
     parity::register(m.py(), m)?;
