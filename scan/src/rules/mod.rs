@@ -26,7 +26,7 @@ pub use pii::{email_exempt, pii_scan};
 pub const MIN_LEN: usize = pp::MIN_LEN as usize;
 pub const AUDIT_CACHE_MAX: usize = pp::AUDIT_CACHE_MAX as usize;
 /// Byte cap of the password-rules cache (the Python one counts entries only).
-pub const PASSWORD_CACHE_BYTES: usize = 64 << 20;
+pub const PASSWORD_CACHE_BYTES: usize = 8 << 20;
 
 /// `_NOT_SECRET_ALTS`: values that are not secrets, whatever the setting is called.
 pub const NOT_SECRET_ALTS: &str = pp::_NOT_SECRET_ALTS;

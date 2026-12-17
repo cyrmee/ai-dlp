@@ -201,7 +201,7 @@ type PieceDone = Arc<(Vec<u8>, Vec<(String, u64)>)>;
 fn piece_cache() -> &'static Lru<PieceKey, PieceDone> {
     static C: OnceLock<Lru<PieceKey, PieceDone>> = OnceLock::new();
     C.get_or_init(|| {
-        Lru::single_shard(SEG_CACHE_SIZE, SEG_CACHE_BYTES, |k, v| {
+        Lru::new(SEG_CACHE_SIZE, SEG_CACHE_BYTES, |k, v| {
             let key: usize = k.marks.iter().map(|(f, _, m)| f.len() + m.len() + 48).sum();
             v.0.len() + key + 128
         })

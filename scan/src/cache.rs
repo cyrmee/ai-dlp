@@ -4,10 +4,16 @@
 //! never less than `max_bytes / max_entries`, so the weight cap holds both limits: at most
 //! `max_entries` entries, and at most `max_bytes` of entries' bytes. Eviction is
 //! quick_cache's (a CLOCK-Pro variant of LRU), not strict least-recently-used.
+//!
+//! The caches' byte caps together stay under `CACHES_MAX_BYTES` (160 MB): they are not part
+//! of `scan-memory`, so they are what the engine keeps beyond the scans in progress.
 
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 use std::hash::Hash;
+
+/// What all the caches' byte caps may add up to (the plan's 160 MB).
+pub const CACHES_MAX_BYTES: usize = 160_000_000;
 
 /// What an entry weighs: `weigh(key, value)` bytes, at least `floor`.
 struct Weigh<K, V> {
@@ -36,23 +42,12 @@ pub struct Lru<K, V> {
 
 impl<K: Eq + Hash, V: Clone> Lru<K, V> {
     /// A cache of at most `max_entries` entries and `max_bytes` bytes; `weigh` gives an
-    /// entry's size in bytes.
+    /// entry's size in bytes. It is one shard, so any entry may use (nearly) the whole byte
+    /// cap: quick_cache otherwise splits the cap across shards (as many as four per core,
+    /// at least 32 entries each) and silently refuses an entry heavier than its shard's
+    /// share, which is then computed again on every request. (One shard is one lock; a
+    /// lookup takes it for reading, and the engine looks up once per text, not per match.)
     pub fn new(max_entries: usize, max_bytes: usize, weigh: fn(&K, &V) -> usize) -> Self {
-        let max_entries = max_entries.max(1);
-        let floor = (max_bytes / max_entries).max(1);
-        Lru {
-            cache: Cache::with_weighter(
-                max_entries,
-                max_bytes.max(1) as u64,
-                Weigh { weigh, floor },
-            ),
-        }
-    }
-
-    /// Like `new`, in one shard: any entry may use (nearly) the whole byte cap. quick_cache
-    /// otherwise splits the cap across shards (at least 32 entries each) and silently
-    /// refuses an entry heavier than its shard's share.
-    pub fn single_shard(max_entries: usize, max_bytes: usize, weigh: fn(&K, &V) -> usize) -> Self {
         let max_entries = max_entries.max(1);
         let floor = (max_bytes / max_entries).max(1);
         let options = OptionsBuilder::new()
@@ -116,18 +111,35 @@ mod tests {
 
     #[test]
     fn one_shard_holds_an_entry_of_most_of_the_cap() {
-        let c: Lru<u32, Vec<u8>> = Lru::single_shard(64, 100_000, |_, v| v.len());
-        c.insert(1, vec![0; 90_000]);
-        assert_eq!(c.get(&1).map(|v| v.len()), Some(90_000));
-        // Many shards: the same entry is over a shard's share and is dropped.
+        // As every cache is made: 50,000 entries would make 64 shards on a 12-core machine,
+        // and an entry over 1/64 of the cap was dropped.
+        let c: Lru<u32, Vec<u8>> = Lru::new(50_000, 1_000_000, |_, v| v.len());
+        c.insert(1, vec![0; 900_000]);
+        assert_eq!(c.get(&1).map(|v| v.len()), Some(900_000));
         let c: Lru<u32, Vec<u8>> = Lru::new(64, 100_000, |_, v| v.len());
         c.insert(1, vec![0; 90_000]);
-        assert!(c.get(&1).is_none());
-        let c: Lru<u32, Vec<u8>> = Lru::single_shard(64, 100_000, |_, v| v.len());
+        assert_eq!(c.get(&1).map(|v| v.len()), Some(90_000));
         for i in 0..200u32 {
             c.insert(i, vec![0; 1_000]);
         }
         assert!(c.len() <= 64 && c.bytes() <= 100_000);
+    }
+
+    #[test]
+    fn all_caps_together_stay_under_the_limit() {
+        let caps = [
+            crate::present::MATCHER_CACHE_BYTES,
+            crate::present::PRESENCE_CACHE_BYTES,
+            crate::present::RX_CACHE_BYTES,
+            crate::replace::SEG_CACHE_BYTES,
+            crate::extract::DECODED_CACHE_BYTES,
+            crate::gitleaks::CACHE_BYTES,
+            crate::rules::PASSWORD_CACHE_BYTES,
+            crate::rules::pii::PII_CACHE_BYTES,
+            crate::rules::loose::AUDIT_CACHE_BYTES,
+        ];
+        let total: usize = caps.iter().sum();
+        assert!(total < CACHES_MAX_BYTES, "{total} bytes");
     }
 
     #[test]

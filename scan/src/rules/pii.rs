@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// Byte cap of the candidates cache (the Python one counts entries only).
-pub const PII_CACHE_BYTES: usize = 64 << 20;
+pub const PII_CACHE_BYTES: usize = 8 << 20;
 
 macro_rules! rx {
     ($name:ident, $pat:expr) => {

@@ -21,7 +21,7 @@ pub const CACHE_SIZE: usize = pp::CACHE_SIZE as usize;
 pub const B64_RUN_MAX: usize = pp::B64_RUN_MAX as usize;
 pub const B64_RUNS_PER_TEXT: usize = pp::B64_RUNS_PER_TEXT as usize;
 /// Byte cap of the decoded-base64 cache (the Python one counts entries only).
-pub const DECODED_CACHE_BYTES: usize = 128_000_000;
+pub const DECODED_CACHE_BYTES: usize = 16 << 20;
 
 /// Why a body cannot be scanned here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

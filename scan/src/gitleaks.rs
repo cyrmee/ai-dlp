@@ -28,7 +28,7 @@ const CHUNK: usize = pp::GITLEAKS_CHUNK as usize;
 const PARALLEL: usize = pp::GITLEAKS_PARALLEL as usize;
 const CACHE_SIZE: usize = pp::CACHE_SIZE as usize;
 /// Most bytes of cached findings (Rust only; Python's cache has an entry limit alone).
-const CACHE_BYTES: usize = 32_000_000;
+pub(crate) const CACHE_BYTES: usize = 16 << 20;
 /// `err.decode(errors='replace')[:300]`.
 const STDERR_CHARS: usize = 300;
 

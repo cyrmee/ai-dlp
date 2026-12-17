@@ -34,11 +34,12 @@ pub const PRESENCE_CACHE_SIZE: usize = pp::PRESENCE_CACHE_SIZE as usize;
 /// times the bytes of its values plus 64 KiB: what it keeps once pyre has dropped the parse
 /// (PCRE2's compiled and JIT code, the pattern text). Measured after malloc_trim, 5,000
 /// values: 4-40 ASCII characters (0.11 MB) 1.7 MB, Ethiopic (0.33 MB) 1.8 MB as text and
-/// 2.3 MB as bytes; Python's compiled patterns 2.2, 2.5 and 4.5 MB.
-const MATCHER_CACHE_BYTES: usize = 96 << 20;
+/// 2.3 MB as bytes; Python's compiled patterns 2.2, 2.5 and 4.5 MB. Every cache's cap is
+/// within `cache::CACHES_MAX_BYTES` together.
+pub(crate) const MATCHER_CACHE_BYTES: usize = 40 << 20;
 const MATCHER_WEIGHT_PER_BYTE: usize = 16;
-/// Byte cap of the presence cache (Python: "about 15 MB a process when full").
-const PRESENCE_CACHE_BYTES: usize = 16 << 20;
+/// Byte cap of the presence cache (Python's: "about 15 MB a process when full").
+pub(crate) const PRESENCE_CACHE_BYTES: usize = 12 << 20;
 /// At or below this many forms, `_substrings_in` checks each one as a plain substring.
 const SUBSTRING_LOOP_MAX: usize = 24;
 /// Distinct form sets kept for identity checks (Python's `_FORM_SETS`).
@@ -96,7 +97,7 @@ pub fn is_number(secret: &[u8]) -> Result<bool, ScanError> {
 
 /// Entries of the compiled-pattern cache (Python's `re` keeps 512), and its byte cap.
 const RX_CACHE_ENTRIES: usize = 512;
-const RX_CACHE_BYTES: usize = 64 << 20;
+pub(crate) const RX_CACHE_BYTES: usize = 8 << 20;
 
 fn rx_cache() -> &'static Lru<Vec<u8>, Arc<Rx>> {
     static C: OnceLock<Lru<Vec<u8>, Arc<Rx>>> = OnceLock::new();
@@ -444,7 +445,7 @@ pub const MATCHER_MAX_WEIGHT: usize = MATCHER_CACHE_BYTES / 100 * 97;
 fn matchers() -> &'static Lru<MatcherKey, Arc<Matcher>> {
     static C: OnceLock<Lru<MatcherKey, Arc<Matcher>>> = OnceLock::new();
     C.get_or_init(|| {
-        Lru::single_shard(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
+        Lru::new(MATCHER_CACHE_SIZE, MATCHER_CACHE_BYTES, |k, _| {
             matcher_weight(k)
         })
     })

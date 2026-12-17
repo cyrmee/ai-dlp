@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 use super::AUDIT_CACHE_MAX;
 
 /// Byte cap of the audit cache (the Python one counts entries only).
-pub const AUDIT_CACHE_BYTES: usize = 64 << 20;
+pub const AUDIT_CACHE_BYTES: usize = 8 << 20;
 
 macro_rules! rx {
     ($name:ident, $pat:expr) => {
