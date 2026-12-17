@@ -818,8 +818,9 @@ mod tests {
     #[test]
     fn a_request_gives_its_slot_up_to_an_urgent_run() {
         // One slot. Request A runs three chunks; an urgent run arrives during A's first
-        // chunk: A's worker gives the slot up before its second chunk, the urgent run goes,
-        // then A's other chunks (it keeps the slot again once no urgent run waits).
+        // chunk (A's first chunk ends only once the urgent run waits for a slot): A's worker
+        // gives the slot up before its second chunk, the urgent run goes, then A's other
+        // chunks (it keeps the slot again once no urgent run waits).
         use std::sync::Arc;
         let limit = Arc::new(Limit::new(1));
         let order = Arc::new(Mutex::new(Vec::new()));
@@ -833,18 +834,29 @@ mod tests {
                         permit = limit.again(permit, &turn);
                     }
                     order.lock().unwrap().push("A");
-                    std::thread::sleep(Duration::from_millis(100));
+                    if k == 0 {
+                        let until = Instant::now() + Duration::from_secs(5);
+                        while limit.lock().urgent_waiting != 1 {
+                            assert!(
+                                Instant::now() < until,
+                                "the urgent run never waited for a slot"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                 }
                 drop(permit);
             })
         };
-        std::thread::sleep(Duration::from_millis(30));
         let urgent = {
             let (limit, order) = (limit.clone(), order.clone());
             std::thread::spawn(move || {
+                // comes once A holds the slot (it has started its first chunk)
+                while order.lock().unwrap().is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 let _p = limit.acquire(&limit.turn(true));
                 order.lock().unwrap().push("urgent");
-                std::thread::sleep(Duration::from_millis(40));
             })
         };
         a.join().unwrap();

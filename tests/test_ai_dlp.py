@@ -3563,35 +3563,41 @@ class EngineChoiceTests(unittest.TestCase):
         time.sleep(max(0.0, slow_from + 3.5 - time.monotonic()))   # (the slow stand-in's calls end first)
 
     def test_the_hung_engine_rule_reads_its_counts_under_the_lock(self):
-        """At the deadline the proxy reads calls_done and the request's own count together,
-        under the lock the engine counts them under: with that lock held by another thread
-        the decision waits for it (read apart, the request's own call could end between the
-        two reads, and one other call that ended would count as none: a false hang)."""
-        saved = dlp.WORKER_TIMEOUT
-        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
-        dlp.WORKER_TIMEOUT = 1.0
-        self.use(FakeEngineModule(sleep=lambda body: 3.0 if b"slow" in body else 0.0))
+        """The hung-engine rule reads calls_done and the request's own count together, under
+        the lock the engine counts them under (read apart, the request's own call could end
+        between the two reads, and one other call that ended would count as none: a false
+        hang). With the lock held by this thread, the read waits; released, it gives the value."""
+        self.use(FakeEngineModule())
         self.options("scan-engine = rust\n")
         run(self.addon._scan("api.anthropic.com", body_of("warm up"), "application/json", [], [], [], None))
-        lock = self.addon._rust._done_lock
-        holding, release = threading.Event(), threading.Event()
+        rust = self.addon._rust
+        mark = {"start": rust.calls_done - 3, "own": 2}      # 3 calls ended since the start, 2 of them its own
+        got = []
+        with rust._done_lock:
+            reader = threading.Thread(target=lambda: got.append(rust.others_done(mark)))
+            reader.start()
+            reader.join(0.2)
+            self.assertTrue(reader.is_alive())              # waiting for the lock
+            self.assertEqual(got, [])
+        reader.join(10)
+        self.assertEqual(got, [1])
 
-        def hold():
-            time.sleep(0.5)                  # after the request's media_of ended, before the deadline
-            with lock:
-                holding.set()
-                release.wait(1.5)
-        holder = threading.Thread(target=hold)
-        holder.start()
-        started = time.monotonic()
-        try:
-            run(self.addon._scan("api.anthropic.com", body_of("slow"), "application/json", [], [], [], None))
-        finally:
-            release.set()
-            holder.join()
-        self.assertTrue(holding.is_set())
-        self.assertGreater(time.monotonic() - started, 1.9)         # the decision waited for the lock
-        time.sleep(max(0.0, started + 3.2 - time.monotonic()))     # (the slow stand-in's call ends first)
+    def test_the_deadline_decision_uses_others_done(self):
+        """The deadline code asks the engine's others_done (under its lock) for the count."""
+        saved = dlp.WORKER_TIMEOUT
+        self.addCleanup(setattr, dlp, "WORKER_TIMEOUT", saved)
+        dlp.WORKER_TIMEOUT = 0.5
+        self.use(FakeEngineModule(sleep=lambda body: 1.5 if b"slow" in body else 0.0))
+        self.options("scan-engine = rust\n")
+        run(self.addon._scan("api.anthropic.com", body_of("warm up"), "application/json", [], [], [], None))
+        asked = []
+        self.addon._rust.others_done = lambda mark: asked.append(dict(mark)) or 1
+        notes = []
+        run(self.addon._scan("api.anthropic.com", body_of("slow"), "application/json", notes, [], [], None))
+        self.assertEqual(len(asked), 1)
+        self.assertIn(dlp.RUST_BUSY_NOTE, notes)            # 1 other call ended: busy, not hung
+        self.assertFalse(self.addon._rust_hung)
+        time.sleep(1.2)                                     # (the slow stand-in's call ends first)
 
     def test_engine_that_cannot_be_made_is_retried_after_a_while(self):
         mod = self.use(FakeEngineModule(fail=OSError("no threads"), fail_at="init"))
