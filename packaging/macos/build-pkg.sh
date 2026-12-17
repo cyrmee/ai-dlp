@@ -69,7 +69,8 @@ curl -fsSL -o "$work/rustup-init" \
   || { echo "Checksum mismatch for rustup-init $RUSTUP_VERSION ($rust_cpu-apple-darwin)" >&2; exit 1; }
 chmod 755 "$work/rustup-init"
 export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
-"$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
+# The runner may have a rustup of its own on the PATH; this one is used by its full path.
+RUSTUP_INIT_SKIP_PATH_CHECK=yes "$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
 # A copy of the sources: scan/build.py writes its generated files into scan/src, and the
 # checkout may hold a build for another Python.
 mkdir -p "$work/src"
@@ -92,12 +93,14 @@ chmod -R go-w "$work/root"   # pkgbuild --ownership recommended makes it all roo
 
 if [[ -n ${MACOS_APP_IDENTITY:-} ]]; then
   step "Signing the binaries (hardened runtime)"
-  # Python loads extension modules and uses ctypes/cffi: allow that under the hardened runtime.
-  # mitmproxy's own network extension comes signed (as a .tar) and is left as it is.
-  # The Rust scan engine (lib/aidlp_scan.abi3.so) is signed here like every other binary.
-  # disable-library-validation lets Python load modules not signed by this Team ID (the
-  # engine is signed by it, so it would load either way). allow-jit lets the engine's PCRE2
+  # Every binary gets the hardened runtime; only the Python executable gets entitlements
+  # (they apply to a process, not to the libraries it loads). Python loads extension modules
+  # and uses ctypes/cffi: allow that. disable-library-validation lets it load modules not
+  # signed by this Team ID (the Rust scan engine, lib/aidlp_scan.abi3.so, is signed by it
+  # below, so it would load either way). allow-jit lets the engine's PCRE2, inside Python,
   # map JIT memory (MAP_JIT); without it PCRE2 falls back to its interpreter, slower.
+  # gitleaks and the rest get no entitlements. mitmproxy's own network extension comes
+  # signed (as a .tar) and is left as it is.
   ents="$work/python.entitlements"
   cat > "$ents" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -110,7 +113,9 @@ if [[ -n ${MACOS_APP_IDENTITY:-} ]]; then
 EOF
   find "$stage" -type f ! -path '*/share/*' -print0 | while IFS= read -r -d '' f; do
     [[ $(file -b "$f") == *Mach-O* ]] || continue
-    codesign --force --timestamp --options runtime --entitlements "$ents" \
+    with=()
+    case ${f##*/} in python|python3|python3.[0-9]*) with=(--entitlements "$ents") ;; esac
+    codesign --force --timestamp --options runtime ${with[@]+"${with[@]}"} \
       ${MACOS_KEYCHAIN:+--keychain "$MACOS_KEYCHAIN"} --sign "$MACOS_APP_IDENTITY" "$f"
   done
 fi

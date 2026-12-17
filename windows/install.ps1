@@ -5,8 +5,7 @@
   The MSI runs this for you (with -Bundled), with Python, mitmproxy and gitleaks inside it.
   From a checkout, the prerequisite is Python 3.12 installed for all users, e.g.
       winget install -e --id Python.Python.3.12 --scope machine
-  The Rust scan engine is built too when Rust is installed for all users (cargo under
-  Program Files, not a per-user rustup) with the MSVC build tools; otherwise scans run in Python.
+  The Rust scan engine comes only with the MSI: from a checkout, scans run in Python.
   Run from an Administrator PowerShell in the repository folder:
       powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 
@@ -46,24 +45,15 @@ function Assert-AdminOnlyWritable([string]$Path) {
     if ($full -like "$env:SystemDrive\Users\*") {
         throw "Python at $full is a per-user install. Install it for all users: winget install -e --id Python.Python.3.12 --scope machine"
     }
-    $why = Get-UserWritable $full
-    if ($why) { throw "$why; refusing to run it as SYSTEM." }
-}
-# Why ordinary users could modify $Path, or $null when they cannot: it is under C:\Users (a
-# per-user install), or its ACL lets Everyone, Authenticated Users, Users or Interactive write.
-function Get-UserWritable([string]$Path) {
-    $full = (Resolve-Path $Path).Path
-    if ($full -like "$env:SystemDrive\Users\*") { return "$full is in a user's folder" }
     $untrusted = 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4'   # Everyone, Authenticated Users, Users, Interactive
     $acl = Get-Acl $full
     foreach ($rule in $acl.Access) {
         if ($rule.AccessControlType -ne 'Allow') { continue }
         try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { continue }
         if ($sid -in $untrusted -and $rule.FileSystemRights.ToString() -match 'Write|Modify|FullControl|CreateFiles|AppendData|ChangePermissions|TakeOwnership') {
-            return "Ordinary users can modify $full ($($rule.IdentityReference): $($rule.FileSystemRights))"
+            throw "Ordinary users can modify $full ($($rule.IdentityReference): $($rule.FileSystemRights)); refusing to run it as SYSTEM."
         }
     }
-    $null
 }
 $Py = Join-Path $Prefix 'venv\Scripts\python.exe'
 if ($Bundled) {
@@ -115,79 +105,19 @@ if ($Bundled) {
     }
 }
 
-# The Rust scan engine. The MSI ships it built (its copy of this script has no scan\ next to
-# it). From a checkout it is built here for the Python the proxy runs. This runs elevated,
-# and so would cargo and everything it starts: only a Rust that ordinary users cannot modify
-# is used (installed for all users, under Program Files), never a per-user one from the
-# PATH, and it builds in a folder under Program Files with a PATH of its own.
-$LibDir  = Join-Path $Prefix 'lib'
-$Pyd     = Join-Path $LibDir 'aidlp_scan.pyd'
-$ScanDir = Join-Path $Src '..\scan'
-Step "Rust scan engine ($LibDir, used when scan-engine is auto or rust)"
-# A running proxy holds the module open, and Windows cannot replace or remove an open file:
-# it is stopped first (and started again at the end when its task is on).
-function Remove-ScanModule {
-    if (-not (Test-Path $Pyd)) { return }
-    Get-Process -Name mitmdump -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Prefix\*" } |
-        Stop-Process -Force -PassThru | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
-    Remove-Item -Force $Pyd
-}
-if ($Bundled -or -not (Test-Path (Join-Path $ScanDir 'build.py'))) {
+# The Rust scan engine comes only with the MSI (lib\aidlp_scan.pyd). It is never built here:
+# this runs elevated, and cargo would read settings ordinary users can plant (a
+# .cargo\config.toml in any parent folder, C:\ included) and environment variables they can
+# set (RUSTC_WRAPPER, RUSTFLAGS, CC, CL, LINK, ...), running their code as Administrator or
+# linking it into a module SYSTEM loads. A module already in lib\ is left as it is: one of
+# another version is refused when it loads (the VERSION check), and scans run in Python.
+$Pyd = Join-Path $Prefix 'lib\aidlp_scan.pyd'
+Step "Rust scan engine ($Pyd, used when scan-engine is auto or rust)"
+if ($Bundled) {
     if (Test-Path $Pyd) { Write-Host 'Installed by the package.' } else { Write-Host 'Not in this package: scans run in Python.' }
 } else {
-    $notBuilt = $null
-    $rustupHome = $null
-    $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $cargo) {
-        $notBuilt = 'no cargo'
-    } else {
-        $cargoDir = Split-Path -Parent $cargo.Path
-        $notBuilt = @((Get-UserWritable $cargo.Path), (Get-UserWritable $cargoDir)) | Where-Object { $_ } | Select-Object -First 1
-        if (-not $notBuilt -and (Test-Path (Join-Path $cargoDir 'rustup.exe'))) {
-            # A rustup proxy: the toolchain it runs is in RUSTUP_HOME.
-            $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-            $notBuilt = if (Test-Path $rustupHome) { Get-UserWritable $rustupHome } else { "rustup's folder $rustupHome is missing" }
-        }
-        if ($notBuilt) { $notBuilt = "$notBuilt; it would run as Administrator. Install Rust for all users, under Program Files" }
-    }
-    if ($notBuilt) {
-        Remove-ScanModule   # never an older build of another version
-        Write-Host "Rust engine not built ($notBuilt): scans run in Python"
-    } else {
-        $build = Join-Path $Prefix 'scan-build'   # under Program Files: only administrators can change it
-        $saved = @{}
-        foreach ($v in 'PATH', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'RUSTUP_HOME', 'PYTHONDONTWRITEBYTECODE') {
-            $saved[$v] = [Environment]::GetEnvironmentVariable($v, 'Process')
-        }
-        try {
-            if (Test-Path $build) { Remove-Item -Recurse -Force $build }
-            New-Item -ItemType Directory -Path (Join-Path $build 'src\scan') | Out-Null
-            Copy-Item -Recurse $Core (Join-Path $build 'src')
-            Get-ChildItem -Force $ScanDir | Where-Object { $_.Name -notin 'target', 'dist', '__pycache__' } |
-                Copy-Item -Recurse -Destination (Join-Path $build 'src\scan')
-            # rustc and the cc crate find the MSVC linker and compiler through the Visual
-            # Studio installer, not through the PATH.
-            $env:PATH = "$cargoDir;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
-            $env:CARGO_HOME = Join-Path $build 'cargo'
-            $env:CARGO_TARGET_DIR = Join-Path $build 'target'
-            if ($rustupHome) { $env:RUSTUP_HOME = $rustupHome }
-            $env:PYTHONDONTWRITEBYTECODE = '1'
-            Write-Host "Building it with $(& $cargo.Path --version) from $cargoDir (a few minutes the first time)"
-            & $Py -I (Join-Path $build 'src\scan\build.py') --python $Py --out (Join-Path $build 'lib')
-            if ($LASTEXITCODE -ne 0) { throw "scan\build.py failed (exit $LASTEXITCODE)" }
-            New-Item -ItemType Directory -Force -Path $LibDir | Out-Null
-            Remove-ScanModule
-            Copy-Item (Join-Path $build 'lib\aidlp_scan.pyd') $Pyd
-            Write-Host "Installed $Pyd"
-        } catch {
-            $why = $_.Exception.Message
-            try { Remove-ScanModule } catch { Write-Warning "$Pyd could not be removed: $($_.Exception.Message)" }
-            Write-Warning "The Rust engine did not build ($why): scans run in Python."
-        } finally {
-            foreach ($v in $saved.Keys) { [Environment]::SetEnvironmentVariable($v, $saved[$v], 'Process') }
-            Remove-Item -Recurse -Force $build -ErrorAction SilentlyContinue
-        }
-    }
+    Write-Host 'Rust engine not built from a checkout on Windows: install the MSI to get it'
+    if (Test-Path $Pyd) { Write-Host "Left $Pyd as it is (used only if it is this version of ai-dlp)." }
 }
 
 Step 'Installing files'

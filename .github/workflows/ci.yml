@@ -304,9 +304,9 @@ jobs:
           & "$env:ProgramFiles\ai-dlp\venv\Scripts\mitmdump.exe" --version | Select-Object -First 1
           $acl = (Get-Acl "$env:ProgramData\ai-dlp\state").Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
           if ($acl | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }) { throw "state folder ACL too open: $acl" }
-          # The runner's cargo is a per-user rustup (under C:\Users): install.ps1, elevated, must not run it.
-          if (-not (Select-String -Path install.log -Pattern 'Rust engine not built \(.*cargo\.exe' -Quiet)) { throw 'install.ps1 did not refuse the per-user cargo' }
-          if (Test-Path "$env:ProgramFiles\ai-dlp\lib\aidlp_scan.pyd") { throw 'the scan engine was built with a per-user cargo' }
+          # install.ps1 runs elevated: it never builds the scan engine from a checkout (only the MSI has it).
+          if (-not (Select-String -Path install.log -SimpleMatch 'Rust engine not built from a checkout on Windows: install the MSI to get it' -Quiet)) { throw 'install.ps1 did not say the engine is MSI-only' }
+          if (Test-Path "$env:ProgramFiles\ai-dlp\lib\aidlp_scan.pyd") { throw 'install.ps1 put a scan engine in lib' }
       - name: uninstall
         shell: pwsh
         run: |

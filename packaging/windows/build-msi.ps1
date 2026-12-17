@@ -20,7 +20,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $pins = @{}
-Get-Content (Join-Path $Root 'packaging\runtime.env') | Where-Object { $_ -match '^\s*([A-Z_]+)=(.*)$' } |
+Get-Content (Join-Path $Root 'packaging\runtime.env') | Where-Object { $_ -match '^\s*([A-Z0-9_]+)=(.*)$' } |
     ForEach-Object { $pins[$Matches[1]] = $Matches[2].Trim() }
 $Version = (Select-String -Path (Join-Path $Root 'core\ai_dlp.py') -Pattern '^VERSION = "(.*)"$').Matches[0].Groups[1].Value
 $Prefix  = Join-Path $env:ProgramFiles 'ai-dlp'
@@ -68,6 +68,10 @@ try {
         [System.IO.Directory]::Delete($link.FullName, $false)   # the link only, not its target
     }
     $realPy = Get-ChildItem (Join-Path $Prefix 'python') -Directory -Filter 'cpython-*' | Select-Object -First 1
+    # The scan engine (PyO3, abi3) links against python3.dll through this import library.
+    if (-not (Test-Path (Join-Path $realPy.FullName 'libs\python3.lib'))) {
+        throw "$($realPy.FullName)\libs\python3.lib is missing: the Rust scan engine cannot be linked against this Python"
+    }
     & $uv venv --quiet --python (Join-Path $realPy.FullName 'python.exe') (Join-Path $Prefix 'venv')
     Assert-Ok 'uv venv'
     $py = Join-Path $Prefix 'venv\Scripts\python.exe'
@@ -114,6 +118,7 @@ try {
     $env:RUSTUP_HOME = Join-Path $work 'rustup'
     $env:CARGO_HOME = Join-Path $work 'cargo'
     $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+    $env:RUSTUP_INIT_SKIP_PATH_CHECK = 'yes'   # the runner may have a rustup of its own on the PATH
     & $rustupInit -y --quiet --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc `
         --default-toolchain $pins.RUST_VERSION | Out-Null
     Assert-Ok 'rustup-init'
@@ -135,7 +140,7 @@ try {
         Assert-Ok 'scan\build.py'
     } finally {
         $env:PATH = $savedPath
-        Remove-Item Env:\PYTHONDONTWRITEBYTECODE, Env:\RUSTUP_HOME, Env:\CARGO_HOME, Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+        Remove-Item Env:\PYTHONDONTWRITEBYTECODE, Env:\RUSTUP_HOME, Env:\CARGO_HOME, Env:\CARGO_TARGET_DIR, Env:\RUSTUP_INIT_SKIP_PATH_CHECK -ErrorAction SilentlyContinue
     }
     $pyd = Join-Path $work 'lib\aidlp_scan.pyd'
     # No double quotes in the code: Windows PowerShell 5.1 does not escape them for python.exe.
@@ -162,6 +167,8 @@ try {
     Assert-Ok 'wix extension add'
 
     Step 'MSI'
+    # ai-dlp.wxs takes everything in $Prefix: no MSI without the scan engine.
+    if (-not (Test-Path (Join-Path $Prefix 'lib\aidlp_scan.pyd'))) { throw "$Prefix\lib\aidlp_scan.pyd is missing" }
     # Run on upgrade, before the old files are replaced (see ai-dlp.wxs).
     $stop = @'
 Stop-ScheduledTask -TaskName 'ai-dlp proxy' -ErrorAction SilentlyContinue

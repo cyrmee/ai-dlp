@@ -127,10 +127,11 @@ else
   if [[ -n $builder ]]; then
     bhome=$(dscl . -read "/Users/$builder" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p') || bhome=
   fi
-  # rustup puts cargo in ~/.cargo/bin and Homebrew in /opt/homebrew/bin or /usr/local/bin,
-  # which this script's PATH leaves out. Those folders are the builder's to change: root
-  # (when it builds) runs nothing from them but its own ~/.cargo/bin.
-  bpath="$bhome/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+  # rustup puts cargo in ~/.cargo/bin, Homebrew in /opt/homebrew/bin or /usr/local/bin, and
+  # Homebrew's rustup (keg-only) in its opt/rustup/bin; this script's PATH leaves them out.
+  # Those folders are the builder's to change: root (when it builds) runs nothing from them
+  # but its own ~/.cargo/bin.
+  bpath="$bhome/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
   [[ $builder == root ]] && bpath="$bhome/.cargo/bin:/usr/bin:/bin"
   as_builder() {
     sudo -u "$builder" env -i HOME="$bhome" USER="$builder" LANG=en_US.UTF-8 PATH="$bpath" "$@"
