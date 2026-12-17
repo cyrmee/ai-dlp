@@ -13,7 +13,7 @@ use crate::pyre::Rx;
 use crate::text::{py_chars, py_len, py_utf8, PyChar};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -143,14 +143,19 @@ impl std::fmt::Display for GitleaksError {
 /// progress (tens of seconds when 20 conversations of 8 MB arrive at once), holding an
 /// engine thread all along.
 ///
-/// Other acquirers are served in arrival order, and as in the pool only the oldest of them
-/// keeps a clock: it starts when an urgent acquirer first takes a slot ahead of it. Once it
-/// has run `PASS_LIMIT`, that waiter is owed its turn and takes the next free slot ahead of
-/// any urgent one; the next oldest then starts with no clock. So a steady stream of small
-/// requests cannot keep a big one's chunks waiting (each wait counts toward the proxy's
-/// deadline for the whole request), and a small one waits for at most one such turn. (A clock
-/// from arrival instead made every queued chunk owed under load: small requests then waited
-/// behind all of them again, p95 13.7 s in the crowd benchmark.)
+/// A request's worker that has run a chunk keeps its slot for its next chunk (`again`)
+/// unless an urgent run waits for it, so a request's chunks run one after another on the
+/// slots it has. (One place in line per acquisition instead let every request's chunks
+/// interleave, and sessions' p95 went from 0.45 s to 1 s. Serving whole requests in arrival
+/// order did not help either, 1.15 s: a resent conversation's cheap next turn then waited
+/// behind every other session's cold first turn.) A free slot goes to any waiting run.
+///
+/// Each request has a `Turn`, a place in arrival order. As in the pool, only the oldest
+/// request waiting keeps a clock: it starts when an urgent run first takes a slot ahead of
+/// it, and once it has run `PASS_LIMIT` that request takes the next free slot ahead of any
+/// urgent run; the next one starts with no clock. So a steady stream of small requests
+/// cannot keep a big one's chunks waiting (each wait counts toward the proxy's deadline for
+/// the whole request), and a small run waits for at most one such turn.
 struct Limit {
     state: Mutex<LimitState>,
     cv: Condvar,
@@ -159,19 +164,29 @@ struct Limit {
 struct LimitState {
     free: usize,
     urgent_waiting: usize,
-    /// The other acquirers waiting, oldest first, by ticket.
-    queue: VecDeque<u64>,
-    next_ticket: u64,
-    /// When an urgent acquirer first took a slot ahead of the oldest other waiter.
+    /// The requests with a run waiting (non-urgent), by turn: how many of their runs wait.
+    waiting: BTreeMap<u64, usize>,
+    next_turn: u64,
+    /// When an urgent run first took a slot ahead of the oldest request waiting.
     passed_at: Option<Instant>,
 }
 
 impl LimitState {
-    /// The oldest non-urgent waiter is owed its turn.
+    /// The oldest request waiting is owed its turn.
     fn owed(&self, now: Instant) -> bool {
         self.passed_at
             .is_some_and(|t| now.duration_since(t) > PASS_LIMIT)
     }
+
+    fn oldest(&self) -> Option<u64> {
+        self.waiting.keys().next().copied()
+    }
+}
+
+/// A request's place among the users of the limit.
+struct Turn {
+    turn: u64,
+    urgent: bool,
 }
 
 struct Permit<'a>(&'a Limit);
@@ -182,8 +197,8 @@ impl Limit {
             state: Mutex::new(LimitState {
                 free: n,
                 urgent_waiting: 0,
-                queue: VecDeque::new(),
-                next_ticket: 0,
+                waiting: BTreeMap::new(),
+                next_turn: 0,
                 passed_at: None,
             }),
             cv: Condvar::new(),
@@ -194,27 +209,33 @@ impl Limit {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn acquire(&self, urgent: bool) -> Permit<'_> {
+    /// A request's place in line (`urgent`: a small request's).
+    fn turn(&self, urgent: bool) -> Turn {
         let mut st = self.lock();
-        if urgent {
+        let turn = st.next_turn;
+        st.next_turn += 1;
+        Turn { turn, urgent }
+    }
+
+    fn acquire(&self, turn: &Turn) -> Permit<'_> {
+        let mut st = self.lock();
+        if turn.urgent {
             st.urgent_waiting += 1;
             while st.free == 0 || st.owed(Instant::now()) {
                 st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.urgent_waiting -= 1;
-            if !st.queue.is_empty() && st.passed_at.is_none() {
-                // passing the oldest other waiter: its clock starts (it waits for it)
+            if !st.waiting.is_empty() && st.passed_at.is_none() {
+                // passing the oldest request waiting: its clock starts (it waits for it)
                 st.passed_at = Some(Instant::now());
                 self.cv.notify_all();
             }
         } else {
-            let ticket = st.next_ticket;
-            st.next_ticket += 1;
-            st.queue.push_back(ticket);
+            *st.waiting.entry(turn.turn).or_insert(0) += 1;
             loop {
                 let now = Instant::now();
-                let first = st.queue.front() == Some(&ticket);
-                if first && st.free > 0 && (st.urgent_waiting == 0 || st.owed(now)) {
+                let first = st.oldest() == Some(turn.turn);
+                if st.free > 0 && (st.urgent_waiting == 0 || (first && st.owed(now))) {
                     break;
                 }
                 st = match st.passed_at.filter(|_| first && !st.owed(now)) {
@@ -229,13 +250,40 @@ impl Limit {
                     None => self.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
                 };
             }
-            st.queue.pop_front();
-            st.passed_at = None;
-            // the next one is first now (no clock yet), and urgent waiters may go again
-            self.cv.notify_all();
+            let first = st.oldest() == Some(turn.turn);
+            let left = st.waiting.get_mut(&turn.turn).expect("it waits");
+            *left -= 1;
+            if *left == 0 {
+                st.waiting.remove(&turn.turn);
+            }
+            if first {
+                // the oldest request had its turn: the next one starts with no clock, and
+                // urgent runs may go again
+                st.passed_at = None;
+                self.cv.notify_all();
+            }
         }
         st.free -= 1;
         Permit(self)
+    }
+
+    /// The slot for a request's next run: the one it holds, unless an urgent run waits for it
+    /// (or, for an urgent run, a request is owed its turn); then it goes back, and the run
+    /// waits for one as `acquire` does.
+    fn again<'a>(&'a self, permit: Permit<'a>, turn: &Turn) -> Permit<'a> {
+        let keep = {
+            let st = self.lock();
+            if turn.urgent {
+                !st.owed(Instant::now())
+            } else {
+                st.urgent_waiting == 0
+            }
+        };
+        if keep {
+            return permit;
+        }
+        drop(permit);
+        self.acquire(turn)
     }
 }
 
@@ -395,45 +443,53 @@ impl Runner {
             chunks.iter().map(|_| Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
-        let work = || loop {
-            let i = next.fetch_add(1, Ordering::SeqCst);
-            if i >= chunks.len() || failed.load(Ordering::SeqCst) {
-                return;
-            }
-            let r = {
-                // The chunk is built only once a process may start: waiting workers hold none.
-                let _permit = self.limit.acquire(urgent);
-                let mut joined: Vec<u8> = Vec::new();
-                let mut refused = None;
-                for (k, t) in chunks[i].iter().enumerate() {
-                    if k > 0 {
-                        joined.extend_from_slice(b"\n\n");
-                    }
-                    match window(t) {
-                        Ok(w) => joined.extend_from_slice(&w),
-                        Err(e) => {
-                            refused = Some(e);
-                            break;
+        let turn = self.limit.turn(urgent);
+        let work = || {
+            // A worker keeps its slot from one chunk to the next while no one else is owed it.
+            let mut permit: Option<Permit> = None;
+            loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= chunks.len() || failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let r = {
+                    // The chunk is built only once a process may start: waiting workers hold none.
+                    permit = Some(match permit.take() {
+                        Some(p) => self.limit.again(p, &turn),
+                        None => self.limit.acquire(&turn),
+                    });
+                    let mut joined: Vec<u8> = Vec::new();
+                    let mut refused = None;
+                    for (k, t) in chunks[i].iter().enumerate() {
+                        if k > 0 {
+                            joined.extend_from_slice(b"\n\n");
+                        }
+                        match window(t) {
+                            Ok(w) => joined.extend_from_slice(&w),
+                            Err(e) => {
+                                refused = Some(e);
+                                break;
+                            }
                         }
                     }
-                }
-                match refused {
-                    // Not a gitleaks failure: Python's gitleaks_text cannot fail, so the
-                    // built-in rules must not stand in; the proxy scans with Python.
-                    Some(e) => Err(GitleaksError::Other(format!(
-                        "regular expression engine error: {e}"
-                    ))),
-                    None => {
-                        let data = Arc::new(py_utf8(&joined));
-                        drop(joined);
-                        self.run(data, config)
+                    match refused {
+                        // Not a gitleaks failure: Python's gitleaks_text cannot fail, so the
+                        // built-in rules must not stand in; the proxy scans with Python.
+                        Some(e) => Err(GitleaksError::Other(format!(
+                            "regular expression engine error: {e}"
+                        ))),
+                        None => {
+                            let data = Arc::new(py_utf8(&joined));
+                            drop(joined);
+                            self.run(data, config)
+                        }
                     }
+                };
+                if r.is_err() {
+                    failed.store(true, Ordering::SeqCst);
                 }
-            };
-            if r.is_err() {
-                failed.store(true, Ordering::SeqCst);
+                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             }
-            *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         };
         std::thread::scope(|s| {
             for _ in 1..PARALLEL.min(chunks.len()) {
@@ -621,13 +677,13 @@ mod tests {
     fn an_urgent_waiter_takes_the_next_slot() {
         use std::sync::Arc;
         let limit = Arc::new(Limit::new(1));
-        let held = limit.acquire(false);
+        let held = limit.acquire(&limit.turn(false));
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         for (name, urgent) in [("large", false), ("small", true)] {
             let (limit, order) = (limit.clone(), order.clone());
             threads.push(std::thread::spawn(move || {
-                let _p = limit.acquire(urgent);
+                let _p = limit.acquire(&limit.turn(urgent));
                 order.lock().unwrap().push(name);
                 std::thread::sleep(Duration::from_millis(20));
             }));
@@ -660,7 +716,7 @@ mod tests {
                     let mut n = 0;
                     // a few more after the large one, to show the stream was still running
                     while n < 200 && Instant::now() < stop_at {
-                        let _p = limit.acquire(true);
+                        let _p = limit.acquire(&limit.turn(true));
                         order.lock().unwrap().push("small");
                         std::thread::sleep(Duration::from_millis(30));
                         if done.load(Ordering::SeqCst) {
@@ -676,7 +732,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let waited = Instant::now();
         {
-            let _p = limit.acquire(false);
+            let _p = limit.acquire(&limit.turn(false));
             order.lock().unwrap().push("large");
             large_done.store(true, Ordering::SeqCst);
         }
@@ -701,7 +757,7 @@ mod tests {
         // (Owed from their arrival, all five went first.)
         use std::sync::Arc;
         let limit = Arc::new(Limit::new(1));
-        let held = limit.acquire(false);
+        let held = limit.acquire(&limit.turn(false));
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         for (name, urgent, after) in [
@@ -715,7 +771,7 @@ mod tests {
             let (limit, order) = (limit.clone(), order.clone());
             threads.push(std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(after));
-                let _p = limit.acquire(urgent);
+                let _p = limit.acquire(&limit.turn(urgent));
                 order.lock().unwrap().push(name);
                 std::thread::sleep(Duration::from_millis(20));
             }));
@@ -726,6 +782,37 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(order.lock().unwrap()[0], "small");
+    }
+
+    #[test]
+    fn a_request_keeps_its_slot_from_chunk_to_chunk() {
+        // One slot. Request A runs three chunks; request B comes while A runs its first:
+        // A's worker keeps the slot for its next chunks (no one older or urgent waits), and
+        // B's chunks run after A's, not interleaved with them.
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let run = |name: &'static str, start_ms: u64| {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(start_ms));
+                let turn = limit.turn(false);
+                let mut permit = limit.acquire(&turn);
+                for k in 0..3 {
+                    if k > 0 {
+                        permit = limit.again(permit, &turn);
+                    }
+                    order.lock().unwrap().push(name);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                drop(permit);
+            })
+        };
+        let a = run("A", 0);
+        let b = run("B", 20);
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["A", "A", "A", "B", "B", "B"]);
     }
 
     #[test]
