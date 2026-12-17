@@ -33,7 +33,16 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
-pub use pytables::UNIDATA_VERSION;
+pub use pytables::{PY_VERSION, UNIDATA_VERSION};
+
+pyo3::create_exception!(
+    aidlp_scan,
+    Refused,
+    PyRuntimeError,
+    "The engine declines this request by design: it cannot scan it exactly as Python's redact() \
+would (a header outside the grammar read here, a depth limit, a regex engine limit). The \
+proxy scans it with Python. Any other engine error is a plain RuntimeError."
+);
 
 /// Rust's allocations (the engine's, not Python's) go to mimalloc: freed memory returns to
 /// the system sooner than with glibc's malloc under many threads.
@@ -71,8 +80,14 @@ pub struct Engine {
     int_max_str_digits: usize,
 }
 
+/// A ScanError as the Python exception the proxy sees: `Refused` for a body the engine
+/// declines (it cannot give Python's answer, or Python itself raises there), RuntimeError
+/// when the engine failed (a panic, no thread to run on).
 fn engine_error(e: extract::ScanError) -> PyErr {
-    PyRuntimeError::new_err(e.message)
+    match e.kind {
+        extract::ErrorKind::Failed => PyRuntimeError::new_err(e.message),
+        extract::ErrorKind::Refused | extract::ErrorKind::Raises => Refused::new_err(e.message),
+    }
 }
 
 /// An entry point's body, inside `catch_unwind`: a panic is RuntimeError("engine panic: ..."),
@@ -140,8 +155,8 @@ impl Engine {
     }
 
     /// The images and PDFs that `texts_of(body, content_type)` finds, in Python's order:
-    /// what `redact()` OCRs. Raises ValueError (ScanError) when the body cannot be parsed
-    /// here, RuntimeError on an engine panic. It parses the whole body, as `redact` does, so
+    /// what `redact()` OCRs. Raises `Refused` when the body cannot be parsed here,
+    /// RuntimeError when the engine fails (a panic). It parses the whole body, as `redact` does, so
     /// it is admitted to the pool as `redact` is (`admission`): an 8 MB body's parse takes
     /// tens of MB, and charged a flat `COST_BASE` twenty of them ran at once past the budget.
     /// The body is read in place, never copied (as in `redact`).
@@ -170,7 +185,7 @@ impl Engine {
             drop(body);
             let media = match out {
                 Ok(Ok(media)) => media,
-                Ok(Err(e)) => return Err(PyValueError::new_err(e.message)),
+                Ok(Err(e)) => return Err(Refused::new_err(e.message)),
                 Err(e) => return Err(engine_error(e)),
             };
             PyList::new(py, media.iter().map(|m| PyBytes::new(py, m)))
@@ -181,7 +196,8 @@ impl Engine {
     /// caller's `MARKER_LABELS`, `media_text` the OCR text by sha256 digest (in `ocr_media`'s
     /// order) and `ocr_notes` the notes `ocr_media` wrote. Returns {"cleaned": bytes,
     /// "counts": {rule: n}, "notes": [str], "found": [(rule, bytes)], "loose": [(rule, bytes,
-    /// bytes)], "labels": [str]}. Any error is RuntimeError: the proxy then scans with Python.
+    /// bytes)], "labels": [str]}. Raises `Refused` (a RuntimeError) for a body the engine
+    /// declines, RuntimeError when it fails: the proxy then scans with Python.
     #[pyo3(signature = (body, content_type, known, learned, allow, pii_enabled, email_allow, media_text, gitleaks_config, config_stamp, labels, ocr_notes = Vec::new()))]
     #[allow(clippy::too_many_arguments)]
     fn redact<'py>(
@@ -1156,6 +1172,8 @@ mod parity {
 fn aidlp_scan(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("VERSION", VERSION)?;
     m.add("UNIDATA_VERSION", UNIDATA_VERSION)?;
+    m.add("PY_VERSION", PY_VERSION)?;
+    m.add("Refused", m.py().get_type::<Refused>())?;
     m.add("SOURCE_DIGEST", pypatterns::SOURCE_DIGEST)?;
     m.add_class::<Engine>()?;
     #[cfg(feature = "parity")]

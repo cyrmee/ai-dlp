@@ -103,7 +103,7 @@ glibc=$(objdump -T "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | so
 echo "aidlp_scan.abi3.so needs glibc $glibc (at most $GLIBC_FLOOR)"
 [[ $(printf '%s\n' "$glibc" "$GLIBC_FLOOR" | sort -V | tail -1) == "$GLIBC_FLOOR" ]] \
   || { echo "aidlp_scan.abi3.so needs glibc $glibc, newer than $GLIBC_FLOOR: build it in build-in-container.sh" >&2; exit 1; }
-"$RUNTIME/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
+"$RUNTIME/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Python", m.PY_VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
 unset RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR
 
 chown -R root:root "$RUNTIME"

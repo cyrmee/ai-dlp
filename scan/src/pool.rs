@@ -380,9 +380,8 @@ impl Pool {
     fn start(&self, n: usize) -> Result<(), ScanError> {
         let mut st = self.shared.lock();
         for _ in 0..n {
-            spawn(&mut st, &self.shared).map_err(|e| {
-                ScanError::refused(format!("could not start an engine thread: {e}"))
-            })?;
+            spawn(&mut st, &self.shared)
+                .map_err(|e| ScanError::failed(format!("could not start an engine thread: {e}")))?;
         }
         Ok(())
     }
@@ -436,7 +435,7 @@ impl Pool {
         let task: Task = Box::new(move || {
             let out = match catch_unwind(AssertUnwindSafe(job)) {
                 Ok(r) => Ok(r),
-                Err(p) => Err(ScanError::refused(format!(
+                Err(p) => Err(ScanError::failed(format!(
                     "engine panic: {}",
                     panic_message(&*p)
                 ))),
@@ -456,7 +455,7 @@ impl Pool {
         rx.recv().unwrap_or_else(|_| {
             // dropped unrun: the pool had no thread and could start none
             let reason = self.shared.lock().spawn_error.clone();
-            Err(ScanError::refused(format!(
+            Err(ScanError::failed(format!(
                 "could not start an engine thread: {}",
                 reason.as_deref().unwrap_or("no thread")
             )))

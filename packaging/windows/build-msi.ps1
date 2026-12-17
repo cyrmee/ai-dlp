@@ -161,7 +161,7 @@ try {
     }
     $pyd = Join-Path $work 'lib\aidlp_scan.pyd'
     # No double quotes in the code: Windows PowerShell 5.1 does not escape them for python.exe.
-    & $py -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print(''aidlp_scan'', m.VERSION, ''Unicode'', m.UNIDATA_VERSION)' (Join-Path $work 'lib')
+    & $py -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print(''aidlp_scan'', m.VERSION, ''Python'', m.PY_VERSION, ''Unicode'', m.UNIDATA_VERSION)' (Join-Path $work 'lib')
     Assert-Ok 'import aidlp_scan'
     New-Item -ItemType Directory -Path (Join-Path $Prefix 'lib') | Out-Null
     Copy-Item $pyd (Join-Path $Prefix 'lib\aidlp_scan.pyd')

@@ -1,16 +1,35 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `python gen.py out` with the first Python found; false if none works.
+/// Runs `python gen.py out` with the first Python found (`first`, when given, is tried
+/// before the ones on the PATH); false if none works.
+fn generate_with(first: Option<String>, script: &str, out: &Path) -> bool {
+    first
+        .into_iter()
+        .chain(["python3".to_string(), "python".to_string()])
+        .any(|python| {
+            Command::new(python)
+                .arg(script)
+                .arg(out)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+}
+
 fn generate(script: &str, out: &Path) -> bool {
-    ["python3", "python"].iter().any(|python| {
-        Command::new(python)
-            .arg(script)
-            .arg(out)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    generate_with(None, script, out)
+}
+
+/// The interpreter an existing pytables.rs was generated with (its `// python: PATH` line):
+/// the tables, and the Python version the module is for, come from it.
+fn tables_python(tables: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(tables).ok()?;
+    text.lines()
+        .take(5)
+        .find_map(|l| l.strip_prefix("// python: "))
+        .map(str::to_string)
+        .filter(|p| Path::new(p).is_file())
 }
 
 fn modified(p: &Path) -> Option<std::time::SystemTime> {
@@ -31,8 +50,18 @@ fn main() {
     println!("cargo:rerun-if-changed=src/pypatterns.rs");
     let src = Path::new("src");
     let tables = src.join("pytables.rs");
-    if !tables.exists() && !generate("gen_tables.py", &tables) {
-        panic!("src/pytables.rs is missing and `python3 gen_tables.py` failed; run scan/build.py");
+    if !tables.exists() {
+        if !generate("gen_tables.py", &tables) {
+            panic!(
+                "src/pytables.rs is missing and `python3 gen_tables.py` failed; run scan/build.py"
+            );
+        }
+    } else if modified(&tables) < modified(Path::new("gen_tables.py")) {
+        // gen_tables.py changed: the same Python as before writes the new tables (not
+        // whichever python3 is on the PATH, which may be another version).
+        if !generate_with(tables_python(&tables), "gen_tables.py", &tables) {
+            println!("cargo:warning=src/pytables.rs is older than gen_tables.py and no Python could regenerate it");
+        }
     }
     let patterns = src.join("pypatterns.rs");
     let stale = match (

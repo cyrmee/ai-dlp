@@ -83,7 +83,7 @@ so="$work/lib/aidlp_scan.abi3.so"
 strip -x "$so"   # no local symbols in the package
 codesign --force --sign - "$so"   # ad hoc again after strip (arm64 runs only signed code); signed below with an identity
 [[ $(lipo -archs "$so") == "$ARCH" ]] || { echo "aidlp_scan.abi3.so is built for $(lipo -archs "$so"), not $ARCH" >&2; exit 1; }
-"$PREFIX/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
+"$PREFIX/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Python", m.PY_VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
 unset RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR
 mkdir -p "$stage/lib"
 install -m 644 "$so" "$stage/lib/aidlp_scan.abi3.so"

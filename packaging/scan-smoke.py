@@ -10,7 +10,8 @@ GITLEAKS_CONFIG its rules (default: CORE_DIR/gitleaks.toml). Installed, these ar
   macOS    /Library/Application Support/ai-dlp  /Library/ai-dlp/lib
   Windows  C:\\Program Files\\ai-dlp\\core         C:\\Program Files\\ai-dlp\\lib
            (and the rules in C:\\ProgramData\\ai-dlp\\gitleaks.toml)
-Checks that the module imports from LIB_DIR and passes ai_dlp's version, Unicode and source-digest gates
+Checks that the module imports from LIB_DIR and passes ai_dlp's version, Python version, Unicode and
+source-digest gates
 (scan_module()), that an Engine redacts a small body exactly as Python's redact() does, and
 that a matcher of 5,000 listed values compiles (it needs PCRE2 built with LINK_SIZE=4,
 scan/.cargo/config.toml). Every state, config and log path points into a temporary folder:
@@ -50,7 +51,9 @@ assert mod is not None, f"aidlp_scan did not load from {lib} (the line above say
 module_file = "aidlp_scan.pyd" if os.name == "nt" else "aidlp_scan.abi3.so"
 assert Path(mod.__file__).resolve() == (lib / module_file).resolve(), mod.__file__
 assert not hasattr(mod, "_parity"), "a test build (--features parity) was packaged"
-print(f"aidlp_scan {mod.VERSION} (Unicode {mod.UNIDATA_VERSION}) from {mod.__file__}")
+assert mod.VERSION == dlp.VERSION and mod.PY_VERSION == "%d.%d" % sys.version_info[:2], (mod.VERSION, mod.PY_VERSION)
+assert issubclass(mod.Refused, RuntimeError), mod.Refused
+print(f"aidlp_scan {mod.VERSION} (Python {mod.PY_VERSION}, Unicode {mod.UNIDATA_VERSION}) from {mod.__file__}")
 
 
 def wtf8(text: str) -> bytes:

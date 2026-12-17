@@ -42,7 +42,7 @@ build() {
 
 check() {
   cd "$srcdir/$pkgname-$pkgver"
-  # The proxy's own checks (ai_dlp.scan_module: this version, this Python's Unicode tables, this ai_dlp.py's digest),
+  # The proxy's own checks (ai_dlp.scan_module: this version, this Python's version and Unicode tables, this ai_dlp.py's digest),
   # with every ai-dlp path in a temporary folder (scan/gen_patterns.py).
   AI_DLP_LIB_DIR="$srcdir/lib" /usr/bin/python3 -I -B -c '
 import logging, os, sys
@@ -52,7 +52,7 @@ from gen_patterns import load_ai_dlp
 m = load_ai_dlp().scan_module()
 assert m is not None, "aidlp_scan fails the proxy'"'"'s checks (the line above says why)"
 assert os.path.dirname(m.__file__) == os.environ["AI_DLP_LIB_DIR"], m.__file__
-print("aidlp_scan", m.VERSION, "Unicode", m.UNIDATA_VERSION, "loads with /usr/bin/python3")'
+print("aidlp_scan", m.VERSION, "Python", m.PY_VERSION, "Unicode", m.UNIDATA_VERSION, "loads with /usr/bin/python3")'
 }
 
 package() {

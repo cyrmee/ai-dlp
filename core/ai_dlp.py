@@ -148,6 +148,15 @@ def _default_scan_lib_dir() -> Path:
 
 
 SCAN_LIB_DIR = Path(os.environ.get("AI_DLP_LIB_DIR") or _default_scan_lib_dir())
+_PY_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"   # the module is built for one
+# The engine's allocator (mimalloc) gives freed memory back to the system at once, not a
+# second later (an engine thread that goes idle after a big scan otherwise keeps it: 90 MB
+# more after 30 turns of 6 conversations), and commits its arenas as they are used (75 MB
+# less at the peak of 20 conversations of 8 MB). Read when the module loads: set here, as
+# this file is loaded (on the main thread, before the module can be imported), not from
+# the thread that imports it.
+os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
+os.environ.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
 _scan_module: types.ModuleType | None = None
 _scan_module_tried = False
 _scan_refusal: str | None = None
@@ -182,7 +191,8 @@ def _source_digest() -> str | None:
 def scan_module() -> types.ModuleType | None:
     """The aidlp_scan module (SCAN_LIB_DIR is searched first), imported once, or None with
     one info line saying why not: missing, failing to load, another version, built for
-    another Python's Unicode tables, or built from another ai_dlp.py (its SOURCE_DIGEST
+    another Python version (major.minor) or another Python's Unicode tables, or built from
+    another ai_dlp.py (its SOURCE_DIGEST
     differs from this file's: it would scan with other patterns than the Python scanner).
     SCAN_LIB_DIR is on sys.path for the import only, so no file there can stand in for
     another module later."""
@@ -191,13 +201,6 @@ def scan_module() -> types.ModuleType | None:
         if _scan_module_tried:
             return _scan_module
         _scan_module_tried = True
-        # The engine's allocator (mimalloc) gives freed memory back to the system at once,
-        # not a second later (an engine thread that goes idle after a big scan otherwise
-        # keeps it: 90 MB more after 30 turns of 6 conversations), and commits its arenas
-        # as they are used (75 MB less at the peak of 20 conversations of 8 MB). Read when
-        # the module loads.
-        os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
-        os.environ.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
         lib = str(SCAN_LIB_DIR)
         sys.path.insert(0, lib)
         try:
@@ -218,6 +221,9 @@ def scan_module() -> types.ModuleType | None:
             _scan_refusal = f"engine version {getattr(aidlp_scan, 'VERSION', None)}, this is {VERSION}"
             log.info("ai-dlp: scan engine is version %s, this is %s; using the Python scanner",
                      getattr(aidlp_scan, "VERSION", None), VERSION)
+        elif getattr(aidlp_scan, "PY_VERSION", None) != _PY_VERSION:
+            _scan_refusal = f"built for Python {getattr(aidlp_scan, 'PY_VERSION', None)}, this is {_PY_VERSION}"
+            log.info("ai-dlp: scan engine was %s; using the Python scanner", _scan_refusal)
         elif getattr(aidlp_scan, "UNIDATA_VERSION", None) != unicodedata.unidata_version:
             _scan_refusal = (f"built for Unicode {getattr(aidlp_scan, 'UNIDATA_VERSION', None)}, "
                              f"this Python has {unicodedata.unidata_version}")
@@ -3401,6 +3407,10 @@ def write_loose_log(lines: list[dict]) -> None:
         log.warning("ai-dlp: could not write the loose-pattern log: %s", e)
 
 
+# The note of a request whose body could not be decoded: it was not scanned by either engine.
+UNDECODABLE_NOTE = "undecodable content-encoding: "
+
+
 def record_event(action: str, host: str, path: str, method: str = "", size: int = 0,
                  counts: Counter | None = None, reason: str = "", test: bool = False,
                  attachments: list[dict] | None = None, request_id: str | None = None,
@@ -3703,9 +3713,10 @@ class WorkerPool:
 # With scan-engine = rust (or auto, when the module is installed and accepted), requests
 # are scanned by the compiled engine (scan/), on its own threads, as many at once as its
 # limits allow: it gives the same result as redact() for every request it accepts.
-# Whatever it cannot do exactly as redact() does (and any other error, a panic included) is
-# an engine error, and the request is then scanned by the Python engine instead, in a worker
-# process (see AiDLP._scan): nothing is sent unscanned, and nothing blocked.
+# Whatever it cannot do exactly as redact() does is declined (aidlp_scan.Refused), and any
+# other error (a panic included) is an engine failure: the request is then scanned by the
+# Python engine instead, in a worker process (see AiDLP._scan): nothing is sent unscanned,
+# and nothing blocked.
 MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: one per core, up to this)
 SCAN_MEMORY_AUTO_MIN = 256 << 20
 SCAN_MEMORY_AUTO_MAX = 1 << 30
@@ -3719,6 +3730,23 @@ RUST_HUNG_NOTE = "Rust scan engine failed (TimeoutError); scanned by the Python 
 # ended:
 # the engine is busy (the request waited behind others), not hung, and stays on.
 RUST_BUSY_NOTE = "Rust scan engine too busy (TimeoutError); scanned by the Python engine"
+
+
+def rust_fallback_kind(note: str) -> str | None:
+    """Why the Rust engine did not scan a request, from one of its notes: "hung" (turned
+    off until the proxy restarts), "busy" (did not answer in time while others' calls
+    ended), "declined" (by design: a body it cannot scan exactly as Python would) or
+    "failed" (an engine error, a bug); None for any other note."""
+    if note == RUST_HUNG_NOTE:
+        return "hung"
+    if note == RUST_BUSY_NOTE:
+        return "busy"
+    if note.startswith("Rust scan engine declined ("):
+        return "declined"
+    if note.startswith("Rust scan engine failed ("):
+        return "failed"
+    return None
+
 
 # A worker process started for a request the engine declined or failed stops again once
 # the engine has scanned requests for this long without needing it.
@@ -3830,6 +3858,9 @@ class RustEngine:
                                     gitleaks_timeout=float(GITLEAKS_TIMEOUT),
                                     int_max_str_digits=sys.get_int_max_str_digits())
         self.limits = (max_threads, budget)
+        # What the engine raises when it declines a request by design (a body it cannot
+        # scan exactly as Python would): told apart from a failure in notes and stats.
+        self.refused = getattr(module, "Refused", None)
         self.calls_done = 0       # engine calls (media_of, redact) ended so far, however they ended
         self._done_lock = threading.Lock()
         self._own_pool = pool is None
@@ -4186,6 +4217,12 @@ class AiDLP:
                                     "proxy restarts; scanning with the Python engine", WORKER_TIMEOUT)
                     notes.append(RUST_HUNG_NOTE)
                     one_off = False
+                elif rust is not None and rust.refused is not None and isinstance(e, rust.refused):
+                    # By design: a body the engine cannot scan exactly as Python would.
+                    reason = " ".join(str(e).split())[:80] or "no reason given"
+                    log.info("ai-dlp: the Rust scan engine declined a request (%s); scanning with the Python engine",
+                             reason)
+                    notes.append(f"Rust scan engine declined ({reason}); scanned by the Python engine")
                 else:
                     kind = e.kind if isinstance(e, RustEngineDown) else type(e).__name__
                     if not isinstance(e, RustEngineDown):   # (logged when it happened)
@@ -4354,7 +4391,7 @@ class AiDLP:
                         "content removed" if found else "sent after a raw scan")
             record_event("redacted" if found else "allowed", req.pretty_host, req.path, req.method,
                          counts=Counter(r for r, _ in found) or None,
-                         notes=["undecodable content-encoding: " + ("content removed" if found else "only readable bytes scanned")])
+                         notes=[UNDECODABLE_NOTE + ("content removed" if found else "only readable bytes scanned")])
             return
         uid = client_uid(flow)
         found: list[tuple[str, str]] = []
@@ -4489,12 +4526,13 @@ class AiDLP:
         msg = flow.websocket.messages[-1]
         if not msg.from_client:
             return
+        notes: list[str] = []
         try:
             # Binary frames (e.g. voice audio) are treated like audio: flagged, not blocked.
             kind = "text/plain" if getattr(msg, "is_text", True) else "audio/x-websocket-binary"
             uid = client_uid(flow)
             found: list[tuple[str, str]] = []
-            cleaned, counts = await self._scan(flow.request.pretty_host, msg.content, kind, [], found, None, uid)
+            cleaned, counts = await self._scan(flow.request.pretty_host, msg.content, kind, notes, found, None, uid)
             self._remember(uid, found)
         except Exception:
             # Never drop a message: on an unexpected error, redact with the built-in rules.
@@ -4503,7 +4541,9 @@ class AiDLP:
         if counts:
             msg.content = cleaned
             log.warning("ai-dlp: redacted %s in websocket %s", _summary(counts), flow.request.pretty_host)
-            record_event("redacted", flow.request.pretty_host, flow.request.path, "WS", len(msg.content), counts)
+            # (With the scan's notes: the doctor reads the Rust engine's state from them.)
+            record_event("redacted", flow.request.pretty_host, flow.request.path, "WS", len(msg.content), counts,
+                         notes=notes)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:

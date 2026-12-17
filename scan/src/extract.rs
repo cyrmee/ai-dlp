@@ -33,6 +33,9 @@ pub enum ErrorKind {
     /// Rust cannot guarantee Python's answer (a header outside the grammar read here, a
     /// regex engine error, a depth limit). Never caught: the proxy scans with Python.
     Refused,
+    /// The engine itself failed (a panic, no thread to run on): not a body it declines.
+    /// Never caught: the proxy scans with Python.
+    Failed,
 }
 
 /// The body cannot be scanned here; the proxy scans with Python.
@@ -46,6 +49,13 @@ impl ScanError {
     pub fn refused(message: impl Into<String>) -> Self {
         ScanError {
             kind: ErrorKind::Refused,
+            message: message.into(),
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        ScanError {
+            kind: ErrorKind::Failed,
             message: message.into(),
         }
     }

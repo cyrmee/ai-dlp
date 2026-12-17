@@ -61,8 +61,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ai_dlp import (ECHO_HEADER, PII_CATEGORIES, VERSION, DomainList, MIN_LEN, Options,  # noqa: E402
                     ca_permitted_names, option_problems, parse_domains, parse_relay, pii_settings,
-                    RUST_HUNG_NOTE, rust_scan_limits, scan_module, scan_module_refusal,
-                    scan_worker_count, total_ram)
+                    RUST_HUNG_NOTE, UNDECODABLE_NOTE, rust_fallback_kind, rust_scan_limits, scan_module,
+                    scan_module_refusal, scan_worker_count, total_ram)
 
 TEST_URL = "https://api.anthropic.com/v1/messages"
 
@@ -551,6 +551,7 @@ def summarize(events: list[dict]) -> dict:
     actions, rules, hosts, redacted_hosts, rejected = Counter(), Counter(), Counter(), Counter(), Counter()
     days: dict[str, Counter] = {}
     degraded = Counter()
+    rust = Counter()    # requests the Rust engine did not scan, by why: failed, busy, declined, hung
     rust_hung = False   # the latest request found the Rust engine turned off (it stopped answering)
     for e in events:
         action = e.get("action")
@@ -566,14 +567,20 @@ def summarize(events: list[dict]) -> dict:
             continue
         actions[action] += 1
         hosts[host] += 1
-        rust_hung = RUST_HUNG_NOTE in (e.get("notes") or [])
+        notes = [str(n) for n in e.get("notes") or []]
+        # The engine's state, from the latest request that went to a scan: not a websocket
+        # message (recorded only when something was redacted, and not always with its
+        # notes) nor a body that could not be decoded (never scanned by an engine).
+        if e.get("method") != "WS" and not any(n.startswith(UNDECODABLE_NOTE) for n in notes):
+            rust_hung = RUST_HUNG_NOTE in notes
+        for kind in {rust_fallback_kind(n) for n in notes} - {None}:
+            rust[kind] += 1
         if action == "redacted":
             redacted_hosts[host] += 1
         for rule, n in (e.get("rules") or {}).items():
             if isinstance(n, int):
                 rules[str(rule)[:64]] += n
-        for note in e.get("notes") or []:
-            note = str(note)
+        for note in notes:
             if "scanner error" in note or "gitleaks failed" in note:
                 degraded["scanned with the built-in rules only (scanner error)"] += 1
             elif "only its readable text" in note:
@@ -581,7 +588,16 @@ def summarize(events: list[dict]) -> dict:
             elif "without OCR" in note or "unscanned" in note:
                 degraded["content sent without a full scan (OCR limit, unreadable file)"] += 1
     return {"actions": actions, "rules": rules, "hosts": hosts, "redacted_hosts": redacted_hosts,
-            "rejected": rejected, "days": days, "degraded": degraded, "rust_hung": rust_hung}
+            "rejected": rejected, "days": days, "degraded": degraded, "rust": rust, "rust_hung": rust_hung}
+
+
+RUST_KINDS = (("failed", "an engine error"), ("busy", "no answer in time, engine busy"),
+              ("declined", "by design: a body it cannot scan exactly as Python would"),
+              ("hung", "the engine was turned off until the proxy restarted"))
+
+
+def rust_counts_line(rust) -> str:
+    return ", ".join(f"{kind} {rust[kind]}" for kind, _ in RUST_KINDS)
 
 
 def cmd_stats(args: list[str]) -> int:
@@ -617,6 +633,10 @@ def cmd_stats(args: list[str]) -> int:
         print("\nApps refused the certificate for (pinning, or the CA is not trusted):")
         for host, n in s["rejected"].most_common(10):
             print(f"  {host:<40} {n}")
+    if s["rust"]:
+        print("\nScanned by the Python engine instead of the Rust engine:")
+        for kind, what in RUST_KINDS:
+            print(f"  {s['rust'][kind]:>6}  {kind:<9} {what}")
     if s["degraded"]:
         print("\nRequests not fully scanned:")
         for what, n in s["degraded"].most_common():
@@ -855,6 +875,12 @@ def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: b
                        "not trust the CA (restart them; NODE_EXTRA_CA_CERTS for Node apps)")
     for what, n in s["degraded"].items():
         yield "WARN", f"{n} request(s) in the last day: {what}"
+    if s["rust"]["failed"] or s["rust"]["busy"] or s["rust"]["hung"]:
+        yield "WARN", (f"the Rust engine left requests to Python in the last day ({rust_counts_line(s['rust'])}): "
+                       "see the proxy's log")
+    elif s["rust"]["declined"]:
+        yield "PASS", (f"the Rust engine declined {s['rust']['declined']} request(s) in the last day, by design; "
+                       "Python scanned them")
     if s["rust_hung"]:   # the latest request: after a restart, the next one clears it
         yield "WARN", ("the Rust engine stopped answering and was turned off until the proxy restarts; "
                        "scans run in Python")

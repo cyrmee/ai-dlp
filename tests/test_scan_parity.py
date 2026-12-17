@@ -58,7 +58,10 @@ class MarkerParity(unittest.TestCase):
         self.addCleanup(keeper.__exit__, None, None, None)
 
     def test_version_matches(self):
+        """VERSION is ai_dlp.VERSION (generated from core/ai_dlp.py, not Cargo.toml's), and
+        PY_VERSION the major.minor of the Python it was built with."""
         self.assertEqual(self.mod.VERSION, dlp.VERSION)
+        self.assertEqual(self.mod.PY_VERSION, "%d.%d" % sys.version_info[:2])
 
     def test_fingerprint_parity(self):
         for v in ["Zebra7731", "ሰላም", "\ud83d", "a\udcffb", "x" * 5000]:
@@ -828,13 +831,13 @@ class ExtractParity(unittest.TestCase):
             want = self.ref(case.body, case.content_type)[1]
             try:
                 got = engine.media_of(case.body, wtf8(case.content_type))
-            except ValueError:
+            except mod.Refused:     # declined by design
                 self.assertTrue(case.id.startswith("mpfuzz"), case.id)
                 continue
             self.assertEqual(got, want, case.id)
             seen += bool(want)
         self.assertGreater(seen, 3)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(mod.Refused):     # declined by design (a RuntimeError)
             engine.media_of(b"[" * 600 + b"]" * 600, b"")
 
     def test_small_helpers(self):
@@ -2059,15 +2062,19 @@ class RedactParity(unittest.TestCase):
         self.assertEqual(parallel, serial * 3)
 
     def test_deep_nesting_raises(self):
-        with self.assertRaises(RuntimeError):
+        """A body the engine declines by design raises Refused, a RuntimeError, from both calls."""
+        self.assertTrue(issubclass(self.mod.Refused, RuntimeError))
+        with self.assertRaises(self.mod.Refused):
             self.engine(False).redact(b"[" * 1_000_000, b"application/json", [], [], set(), [], [], {}, None, "s", [])
-        with self.assertRaises(ValueError):
+        with self.assertRaises(self.mod.Refused):
             self.engine(False).media_of(b"[" * 1_000_000, b"application/json")
 
     def test_panic_becomes_runtime_error(self):
+        """An engine failure (a panic) is a plain RuntimeError, never Refused."""
         eng = self.engine(False)
-        with self.assertRaisesRegex(RuntimeError, "engine panic"):
+        with self.assertRaisesRegex(RuntimeError, "engine panic") as got:
             self.mod._parity.panic_in_pool(eng)
+        self.assertNotIsInstance(got.exception, self.mod.Refused)
         # the pool's threads survive it
         out = eng.redact(b"hello there", b"text/plain", [], [], set(), [], [], {}, None, "s", [])
         self.assertEqual(out["cleaned"], b"hello there")
@@ -2664,7 +2671,8 @@ class ProxyEngineTests(unittest.TestCase):
         self.assertEqual(out, dlp._fallback_redact(body, [listed])[0])
         self.assertNotIn(listed.encode(), out)
         notes = self.events()[-1]["notes"]
-        self.assertIn("Rust scan engine failed (ValueError); scanned by the Python engine", notes)
+        self.assertIn("Rust scan engine declined (JSON nests too deeply to be scanned here); "
+                      "scanned by the Python engine", notes)
         self.assertTrue(any(n.startswith("scanner error (RecursionError)") for n in notes), notes)
         text = "please use " + listed
         out = self.send(addon, suite.body_of(text))

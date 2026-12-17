@@ -4,6 +4,8 @@ Run:  python3 -I tests/test_ai_dlp.py      (from the repository root; needs `cry
 """
 import asyncio
 import concurrent.futures
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -3133,9 +3135,10 @@ class ScanModuleTests(unittest.TestCase):
             sys.modules["aidlp_scan"] = self.saved[2]
         sys.path[:] = self.saved[3]
 
-    def fake(self, version=None, unidata=None, digest=None):
+    def fake(self, version=None, unidata=None, digest=None, python=None):
         mod = self.types.ModuleType("aidlp_scan")
         mod.VERSION = version or dlp.VERSION
+        mod.PY_VERSION = python or "%d.%d" % sys.version_info[:2]
         mod.UNIDATA_VERSION = unidata or self.unidata
         mod.SOURCE_DIGEST = digest or dlp._source_digest()
         sys.modules["aidlp_scan"] = mod
@@ -3153,6 +3156,22 @@ class ScanModuleTests(unittest.TestCase):
             self.assertIsNone(dlp.scan_module())
         self.assertEqual(len(logs.records), 1)
         self.assertIn("Unicode 1.0.0", logs.output[0])
+
+    def test_other_python_version_is_refused(self):
+        """Built with another Python (3.12 for the packages' own, say): its tables and
+        semantics are that Python's, whatever its Unicode version."""
+        this = "%d.%d" % sys.version_info[:2]
+        for other in ("3.1", "2.%d" % sys.version_info[1], None):
+            with self.subTest(other=other):
+                dlp._scan_module, dlp._scan_module_tried = None, False
+                mod = self.fake(python="3.1" if other is None else other)
+                if other is None:
+                    del mod.PY_VERSION                     # (an older build: no PY_VERSION)
+                with self.assertLogs("ai-dlp", "INFO") as logs:
+                    self.assertIsNone(dlp.scan_module())
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(dlp.scan_module_refusal(), f"built for Python {other}, this is {this}")
+                self.assertIn(f"built for Python {other}, this is {this}", logs.output[0])
 
     def test_other_version_is_refused(self):
         self.fake(version="0.0.0")
@@ -3243,6 +3262,7 @@ class ScanModuleTests(unittest.TestCase):
         """The folder is on sys.path for the import only: no other module can be shadowed by
         a file there for the rest of the proxy's life."""
         folder = self.lib_dir(f"VERSION = {dlp.VERSION!r}\nUNIDATA_VERSION = {self.unidata!r}\n"
+                               f"PY_VERSION = {'%d.%d' % sys.version_info[:2]!r}\n"
                                f"SOURCE_DIGEST = {dlp._source_digest()!r}\n")
         mod = dlp.scan_module()
         self.assertIsNotNone(mod)
@@ -3255,8 +3275,10 @@ class FakeEngineModule:
     runs with (at creation, then each configure()) and the redact() calls. redact() returns
     reply(body) (default: the body unchanged, nothing found), or raises `fail`; `fail_at`
     says where: "init", "media_of" or "redact". redact() first sleeps `sleep` seconds, or
-    sleep(body) seconds when sleep is a function; media_of() sleeps media_sleep(body)."""
+    sleep(body) seconds when sleep is a function; media_of() sleeps media_sleep(body).
+    Refused is what the real module raises for a body it declines by design."""
     VERSION = dlp.VERSION
+    Refused = type("Refused", (RuntimeError,), {"__module__": "aidlp_scan"})
 
     def __init__(self, fail=None, fail_at="redact", reply=None, sleep=0.0, media_sleep=None):
         self.limits, self.calls, self.created = [], [], []
@@ -3864,11 +3886,14 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertTrue(ran[0][1].startswith("ai-dlp-worker"), ran)
         time.sleep(max(0.0, hung_from + 2.7 - time.monotonic()))   # (the hung stand-in's call ends first)
 
-    def test_a_request_the_engine_fails_on_is_scanned_by_a_worker(self):
-        """One request the engine fails on: a worker process is started for it, and scans
-        it; not the scanner thread."""
-        for fail, note in ((RuntimeError("engine panic: oops"),
-                            "Rust scan engine failed (RuntimeError); scanned by the Python engine"),):
+    def test_a_request_the_engine_declines_or_fails_is_scanned_by_a_worker(self):
+        """One request the engine declines (by design) or fails on: a worker process is
+        started for it, and scans it; not the scanner thread. The two get their own notes."""
+        for fail, note in ((FakeEngineModule.Refused("JSON nests too deeply to be scanned here"),
+                            "Rust scan engine declined (JSON nests too deeply to be scanned here); "
+                            "scanned by the Python engine"),
+                           (RuntimeError("engine panic: oops"),
+                            "Rust scan engine failed (RuntimeError); scanned by the Python engine")):
             with self.subTest(fail=type(fail).__name__):
                 ran = self.worker_processes("")
                 self.addon._rust = None
@@ -3886,9 +3911,10 @@ class EngineChoiceTests(unittest.TestCase):
 
     def test_the_fallback_worker_stops_once_the_engine_scans_again_for_a_while(self):
         ran = self.worker_processes("")
-        self.use(FakeEngineModule(fail=RuntimeError("engine said no"), fail_at="redact"))
+        self.use(FakeEngineModule(fail=FakeEngineModule.Refused("a multipart body that is not read here"),
+                                  fail_at="redact"))
         self.options("scan-engine = rust\n")
-        self.send(body_of("failed"))
+        self.send(body_of("declined"))
         self.assertEqual(len(self.addon.workers.workers), 1)
         self.addon._rust = None
         self.use(FakeEngineModule())
@@ -3958,6 +3984,66 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertEqual(len(set(got)), 1)
         self.assertNotEqual(got[0], first)
         self.assertNotIn(b"k", g.cache)                                     # changed: cleared
+
+    def test_a_websocket_event_does_not_clear_the_hung_warning(self):
+        """The doctor's hung WARN comes from the latest request that went to a scan: a
+        websocket message or a body that could not be decoded does not clear it."""
+        import aidlp_tool
+        want = ("WARN", "the Rust engine stopped answering and was turned off until the proxy restarts; "
+                        "scans run in Python")
+        conf = TMP / f"conf-{rnd(6)}"
+        conf.mkdir()
+        now = int(time.time() * 1000)
+        base = {"host": "api.anthropic.com", "path": "/v1/messages", "bytes": 10}
+        events = [{**base, "time": now, "action": "allowed", "method": "POST", "notes": [dlp.RUST_HUNG_NOTE]},
+                  {**base, "time": now + 1, "action": "redacted", "method": "WS", "rules": {"known-secret": 1}},
+                  {**base, "time": now + 2, "action": "allowed", "method": "POST",
+                   "notes": [dlp.UNDECODABLE_NOTE + "only readable bytes scanned"]}]
+        EVENTS.write_text("".join(json.dumps(e) + "\n" for e in events))
+        self.assertIn(want, list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+        with EVENTS.open("a") as f:     # a request the engine scanned (after a restart) clears it
+            f.write(json.dumps({**base, "time": now + 3, "action": "allowed", "method": "POST"}) + "\n")
+        self.assertNotIn(want, list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+
+    def test_websocket_messages_scanned_after_a_hang_carry_the_note(self):
+        self.addon._rust_hung = True
+        self.use(FakeEngineModule())
+        self.options("scan-engine = rust\n")
+        listed = self.listed(rnd(18).encode())
+        msg = types.SimpleNamespace(from_client=True, content=f"use {listed} here".encode(), is_text=True)
+        flow = types.SimpleNamespace(request=AddonHookTests.Req("api.anthropic.com", b""),
+                                     websocket=types.SimpleNamespace(messages=[msg]),
+                                     client_conn=types.SimpleNamespace(sni="api.anthropic.com", peername=None))
+        run(self.addon.websocket_message(flow))
+        self.assertNotIn(listed.encode(), msg.content)
+        event = self.events()[-1]
+        self.assertEqual((event["method"], event["notes"]), ("WS", [dlp.RUST_HUNG_NOTE]))
+
+    def test_doctor_and_stats_count_why_python_scanned(self):
+        import aidlp_tool
+        conf = TMP / f"conf-{rnd(6)}"
+        conf.mkdir()
+        now = int(time.time() * 1000)
+        base = {"host": "api.anthropic.com", "path": "/v1/messages", "bytes": 10, "action": "allowed",
+                "method": "POST"}
+        notes = [["Rust scan engine declined (JSON nests too deeply to be scanned here); scanned by the Python engine"]] * 3 \
+            + [["Rust scan engine failed (RuntimeError); scanned by the Python engine"]] * 2 \
+            + [[dlp.RUST_BUSY_NOTE]] + [[dlp.RUST_HUNG_NOTE]] * 4 + [[]]
+        EVENTS.write_text("".join(json.dumps({**base, "time": now + i, "notes": n}) + "\n" for i, n in enumerate(notes)))
+        s = aidlp_tool.summarize(aidlp_tool.read_events(EVENTS, 0))
+        self.assertEqual(dict(s["rust"]), {"declined": 3, "failed": 2, "busy": 1, "hung": 4})
+        self.assertIn(("WARN", "the Rust engine left requests to Python in the last day (failed 2, busy 1, "
+                               "declined 3, hung 4): see the proxy's log"),
+                      list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+        EVENTS.write_text(json.dumps({**base, "time": now, "notes": notes[0]}) + "\n")
+        self.assertIn(("PASS", "the Rust engine declined 1 request(s) in the last day, by design; Python scanned them"),
+                      list(aidlp_tool.doctor_checks(conf, EVENTS, live=False)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            aidlp_tool.cmd_stats([str(EVENTS)])
+        self.assertIn("Scanned by the Python engine instead of the Rust engine:", out.getvalue())
+        self.assertRegex(out.getvalue(), r"\n\s+1  declined ")
+        self.assertRegex(out.getvalue(), r"\n\s+0  failed ")
 
     def test_no_workers_with_rust(self):
         self.use(FakeEngineModule())
