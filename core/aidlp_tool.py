@@ -769,28 +769,34 @@ def gitleaks_version(reported: str) -> str:
     return "(this build does not report its version)"
 
 
-def scan_engine_line(options) -> tuple[str, str]:
-    """The doctor's line on which engine scans requests, and with what limits."""
+def scan_engine_line(options, platform: str = sys.platform) -> tuple[str, str]:
+    """The doctor's line on which engine scans requests, and with what limits. The Rust
+    engine is opt-in (scan-engine = rust); under auto, the line says whether it is
+    installed (and how to turn it on) or why it was refused."""
     engine = options.get("scan-engine", "auto")
     workers = options.get("scan-workers", "auto")
-    if engine in ("rust", "auto"):
+    if engine == "rust":
         if scan_module() is None:
             why = scan_module_refusal()
-            if engine == "rust":
-                if why:
-                    return "WARN", f"scan-engine = rust but the Rust engine was refused ({why}): scans run in Python"
-                return "WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"
             if why:
-                return "WARN", f"scan-engine = auto but the Rust engine was refused ({why}): scans run in Python"
-            engine = "auto; the Rust engine is not installed"
-        else:
-            threads, budget = rust_scan_limits(options, os.cpu_count() or 2, total_ram())
-            return "PASS", (f"scans run in the Rust engine: up to {threads} threads, {budget >> 20} MB for scans in "
-                            f"progress (scan-engine = {engine}, scan-workers = {workers}, "
-                            f"scan-memory = {options.get('scan-memory', 'auto')})")
+                return "WARN", f"scan-engine = rust but the Rust engine was refused ({why}): scans run in Python"
+            return "WARN", "scan-engine = rust but the Rust engine is not installed: scans run in Python"
+        threads, budget = rust_scan_limits(options, os.cpu_count() or 2, total_ram())
+        return "PASS", (f"scans run in the Rust engine: up to {threads} threads, {budget >> 20} MB for scans in "
+                        f"progress (scan-engine = {engine}, scan-workers = {workers}, "
+                        f"scan-memory = {options.get('scan-memory', 'auto')})")
     n = scan_worker_count(workers)
-    return "PASS", (f"scans run in {n} worker process(es) (scan-engine = {engine})" if n
-                    else f"scans run in the proxy itself (scan-engine = {engine}, scan-workers = 0)")
+    line = (f"scans run in {n} Python worker process(es) (scan-engine = {engine})" if n
+            else f"scans run in Python in the proxy itself (scan-engine = {engine}, scan-workers = 0)")
+    if engine != "auto":
+        return "PASS", line
+    if scan_module() is not None:
+        turn_on = "ai-dlp engine rust" if platform.startswith("linux") else "scan-engine = rust in options.conf"
+        return "PASS", f"{line}; the Rust engine is installed: turn it on with {turn_on}"
+    why = scan_module_refusal()
+    if why:
+        return "WARN", f"{line}; the Rust engine is installed but was refused ({why})"
+    return "PASS", line
 
 
 def doctor_checks(conf: Path, events: Path, harvest: Path | None = None, live: bool = True):

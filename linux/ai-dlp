@@ -38,9 +38,9 @@ ai-dlp: redact secrets from everything sent to AI services
                            processes (auto: half the cores, at most 6; 0: scan in the proxy
                            itself). Rust engine: up to N threads (auto: one per core, at
                            most 16)
-  ai-dlp engine [auto|rust|python]   the scan engine (auto: the Rust engine when
-                           installed, else Python; rust: the compiled engine, with Python
-                           for anything it cannot scan)
+  ai-dlp engine [auto|rust|python]   the scan engine (auto: Python (the Rust engine is
+                           opt-in: ai-dlp engine rust); rust: the compiled engine, with
+                           Python for anything it cannot scan)
   ai-dlp scan-memory [auto|SIZE]     Rust engine: memory for scans in progress, 64M to 16G
                            (auto: an eighth of the RAM, 256M to 1G)
   ai-dlp containers        whether Docker/Podman containers are inspected, and how to
