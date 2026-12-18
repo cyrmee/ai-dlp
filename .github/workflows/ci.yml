@@ -36,6 +36,41 @@ jobs:
           python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
             || { python .github/annotate.py "unit tests (${{ matrix.os }})" test.log 80; exit 1; }
 
+  # The Rust scan engine (scan/): builds the module, runs its unit tests, and checks it
+  # against the Python scanner. The `tests` job above runs without the module, so it keeps
+  # proving the Python engine works on its own.
+  scan-engine:
+    name: scan-engine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check cryptography
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: build the module
+        run: python scan/build.py --features parity
+      - name: cargo test
+        working-directory: scan
+        run: cargo test
+      - name: parity tests
+        shell: bash
+        env:
+          AI_DLP_LIB_DIR: scan/dist
+          AI_DLP_REQUIRE_SCAN: "1"
+          AI_DLP_PERF: "1"
+        run: python -I tests/test_scan_parity.py
+
   # The same tests against the real gitleaks binary (pinned, checksum verified): the
   # stand-in above cannot reproduce gitleaks' own behaviour (its built-in allowlists, say).
   real-gitleaks:
@@ -49,6 +84,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --disable-pip-version-check cryptography
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: build the scan engine module
+        run: python scan/build.py
       - name: gitleaks ${{ env.GITLEAKS_VERSION }}
         run: |
           tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
@@ -71,6 +114,18 @@ jobs:
               --baseline tests/corpus/baseline.json --json corpus.json 2>&1 | tee corpus.log \
             || { python .github/annotate.py "detection corpus" corpus.log 40; exit 1; }
           python -c "import json; s=json.load(open('corpus.json'))['summary']; print(f\"### Detection corpus\\n- recall {s['recall']:.1%} of {s['secret_cases']} secret cases\\n- clean cases unchanged {s['clean_pass']:.1%} of {s['clean_cases']}\")" >> "$GITHUB_STEP_SUMMARY"
+      # The same corpus through the Rust scan engine (scan-engine = rust): the same result
+      # for every case as the Python engine's above, not just the same rates.
+      - name: detection corpus, Rust engine (real gitleaks)
+        shell: bash
+        env:
+          AI_DLP_LIB_DIR: scan/dist
+        run: |
+          set -o pipefail
+          python -I tests/corpus_score.py --engine rust --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
+              --baseline tests/corpus/baseline.json --json corpus-rust.json 2>&1 | tee corpus-rust.log \
+            || { python .github/annotate.py "detection corpus (Rust engine)" corpus-rust.log 40; exit 1; }
+          python -c "import json, sys; a, b = (json.load(open(f))['results'] for f in ('corpus.json', 'corpus-rust.json')); sys.exit(a != b and 'the Rust engine differs from the Python engine on the corpus')"
 
   shell-scripts:
     runs-on: ubuntu-latest
@@ -84,6 +139,25 @@ jobs:
                    packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh; do
             bash -n "$f" && echo "ok  $f"
           done
+      # set-option runs as root and writes only /etc/ai-dlp/options.conf (never a path it is
+      # given): checked here on the runner's own file.
+      - name: set-option accepts and refuses scan settings
+        run: |
+          set -euo pipefail
+          f=/etc/ai-dlp/options.conf
+          sudo install -d /etc/ai-dlp
+          sudo bash linux/set-option scan-memory 512M
+          sudo bash linux/set-option scan-engine rust
+          grep -qx 'scan-memory = 512M' "$f" && grep -qx 'scan-engine = rust' "$f"
+          for bad in "scan-memory 1T" "scan-engine go" "scan-memory 63M" "scan-memory 17G"; do
+            code=0
+            sudo bash linux/set-option $bad 2> usage.txt || code=$?
+            test "$code" -eq 2 && grep -q '^usage: set-option' usage.txt || { echo "::error::set-option $bad: exit $code"; exit 1; }
+          done
+          sudo bash linux/set-option scan-memory 2g
+          grep -qx 'scan-memory = 2G' "$f" && grep -qx 'scan-engine = rust' "$f"
+          test "$(grep -c '^scan-memory' "$f")" -eq 1
+          cat "$f"
       - name: shellcheck (errors only)
         run: |
           shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
@@ -154,6 +228,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      # install.sh builds the Rust scan engine from the checkout with its owner's cargo (the
+      # runner's rustup), as that user.
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
       - name: install
         run: |
           set -o pipefail
@@ -172,6 +252,9 @@ jobs:
             /Library/ai-dlp/venv/bin/mitmdump --version | head -1
             test "$(stat -f %Su /Library/ai-dlp/venv/bin/python)" = root
             test "$(sudo stat -f %Lp "/Library/Application Support/ai-dlp/state/mitmproxy-ca.pem")" = 600
+            grep -qx 'Installed /Library/ai-dlp/lib/aidlp_scan.abi3.so' install.log
+            test "$(stat -f %Su:%Lp /Library/ai-dlp/lib/aidlp_scan.abi3.so)" = root:644
+            test "$(stat -f %Su /Library/ai-dlp/lib)" = root
           } > check.log 2>&1 || { cat check.log; python3 .github/annotate.py "macOS checks" check.log; exit 1; }
           cat check.log
       - name: re-run is idempotent and keeps the CA
@@ -221,6 +304,9 @@ jobs:
           & "$env:ProgramFiles\ai-dlp\venv\Scripts\mitmdump.exe" --version | Select-Object -First 1
           $acl = (Get-Acl "$env:ProgramData\ai-dlp\state").Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
           if ($acl | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }) { throw "state folder ACL too open: $acl" }
+          # install.ps1 runs elevated: it never builds the scan engine from a checkout (only the MSI has it).
+          if (-not (Select-String -Path install.log -SimpleMatch 'Rust engine not built from a checkout on Windows: install the MSI to get it' -Quiet)) { throw 'install.ps1 did not say the engine is MSI-only' }
+          if (Test-Path "$env:ProgramFiles\ai-dlp\lib\aidlp_scan.pyd") { throw 'install.ps1 put a scan engine in lib' }
       - name: uninstall
         shell: pwsh
         run: |

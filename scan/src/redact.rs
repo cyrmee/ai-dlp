@@ -1,0 +1,481 @@
+//! The whole redaction of one request: `_redact` in core/ai_dlp.py, step for step.
+//!
+//! The caller has already listed the request's images and PDFs (`Engine.media_of`) and read
+//! them (OCR, in Python); their text comes in as `Job::media_text`. Everything else happens
+//! here, in Python's order, with Python's notes, and with the marker labels of this request
+//! only: they start as the caller's `MARKER_LABELS`, take every rule found at the point
+//! Python updates its set, and are returned in the reply.
+//!
+//! Where Python raises, or where Rust cannot promise Python's answer, `redact` returns a
+//! `ScanError` and the proxy scans with Python. The two places where Python itself carries
+//! on after an error are mirrored: gitleaks failing (`GitleaksError::Scan`, Python's
+//! `ScanError`: the built-in rules instead, with Python's note) and the loose patterns
+//! failing (Python's `except Exception`, which only a `Raises` error stands for).
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::checks::id_plausible;
+use crate::extract::{
+    is_image_or_pdf, py_lower, py_prefix, readable_runs, texts_of, Notes, ScanError,
+};
+use crate::gitleaks::{GitleaksError, Runner};
+use crate::json::{self, JsonError, Node};
+use crate::marker::{fingerprint, is_own_marker, without_markers, Labels, MarkerKey};
+use crate::present::find_bytes;
+use crate::present::{contains_secret, present_in_body, present_in_views, FormSet};
+use crate::pypatterns as pp;
+use crate::rebuild::{rebuild_form, rebuild_multipart, scrub, JsonRebuild, Removals, Secrets};
+use crate::replace::{encodings, replace_all, Counts};
+use crate::rules::{
+    audit_hits, basic_auth_hits, by_length, encoded_hits, fallback_scan, password_rules_cached,
+    pii_scan, Hit, API_WORDS,
+};
+
+/// How every note about removed content starts: the marker prefix with a space after the
+/// colon, so it is not a marker.
+const NOTE: &str = concat!("[", "REDACTED", ": ");
+
+/// The bytes of a request body: the caller's own object where it can lend it (a Python
+/// `bytes`, never copied), else a copy.
+pub type Body = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// One request, as `Engine.redact` takes it. Texts are in surrogatepass form.
+pub struct Job {
+    pub body: Body,
+    pub content_type: Vec<u8>,
+    /// The listed values (`known`).
+    pub known: Vec<Vec<u8>>,
+    /// (rule, value) pairs found in earlier requests.
+    pub learned: Vec<(String, Vec<u8>)>,
+    /// Fingerprints of values marked as not secret.
+    pub allow: HashSet<String>,
+    /// Personal-data rules on, and email domains exempt (`pii`).
+    pub pii_enabled: Vec<String>,
+    pub email_allow: Vec<String>,
+    /// OCR text by the sha256 digest of each image or PDF, in the order `ocr_media` gave it.
+    pub media_text: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The notes `ocr_media` wrote (they come right after those of `texts_of`).
+    pub ocr_notes: Vec<Vec<u8>>,
+    /// `Gitleaks.current_config()`: the config file and a stamp that changes with the rules.
+    pub gitleaks_config: Option<String>,
+    pub config_stamp: String,
+    /// `MARKER_LABELS` as the caller has it.
+    pub labels: Vec<String>,
+}
+
+/// What `redact()` gives back, and what Python learned on the way.
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub cleaned: Vec<u8>,
+    pub counts: Counts,
+    pub notes: Vec<Vec<u8>>,
+    /// (rule, value): what the request held (`found`).
+    pub found: Vec<Hit>,
+    /// (rule, value, hint): what only the loose patterns found (`loose`).
+    pub loose: Vec<(String, Vec<u8>, Vec<u8>)>,
+    /// `MARKER_LABELS` afterwards, sorted.
+    pub labels: Vec<String>,
+    /// The warnings Python logs on the way (`log.warning`), in order.
+    pub log: Vec<String>,
+}
+
+/// What every request shares: the marker key and setting, and the gitleaks runner (its
+/// cache and its limit on parallel runs).
+pub struct EngineState {
+    pub key: MarkerKey,
+    pub gitleaks: Runner,
+}
+
+fn digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn joined<'a>(rules: impl IntoIterator<Item = &'a String>) -> String {
+    rules
+        .into_iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn api_word(value: &[u8]) -> bool {
+    API_WORDS.iter().any(|w| w.as_bytes() == value)
+}
+
+fn str_in(list: &[&str], s: &str) -> bool {
+    list.contains(&s)
+}
+
+/// `json.loads(body)` (pairs kept), None where Python raises ValueError; nesting too deep
+/// to parse is an error (Python's RecursionError).
+fn parse_json(body: &[u8]) -> Result<Option<Node>, ScanError> {
+    match json::parse(body) {
+        Ok(n) => Ok(Some(n)),
+        Err(JsonError::NotJson) => Ok(None),
+        Err(JsonError::TooDeep) => Err(ScanError::refused("JSON nested deeper than MAX_DEPTH")),
+    }
+}
+
+/// `_valid_json(body)`.
+fn valid_json(body: &[u8]) -> Result<bool, ScanError> {
+    match json::is_valid(body) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(ScanError::refused("JSON nested deeper than MAX_DEPTH")),
+    }
+}
+
+/// Whether `audit_texts(body, ctype)` calls `texts_of(body, ctype)` (whose notes then go to
+/// the request's notes a second time): a body that is not JSON nor a form, and is multipart
+/// or not UTF-8.
+fn audit_reads_texts_of(body: &[u8], ctype_lower: &[u8], is_json: bool) -> bool {
+    !is_json
+        && !find_bytes(ctype_lower, b"x-www-form-urlencoded")
+        && (ctype_lower.starts_with(b"multipart/") || std::str::from_utf8(body).is_err())
+}
+
+/// `redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, found, loose, pii)`.
+pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
+    let key = &eng.key;
+    let original: &[u8] = (*job.body).as_ref();
+    let ctype = job.content_type.as_slice();
+    let ctype_lower = py_lower(ctype);
+    let labels = Labels::new(job.labels.iter().cloned());
+    let mut notes = Notes::new();
+    let mut log: Vec<String> = Vec::new();
+    let mut counts = Counts::new();
+
+    // 1. Listed and learned values. A learned value that is a word of the API is not a secret.
+    let known_set: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
+    let mut known_hits: Vec<Hit> = job
+        .known
+        .iter()
+        .map(|s| ("known-secret".to_string(), s.clone()))
+        .collect();
+    for (r, s) in &job.learned {
+        if !known_set.contains(s.as_slice())
+            && !api_word(s)
+            && !job.allow.contains(&fingerprint(&key.key, s))
+        {
+            known_hits.push((r.clone(), s.clone()));
+        }
+    }
+    // Which of them are in the body at all.
+    let mut forms_of: HashMap<&Hit, FormSet> = HashMap::new();
+    for h in &known_hits {
+        forms_of.entry(h).or_insert_with(|| encodings(&h.1));
+    }
+    let all_forms: FormSet = forms_of.values().flatten().cloned().collect();
+    let there = if all_forms.is_empty() {
+        FormSet::new()
+    } else {
+        present_in_body(original, all_forms.iter().map(Vec::as_slice), &labels)?
+    };
+    let present_known: Vec<Hit> = known_hits
+        .iter()
+        .filter(|h| forms_of[h].iter().any(|f| there.contains(f)))
+        .cloned()
+        .collect();
+    let body: Cow<[u8]> = if present_known.is_empty() {
+        Cow::Borrowed(original)
+    } else {
+        Cow::Owned(replace_all(
+            original,
+            &present_known,
+            &mut counts,
+            &labels,
+            key,
+        )?)
+    };
+
+    // 2. The texts of the request, and its images and PDFs.
+    let mut media: Vec<Vec<u8>> = Vec::new();
+    let texts = texts_of(original, ctype, Some(&mut media), &mut notes)?;
+    let texts_notes: Vec<Vec<u8>> = notes.calls().to_vec();
+
+    // 3. Their OCR text, read by the caller (its notes come right after those of texts_of).
+    for n in &job.ocr_notes {
+        notes.add_stored(n);
+    }
+    let media_text: HashMap<&[u8], &[u8]> = job
+        .media_text
+        .iter()
+        .map(|(k, t)| (k.as_slice(), t.as_slice()))
+        .collect();
+    let mut readable: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    for raw in &media {
+        let k = digest(raw);
+        if !readable.iter().any(|(r, _)| *r == k) {
+            readable.push((k, readable_runs(raw)?));
+        }
+    }
+    // The texts and the OCR texts, the texts moved in, not copied (a request's texts are
+    // about as big as its body).
+    let n_texts = texts.len();
+    let mut scanned: Vec<Vec<u8>> = texts;
+    scanned.extend(job.media_text.iter().map(|(_, t)| t.clone()));
+    let texts: &[Vec<u8>] = &scanned[..n_texts];
+
+    // 4. gitleaks; when it fails (Python's ScanError), the built-in rules.
+    let mut hits: BTreeSet<Hit> = BTreeSet::new();
+    if !scanned.is_empty() {
+        match eng.gitleaks.scan(
+            &scanned,
+            job.gitleaks_config.as_deref().map(Path::new),
+            &job.config_stamp,
+            original.len() < crate::SMALL_BODY,
+        ) {
+            Ok(found) => hits.extend(found),
+            Err(GitleaksError::Scan(msg)) => {
+                log.push(format!(
+                    "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
+                ));
+                let short = String::from_utf8_lossy(py_prefix(msg.as_bytes(), 80)).into_owned();
+                notes.add(
+                    format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
+                        .as_bytes(),
+                );
+                hits.extend(fallback_scan(&scanned, &[])?);
+            }
+            Err(GitleaksError::Other(msg)) => return Err(ScanError::refused(msg)),
+        }
+    }
+
+    // 5. ai-dlp's own password rules, personal data, base64 credentials, loose patterns.
+    hits.extend(password_rules_cached(&scanned)?);
+    let enabled: Vec<&str> = job.pii_enabled.iter().map(String::as_str).collect();
+    let email_allow: Vec<&str> = job.email_allow.iter().map(String::as_str).collect();
+    hits.extend(pii_scan(&scanned, &enabled, &email_allow)?);
+    hits.extend(basic_auth_hits(&texts)?);
+    let mut loose_hints: HashMap<Hit, Vec<u8>> = HashMap::new();
+    let is_json = valid_json(original)?;
+    {
+        if audit_reads_texts_of(original, &ctype_lower, is_json) {
+            for n in &texts_notes {
+                notes.add(n);
+            }
+        }
+        let mut named: HashSet<&[u8]> = hits.iter().map(|(_, s)| s.as_slice()).collect();
+        named.extend(known_hits.iter().map(|(_, s)| s.as_slice()));
+        match audit_hits(original, ctype) {
+            Ok(found) => {
+                for ((r, v), hint) in found {
+                    if !named.contains(v.as_slice()) {
+                        loose_hints.entry((r, v)).or_insert(hint);
+                    }
+                }
+            }
+            // Python's `except Exception`: only an error Python itself raises.
+            Err(e) if e.is_raise() => {
+                log.push(format!("ai-dlp: loose patterns failed ({})", e.message));
+                let short =
+                    String::from_utf8_lossy(py_prefix(e.message.as_bytes(), 80)).into_owned();
+                notes.add(format!("loose patterns failed: {short}").as_bytes());
+            }
+            Err(e) => return Err(e),
+        }
+        hits.extend(loose_hints.keys().cloned());
+    }
+
+    // 6. Words of the API, ai-dlp's own markers, Fayda check digits, personal data that is
+    // a Fayda number, allowed values.
+    hits.retain(|(_, s)| !api_word(s));
+    for (r, _) in &hits {
+        labels.insert(r);
+    }
+    let mut kept = BTreeSet::new();
+    for h in hits {
+        if !is_own_marker(&h.1, &labels)? {
+            kept.insert(h);
+        }
+    }
+    let mut hits = BTreeSet::new();
+    for (r, s) in kept {
+        if !str_in(pp::CHECKSUM_RULES, &r) || id_plausible(&s, &scanned)? {
+            hits.insert((r, s));
+        }
+    }
+    let fayda: HashSet<Vec<u8>> = hits
+        .iter()
+        .filter(|(r, _)| str_in(pp::CHECKSUM_RULES, r) || r == "fayda-regid")
+        .map(|(_, s)| s.clone())
+        .collect();
+    hits.retain(|(r, s)| !(str_in(pp::PII_RULES, r) && fayda.contains(s)));
+    if !job.allow.is_empty() {
+        hits.retain(|(_, s)| !job.allow.contains(&fingerprint(&key.key, s)));
+    }
+    let loose: Vec<(String, Vec<u8>, Vec<u8>)> = hits
+        .iter()
+        .filter_map(|h| {
+            loose_hints
+                .get(h)
+                .map(|hint| (h.0.clone(), h.1.clone(), hint.clone()))
+        })
+        .collect();
+    let mut hits: Vec<Hit> = by_length(hits);
+    let mut secrets: Vec<Hit> = by_length(known_hits.iter().cloned().chain(hits.iter().cloned()));
+
+    // 7. Base64 whose decoded text holds any of these: the encoded run itself. (Not in a
+    // multipart body's raw view: a part sent as base64 is replaced whole when rebuilt.)
+    let multipart = ctype_lower.starts_with(b"multipart/");
+    let enc_texts: &[Vec<u8>] = if multipart {
+        texts.get(1..).unwrap_or(&[])
+    } else {
+        &texts
+    };
+    let mut encoded = Vec::new();
+    for h in encoded_hits(enc_texts, &secrets)? {
+        if !job.allow.contains(&fingerprint(&key.key, &h.1)) {
+            encoded.push(h);
+        }
+    }
+    if !encoded.is_empty() {
+        hits = by_length(hits.into_iter().chain(encoded.iter().cloned()));
+        secrets = by_length(secrets.into_iter().chain(encoded.iter().cloned()));
+    }
+    let found = by_length(hits.iter().cloned().chain(present_known.iter().cloned()));
+
+    // 8. Images and PDFs holding a secret are removed (replaced by a note). Python goes
+    // through a set of digests; here the order is the media's, then the OCR texts'.
+    let mut removals = Removals::new();
+    let mut keys: Vec<Vec<u8>> = readable.iter().map(|(k, _)| k.to_vec()).collect();
+    for (k, _) in &job.media_text {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    for k in keys {
+        let views: [&[u8]; 2] = [
+            media_text.get(k.as_slice()).copied().unwrap_or(b""),
+            readable
+                .iter()
+                .find(|(r, _)| r[..] == k[..])
+                .map_or(&b""[..], |(_, t)| t.as_slice()),
+        ];
+        let mut rules = BTreeSet::new();
+        for (rule, sec) in &secrets {
+            if rules.contains(rule) {
+                continue;
+            }
+            for v in views {
+                if contains_secret(v, sec)? {
+                    rules.insert(rule.clone());
+                    break;
+                }
+            }
+        }
+        if !rules.is_empty() {
+            notes.add(format!("removed an image/PDF holding {}", joined(&rules)).as_bytes());
+            removals.insert(k, rules);
+        }
+    }
+
+    let secret_values: Vec<&[u8]> = secrets.iter().map(|(_, s)| s.as_slice()).collect();
+    let remaining = |b: &[u8], notes: &mut Notes| -> Result<Vec<String>, ScanError> {
+        let mut views = Vec::new();
+        for t in texts_of(b, ctype, None, notes)? {
+            views.push(without_markers(&t, &labels)?);
+        }
+        let there = present_in_views(&views, secret_values.iter().copied(), &labels)?;
+        Ok(secrets
+            .iter()
+            .filter(|(_, s)| there.contains(s))
+            .map(|(r, _)| r.clone())
+            .collect())
+    };
+    let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Reply {
+        cleaned,
+        counts,
+        notes: notes.into_items(),
+        found: found.clone(),
+        loose: loose.clone(),
+        labels: labels.snapshot().into_iter().collect(),
+        log,
+    };
+
+    // The texts are done with: what follows reads the body again (memory: a request's texts
+    // are about as big as its body).
+    drop(scanned);
+
+    // 9. Fast path: replace in place (keeps the request byte for byte otherwise).
+    if removals.is_empty() {
+        let fast = replace_all(&body, &hits, &mut counts, &labels, key)?;
+        drop(body);
+        if (!is_json || valid_json(&fast)?) && remaining(&fast, &mut notes)?.is_empty() {
+            return Ok(reply(fast, counts, notes, log));
+        }
+    }
+
+    // Otherwise rebuild the request from its decoded form, so nothing is left behind.
+    let mut counts = Counts::new();
+    let marked = Secrets::new(&secrets, key)?;
+    let mut rebuilt = if let Some(doc) = if is_json { parse_json(original)? } else { None } {
+        let doc = JsonRebuild {
+            secrets: &marked,
+            removals: &removals,
+            counts: &mut counts,
+        }
+        .rebuild(&doc)?;
+        json::write(&doc)
+    } else if find_bytes(&ctype_lower, b"x-www-form-urlencoded") {
+        rebuild_form(original, &marked, &mut counts)?
+    } else if ctype_lower.starts_with(b"multipart/") {
+        let parts = rebuild_multipart(original, ctype, &marked, &removals, &mut counts)?;
+        replace_all(&parts, &secrets, &mut counts, &labels, key)?
+    } else if !removals.is_empty() && is_image_or_pdf(&original[..original.len().min(16)]) {
+        let rules: BTreeSet<String> = removals.values().flatten().cloned().collect();
+        for r in &rules {
+            *counts.entry(r.clone()).or_insert(0) += 1;
+        }
+        format!(
+            "{NOTE}file removed by ai-dlp, it contained {}]",
+            joined(&rules)
+        )
+        .into_bytes()
+    } else {
+        replace_all(original, &secrets, &mut counts, &labels, key)?
+    };
+    let left = remaining(&rebuilt, &mut notes)?;
+    if !left.is_empty() {
+        // Last resort, never forwarding a secret that was found: every value still holding
+        // one is replaced by a removal note (for a non-JSON body, the whole body).
+        let rules: BTreeSet<String> = left.into_iter().collect();
+        let note = format!(
+            "{NOTE}content removed by ai-dlp, it contained {}]",
+            joined(&rules)
+        );
+        let left_secrets: Vec<Hit> = secrets
+            .iter()
+            .filter(|(r, _)| rules.contains(r))
+            .cloned()
+            .collect();
+        log.push(format!(
+            "ai-dlp: could not redact {} in place; removed the content holding it",
+            joined(&rules)
+        ));
+        notes.add(
+            format!(
+                "removed content holding {} (it could not be redacted in place)",
+                joined(&rules)
+            )
+            .as_bytes(),
+        );
+        if let Some(doc) = parse_json(&rebuilt)? {
+            rebuilt = json::write(&scrub(
+                &doc.collapse_dups(),
+                &left_secrets,
+                note.as_bytes(),
+            )?);
+        }
+        if !valid_json(&rebuilt)? || !remaining(&rebuilt, &mut notes)?.is_empty() {
+            rebuilt = note.into_bytes();
+        }
+        for r in &rules {
+            *counts.entry(r.clone()).or_insert(0) += 1;
+        }
+    }
+    Ok(reply(rebuilt, counts, notes, log))
+}

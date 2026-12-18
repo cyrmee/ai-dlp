@@ -1,6 +1,7 @@
 #Requires -RunAsAdministrator
 <#
-  Remove ai-dlp from Windows: proxy task, CA trust, CA key, browser policies, files.
+  Remove ai-dlp from Windows: proxy task, CA trust, CA key, browser policies, files (the
+  Rust scan engine, lib\aidlp_scan.pyd, with the rest of Program Files\ai-dlp).
   Python is left installed.
 #>
 $ErrorActionPreference = 'Continue'
@@ -31,5 +32,5 @@ if ([Environment]::GetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'Machine') -eq 
 $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 [Environment]::SetEnvironmentVariable('Path', (($path -split ';') | Where-Object { $_ -and $_ -ne $Prefix }) -join ';', 'Machine')
 
-Remove-Item -Recurse -Force $Prefix, $Conf -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force $Prefix, $Conf -ErrorAction SilentlyContinue   # $Prefix holds lib\aidlp_scan.pyd too
 'ai-dlp removed.'

@@ -5,6 +5,7 @@
   The MSI runs this for you (with -Bundled), with Python, mitmproxy and gitleaks inside it.
   From a checkout, the prerequisite is Python 3.12 installed for all users, e.g.
       winget install -e --id Python.Python.3.12 --scope machine
+  The Rust scan engine comes only with the MSI: from a checkout, scans run in Python.
   Run from an Administrator PowerShell in the repository folder:
       powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
 
@@ -102,6 +103,21 @@ if ($Bundled) {
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
+}
+
+# The Rust scan engine comes only with the MSI (lib\aidlp_scan.pyd). It is never built here:
+# this runs elevated, and cargo would read settings ordinary users can plant (a
+# .cargo\config.toml in any parent folder, C:\ included) and environment variables they can
+# set (RUSTC_WRAPPER, RUSTFLAGS, CC, CL, LINK, ...), running their code as Administrator or
+# linking it into a module SYSTEM loads. A module already in lib\ is left as it is: one of
+# another version is refused when it loads (the VERSION check), and scans run in Python.
+$Pyd = Join-Path $Prefix 'lib\aidlp_scan.pyd'
+Step "Rust scan engine ($Pyd, used when scan-engine is auto or rust)"
+if ($Bundled) {
+    if (Test-Path $Pyd) { Write-Host 'Installed by the package.' } else { Write-Host 'Not in this package: scans run in Python.' }
+} else {
+    Write-Host 'Rust engine not built from a checkout on Windows: install the MSI to get it'
+    if (Test-Path $Pyd) { Write-Host "Left $Pyd as it is (used only if it is this version of ai-dlp)." }
 }
 
 Step 'Installing files'

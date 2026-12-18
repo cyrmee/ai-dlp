@@ -90,6 +90,65 @@ else
   rm -f /etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf
 fi
 
+step "Rust scan engine (/usr/lib/ai-dlp, used when scan-engine is auto or rust)"
+# Packages ship it built (their copy of this script has no scan/ next to it). From a
+# checkout it is built with the Rust of the checkout's owner, as that user (as root only
+# when root owns the checkout), for the Python the proxy runs.
+LIBDIR=/usr/lib/ai-dlp
+SO=$LIBDIR/aidlp_scan.abi3.so
+SCAN=$(readlink -f "$SRC/../scan")
+so_package() {   # the package that owns the installed module, if one does
+  local o
+  [[ -e $SO ]] || return 1
+  if command -v pacman >/dev/null && o=$(pacman -Qoq "$SO" 2>/dev/null); then echo "$o"; return 0; fi
+  if command -v dpkg >/dev/null && o=$(dpkg -S "$SO" 2>/dev/null); then echo "${o%%:*}"; return 0; fi
+  if command -v rpm >/dev/null && o=$(rpm -qf "$SO" 2>/dev/null); then echo "$o"; return 0; fi
+  return 1
+}
+if [[ ${AI_DLP_PACKAGED:-0} == 1 || ${AI_DLP_NO_PACMAN:-0} == 1 || ! -f $SCAN/build.py ]]; then
+  [[ -f $SO ]] && echo "Installed by the package." \
+    || echo "Not in this package: scans run in Python."
+elif pkg=$(so_package); then
+  echo "Not rebuilt: $SO belongs to the package $pkg (remove it to use a build from this checkout)."
+else
+  # Root writes only into a folder that is root's alone (as for /opt/ai-dlp above).
+  if [[ -L $LIBDIR || ( -e $LIBDIR && ! -d $LIBDIR ) ]] \
+     || [[ -d $LIBDIR && -n $(find "$LIBDIR" -maxdepth 0 \( ! -user root -o -perm /022 \) -print) ]]; then
+    echo "Refusing: $LIBDIR is not a root-owned folder, or is writable by group/others." >&2
+    exit 1
+  fi
+  builder=$(stat -c %U "$SCAN" 2>/dev/null || true)
+  bhome=
+  if [[ -n $builder && $builder != UNKNOWN ]]; then
+    bhome=$(getent passwd "$builder" | cut -d: -f6) || bhome=
+  fi
+  as_builder() {   # rustup puts cargo in ~/.cargo/bin, which sudo's PATH leaves out
+    runuser -u "$builder" -- env -i HOME="$bhome" USER="$builder" LANG=C.UTF-8 \
+      PATH="$bhome/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  }
+  if [[ -z $bhome ]]; then
+    rm -f "$SO"   # never an older build of another version
+    echo "Rust engine not built (cannot tell who owns $SCAN): scans run in Python"
+  elif ! as_builder sh -c 'command -v cargo' >/dev/null; then
+    rm -f "$SO"
+    echo "Rust engine not built (no cargo): scans run in Python"
+  else
+    echo "Building it with $(as_builder cargo --version) as $builder, who owns $SCAN (a few minutes the first time)"
+    # The builder reads the result (cat) and root writes it: root opens nothing in the
+    # builder's folder, where a link could point it anywhere.
+    out=
+    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --python "$PY" --out "$out" \
+       && install -d -m 755 -o root -g root "$LIBDIR" \
+       && as_builder cat "$out/aidlp_scan.abi3.so" | install -m 644 -o root -g root /dev/stdin "$SO"; then
+      echo "Installed $SO"
+    else
+      rm -f "$SO"
+      echo "WARNING: the Rust engine did not build (above): scans run in Python." >&2
+    fi
+    [[ -z $out ]] || as_builder rm -rf "$out"
+  fi
+fi
+
 step "Chrome/Chromium: no QUIC and no Encrypted Client Hello (both would hide or skip the proxy)"
 for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
   install -Dm644 "$CORE/chrome-policy.json" "$dir/ai-dlp.json"

@@ -1,6 +1,7 @@
 <!--
   WiX v5 source for the ai-dlp MSI (built by build-msi.ps1, which passes Version and
-  PayloadDir: C:\Program Files\ai-dlp with the bundled runtime and src\).
+  PayloadDir: C:\Program Files\ai-dlp with the bundled runtime, the Rust scan engine in
+  lib\ (build-msi.ps1 fails without it) and src\).
 
   The MSI lays the files down; windows\install.ps1 -Bundled (run as SYSTEM after the files
   are in place) makes the CA, trusts it, sets the browser policies and registers the proxy

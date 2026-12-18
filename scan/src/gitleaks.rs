@@ -1,0 +1,905 @@
+//! How ai-dlp runs gitleaks: `gitleaks_text` (windows over long stretches), `Gitleaks.scan`
+//! (cache, locating findings), `_run_chunked` (chunks, parallel limit) and `Gitleaks.run`
+//! (one process, its report) of core/ai_dlp.py.
+//!
+//! Texts are in surrogatepass form (see text.rs). Python sends gitleaks `_utf8()` of the
+//! joined chunk, once for the whole chunk; so does `Runner`.
+
+use crate::cache::Lru;
+use crate::json::{self, Node};
+use crate::pool::PASS_LIMIT;
+use crate::pypatterns as pp;
+use crate::pyre::Rx;
+use crate::text::{py_chars, py_len, py_utf8, PyChar};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const STRETCH: usize = pp::GITLEAKS_STRETCH as usize;
+const WINDOW: usize = pp::GITLEAKS_WINDOW as usize;
+const OVERLAP: usize = pp::GITLEAKS_OVERLAP as usize;
+const SLACK: usize = pp::_GITLEAKS_SLACK as usize;
+const CHUNK: usize = pp::GITLEAKS_CHUNK as usize;
+const PARALLEL: usize = pp::GITLEAKS_PARALLEL as usize;
+const CACHE_SIZE: usize = pp::CACHE_SIZE as usize;
+/// Most bytes of cached findings (Rust only; Python's cache has an entry limit alone).
+pub(crate) const CACHE_BYTES: usize = 16 << 20;
+/// `err.decode(errors='replace')[:300]`.
+const STDERR_CHARS: usize = 300;
+
+fn blank_line() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx::pat(&pp::_BLANK_LINE).expect("the pattern compiles"))
+}
+
+/// `text.isascii()`.
+fn is_ascii(text: &[u8]) -> bool {
+    text.is_ascii()
+}
+
+/// Where each character of `seg` starts in `seg`, and `seg.len()` at the end.
+fn char_offsets(seg: &[u8]) -> Vec<usize> {
+    let mut offs: Vec<usize> = py_chars(seg).map(|(i, _)| i).collect();
+    offs.push(seg.len());
+    offs
+}
+
+/// `seg.find("\n", start, stop)` in characters, as an index.
+fn find_newline(seg: &[u8], offs: &[usize], start: usize, stop: usize) -> Option<usize> {
+    let stop = stop.min(offs.len() - 1);
+    (start..stop).find(|&i| seg[offs[i]] == b'\n')
+}
+
+/// `gitleaks_text(text)`: the text as it is sent to gitleaks. Lengths and positions are in
+/// Python characters.
+///
+/// An error is the regex engine refusing the text (see pyre.rs); Python's version cannot
+/// fail, so the caller must not scan with the built-in rules but let Python scan.
+pub fn window(text: &[u8]) -> Result<Cow<'_, [u8]>, crate::pyre::Error> {
+    if py_len(text) * 4 <= STRETCH {
+        return Ok(Cow::Borrowed(text));
+    }
+    let blanks = blank_line().find_iter(text)?;
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() + text.len() / 4);
+    let (mut pos, mut changed) = (0, false);
+    for (a, b) in blanks.into_iter().chain([(text.len(), text.len())]) {
+        let seg = &text[pos..a];
+        let width = if is_ascii(seg) { 1 } else { 4 };
+        let n = if width == 1 { seg.len() } else { py_len(seg) };
+        if n * width > STRETCH {
+            let win = (WINDOW - SLACK) / width;
+            let step = win - OVERLAP / width;
+            let slack = SLACK / width;
+            let offs = char_offsets(seg);
+            let mut windows: Vec<&[u8]> = Vec::new();
+            let mut i = 0;
+            loop {
+                let end = i + win;
+                if end >= n {
+                    windows.push(&seg[offs[i]..]);
+                    break;
+                }
+                let stop = match find_newline(seg, &offs, end, end + slack) {
+                    Some(nl) => nl + 1,
+                    None => end,
+                };
+                windows.push(&seg[offs[i]..offs[stop]]);
+                i += step;
+            }
+            for (k, w) in windows.iter().enumerate() {
+                if k > 0 {
+                    out.extend_from_slice(b"\n\n");
+                }
+                out.extend_from_slice(w);
+            }
+            changed = true;
+        } else {
+            out.extend_from_slice(seg);
+        }
+        out.extend_from_slice(&text[a..b]);
+        pos = b;
+    }
+    Ok(if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(text)
+    })
+}
+
+/// `candidate in text`, both in surrogatepass form (UTF-8 and a surrogate's 3-byte form
+/// are self-synchronizing: a byte match is a match of whole characters).
+fn contains(text: &[u8], candidate: &[u8]) -> bool {
+    memchr::memmem::find(text, candidate).is_some()
+}
+
+// ---------------------------------------------------------------- the process
+
+/// How a gitleaks run fails. `Scan` is Python's `ScanError` (the caller scans with the built-in
+/// rules and a note); `Other` is anything else Python would raise (OSError, JSONDecodeError, ...),
+/// which the proxy answers with its fallback redaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GitleaksError {
+    Scan(String),
+    Other(String),
+}
+
+impl std::fmt::Display for GitleaksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitleaksError::Scan(m) | GitleaksError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+/// A counting semaphore whose urgent waiters go first: a free slot goes to a waiting urgent
+/// acquirer (a small request's run) before any other. With one limit for the whole engine,
+/// a small request's run would otherwise wait behind every chunk of the big requests in
+/// progress (tens of seconds when 20 conversations of 8 MB arrive at once), holding an
+/// engine thread all along.
+///
+/// A request's worker that has run a chunk keeps its slot for its next chunk (`again`)
+/// unless an urgent run waits for it, so a request's chunks run one after another on the
+/// slots it has. (One place in line per acquisition instead let every request's chunks
+/// interleave, and sessions' p95 went from 0.45 s to 1 s. Serving whole requests in arrival
+/// order did not help either, 1.15 s: a resent conversation's cheap next turn then waited
+/// behind every other session's cold first turn.) A free slot goes to any waiting run.
+///
+/// Each request has a `Turn`, a place in arrival order. As in the pool, only the oldest
+/// request waiting keeps a clock: it starts when an urgent run first takes a slot ahead of
+/// it, and once it has run `PASS_LIMIT` that request takes the next free slot ahead of any
+/// urgent run; the next one starts with no clock. So a steady stream of small requests
+/// cannot keep a big one's chunks waiting (each wait counts toward the proxy's deadline for
+/// the whole request), and a small run waits for at most one such turn.
+struct Limit {
+    state: Mutex<LimitState>,
+    cv: Condvar,
+}
+
+struct LimitState {
+    free: usize,
+    urgent_waiting: usize,
+    /// The requests with a run waiting (non-urgent), by turn: how many of their runs wait.
+    waiting: BTreeMap<u64, usize>,
+    next_turn: u64,
+    /// When an urgent run first took a slot ahead of the oldest request waiting.
+    passed_at: Option<Instant>,
+}
+
+impl LimitState {
+    /// The oldest request waiting is owed its turn.
+    fn owed(&self, now: Instant) -> bool {
+        self.passed_at
+            .is_some_and(|t| now.duration_since(t) > PASS_LIMIT)
+    }
+
+    fn oldest(&self) -> Option<u64> {
+        self.waiting.keys().next().copied()
+    }
+}
+
+/// A request's place among the users of the limit.
+struct Turn {
+    turn: u64,
+    urgent: bool,
+}
+
+struct Permit<'a>(&'a Limit);
+
+impl Limit {
+    fn new(n: usize) -> Limit {
+        Limit {
+            state: Mutex::new(LimitState {
+                free: n,
+                urgent_waiting: 0,
+                waiting: BTreeMap::new(),
+                next_turn: 0,
+                passed_at: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LimitState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A request's place in line (`urgent`: a small request's).
+    fn turn(&self, urgent: bool) -> Turn {
+        let mut st = self.lock();
+        let turn = st.next_turn;
+        st.next_turn += 1;
+        Turn { turn, urgent }
+    }
+
+    fn acquire(&self, turn: &Turn) -> Permit<'_> {
+        let mut st = self.lock();
+        if turn.urgent {
+            st.urgent_waiting += 1;
+            while st.free == 0 || st.owed(Instant::now()) {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.urgent_waiting -= 1;
+            if !st.waiting.is_empty() && st.passed_at.is_none() {
+                // passing the oldest request waiting: its clock starts (it waits for it)
+                st.passed_at = Some(Instant::now());
+                self.cv.notify_all();
+            }
+        } else {
+            *st.waiting.entry(turn.turn).or_insert(0) += 1;
+            loop {
+                let now = Instant::now();
+                let first = st.oldest() == Some(turn.turn);
+                if st.free > 0 && (st.urgent_waiting == 0 || (first && st.owed(now))) {
+                    break;
+                }
+                st = match st.passed_at.filter(|_| first && !st.owed(now)) {
+                    // woken when it is owed its turn, if no slot frees up before
+                    Some(t) => {
+                        let owed_at = t + PASS_LIMIT + Duration::from_millis(1);
+                        self.cv
+                            .wait_timeout(st, owed_at.saturating_duration_since(now))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    }
+                    None => self.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+            let first = st.oldest() == Some(turn.turn);
+            let left = st.waiting.get_mut(&turn.turn).expect("it waits");
+            *left -= 1;
+            if *left == 0 {
+                st.waiting.remove(&turn.turn);
+            }
+            if first {
+                // the oldest request had its turn: the next one starts with no clock, and
+                // urgent runs may go again
+                st.passed_at = None;
+                self.cv.notify_all();
+            }
+        }
+        st.free -= 1;
+        Permit(self)
+    }
+
+    /// The slot for a request's next run: the one it holds, unless an urgent run waits for it
+    /// (or, for an urgent run, a request is owed its turn); then it goes back, and the run
+    /// waits for one as `acquire` does.
+    fn again<'a>(&'a self, permit: Permit<'a>, turn: &Turn) -> Permit<'a> {
+        let keep = {
+            let st = self.lock();
+            if turn.urgent {
+                !st.owed(Instant::now())
+            } else {
+                st.urgent_waiting == 0
+            }
+        };
+        if keep {
+            return permit;
+        }
+        drop(permit);
+        self.acquire(turn)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.lock().free += 1;
+        // every waiter looks: an urgent one, if any, takes the slot, unless an owed one does
+        self.0.cv.notify_all();
+    }
+}
+
+/// A finding of gitleaks: (rule id, secret, match).
+type Finding = (String, Vec<u8>, Vec<u8>);
+
+/// One entry of the cache: the findings for a text, valid for the rules of `stamp`.
+struct Entry {
+    stamp: String,
+    hits: Vec<(String, Vec<u8>)>,
+}
+
+pub struct Runner {
+    cmd: Vec<String>,
+    timeout: Duration,
+    limit: Limit,
+    cache: Lru<[u8; 32], Arc<Entry>>,
+    stamp: Mutex<Option<String>>,
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+impl Runner {
+    pub fn new(cmd: Vec<String>, timeout: Duration) -> Runner {
+        Runner {
+            cmd,
+            timeout,
+            limit: Limit::new(PARALLEL),
+            cache: Lru::new(CACHE_SIZE, CACHE_BYTES, |_, e: &Arc<Entry>| {
+                e.stamp.len()
+                    + e.hits
+                        .iter()
+                        .map(|(r, s)| r.len() + s.len() + 48)
+                        .sum::<usize>()
+                    + 64
+            }),
+            stamp: Mutex::new(None),
+        }
+    }
+
+    /// (entries, bytes) of the findings cache.
+    pub fn cache_stats(&self) -> (usize, usize) {
+        (self.cache.len(), self.cache.bytes())
+    }
+
+    /// `Gitleaks.scan`: the unique (rule id, literal secret text) found across `texts`,
+    /// longest secret first. `config` and `stamp` come from `Gitleaks.current_config()`:
+    /// the config file to pass (used when it exists) and a value that changes with the rules.
+    /// `urgent`: a small request's, whose runs start ahead of the others waiting (`Limit`).
+    pub fn scan(
+        &self,
+        texts: &[Vec<u8>],
+        config: Option<&Path>,
+        stamp: &str,
+        urgent: bool,
+    ) -> Result<Vec<(String, Vec<u8>)>, GitleaksError> {
+        {
+            let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_deref() != Some(stamp) {
+                self.cache.clear();
+                *last = Some(stamp.to_string());
+            }
+        }
+        let mut keyed: Vec<([u8; 32], &Vec<u8>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for t in texts {
+            let k: [u8; 32] = Sha256::digest(t).into();
+            if seen.insert(k) {
+                keyed.push((k, t));
+            }
+        }
+        // Results already cached are taken now: the cache can change while this scan runs.
+        let mut known: Vec<Option<Arc<Entry>>> = keyed
+            .iter()
+            .map(|(k, _)| self.cache.get(k).filter(|e| e.stamp == stamp))
+            .collect();
+        let pending: Vec<usize> = (0..keyed.len()).filter(|&i| known[i].is_none()).collect();
+        if !pending.is_empty() {
+            let ptexts: Vec<&[u8]> = pending.iter().map(|&i| keyed[i].1.as_slice()).collect();
+            let found = self.run_chunked(&ptexts, config, urgent)?;
+            let mut per_text: Vec<Vec<(String, Vec<u8>)>> = vec![Vec::new(); pending.len()];
+            for (rule, secret, matched) in found {
+                let mut located = false;
+                for candidate in [&secret, &matched] {
+                    if candidate.is_empty() {
+                        continue;
+                    }
+                    for (j, t) in ptexts.iter().enumerate() {
+                        if contains(t, candidate) {
+                            per_text[j].push((rule.clone(), candidate.clone()));
+                            located = true;
+                        }
+                    }
+                    if located {
+                        break;
+                    }
+                }
+                if !located {
+                    return Err(GitleaksError::Scan(format!(
+                        "gitleaks finding '{rule}' could not be located (encoded secret?)"
+                    )));
+                }
+            }
+            for (j, hits) in per_text.into_iter().enumerate() {
+                let entry = Arc::new(Entry {
+                    stamp: stamp.to_string(),
+                    hits,
+                });
+                self.cache.insert(keyed[pending[j]].0, entry.clone());
+                known[pending[j]] = Some(entry);
+            }
+        }
+        let mut results: HashSet<(String, Vec<u8>)> = HashSet::new();
+        for e in known.into_iter().flatten() {
+            results.extend(e.hits.iter().cloned());
+        }
+        let mut results: Vec<_> = results.into_iter().collect();
+        // Python sorts a set by length alone, so equal lengths have no fixed order; this order
+        // is at least the same on every run.
+        results.sort_by(|a, b| py_len(&b.1).cmp(&py_len(&a.1)).then_with(|| a.cmp(b)));
+        Ok(results)
+    }
+
+    /// `_run_chunked`: chunks of about `GITLEAKS_CHUNK` characters, several processes at once
+    /// (at most `GITLEAKS_PARALLEL` across this runner).
+    fn run_chunked(
+        &self,
+        texts: &[&[u8]],
+        config: Option<&Path>,
+        urgent: bool,
+    ) -> Result<Vec<Finding>, GitleaksError> {
+        let mut chunks: Vec<Vec<&[u8]>> = Vec::new();
+        let (mut cur, mut size): (Vec<&[u8]>, usize) = (Vec::new(), 0);
+        for t in texts {
+            let n = py_len(t);
+            if !cur.is_empty() && size + n > CHUNK {
+                chunks.push(std::mem::take(&mut cur));
+                size = 0;
+            }
+            cur.push(t);
+            size += n + 2;
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        let results: Vec<Mutex<Option<Result<Vec<Finding>, GitleaksError>>>> =
+            chunks.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let turn = self.limit.turn(urgent);
+        let work = || {
+            // A worker keeps its slot from one chunk to the next while no one else is owed it.
+            let mut permit: Option<Permit> = None;
+            loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= chunks.len() || failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let r = {
+                    // The chunk is built only once a process may start: waiting workers hold none.
+                    permit = Some(match permit.take() {
+                        Some(p) => self.limit.again(p, &turn),
+                        None => self.limit.acquire(&turn),
+                    });
+                    let mut joined: Vec<u8> = Vec::new();
+                    let mut refused = None;
+                    for (k, t) in chunks[i].iter().enumerate() {
+                        if k > 0 {
+                            joined.extend_from_slice(b"\n\n");
+                        }
+                        match window(t) {
+                            Ok(w) => joined.extend_from_slice(&w),
+                            Err(e) => {
+                                refused = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match refused {
+                        // Not a gitleaks failure: Python's gitleaks_text cannot fail, so the
+                        // built-in rules must not stand in; the proxy scans with Python.
+                        Some(e) => Err(GitleaksError::Other(format!(
+                            "regular expression engine error: {e}"
+                        ))),
+                        None => {
+                            let data = Arc::new(py_utf8(&joined));
+                            drop(joined);
+                            self.run(data, config)
+                        }
+                    }
+                };
+                if r.is_err() {
+                    failed.store(true, Ordering::SeqCst);
+                }
+                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..PARALLEL.min(chunks.len()) {
+                s.spawn(work);
+            }
+            work();
+        });
+        let mut found = Vec::new();
+        for r in results {
+            match r.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(part)) => found.extend(part),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// `Gitleaks.run`: (rule id, secret, match) for every finding in `data` (what gitleaks
+    /// reads on stdin).
+    fn run(
+        &self,
+        data: Arc<Vec<u8>>,
+        config: Option<&Path>,
+    ) -> Result<Vec<Finding>, GitleaksError> {
+        use GitleaksError::{Other, Scan};
+        let Some((program, rest)) = self.cmd.split_first() else {
+            return Err(Other("gitleaks command is empty".to_string()));
+        };
+        let tmp = tempfile::Builder::new()
+            .prefix("ai-dlp-")
+            .tempdir()
+            .map_err(|e| Other(format!("gitleaks could not be started: {e}")))?;
+        let report = tmp.path().join("report.json");
+        let mut cmd = Command::new(program);
+        cmd.args(rest).args([
+            "stdin",
+            "--no-banner",
+            "--log-level",
+            "error",
+            "--exit-code",
+            "0",
+            "--report-format",
+            "json",
+            "--report-path",
+        ]);
+        cmd.arg(&report);
+        if let Some(c) = config.filter(|c| c.exists()) {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Other(format!("gitleaks could not be started: {e}")))?;
+        let started = Instant::now();
+        let mut stdin = child.stdin.take();
+        let mut stderr = child.stderr.take();
+        // Detached threads: a wrapper's own child can keep a pipe open long after gitleaks is
+        // gone, and nothing here may wait for that beyond the timeout.
+        std::thread::spawn(move || {
+            if let Some(mut w) = stdin.take() {
+                let _ = w.write_all(&data); // a process that exits early closes the pipe
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = stderr.as_mut() {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        // Polling: wait-timeout would install a process-wide SIGCHLD handler that breaks
+        // when Python installs its own.
+        let mut pause = Duration::from_millis(2);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Other(format!("gitleaks could not be waited for: {e}")));
+                }
+            }
+            let left = self.timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Scan("gitleaks timed out".to_string()));
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(Duration::from_millis(50));
+        };
+        // Python's communicate() also waits for stderr to close, within the same timeout.
+        let err = match rx.recv_timeout(self.timeout.saturating_sub(started.elapsed())) {
+            Ok(buf) => buf,
+            Err(_) => return Err(Scan("gitleaks timed out".to_string())),
+        };
+        if !status.success() {
+            let msg: String = lossy(&err).chars().take(STDERR_CHARS).collect();
+            return Err(Scan(format!(
+                "gitleaks exited {}: {msg}",
+                exit_code(&status)
+            )));
+        }
+        let raw = match std::fs::read(&report) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(Other(format!("gitleaks report could not be read: {e}"))),
+        };
+        parse_report(&raw)
+    }
+}
+
+/// `proc.returncode`: the exit code, or minus the signal number.
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return -sig;
+        }
+    }
+    status.code().unwrap_or(-1)
+}
+
+/// What Python does with a report: read it as UTF-8 with errors replaced, `json.loads` it
+/// unless it is blank, and take `RuleID` (default "secret"), `Secret` and `Match` (default "").
+fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
+    let text = String::from_utf8_lossy(raw);
+    if py_chars(text.as_bytes()).all(|(_, c)| matches!(c, PyChar::Char(c) if c.is_whitespace())) {
+        return Ok(Vec::new());
+    }
+    let bad =
+        || GitleaksError::Other("gitleaks wrote a report that is not JSON findings".to_string());
+    // json::parse sniffs the encoding of bytes; Python parses this as a str.
+    if text.starts_with('\u{feff}') || raw.iter().take(4).any(|&b| b == 0) {
+        return Err(bad());
+    }
+    let Node::Array(items) = json::parse(text.as_bytes()).map_err(|_| bad())? else {
+        return Err(bad());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Node::Object(_) = item else {
+            return Err(bad());
+        };
+        let Node::Object(pairs) = item.collapse_dups() else {
+            return Err(bad());
+        };
+        let get = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key.as_bytes())
+                .map(|(_, v)| v)
+        };
+        let rule = match get("RuleID") {
+            None => b"secret".to_vec(),
+            Some(Node::Str(s)) => s.clone(),
+            Some(_) => return Err(bad()),
+        };
+        let field = |key: &str| -> Result<Vec<u8>, GitleaksError> {
+            match get(key) {
+                None | Some(Node::Null) | Some(Node::Bool(false)) => Ok(Vec::new()),
+                Some(Node::Str(s)) => Ok(s.clone()),
+                Some(Node::Int(i)) if i == "0" => Ok(Vec::new()),
+                _ => Err(bad()),
+            }
+        };
+        let secret = field("Secret")?;
+        let matched = field("Match")?;
+        out.push((lossy(&rule), secret, matched));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_urgent_waiter_takes_the_next_slot() {
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let held = limit.acquire(&limit.turn(false));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for (name, urgent) in [("large", false), ("small", true)] {
+            let (limit, order) = (limit.clone(), order.clone());
+            threads.push(std::thread::spawn(move || {
+                let _p = limit.acquire(&limit.turn(urgent));
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+            }));
+            // the large one waits first
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["small", "large"]);
+    }
+
+    #[test]
+    fn urgent_waiters_cannot_starve_a_large_one() {
+        // Three threads take the only slot in turn, urgently, for 30 ms each, so an urgent
+        // waiter is always there. The large one waiting among them gets its turn once it has
+        // waited PASS_LIMIT: it acquires while the stream still runs, with urgent
+        // acquisitions after it, not only once the stream stops (after 6 s).
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let large_done = Arc::new(AtomicBool::new(false));
+        let stop_at = Instant::now() + Duration::from_secs(6);
+        let streams: Vec<_> = (0..3)
+            .map(|k| {
+                let (limit, order, done) = (limit.clone(), order.clone(), large_done.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5 * k));
+                    let mut n = 0;
+                    // a few more after the large one, to show the stream was still running
+                    while n < 200 && Instant::now() < stop_at {
+                        let _p = limit.acquire(&limit.turn(true));
+                        order.lock().unwrap().push("small");
+                        std::thread::sleep(Duration::from_millis(30));
+                        if done.load(Ordering::SeqCst) {
+                            n += 1;
+                            if n >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = Instant::now();
+        {
+            let _p = limit.acquire(&limit.turn(false));
+            order.lock().unwrap().push("large");
+            large_done.store(true, Ordering::SeqCst);
+        }
+        let waited = waited.elapsed();
+        for s in streams {
+            s.join().unwrap();
+        }
+        let order = order.lock().unwrap().clone();
+        let at = order.iter().position(|&o| o == "large").unwrap();
+        assert!(at > 0, "the urgent ones went first at all");
+        assert!(
+            order[at + 1..].contains(&"small"),
+            "the large one waited for the urgent stream to stop ({waited:?})"
+        );
+        assert!(waited < PASS_LIMIT * 2, "waited {waited:?}");
+    }
+
+    #[test]
+    fn long_waiting_large_ones_owe_no_turn_until_passed() {
+        // Five large acquirers have waited 1.3 s when an urgent one comes: none of them has
+        // been passed yet, so none is owed a turn, and the urgent one takes the next slot.
+        // (Owed from their arrival, all five went first.)
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let held = limit.acquire(&limit.turn(false));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for (name, urgent, after) in [
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("large", false, 0),
+            ("small", true, 1300),
+        ] {
+            let (limit, order) = (limit.clone(), order.clone());
+            threads.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(after));
+                let _p = limit.acquire(&limit.turn(urgent));
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(1400));
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(order.lock().unwrap()[0], "small");
+    }
+
+    #[test]
+    fn a_request_keeps_its_slot_from_chunk_to_chunk() {
+        // One slot. Request A runs three chunks; request B comes while A runs its first:
+        // A's worker keeps the slot for its next chunks (no one older or urgent waits), and
+        // B's chunks run after A's, not interleaved with them.
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let run = |name: &'static str, start_ms: u64| {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(start_ms));
+                let turn = limit.turn(false);
+                let mut permit = limit.acquire(&turn);
+                for k in 0..3 {
+                    if k > 0 {
+                        permit = limit.again(permit, &turn);
+                    }
+                    order.lock().unwrap().push(name);
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                drop(permit);
+            })
+        };
+        let a = run("A", 0);
+        let b = run("B", 20);
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["A", "A", "A", "B", "B", "B"]);
+    }
+
+    #[test]
+    fn a_request_gives_its_slot_up_to_an_urgent_run() {
+        // One slot. Request A runs three chunks; an urgent run arrives during A's first
+        // chunk (A's first chunk ends only once the urgent run waits for a slot): A's worker
+        // gives the slot up before its second chunk, the urgent run goes, then A's other
+        // chunks (it keeps the slot again once no urgent run waits).
+        use std::sync::Arc;
+        let limit = Arc::new(Limit::new(1));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let a = {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                let turn = limit.turn(false);
+                let mut permit = limit.acquire(&turn);
+                for k in 0..3 {
+                    if k > 0 {
+                        permit = limit.again(permit, &turn);
+                    }
+                    order.lock().unwrap().push("A");
+                    if k == 0 {
+                        let until = Instant::now() + Duration::from_secs(5);
+                        while limit.lock().urgent_waiting != 1 {
+                            assert!(
+                                Instant::now() < until,
+                                "the urgent run never waited for a slot"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+                drop(permit);
+            })
+        };
+        let urgent = {
+            let (limit, order) = (limit.clone(), order.clone());
+            std::thread::spawn(move || {
+                // comes once A holds the slot (it has started its first chunk)
+                while order.lock().unwrap().is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _p = limit.acquire(&limit.turn(true));
+                order.lock().unwrap().push("urgent");
+            })
+        };
+        a.join().unwrap();
+        urgent.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["A", "urgent", "A", "A"]);
+    }
+
+    #[test]
+    fn short_texts_are_not_windowed() {
+        let t = "abc\n\ndef".repeat(100);
+        assert!(matches!(window(t.as_bytes()).unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn long_stretch_becomes_overlapping_windows() {
+        let t = "x".repeat(40_000);
+        let w = window(t.as_bytes()).unwrap().into_owned();
+        let parts: Vec<&[u8]> = w.split(|&b| b == b'\n').filter(|p| !p.is_empty()).collect();
+        assert!(parts.len() > 2);
+        assert_eq!(parts[0].len(), WINDOW - SLACK);
+    }
+
+    #[test]
+    fn report_defaults() {
+        let r =
+            parse_report(br#"[{"Secret": "s"}, {"RuleID": "r", "Secret": null, "Match": "m"}]"#)
+                .unwrap();
+        assert_eq!(r[0], ("secret".to_string(), b"s".to_vec(), Vec::new()));
+        assert_eq!(r[1], ("r".to_string(), Vec::new(), b"m".to_vec()));
+        assert!(parse_report(b"  \n").unwrap().is_empty());
+        assert!(parse_report(b"{").is_err());
+    }
+
+    #[test]
+    fn report_lone_surrogate_escape_is_kept() {
+        let r = parse_report(br#"[{"Secret": "a\ud800b"}]"#).unwrap();
+        assert_eq!(r[0].1, b"a\xed\xa0\x80b".to_vec());
+    }
+
+    #[test]
+    fn containment() {
+        assert!(contains(b"hello world", b"o w"));
+        assert!(!contains(b"hello", b"world"));
+        assert!(contains(b"a\xed\xa0\x80b", b"\xed\xa0\x80"));
+    }
+}

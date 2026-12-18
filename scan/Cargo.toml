@@ -1,0 +1,33 @@
+[package]
+name = "aidlp-scan"
+version = "0.5.1"
+edition = "2021"
+publish = false
+
+[lib]
+name = "aidlp_scan"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Test-only entry points (aidlp_scan._parity); never part of a release build.
+parity = []
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+sha2 = "0.10"
+hmac = "0.12"
+pcre2 = "0.2.11"
+quick_cache = "0.8.0"
+tempfile = "3.27.0"
+memchr = "2"
+mimalloc = "0.1"
+
+[build-dependencies]
+pyo3-build-config = "0.30"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+
+[profile.dev]
+panic = "unwind"

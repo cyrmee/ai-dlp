@@ -24,6 +24,8 @@ rm -rf /etc/systemd/system/ai-dlp-proxy.service.d
 systemctl daemon-reload
 rm -rf /etc/ai-dlp /var/lib/ai-dlp /var/lib/ai-dlp-team /usr/local/lib/ai-dlp /var/log/ai-dlp   # logs include stored request copies
 rm -f /usr/local/bin/ai-dlp /usr/local/bin/ai-dlp-secrets /etc/sysusers.d/ai-dlp.conf
+rm -f /usr/lib/ai-dlp/aidlp_scan.abi3.so   # the Rust scan engine
+rmdir /usr/lib/ai-dlp 2>/dev/null
 rm -f /etc/opt/chrome/policies/managed/ai-dlp.json /etc/chromium/policies/managed/ai-dlp.json /etc/brave/policies/managed/ai-dlp.json
 ff=/etc/firefox/policies/policies.json
 [[ -f $ff ]] && grep -q 'network.dns.echconfig.enabled' "$ff" && grep -q '"DNSOverHTTPS"' "$ff" && [[ $(wc -l < "$ff") -le 12 ]] && rm -f "$ff"

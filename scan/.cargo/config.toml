@@ -1,0 +1,16 @@
+[env]
+# Build PCRE2 from the sources pcre2-sys ships and link it statically, never the system
+# library: the module must run where no libpcre2 is installed (Debian 12, macOS, Windows),
+# and the translation in src/pyre.rs relies on PCRE2's build defaults (LF newlines).
+PCRE2_SYS_STATIC = "1"
+# The value matcher (src/present.rs) compiles Python's own prefix-tree pattern of
+# thousands of values. It needs PCRE2 with:
+# - 4-byte internal links (LINK_SIZE=4, default 2), so a compiled pattern may exceed 64 KB;
+# - up to 1000 nested groups (PARENS_NEST_LIMIT, default 250): pyre writes a Python
+#   `(?:...)?` as two PCRE2 groups, and Python compiles tries nested ~490 deep.
+# pcre2-sys builds PCRE2 with the cc crate, which adds HOST_CFLAGS (native builds) or
+# TARGET_CFLAGS (cross builds) to CFLAGS; PCRE2's config.h sets either only when it is not
+# defined. Only pcre2-sys compiles C in this crate. A builder that sets
+# HOST_CFLAGS/TARGET_CFLAGS itself must add these to them; pyre::size_tests fails otherwise.
+HOST_CFLAGS = "-DLINK_SIZE=4 -DPARENS_NEST_LIMIT=1000"
+TARGET_CFLAGS = "-DLINK_SIZE=4 -DPARENS_NEST_LIMIT=1000"

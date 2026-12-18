@@ -2,9 +2,11 @@
 """Score ai-dlp's detection on the labelled corpus in tests/corpus/cases.toml.
 
 Run:  python3 -I tests/corpus_score.py [--gitleaks PATH] [--baseline tests/corpus/baseline.json]
-                                       [--write-baseline] [--json OUT] [--verbose]
+                                       [--engine python|rust] [--write-baseline] [--json OUT] [--verbose]
 
-Each case is sent through ai-dlp's redact() as a chat message (the way agents send text):
+Each case is sent through ai-dlp's redact() as a chat message (the way agents send text), or
+with --engine rust through the Rust scan engine the proxy uses with scan-engine = rust (the
+aidlp_scan module, from AI_DLP_LIB_DIR; exit code 2 when it is not available):
   secret cases: recall, every placeholder value listed in `expect` must be gone;
   clean cases:  precision, the text must come back unchanged.
 
@@ -151,7 +153,29 @@ class Fakes:
         return re.sub(r"<fake:([a-z][a-z0-9_]*)>", lambda m: self.value(m.group(1)), text)
 
 
-def score(cases, gitleaks) -> dict:
+class RustScan:
+    """Each body through the proxy's RustEngine, on an event loop of its own, with a Scanner
+    thread for what the engine leaves to the proxy (the gitleaks config, OCR)."""
+
+    def __init__(self, module, gitleaks):
+        self.gitleaks = gitleaks
+        self.engine = dlp.RustEngine(module, *dlp.rust_scan_limits(dlp.Options(dlp.OPTIONS_FILE), os.cpu_count() or 2,
+                                                                   dlp.total_ram()))
+        self.scanner = dlp.Scanner()
+        self.loop = asyncio.new_event_loop()
+
+    def __call__(self, body: bytes):
+        return self.loop.run_until_complete(self.engine.redact(
+            body, "", [], (), frozenset(), (dlp.PII_DEFAULT, ()), None, self.scanner, self.gitleaks, [], [], []))
+
+    def close(self) -> None:
+        self.loop.close()
+        self.engine.stop()
+
+
+def score(cases, gitleaks, rust: RustScan | None = None) -> dict:
+    """Each case's result. rust: scan with it instead of redact(); an engine error is the
+    case's result ("error"), never a scan by Python in its place."""
     results = {}
     for case in cases:
         fakes = Fakes(case["id"])
@@ -164,7 +188,15 @@ def score(cases, gitleaks) -> dict:
         if missing:
             raise ValueError(f"{case['id']}: expected {', '.join(missing)} but the text does not contain it")
         body = json.dumps({"model": "x", "messages": [{"role": "user", "content": text}]}).encode()
-        out, counts = asyncio.run(dlp.redact(body, [], gitleaks))
+        if rust is None:
+            out, counts = asyncio.run(dlp.redact(body, [], gitleaks))
+        else:
+            try:
+                out, counts = rust(body)
+            except Exception as e:
+                results[case["id"]] = {"kind": case["kind"], "ok": False, "rules": [],
+                                       "error": f"{type(e).__name__}: {str(e)[:200]}"}
+                continue
         sent = json.loads(out)["messages"][0]["content"]
         if case["kind"] == "secret":
             leaked = [n for n in case["expect"] if fakes.value(n) in sent]
@@ -188,6 +220,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cases", default=str(HERE / "corpus" / "cases.toml"))
     ap.add_argument("--gitleaks", default=os.environ.get("AI_DLP_TEST_GITLEAKS") or shutil.which("gitleaks"))
     ap.add_argument("--baseline")
+    ap.add_argument("--engine", choices=("python", "rust"), default="python")
     ap.add_argument("--write-baseline", action="store_true")
     ap.add_argument("--json")
     ap.add_argument("--verbose", action="store_true")
@@ -201,13 +234,30 @@ def main(argv=None) -> int:
     if len(ids) != len(set(ids)):
         print("duplicate case ids", file=sys.stderr)
         return 2
-    results = score(cases, dlp.Gitleaks())
+    gitleaks, rust = dlp.Gitleaks(), None
+    if args.engine == "rust":
+        module = dlp.scan_module()
+        if module is None:
+            print(f"--engine rust: the aidlp_scan module is not available (AI_DLP_LIB_DIR={dlp.SCAN_LIB_DIR})",
+                  file=sys.stderr)
+            return 2
+        rust = RustScan(module, gitleaks)
+    try:
+        results = score(cases, gitleaks, rust)
+    finally:
+        if rust is not None:
+            rust.close()
     s = summary(results)
     engine = "gitleaks " + args.gitleaks if args.gitleaks else "stand-in gitleaks (ai-dlp's own rules only)"
-    print(f"ai-dlp {dlp.VERSION} detection corpus, {engine}")
+    print(f"ai-dlp {dlp.VERSION} detection corpus, {args.engine} engine, {engine}")
     print(f"  recall (secret cases redacted)   {s['recall']:.1%}  of {s['secret_cases']}")
     print(f"  clean cases sent unchanged       {s['clean_pass']:.1%}  of {s['clean_cases']}")
+    errors = [cid for cid, r in results.items() if "error" in r]
+    for cid in errors:
+        print(f"  ENGINE ERROR  {cid}: {results[cid]['error']}")
     for cid, r in results.items():
+        if "error" in r:
+            continue
         if not r["ok"]:
             what = f"leaked {', '.join(r['leaked'])}" if r["kind"] == "secret" else f"changed by {', '.join(r['rules'])}"
             print(f"  MISS  {cid}: {what}" if r["kind"] == "secret" else f"  FP    {cid}: {what}")
@@ -215,6 +265,8 @@ def main(argv=None) -> int:
             print(f"  ok    {cid}  {', '.join(r['rules'])}")
     if args.json:
         Path(args.json).write_text(json.dumps({"summary": s, "results": results}, indent=2) + "\n")
+    if errors:
+        return 1
     if args.write_baseline and args.baseline:
         Path(args.baseline).write_text(json.dumps({"summary": s, "passing": sorted(c for c, r in results.items()
                                                                                    if r["ok"])}, indent=2) + "\n")

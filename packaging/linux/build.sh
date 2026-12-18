@@ -1,13 +1,22 @@
 #!/bin/bash
-# Build the .deb and .rpm for one CPU type:  sudo packaging/linux/build.sh amd64|arm64 OUTDIR
+# Build the .deb and .rpm for one CPU type:  packaging/linux/build.sh amd64|arm64 OUTDIR
+# Run it through build-in-container.sh, which runs it in a manylinux_2_28 container.
 #
 # Runs as root because the runtime is built where it will be installed, /opt/ai-dlp: a
 # Python virtual environment cannot be moved after it is made. /opt/ai-dlp on the build
-# machine is replaced. Downloads (uv, gitleaks, nfpm) are pinned in packaging/runtime.env
-# and checked against their release checksums.
+# machine is replaced: so it runs only in that container (AI_DLP_BUILD_CONTAINER=1, set by
+# the wrapper, and the image's AUDITWHEEL_PLAT), and refuses before touching anything
+# elsewhere. Downloads (uv, gitleaks, rustup-init and Rust, nfpm) and the image are pinned in
+# packaging/runtime.env and checked against their release checksums.
+# The Rust scan engine (scan/) is built for the packaged Python and must not need a glibc
+# newer than GLIBC_FLOOR (Debian 12 has 2.36): the build fails otherwise.
 set -euo pipefail
 
 ARCH=${1:?usage: build.sh amd64|arm64 OUTDIR}
+if [[ ${AI_DLP_BUILD_CONTAINER:-} != 1 || ${AUDITWHEEL_PLAT:-} != manylinux_2_28_* ]]; then
+  echo "Run it through packaging/linux/build-in-container.sh (build.sh replaces /opt/ai-dlp where it runs)." >&2
+  exit 1
+fi
 OUT=$(mkdir -p "${2:?usage: build.sh amd64|arm64 OUTDIR}" && cd "$2" && pwd)
 [[ $EUID -eq 0 ]] || { echo "Run as root (it builds /opt/ai-dlp)." >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -16,6 +25,7 @@ ROOT=$(cd "$HERE/../.." && pwd)
 source "$ROOT/packaging/runtime.env"
 VERSION=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ROOT/core/ai_dlp.py")
 RUNTIME=/opt/ai-dlp
+GLIBC_FLOOR=2.28
 
 case $ARCH in
   amd64) uv_arch=x86_64; gl_arch=x64; nfpm_arch=x86_64 ;;
@@ -70,6 +80,32 @@ fetch "$gl_url/$gl_tar" "$(awk -v f="$gl_tar" '$2 == f {print $1}' "$work/gl-sum
 tar -xzf "$work/$gl_tar" -C "$work" gitleaks
 install -m 755 "$work/gitleaks" "$RUNTIME/bin/gitleaks"
 
+step "Rust $RUST_VERSION and the scan engine, for $RUNTIME/venv/bin/python"
+grep -qx "channel = \"$RUST_VERSION\"" "$ROOT/scan/rust-toolchain.toml" \
+  || { echo "scan/rust-toolchain.toml does not name Rust $RUST_VERSION (packaging/runtime.env)" >&2; exit 1; }
+rustup_sum=RUSTUP_${uv_arch^^}_SHA256
+fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$uv_arch-unknown-linux-gnu/rustup-init" \
+  "${!rustup_sum}" "$work/rustup-init"
+chmod 755 "$work/rustup-init"
+export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
+"$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
+# A copy of the sources: scan/build.py writes its generated files into scan/src, and the
+# checkout may be read-only (build-in-container.sh) or hold a build for another Python.
+install -d "$work/src"
+tar -C "$ROOT" --exclude=scan/target --exclude=scan/dist --exclude=__pycache__ -cf - scan core | tar -C "$work/src" -xf -
+# The packaged Python runs the generators (its Unicode tables and patterns are the ones the
+# module is checked against when it loads) and writes no bytecode into $RUNTIME.
+PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
+  "$RUNTIME/venv/bin/python" "$work/src/scan/build.py" --python "$RUNTIME/venv/bin/python" --out "$work/lib"
+so="$work/lib/aidlp_scan.abi3.so"
+strip --strip-unneeded "$so"   # as makepkg does: no symbol table in the package
+glibc=$(objdump -T "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+echo "aidlp_scan.abi3.so needs glibc $glibc (at most $GLIBC_FLOOR)"
+[[ $(printf '%s\n' "$glibc" "$GLIBC_FLOOR" | sort -V | tail -1) == "$GLIBC_FLOOR" ]] \
+  || { echo "aidlp_scan.abi3.so needs glibc $glibc, newer than $GLIBC_FLOOR: build it in build-in-container.sh" >&2; exit 1; }
+"$RUNTIME/venv/bin/python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import aidlp_scan as m; print("aidlp_scan", m.VERSION, "Python", m.PY_VERSION, "Unicode", m.UNIDATA_VERSION)' "$work/lib"
+unset RUSTUP_HOME CARGO_HOME CARGO_TARGET_DIR
+
 chown -R root:root "$RUNTIME"
 chmod -R u+rwX,go+rX,go-w "$RUNTIME"
 "$RUNTIME/venv/bin/mitmdump" --version | head -1
@@ -91,7 +127,7 @@ tar -xzf "$work/$nfpm_tar" -C "$work" nfpm
 
 # Fill in the config's ${...} values (nfpm does not expand them in every field).
 sed -e "s|\${NFPM_ARCH}|$ARCH|g" -e "s|\${VERSION}|$VERSION|g" \
-    -e "s|\${STAGE}|$stage|g" -e "s|\${SCRIPTS}|$HERE|g" "$HERE/nfpm.yaml" > "$work/nfpm.yaml"
+    -e "s|\${STAGE}|$stage|g" -e "s|\${LIB}|$work/lib|g" -e "s|\${SCRIPTS}|$HERE|g" "$HERE/nfpm.yaml" > "$work/nfpm.yaml"
 
 step "Packages"
 for packager in deb rpm; do

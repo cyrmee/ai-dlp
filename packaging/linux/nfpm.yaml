@@ -10,8 +10,9 @@ priority: optional
 maintainer: Mehretab Ayalew <cyrmee@gmail.com>
 description: |
   Local proxy that redacts secrets and personal IDs from traffic to AI services.
-  Bundles Python, mitmproxy and gitleaks in /opt/ai-dlp. Installing it sets up the
-  proxy, its name-constrained CA and the services; turn routing on with `ai-dlp on`.
+  Bundles Python, mitmproxy and gitleaks in /opt/ai-dlp, and the Rust scan engine in
+  /usr/lib/ai-dlp. Installing it sets up the proxy, its name-constrained CA and the
+  services; turn routing on with `ai-dlp on`.
 vendor: ai-dlp
 homepage: https://github.com/cyrmee/ai-dlp
 license: MIT
@@ -23,6 +24,16 @@ contents:
   - src: /opt/ai-dlp
     dst: /opt/ai-dlp
     type: tree
+  # The Rust scan engine (scan-engine = auto|rust); the folder is the package's, so that
+  # removing it removes the folder too (rpm).
+  - dst: /usr/lib/ai-dlp
+    type: dir
+    file_info:
+      mode: 0755
+  - src: ${LIB}/aidlp_scan.abi3.so
+    dst: /usr/lib/ai-dlp/aidlp_scan.abi3.so
+    file_info:
+      mode: 0644
   - src: ${STAGE}/share/LICENSE
     dst: /usr/share/doc/ai-dlp/copyright
     packager: deb

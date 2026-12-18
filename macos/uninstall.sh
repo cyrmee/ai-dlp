@@ -1,6 +1,7 @@
 #!/bin/bash
 # Remove ai-dlp from macOS: proxy, CA trust, CA key, browser policies, files.
-# Removes everything under /Library/ai-dlp too (uv, Python, gitleaks, mitmproxy).
+# Removes everything under /Library/ai-dlp too (uv, Python, gitleaks, mitmproxy, and the
+# Rust scan engine in /Library/ai-dlp/lib).
 set -uo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run with sudo: sudo $0" >&2; exit 1; }
 
@@ -19,7 +20,7 @@ for app in com.google.Chrome com.microsoft.Edge com.brave.Browser; do
   defaults delete "/Library/Managed Preferences/$app" QuicAllowed 2>/dev/null
   defaults delete "/Library/Managed Preferences/$app" EncryptedClientHelloEnabled 2>/dev/null
 done
-rm -rf "$CONF" /Library/Logs/ai-dlp /Library/ai-dlp
+rm -rf "$CONF" /Library/Logs/ai-dlp /Library/ai-dlp   # with lib/aidlp_scan.abi3.so
 rm -f /usr/local/bin/ai-dlp
 pkgutil --forget dev.ai-dlp.pkg >/dev/null 2>&1   # if it was installed from the .pkg
 echo "ai-dlp removed. You can also remove the Mitmproxy Redirector extension in System Settings."

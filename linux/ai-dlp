@@ -34,8 +34,15 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp pii               personal data redacted (phone, email, card, ...), per category
   ai-dlp pii CATEGORY on|off
   ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
-  ai-dlp workers [auto|N]  processes that scan requests in parallel (auto: half the cores,
-                           at most 6; 0: scan in the proxy itself)
+  ai-dlp workers [auto|N]  how many requests are scanned in parallel. Python engine: N
+                           processes (auto: half the cores, at most 6; 0: scan in the proxy
+                           itself). Rust engine: up to N threads (auto: one per core, at
+                           most 16)
+  ai-dlp engine [auto|rust|python]   the scan engine (auto: the Rust engine when
+                           installed, else Python; rust: the compiled engine, with Python
+                           for anything it cannot scan)
+  ai-dlp scan-memory [auto|SIZE]     Rust engine: memory for scans in progress, 64M to 16G
+                           (auto: an eighth of the RAM, 256M to 1G)
   ai-dlp containers        whether Docker/Podman containers are inspected, and how to
                            make a container trust the CA
   ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
@@ -219,6 +226,24 @@ case ${1:-} in
              echo "usage: ai-dlp workers auto|N (N from 0 to 16)" >&2; exit 2
            else
              elevate /usr/local/lib/ai-dlp/set-option scan-workers "$1"
+           fi ;;
+  engine)  shift
+           if [[ -z ${1:-} ]]; then
+             v=$(sed -n 's/^[[:space:]]*scan-engine[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/ai-dlp/options.conf 2>/dev/null | tail -1)
+             echo "scan-engine = ${v:-auto}  (change with: ai-dlp engine auto|rust|python; takes effect at the next request)"
+           elif [[ ! $1 =~ ^(auto|rust|python)$ ]]; then
+             echo "usage: ai-dlp engine auto|rust|python" >&2; exit 2
+           else
+             elevate /usr/local/lib/ai-dlp/set-option scan-engine "$1"
+           fi ;;
+  scan-memory) shift
+           if [[ -z ${1:-} ]]; then
+             v=$(sed -n 's/^[[:space:]]*scan-memory[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/ai-dlp/options.conf 2>/dev/null | tail -1)
+             echo "scan-memory = ${v:-auto}  (change with: ai-dlp scan-memory auto|SIZE, SIZE from 64M to 16G; takes effect at the next request)"
+           elif [[ ! $1 =~ ^(auto|[1-9][0-9]{0,4}[MmGg])$ ]]; then
+             echo "usage: ai-dlp scan-memory auto|SIZE (SIZE from 64M to 16G, e.g. 512M or 2G)" >&2; exit 2
+           else
+             elevate /usr/local/lib/ai-dlp/set-option scan-memory "$1"
            fi ;;
   *)       usage ;;
 esac
