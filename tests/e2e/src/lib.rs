@@ -9,6 +9,9 @@
 //!
 //! Everything is synchronous for the tests; the network work runs on one shared tokio
 //! runtime inside the crate.
+//!
+//! The full tier ([`system`], tests/system.rs) instead drives the installed package in a
+//! systemd container with the real redirect: see tests/e2e/container/run.sh.
 
 pub mod ca;
 pub mod client;
@@ -16,6 +19,8 @@ pub mod cmd;
 pub mod fingerprint;
 pub mod fixtures;
 pub mod gen;
+pub mod sse;
+pub mod system;
 pub mod target;
 pub mod upstream;
 pub mod world;

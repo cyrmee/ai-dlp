@@ -8,7 +8,7 @@
 //! in the Rust version (applied on the Rust target only; on Python every line must match).
 
 use aidlp_e2e::client::Req;
-use aidlp_e2e::cmd::{compare_golden, normalize, Cli};
+use aidlp_e2e::cmd::{compare_golden, normalize, Cli, ENGINE_LINES};
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::target::TargetKind;
@@ -19,20 +19,6 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 const HOST: &str = "api.anthropic.com";
-
-/// Lines about the scan engine and workers: the design drops them in the Rust version
-/// (including any "left to Python" lines). Each prefix is copied from the 0.6.0 text
-/// (aidlp_tool.py: scan_engine_line, doctor_checks, cmd_stats). The per-kind count lines of
-/// stats ("  <n>  failed    an engine error" and the like) start with a varying count and
-/// appear only after Rust-engine fallbacks, which no test here causes; the golden has none.
-const ENGINE_LINES: &[&str] = &[
-    "  PASS  scans run in",
-    "  WARN  scans run in",
-    "  PASS  the Rust engine declined ",
-    "  WARN  the Rust engine left requests to Python",
-    "  WARN  the Rust engine stopped answering",
-    "Scanned by the Python engine instead of the Rust engine:",
-];
 
 /// The marker key of a default world (the HMAC key of its allow.txt fingerprints).
 fn marker_key() -> [u8; 32] {

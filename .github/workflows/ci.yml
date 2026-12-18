@@ -172,6 +172,19 @@ jobs:
         working-directory: tests/e2e
         run: cargo test --locked -- --ignored
 
+  # The full tier (tests/e2e/tests/system.rs): the .deb built from this branch, installed in
+  # a systemd container with the real nftables redirect, requests sent as ordinary accounts
+  # (tests/e2e/container/run.sh; it builds the test programs in the manylinux_2_28 image, with
+  # Rust from rustup-init pinned in packaging/runtime.env).
+  e2e-system:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: build the .deb (in a manylinux_2_28 container)
+        run: packaging/linux/build-in-container.sh amd64 dist
+      - name: full tier (ubuntu:24.04)
+        run: tests/e2e/container/run.sh ubuntu:24.04 dist/ai-dlp_*_amd64.deb
+
   shell-scripts:
     runs-on: ubuntu-latest
     steps:

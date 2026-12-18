@@ -175,6 +175,20 @@ impl Cli {
 
 // ---- normalising and goldens ----
 
+/// Lines about the scan engine and workers: the design drops them in the Rust version
+/// (including any "left to Python" lines). Each prefix is copied from the 0.6.0 text
+/// (aidlp_tool.py: scan_engine_line, doctor_checks, cmd_stats). The per-kind count lines of
+/// stats ("  <n>  failed    an engine error" and the like) start with a varying count and
+/// appear only after Rust-engine fallbacks, which no test here causes; the golden has none.
+pub const ENGINE_LINES: &[&str] = &[
+    "  PASS  scans run in",
+    "  WARN  scans run in",
+    "  PASS  the Rust engine declined ",
+    "  WARN  the Rust engine left requests to Python",
+    "  WARN  the Rust engine stopped answering",
+    "Scanned by the Python engine instead of the Rust engine:",
+];
+
 /// Replaces what changes from run to run or machine to machine with fixed words: the world's
 /// folder (`<WORLD>`), dates, times, ports, process ids, durations, days left, the Python
 /// version and the gitleaks version and path.

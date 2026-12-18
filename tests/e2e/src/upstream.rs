@@ -68,6 +68,25 @@ impl FakeUpstream {
             ip.is_loopback(),
             "fake upstreams listen only on 127.0.0.0/8, not {ip}"
         );
+        FakeUpstream::listen(SocketAddr::from((ip, 0)), names, ca, reply)
+    }
+
+    /// Like `start`, on a fixed address: for the full tier only, which runs inside a
+    /// container and puts the fake AI service on 203.0.113.10:443 (TEST-NET-3, an address
+    /// the firewall redirects). Panics on any other address outside 127.0.0.0/8.
+    pub fn start_at(addr: SocketAddr, names: &[&str], ca: &TestCa, reply: Reply) -> FakeUpstream {
+        let ok = match addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[..3] == [203, 0, 113],
+            std::net::IpAddr::V6(_) => false,
+        };
+        assert!(
+            ok,
+            "fake upstreams listen only on 127.0.0.0/8 (or 203.0.113.0/24 in the full tier's container), not {addr}"
+        );
+        FakeUpstream::listen(addr, names, ca, reply)
+    }
+
+    fn listen(addr: SocketAddr, names: &[&str], ca: &TestCa, reply: Reply) -> FakeUpstream {
         let (chain, key) = ca.leaf(names);
         let mut config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
             .with_safe_default_protocol_versions()
@@ -78,8 +97,8 @@ impl FakeUpstream {
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = rt()
-            .block_on(TcpListener::bind(SocketAddr::from((ip, 0))))
-            .unwrap_or_else(|e| panic!("bind {ip}: {e}"));
+            .block_on(bind(addr))
+            .unwrap_or_else(|e| panic!("bind {addr}: {e}"));
         let addr = listener.local_addr().expect("upstream address");
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let tasks = Arc::new(Mutex::new(Vec::new()));
@@ -144,6 +163,24 @@ impl Drop for FakeUpstream {
     fn drop(&mut self) {
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
+        }
+    }
+}
+
+/// Binds `addr`. A fixed port that the previous upstream still holds (its listener closes a
+/// moment after it is dropped) is tried again for up to 2 s.
+async fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && addr.port() != 0
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            other => return other,
         }
     }
 }

@@ -124,6 +124,8 @@ pub struct Resp {
     /// Each piece of the body as it arrived: when (from the moment the response head
     /// arrived) and how many bytes. Shows whether a response was streamed or buffered.
     pub body_frames: Vec<(Duration, usize)>,
+    /// The client's own TCP port (what the proxy's events name as `port`).
+    pub local_port: u16,
 }
 
 /// The pause between the pieces of a split request body.
@@ -132,14 +134,25 @@ pub const PIECE_GAP: Duration = Duration::from_millis(50);
 /// Sends requests through one proxy, trusting a set of roots (PEM).
 #[derive(Clone, Debug)]
 pub struct Client {
-    proxy: SocketAddr,
+    /// None: no explicit proxy; the app connects to the destination itself (the full tier,
+    /// where the firewall redirects the connection to the proxy).
+    proxy: Option<SocketAddr>,
     roots: Vec<String>,
 }
 
 impl Client {
     /// A client for the proxy at `proxy` that trusts `roots`.
     pub fn new(proxy: SocketAddr, roots: Vec<String>) -> Client {
-        Client { proxy, roots }
+        Client {
+            proxy: Some(proxy),
+            roots,
+        }
+    }
+
+    /// A client that connects straight to the destination (no CONNECT), as an app does
+    /// when the system redirects its traffic (the full tier).
+    pub fn direct(roots: Vec<String>) -> Client {
+        Client { proxy: None, roots }
     }
 
     /// `CONNECT to`, TLS with `sni` (none: no SNI is sent), then `req`. Panics on any error.
@@ -191,9 +204,12 @@ impl Client {
     /// `CONNECT to`, TLS with `sni` (HTTP/1.1 only), then a WebSocket upgrade of `path` on
     /// host `sni`. Panics on any error.
     pub fn websocket(&self, sni: &str, to: SocketAddr, path: &str) -> WsConn {
+        let proxy = self
+            .proxy
+            .expect("Client::websocket needs an explicit proxy (Client::new)");
         let config = tls_config(&self.roots, true, Version::HTTP_11)
             .unwrap_or_else(|e| panic!("websocket TLS config: {e}"));
-        let fut = ws_connect(self.proxy, config, sni.to_string(), to, path.to_string());
+        let fut = ws_connect(proxy, config, sni.to_string(), to, path.to_string());
         let ws = rt()
             .block_on(async {
                 tokio::time::timeout(REQUEST_TIMEOUT, fut)
@@ -244,24 +260,37 @@ fn tls_config(pems: &[String], send_sni: bool, version: Version) -> Result<Clien
 }
 
 async fn exchange(
-    proxy: SocketAddr,
+    proxy: Option<SocketAddr>,
     config: ClientConfig,
     sni: Option<String>,
     to: SocketAddr,
     req: Req,
 ) -> Result<Resp, String> {
-    let mut tcp = TcpStream::connect(proxy)
-        .await
-        .map_err(|e| format!("connect to the proxy {proxy}: {e}"))?;
-    tcp.set_nodelay(true).ok();
-    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("send CONNECT: {e}"))?;
-    let head = read_head(&mut tcp).await?;
-    let status_line = head.lines().next().unwrap_or_default();
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("CONNECT {to} refused: {status_line}"));
-    }
+    let tcp = match proxy {
+        Some(proxy) => {
+            let mut tcp = TcpStream::connect(proxy)
+                .await
+                .map_err(|e| format!("connect to the proxy {proxy}: {e}"))?;
+            tcp.set_nodelay(true).ok();
+            tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
+                .await
+                .map_err(|e| format!("send CONNECT: {e}"))?;
+            let head = read_head(&mut tcp).await?;
+            let status_line = head.lines().next().unwrap_or_default();
+            if status_line.split_whitespace().nth(1) != Some("200") {
+                return Err(format!("CONNECT {to} refused: {status_line}"));
+            }
+            tcp
+        }
+        None => {
+            let tcp = TcpStream::connect(to)
+                .await
+                .map_err(|e| format!("connect to {to}: {e}"))?;
+            tcp.set_nodelay(true).ok();
+            tcp
+        }
+    };
+    let local_port = tcp.local_addr().map(|a| a.port()).unwrap_or(0);
 
     // The name the certificate is checked against: the SNI, else (an app that connects by
     // address and sends no name) the address.
@@ -366,6 +395,7 @@ async fn exchange(
         peer_cert_issuer_cn: issuer,
         version: parts.version,
         body_frames,
+        local_port,
     })
 }
 

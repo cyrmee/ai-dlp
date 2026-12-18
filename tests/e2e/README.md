@@ -2,6 +2,24 @@
 
 Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs in `src/lib.rs`.
 
+## Full tier (tests/system.rs)
+
+`container/run.sh IMAGE PACKAGE` installs a package in a systemd container (podman, rootless is
+enough; docker in CI) with the real nftables redirect, and runs `tests/system.rs` there as root,
+sending requests as the ordinary accounts alice (who installed the package) and bob. It covers
+what the explicit-proxy tier cannot: requests attributed to an account (event `port`, the request
+store, reveal, learning per account), the commands that need root or systemd, and a proxy killed
+mid-request. From the checkout:
+
+- `tests/e2e/container/run.sh ubuntu:24.04 scan/target/pkg-060/ai-dlp_0.6.0-1_amd64.deb`
+  (also `debian:12` with the .deb, `fedora:43` with the .rpm). It first runs `container/build.sh`,
+  which builds the test programs in the pinned manylinux_2_28 image so they run on all three.
+- `AIDLP_E2E_BLESS=1` rewrites the goldens `golden/system-*.txt`; `AIDLP_E2E_NO_SCAN=1` patches
+  the installed addon to scan nothing, and then every test must fail (the full tier's no-addon
+  proof).
+- Elsewhere the tests are `#[ignore]`d, and skip when run with `--ignored` outside the container
+  (`AIDLP_E2E_SYSTEM` is unset).
+
 ## KNOWN_0_6_0_BUGS
 
 Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix it. Each has a test that is skipped on the python targets and runs on rust.

@@ -13,6 +13,7 @@
 
 use aidlp_e2e::client::{Req, WsMsg};
 use aidlp_e2e::gen::Gen;
+use aidlp_e2e::sse;
 use aidlp_e2e::target::TargetKind;
 use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
@@ -112,52 +113,6 @@ fn ws_binary_frame_is_passed_and_flagged() {
     ws_binary_frame_is_passed_and_flagged_run(target_or_skip!());
 }
 
-fn sse_event(name: &str, data: serde_json::Value) -> Vec<u8> {
-    format!("event: {name}\ndata: {data}\n\n").into_bytes()
-}
-
-/// An Anthropic-style stream: a tool_use block whose input holds `marker` (cut in two
-/// fragments, as the model streams it) and a text block that mentions it.
-fn stream_with(marker: &str) -> Vec<Vec<u8>> {
-    use serde_json::json;
-    let (a, b) = marker.split_at(marker.len() / 2);
-    vec![
-        sse_event(
-            "message_start",
-            json!({"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}),
-        ),
-        sse_event(
-            "content_block_start",
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        ),
-        sse_event(
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("the value is {marker} ok")}}),
-        ),
-        sse_event(
-            "content_block_stop",
-            json!({"type":"content_block_stop","index":0}),
-        ),
-        sse_event(
-            "content_block_start",
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"write","input":{}}}),
-        ),
-        sse_event(
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":format!("{{\"line\":\"{a}")}}),
-        ),
-        sse_event(
-            "content_block_delta",
-            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":format!("{b}\"}}")}}),
-        ),
-        sse_event(
-            "content_block_stop",
-            json!({"type":"content_block_stop","index":1}),
-        ),
-        sse_event("message_stop", json!({"type":"message_stop"})),
-    ]
-}
-
 /// Sends a request holding a password line through the proxy and returns the marker the
 /// upstream received in its place.
 fn obtain_marker(world: &World, up: &FakeUpstream) -> String {
@@ -173,12 +128,7 @@ fn obtain_marker(world: &World, up: &FakeUpstream) -> String {
     );
     assert_eq!(resp.status, 200);
     let got = up.requests();
-    let body = String::from_utf8(got.last().unwrap().body.clone()).unwrap();
-    let start = body
-        .find("[REDACTED:")
-        .expect("a marker in the upstream body");
-    let end = start + body[start..].find(']').expect("marker end") + 1;
-    body[start..end].to_string()
+    sse::first_marker(&got.last().unwrap().body).expect("a marker in the upstream body")
 }
 
 /// Both the tool input and the text block still hold `marker`, byte for byte, as the client
@@ -190,17 +140,7 @@ fn assert_markers_untouched(world: &World, up: &FakeUpstream, marker: &str) {
         Req::post_json(HOST, "/v1/messages", br#"{"messages":[]}"#.to_vec()),
     );
     assert_eq!(resp.status, 200);
-    let text = String::from_utf8(resp.body).expect("utf-8 stream");
-    let mut tool_input = String::new();
-    let mut text_block = String::new();
-    for line in text.lines().filter_map(|l| l.strip_prefix("data:")) {
-        let v: serde_json::Value = serde_json::from_str(line.trim()).expect("data is JSON");
-        match v["delta"]["type"].as_str() {
-            Some("input_json_delta") => tool_input += v["delta"]["partial_json"].as_str().unwrap(),
-            Some("text_delta") => text_block += v["delta"]["text"].as_str().unwrap(),
-            _ => {}
-        }
-    }
+    let (tool_input, text_block) = sse::tool_input_and_text(&resp.body);
     assert!(
         contains(tool_input.as_bytes(), marker.as_bytes()),
         "the tool input lost its marker: {tool_input}"
@@ -238,7 +178,7 @@ fn reveal_run(kind: TargetKind, options: &[(&str, &str)]) {
         &[HOST],
         world.upstream_ca(),
         Reply::Sse {
-            chunks: stream_with(&marker),
+            chunks: sse::stream_with(&marker),
             gap: Duration::from_millis(20),
         },
     );

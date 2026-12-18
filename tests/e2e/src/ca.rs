@@ -1,8 +1,8 @@
 //! Test certificate authorities, and reading names out of certificates.
 
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -10,22 +10,44 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 /// A CA made for one test world, standing in for the public CAs real AI services use.
 pub struct TestCa {
     cn: String,
-    issuer: CertifiedIssuer<'static, KeyPair>,
+    issuer: Issuer<'static, KeyPair>,
+    pem: String,
+}
+
+fn ca_params(name: &str) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params
 }
 
 impl TestCa {
     /// A new CA whose subject (and issuer) common name is `name`.
     pub fn new(name: &str) -> TestCa {
-        let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, name);
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let key = KeyPair::generate().expect("CA key");
-        let issuer = CertifiedIssuer::self_signed(params, key).expect("CA certificate");
+        let cert = ca_params(name).self_signed(&key).expect("CA certificate");
         TestCa {
             cn: name.to_string(),
-            issuer,
+            issuer: Issuer::new(ca_params(name), key),
+            pem: cert.pem(),
         }
+    }
+
+    /// A CA made earlier by `new` and saved (`pem` and `key_pem`), named `name` (the full
+    /// tier makes its upstream CA once per container, because mitmproxy is told to trust it).
+    pub fn load(name: &str, pem: &str, key_pem: &str) -> TestCa {
+        let key = KeyPair::from_pem(key_pem).expect("CA key PEM");
+        TestCa {
+            cn: name.to_string(),
+            issuer: Issuer::new(ca_params(name), key),
+            pem: pem.to_string(),
+        }
+    }
+
+    /// The CA's private key, PEM (to save it with `pem` for `load`).
+    pub fn key_pem(&self) -> String {
+        self.issuer.key().serialize_pem()
     }
 
     /// A server certificate for `names` (DNS names, or IP addresses), signed by this CA,
@@ -49,7 +71,7 @@ impl TestCa {
 
     /// The CA certificate, PEM.
     pub fn pem(&self) -> String {
-        self.issuer.pem()
+        self.pem.clone()
     }
 
     /// The CA's common name: what `Resp::peer_cert_issuer_cn` shows for a certificate it issued.

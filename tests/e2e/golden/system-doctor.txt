@@ -1,0 +1,15 @@
+  PASS  ai-dlp 0.6.0 on linux, Python <VER>
+  PASS  proxy service running
+  PASS  routing on
+  PASS  harvest timer active
+  PASS  CA /etc/ai-dlp/ca.pem valid for <N> more day(s)
+  PASS  CA trusted system-wide
+  PASS  NODE_EXTRA_CA_CERTS set in /etc/environment
+  PASS  gitleaks <GITLEAKS-VERSION> (<GITLEAKS-PATH>)
+  PASS  OCR tools present
+  PASS  settings are valid
+  PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
+  PASS  scans run in 2 Python worker process(es) (scan-engine = auto); the Rust engine is installed: turn it on with ai-dlp engine rust
+  SKIP  no team policy or reports configured (optional: ai-dlp team)
+  PASS  live test: fake secrets sent to api.anthropic.com came back redacted
+No problems found.
