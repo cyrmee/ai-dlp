@@ -1,0 +1,9 @@
+# ai-dlp end-to-end tests
+
+Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs in `src/lib.rs`.
+
+## KNOWN_0_6_0_BUGS
+
+Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix it. Each has a test that is skipped on the python targets and runs on rust.
+
+- `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs): the unknown-content-encoding path replaces the body with a note but keeps the old content-length, so a larger original makes the upstream wait and a smaller one truncates the note.

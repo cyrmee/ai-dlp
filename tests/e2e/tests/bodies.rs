@@ -423,3 +423,41 @@ fn fayda_number_is_redacted_and_order_number_is_not_fails_without_addon() {
         fayda_number_is_redacted_and_order_number_is_not_run,
     );
 }
+
+/// The note must arrive whole whatever the original body size. 0.6.0 keeps the old
+/// content-length (core/ai_dlp.py, the undecodable-encoding branch), so this runs on the
+/// rust target only. Listed in README.md under KNOWN_0_6_0_BUGS.
+#[test]
+fn unknown_content_encoding_note_has_correct_framing() {
+    const NOTE: &[u8] = b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
+    let kind = target_or_skip!();
+    if kind != TargetKind::Rust {
+        eprintln!("skipped: 0.6.0 bug: note path keeps the old content-length");
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(18).aws_key();
+    let mut body = format!("key {key} ").into_bytes();
+    body.resize(4096, b'x');
+    let req =
+        Req::post_json(HOST, "/v1/messages", body).with_header("content-encoding", "x-unknown");
+
+    let resp = world
+        .client()
+        .try_send_trusting_within(
+            std::time::Duration::from_secs(10),
+            &[world.ca_pem().to_string()],
+            Some(HOST),
+            up.addr(),
+            req,
+        )
+        .expect("the client gets a response within 10 s");
+
+    assert_eq!(resp.status, 200);
+    let got = up.requests();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].body, NOTE, "the upstream gets exactly the note");
+    if let Some(cl) = header(&got[0], "content-length") {
+        assert_eq!(cl, NOTE.len().to_string());
+    }
+}
