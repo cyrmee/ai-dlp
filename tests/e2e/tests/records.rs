@@ -86,7 +86,7 @@ fn refused_certificate_is_recorded_and_nothing_sent_run(kind: TargetKind) {
     assert_eq!(up.requests().len(), 0, "nothing may reach the upstream");
     let events = wait_for("a rejected event", Duration::from_secs(5), || {
         let e = world.events();
-        (!e.is_empty()).then_some(e)
+        e.iter().any(|e| e["action"] == "rejected").then_some(e)
     });
     let rejected: Vec<_> = events.iter().filter(|e| e["action"] == "rejected").collect();
     assert_eq!(rejected.len(), 1, "one rejected event expected: {events:?}");
@@ -157,7 +157,12 @@ fn hang_up_after_client_hello(proxy: SocketAddr, to: SocketAddr, sni: &str) {
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut flight = [0u8; 1];
     tcp.read_exact(&mut flight).expect("the proxy's ServerHello");
-    // Dropped: closes the socket (a FIN, no alert) before the handshake finishes.
+    // Drain the rest of the flight (unread data would make the close an RST), then send a
+    // FIN: a clean close with no TLS alert, before the handshake finishes.
+    tcp.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut sink = [0u8; 4096];
+    while matches!(tcp.read(&mut sink), Ok(n) if n > 0) {}
+    tcp.shutdown(std::net::Shutdown::Write).unwrap();
     drop(tcp);
 }
 
@@ -172,11 +177,23 @@ fn three_hangups_in_two_minutes_count_as_refusal_run(kind: TargetKind) {
             .collect::<Vec<_>>()
     };
 
+    let handled = || {
+        std::fs::read_to_string(world.paths().log.join("proxy.log"))
+            .unwrap_or_default()
+            .matches("The client disconnected during the handshake")
+            .count()
+    };
     for _ in 0..2 {
         hang_up_after_client_hello(world.proxy_addr(), up.addr(), HOST);
     }
-    // Give the proxy time to see both hang-ups: two are never a refusal.
-    std::thread::sleep(Duration::from_secs(2));
+    // mitmproxy writes one "client disconnected during the handshake" line to proxy.log per
+    // hang-up, as it fails the handshake; ai-dlp's counter runs right after, in the same
+    // callback chain. Wait for both lines (then a short settle) before checking: two are
+    // never a refusal. 0.6.0 itself logs nothing for an uncounted hang-up.
+    wait_for("both hang-ups to be handled", Duration::from_secs(10), || {
+        (handled() >= 2).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(rejected().len(), 0, "two hang-ups must not be recorded");
 
     hang_up_after_client_hello(world.proxy_addr(), up.addr(), HOST);
@@ -280,7 +297,8 @@ fn request_store_skips_unidentified_account() {
     let requests = world.paths().log.join("requests");
     let stored: Vec<_> = match std::fs::read_dir(&requests) {
         Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("read {}: {e}", requests.display()),
     };
     assert_eq!(stored, Vec::<std::ffi::OsString>::new(), "something was stored");
 }
@@ -293,6 +311,10 @@ fn learned_value_is_redacted_later_without_a_rule_run(kind: TargetKind) {
     // A password with no rule of its own once it is bare: only PGPASSWORD='...' names it.
     let line = Gen::new(41).password_line();
     let value = line.split_once(" = ").unwrap().1.to_string();
+    // Control: the same shape with a value that was never learned (and no PGPASSWORD line).
+    let control_value = Gen::new(42).password_line().split_once(" = ").unwrap().1.to_string();
+    assert_ne!(control_value, value);
+    let control = format!("the value is {control_value} ok");
     let first = format!("run PGPASSWORD='{value}' psql");
     let second = format!("the value is {value} ok");
 
@@ -307,8 +329,18 @@ fn learned_value_is_redacted_later_without_a_rule_run(kind: TargetKind) {
         Req::post_json(HOST, "/v1/messages", json_body(&second)),
     );
 
+    world.client().send(
+        Some(HOST),
+        up.addr(),
+        Req::post_json(HOST, "/v1/messages", json_body(&control)),
+    );
+
     let got = up.requests();
-    assert_eq!(got.len(), 2);
+    assert_eq!(got.len(), 3);
+    assert!(
+        contains(&got[2].body, control_value.as_bytes()),
+        "control: no rule redacts a bare value, so without learning request 2 would pass it through"
+    );
     assert!(
         !contains(&got[0].body, value.as_bytes()),
         "the upstream got the key: request 1 not redacted"
