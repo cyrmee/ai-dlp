@@ -14,6 +14,8 @@ use std::os::unix::process::CommandExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
@@ -22,6 +24,18 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The unlisted name the readiness probe asks for: passed through, never inspected.
 const PROBE_NAME: &str = "unlisted-probe.example.net";
+
+/// How long one readiness probe may take (several fit in `START_TIMEOUT`).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// World folders are `<temp dir>/aidlp-e2e-*`.
+const WORLD_PREFIX: &str = "aidlp-e2e-";
+/// In a world folder: the pid of the test process that owns it.
+const OWNER_PID: &str = "owner.pid";
+/// In a world folder: the proxy's pid.
+const PROXY_PID: &str = "proxy.pid";
+/// In a world folder kept with AIDLP_E2E_KEEP=1: never removed as stale.
+const KEPT: &str = "kept";
 
 /// What a world is set up with.
 #[derive(Clone, Debug)]
@@ -53,7 +67,9 @@ impl Default for WorldConfig {
             secrets: Vec::new(),
             options: Vec::new(),
             marker_key: [7; 32],
-            gitleaks: which("gitleaks").unwrap_or_else(|| PathBuf::from("/usr/bin/gitleaks")),
+            gitleaks: which("gitleaks").unwrap_or_else(|| {
+                panic!("gitleaks not found on PATH: install it (GITLEAKS_VERSION in packaging/runtime.env)")
+            }),
         }
     }
 }
@@ -106,10 +122,20 @@ impl World {
         if kind == TargetKind::Rust {
             panic!("{RUST_SKIP}: start the test with target_or_skip!()");
         }
+        assert!(
+            !cfg.domains.is_empty() || !cfg.relay.is_empty(),
+            "WorldConfig lists no domains and no relay domains: make_ca.py cannot make a CA for nothing"
+        );
+        assert!(
+            cfg.gitleaks.is_file(),
+            "gitleaks {} does not exist (WorldConfig.gitleaks)",
+            cfg.gitleaks.display()
+        );
+        remove_stale_worlds();
         // AIDLP_E2E_KEEP=1 keeps the folder (config, logs, proxy.log) for a look after the test.
         let keep = std::env::var_os("AIDLP_E2E_KEEP").is_some_and(|v| v == "1");
         let dir = tempfile::Builder::new()
-            .prefix("aidlp-e2e-")
+            .prefix(WORLD_PREFIX)
             .disable_cleanup(keep)
             .tempdir()
             .expect("world folder");
@@ -117,6 +143,11 @@ impl World {
             eprintln!("world folder kept: {}", dir.path().display());
         }
         let root = dir.path().to_path_buf();
+        // Who owns the folder: once that process is gone, the next world removes it.
+        fs::write(root.join(OWNER_PID), std::process::id().to_string()).expect("owner.pid");
+        if keep {
+            fs::write(root.join(KEPT), "").expect("kept marker");
+        }
         let paths = WorldPaths {
             etc: root.join("etc"),
             state: root.join("state"),
@@ -157,8 +188,11 @@ impl World {
         fs::write(&upstream_ca_file, upstream_ca.pem()).expect("upstream CA file");
 
         let env = proxy_env(&root, &paths, &cfg);
-        let make_ca = Command::new(PYTHON)
-            .arg("-I")
+        let mut make_ca = Command::new(PYTHON);
+        without_inherited_ai_dlp_env(&mut make_ca);
+        let make_ca = make_ca
+            // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
+            .args(["-I", "-B"])
             .arg(checkout().join("core/make_ca.py"))
             .arg(paths.etc.join("domains.txt"))
             .arg(&paths.state)
@@ -181,7 +215,7 @@ impl World {
             .first()
             .or(cfg.relay.first())
             .cloned()
-            .unwrap_or_default();
+            .expect("a listed name (checked above)");
         let probe = FakeUpstream::start(
             Ipv4Addr::LOCALHOST,
             &[PROBE_NAME, listed.as_str()],
@@ -193,12 +227,14 @@ impl World {
         let proxy = loop {
             tries += 1;
             let mut proxy = ProxyProcess::spawn(kind, &root, &paths, &upstream_ca_file, &env);
+            fs::write(root.join(PROXY_PID), proxy.child.id().to_string()).expect("proxy.pid");
             let client = Client::new(proxy.addr, vec![ca_pem.clone()]);
             let ready = || match kind {
                 TargetKind::Python => {
                     // Passed through untouched: the addon is loaded and deciding by SNI.
                     let req = Req::get(PROBE_NAME, "/ready");
-                    let resp = client.try_send_trusting(
+                    let resp = client.try_send_trusting_within(
+                        PROBE_TIMEOUT,
                         &[upstream_ca.pem()],
                         Some(PROBE_NAME),
                         probe.addr(),
@@ -214,8 +250,15 @@ impl World {
                 }
                 _ => {
                     let req = Req::get(&listed, "/ready");
+                    let world_ca = [ca_pem.clone()];
                     client
-                        .try_send(Some(&listed), probe.addr(), req)
+                        .try_send_trusting_within(
+                            PROBE_TIMEOUT,
+                            &world_ca,
+                            Some(&listed),
+                            probe.addr(),
+                            req,
+                        )
                         .map(|_| ())
                 }
             };
@@ -280,6 +323,11 @@ impl World {
             "without the addon the test failed, but not on the expected check {expected:?}: {message}"
         );
         eprintln!("as expected, without the addon the test failed: {message}");
+    }
+
+    /// The proxy's process id.
+    pub fn proxy_pid(&self) -> u32 {
+        self.proxy.child.id()
     }
 
     /// Where the proxy listens (127.0.0.1).
@@ -423,24 +471,116 @@ fn proxy_env(root: &Path, paths: &WorldPaths, cfg: &WorldConfig) -> Vec<(String,
     ]
 }
 
-unsafe extern "C" {
-    fn getuid() -> u32;
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 fn own_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { getuid() }
+    unsafe { libc::getuid() }
 }
-
-const SIGTERM: i32 = 15;
-const SIGKILL: i32 = 9;
 
 /// Signals every process in the group `pgid` (the proxy and what it started).
 fn kill_group(pgid: u32, sig: i32) {
     // SAFETY: kill(2) with a negative pid signals a process group; no memory is involved.
     unsafe {
-        kill(-(pgid as i32), sig);
+        libc::kill(-(pgid as i32), sig);
+    }
+}
+
+/// Whether process `pid` exists (it may belong to another user).
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Removes world folders left by test processes that are gone (killed before their
+/// worlds were dropped: Ctrl-C, a timeout). They hold a CA key and a marker key. A proxy
+/// still running for such a folder (one started before proxies died with their test
+/// process) is killed first. Folders of live test processes, kept folders
+/// (AIDLP_E2E_KEEP=1) and other users' folders are left alone. `World::start` calls it.
+pub fn remove_stale_worlds() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let me = own_uid();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let named = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(WORLD_PREFIX);
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        use std::os::unix::fs::MetadataExt;
+        if !named || !meta.is_dir() || meta.uid() != me || dir.join(KEPT).exists() {
+            continue;
+        }
+        let pid_in = |file: &str| {
+            fs::read_to_string(dir.join(file))
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+        };
+        match pid_in(OWNER_PID) {
+            Some(owner) if alive(owner) => continue,
+            Some(_) => {}
+            // Being set up right now (owner.pid is written first thing), or from before
+            // owner.pid existed: only an old one is stale.
+            None => {
+                let old = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if !old {
+                    continue;
+                }
+            }
+        }
+        if let Some(proxy) = pid_in(PROXY_PID) {
+            let confdir = format!("confdir={}", dir.join("state").display());
+            let ours = fs::read(format!("/proc/{proxy}/cmdline"))
+                .is_ok_and(|c| c.split(|b| *b == 0).any(|arg| arg == confdir.as_bytes()));
+            if ours {
+                // SAFETY: kill(2) on a pid just checked to be this folder's proxy.
+                unsafe { libc::kill(proxy, libc::SIGKILL) };
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Spawns `cmd` from a thread that lives as long as the test process. The proxy is told
+/// to die with its parent (PR_SET_PDEATHSIG), and Linux sends that signal when the
+/// *thread* that forked it ends: from a test's own thread, the proxy would die when that
+/// test's thread ends, even if its World was moved elsewhere and is still alive. From
+/// this thread it dies only with the test process (Ctrl-C, a timeout, SIGKILL).
+fn spawn_from_keeper_thread(cmd: Command) -> std::io::Result<Child> {
+    type Job = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static KEEPER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    let keeper = KEEPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("e2e-proxy-parent".into())
+            .spawn(move || {
+                // Never ends: the sender lives in a static.
+                for (mut cmd, reply) in rx {
+                    let _ = reply.send(cmd.spawn());
+                }
+            })
+            .expect("proxy parent thread");
+        tx
+    });
+    let (tx, rx) = mpsc::channel();
+    keeper.send((cmd, tx)).expect("proxy parent thread");
+    rx.recv().expect("proxy parent thread")
+}
+
+/// Strips `AI_DLP_*` variables this test process inherited: the world sets its own.
+fn without_inherited_ai_dlp_env(cmd: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("AI_DLP_") {
+            cmd.env_remove(name);
+        }
     }
 }
 
@@ -498,10 +638,22 @@ impl ProxyProcess {
         if kind == TargetKind::Python {
             cmd.arg("-s").arg(checkout().join("core/ai_dlp.py"));
         }
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("AI_DLP_") {
-                cmd.env_remove(name);
-            }
+        without_inherited_ai_dlp_env(&mut cmd);
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the closure runs between fork and exec and only makes async-signal-safe
+        // system calls (prctl, getppid); it allocates nothing.
+        unsafe {
+            cmd.pre_exec(move || {
+                // Killed the moment the test process dies, however it dies.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The test process died before prctl took effect: do not run orphaned.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
         }
         cmd.envs(env.iter().cloned())
             .current_dir(root)
@@ -509,9 +661,7 @@ impl ProxyProcess {
             .stdout(out.try_clone().expect("proxy.log"))
             .stderr(out)
             .process_group(0);
-        let child = cmd
-            .spawn()
-            .unwrap_or_else(|e| panic!("start mitmdump: {e}"));
+        let child = spawn_from_keeper_thread(cmd).unwrap_or_else(|e| panic!("start mitmdump: {e}"));
         ProxyProcess {
             child,
             addr,
@@ -565,7 +715,7 @@ impl ProxyProcess {
 impl Drop for ProxyProcess {
     fn drop(&mut self) {
         let pgid = self.child.id();
-        kill_group(pgid, SIGTERM);
+        kill_group(pgid, libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -574,7 +724,7 @@ impl Drop for ProxyProcess {
             std::thread::sleep(Duration::from_millis(50));
         }
         // Whatever is left of the group (scan workers, gitleaks), and the proxy if it hung.
-        kill_group(pgid, SIGKILL);
+        kill_group(pgid, libc::SIGKILL);
         let _ = self.child.wait();
     }
 }

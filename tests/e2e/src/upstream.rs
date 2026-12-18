@@ -42,7 +42,10 @@ pub struct Recorded {
     pub path: String,
     pub version: Version,
     pub headers: HeaderMap,
+    /// The body as far as it arrived.
     pub body: Vec<u8>,
+    /// Why the body could not be read to its end (the request was cut off), if it could not.
+    pub body_error: Option<String>,
 }
 
 /// A TLS server for some names, recording every request. Stops when dropped.
@@ -87,7 +90,11 @@ impl FakeUpstream {
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        let Ok((tcp, _)) = accepted else { continue };
+                        let Ok((tcp, _)) = accepted else {
+                            // Out of file descriptors, say: wait instead of spinning.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
                         connections.spawn(serve(acceptor.clone(), tcp, shared.clone()));
                     }
                     Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -107,8 +114,25 @@ impl FakeUpstream {
         self.addr
     }
 
-    /// Every request received so far, in order of arrival.
+    /// Every request received so far, in order of arrival. Panics if a body was cut off:
+    /// a test that only checks that a value is absent must not pass on half a request.
+    /// (`requests_as_received` returns those too.)
     pub fn requests(&self) -> Vec<Recorded> {
+        let all = self.requests_as_received();
+        if let Some(cut) = all.iter().find(|r| r.body_error.is_some()) {
+            panic!(
+                "the upstream got a cut-off body for {} {} after {} bytes: {}",
+                cut.method,
+                cut.path,
+                cut.body.len(),
+                cut.body_error.as_deref().unwrap_or_default()
+            );
+        }
+        all
+    }
+
+    /// Every request received so far, cut-off bodies included (see `Recorded::body_error`).
+    pub fn requests_as_received(&self) -> Vec<Recorded> {
         self.recorded.lock().unwrap().clone()
     }
 }
@@ -150,12 +174,22 @@ async fn serve(acceptor: TlsAcceptor, tcp: tokio::net::TcpStream, shared: Shared
 
 async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<Body>, Infallible> {
     let upgrade = matches!(*shared.reply, Reply::WsEcho).then(|| hyper::upgrade::on(&mut req));
-    let (parts, body) = req.into_parts();
-    let body = body
-        .collect()
-        .await
-        .map(|b| b.to_bytes().to_vec())
-        .unwrap_or_default();
+    let (parts, mut incoming) = req.into_parts();
+    let (mut body, mut body_error) = (Vec::new(), None);
+    while let Some(frame) = incoming.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    body.extend_from_slice(&data);
+                }
+            }
+            Err(e) => {
+                body_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    let cut_off = body_error.is_some();
     shared.recorded.lock().unwrap().push(Recorded {
         method: parts.method.to_string(),
         path: parts
@@ -166,7 +200,15 @@ async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<B
         version: parts.version,
         headers: parts.headers.clone(),
         body,
+        body_error,
     });
+    if cut_off {
+        return Ok(respond(
+            400,
+            "text/plain",
+            full(b"request body cut off".to_vec()),
+        ));
+    }
     Ok(match &*shared.reply {
         Reply::Json(body) => respond(200, "application/json", full(body.clone())),
         Reply::Status(code) => respond(*code, "", full(Vec::new())),

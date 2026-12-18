@@ -17,6 +17,9 @@ pub mod target;
 pub mod upstream;
 pub mod world;
 
+/// The `http` crate's `Version` and `HeaderMap` (hyper re-exports them). Tests use
+/// `aidlp_e2e::{Version, HeaderMap}` (or the same names from `client`); the crate does not
+/// depend on `http` directly.
 pub use hyper::{HeaderMap, Version};
 
 use std::sync::OnceLock;

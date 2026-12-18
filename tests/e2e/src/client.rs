@@ -111,7 +111,7 @@ impl Client {
 
     /// Like `send`, with the error (refused certificate, closed connection, timeout) as a value.
     pub fn try_send(&self, sni: Option<&str>, to: SocketAddr, req: Req) -> Result<Resp, String> {
-        self.exchange(&self.roots, sni, to, req)
+        self.exchange(REQUEST_TIMEOUT, &self.roots, sni, to, req)
     }
 
     /// Like `send`, trusting `roots` instead of the world's CA (passthrough checks).
@@ -134,11 +134,24 @@ impl Client {
         to: SocketAddr,
         req: Req,
     ) -> Result<Resp, String> {
-        self.exchange(roots, sni, to, req)
+        self.exchange(REQUEST_TIMEOUT, roots, sni, to, req)
+    }
+
+    /// Like `try_send_trusting`, giving up after `timeout` instead of `REQUEST_TIMEOUT`.
+    pub fn try_send_trusting_within(
+        &self,
+        timeout: Duration,
+        roots: &[String],
+        sni: Option<&str>,
+        to: SocketAddr,
+        req: Req,
+    ) -> Result<Resp, String> {
+        self.exchange(timeout, roots, sni, to, req)
     }
 
     fn exchange(
         &self,
+        timeout: Duration,
         roots: &[String],
         sni: Option<&str>,
         to: SocketAddr,
@@ -147,9 +160,9 @@ impl Client {
         let config = tls_config(roots, sni.is_some(), req.version)?;
         let fut = exchange(self.proxy, config, sni.map(str::to_string), to, req);
         rt().block_on(async {
-            tokio::time::timeout(REQUEST_TIMEOUT, fut)
+            tokio::time::timeout(timeout, fut)
                 .await
-                .map_err(|_| "timed out".to_string())?
+                .map_err(|_| format!("timed out after {timeout:?}"))?
         })
     }
 }
