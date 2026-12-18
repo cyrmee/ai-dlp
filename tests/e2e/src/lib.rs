@@ -14,6 +14,7 @@ pub mod ca;
 pub mod client;
 pub mod cmd;
 pub mod fingerprint;
+pub mod fixtures;
 pub mod gen;
 pub mod target;
 pub mod upstream;
