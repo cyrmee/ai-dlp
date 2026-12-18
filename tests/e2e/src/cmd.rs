@@ -27,6 +27,29 @@ pub struct CmdOut {
     pub stderr: String,
 }
 
+/// Why the commands do not run on the rust target yet: [`Cli`] runs core/aidlp_tool.py, the
+/// 0.6.0 tool, so on rust it would test the old commands and pass falsely.
+pub const RUST_CLI_SKIP: &str =
+    "phase 4: the commands are ported then (until then Cli runs the 0.6.0 tool, core/aidlp_tool.py)";
+
+/// A [`Cli`] for `world`; on the rust target (until phase 4) prints why and returns from the
+/// calling test instead (see `target::skip`):
+///
+/// ```text
+/// let cli = aidlp_e2e::cli_or_skip!(&world);
+/// ```
+#[macro_export]
+macro_rules! cli_or_skip {
+    ($world:expr) => {{
+        let world: &$crate::world::World = $world;
+        if world.kind() == $crate::target::TargetKind::Rust {
+            $crate::target::skip($crate::cmd::RUST_CLI_SKIP);
+            return;
+        }
+        $crate::cmd::Cli::new(world)
+    }};
+}
+
 /// Runs the `ai-dlp` subcommands against one world.
 pub struct Cli {
     tool: PathBuf,
@@ -40,7 +63,12 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Panics on the rust target: start with [`cli_or_skip!`](crate::cli_or_skip) instead.
     pub fn new(world: &World) -> Cli {
+        assert!(
+            world.kind() != TargetKind::Rust,
+            "{RUST_CLI_SKIP}: use cli_or_skip!()"
+        );
         let paths = world.paths();
         let root = paths
             .etc

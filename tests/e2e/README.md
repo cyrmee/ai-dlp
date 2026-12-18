@@ -124,6 +124,31 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 - `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs).
 - `options_change_applies_to_a_repeated_body` (tests/config.rs).
 
+## Adding the rust target (phase 2)
+
+Today the harness assumes mitmdump and Python in the places below. Each one must change, or be honoured by the Rust proxy, when `AIDLP_E2E_TARGET=rust` starts running tests. `World::start` refuses rust until then (src/world.rs:123).
+
+- **The launch.** `ProxyProcess::spawn` (src/world.rs:619-686) hard-codes mitmdump's command line: `--mode regular`, the listen host and port, `confdir`, `upstream_cert=false`, `ssl_verify_upstream_trusted_ca` and `-s core/ai_dlp.py`. The Rust proxy needs:
+  - an explicit-proxy CONNECT listener on a port it is given, on 127.0.0.1, which logs `listening at <addr>` (see "Log contracts");
+  - a way to trust an extra upstream CA (the fake upstreams' CA);
+  - the same `AI_DLP_*` variables as `proxy_env` (src/world.rs:452-487), including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`.
+
+  The CONNECT front-end and the extra upstream trust are test-only features. Under the design's rule, a packaged build must make them impossible to enable, not merely off by default.
+- **The world's CA.** It comes from core/make_ca.py, run with `target::python()`, in mitmproxy's confdir layout (src/world.rs:191-210). The harness therefore needs Python for this until phase 4, and it breaks at phase 9, when core/ goes.
+- **Finding the proxy by its command line.** Two places look for `confdir=<state>` in /proc/PID/cmdline:
+  - stale-world cleanup (src/world.rs:554-562);
+  - `proxies_for` (tests/interrupt.rs:108-126).
+
+  Until the Rust proxy's command line names its state folder in a way they can match, tests/interrupt.rs skips on rust with "phase 2: proxy detection by confdir".
+- **The readiness probe.** `World::start` (src/world.rs:266-272) matches on all three targets. Python and Rust use the pass-through probe: an unlisted name must come back with the upstream's own certificate. python-no-addon uses the intercepted probe.
+- **The no-addon twins.** They always run mitmdump without the addon (`World::expect_fails_without_addon`, src/world.rs:314-335), so mitmproxy stays a prerequisite on every target.
+- **The commands.** `Cli` runs core/aidlp_tool.py, the 0.6.0 tool (src/cmd.rs:107). `cli_or_skip!` (src/cmd.rs:42) skips on rust with a "phase 4" reason, so the old tool cannot pass for the Rust commands. Phase 4 points `Cli` at the Rust commands.
+- **Buffered bodies.** `system_proxy_restart_keeps_traffic_safe` (tests/system.rs:609) assumes the proxy buffers an inspected request body before it forwards anything. This is a requirement on the Rust proxy: a streamed body would leak its unscanned start when the proxy is killed.
+- **The full tier.** container/run.sh has two mitmproxy-specific steps, and both need a Rust equivalent:
+  - it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp to trust the fake service's CA (container/run.sh:117-118);
+  - `AIDLP_E2E_NO_SCAN=1` patches the installed /etc/ai-dlp/ai_dlp.py (container/run.sh:123-131).
+- **An entry gate.** A test that multiplexes several h2 streams on one connection must be added before the Rust proxy counts as covered (see "Not covered").
+
 ## Not covered
 
 - Several h2 streams multiplexed on ONE connection. The client opens one connection per request, so h2 is pinned per request and for a body split across frames, not for interleaved streams. To be added in phase 2.
@@ -135,55 +160,95 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 
 ## Last run
 
-2026-12-18, mitmproxy 12.3.1, gitleaks 8.30.1 (the pinned version), checkout at commit c2a89b2 plus this README.
+2026-12-19, the final-review fix wave, checkout at the commit of this README. Each block below has 15 lines: the unit tests, the two bin targets (empty), the 11 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
 
-Unprivileged, `cargo test --locked` (the 15 unit tests, then the 11 test files in alphabetical order: bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal; the empty lines are the bin and doc-test targets). The ignored ones are the no-addon twins, and the 7 full-tier tests in system.rs:
+Reference stack, `AIDLP_E2E_STRICT=1 container/run-unprivileged.sh test --locked` (Python 3.12.3, mitmproxy 12.2.3, gitleaks 8.30.1 release binary, tesseract and ImageMagick present, so the OCR test ran). Under strict mode the only skips were the expected ones, the two "0.6.0 bug:" tests:
 
 ```
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 11 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 3.20s
-test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.63s
-test result: ok. 6 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.81s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.50s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 173.32s
-test result: ok. 8 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 25.55s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.05s
-test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 3.32s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 11 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 3.97s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 6.60s
+test result: ok. 6 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 3.04s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.71s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 513.39s
+test result: ok. 8 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 18.36s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.25s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.56s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.38s
 test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.44s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.23s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-No-addon twins, `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored` (the twins pass by failing inside; system.rs shows 7 passed because its tests skip outside a container):
+Reference stack, twins, `AIDLP_E2E_STRICT=1 AIDLP_E2E_TARGET=python-no-addon container/run-unprivileged.sh test --locked -- --ignored`. The twins pass by failing inside. system.rs shows 7 passed because its tests skip outside a container:
 
 ```
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 2.46s
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.24s
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.65s
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.37s
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 21.65s
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.48s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 2.30s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.37s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.37s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.42s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 31.27s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.77s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 13.16s
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.15s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 12.63s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.09s
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.11s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.10s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-Full tier, `container/run.sh`, 7 passed, 0 failed on each platform:
+This machine, `cargo test --locked` (Arch Linux: Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1, tesseract and ImageMagick present):
 
-- ubuntu:24.04 with ai-dlp_0.6.0-1_amd64.deb: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.09s`
-- fedora:43 with ai-dlp-0.6.0-1.x86_64.rpm: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.94s`
-- debian:12 with ai-dlp_0.6.0-1_amd64.deb: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.04s`, run with `AIDLP_E2E_DEBIAN_MIRROR=http://ftp.de.debian.org/debian` (the default deb.debian.org is very slow from the machine this was run on).
+```
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 2.98s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.95s
+test result: ok. 6 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.41s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.49s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 175.97s
+test result: ok. 8 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 25.34s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.21s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 3.49s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.21s
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.26s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
 
-`cargo fmt --check` is clean. No containers were left (`podman ps -a` empty) and no mitmdump was running afterwards.
+This machine, twins, `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`:
+
+```
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 2.27s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.16s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.40s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.25s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 22.91s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.76s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 12.64s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.14s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.08s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Full tier, `container/run.sh`, 7 passed and 0 failed on each platform:
+
+- ubuntu:24.04 with ai-dlp_0.6.0-1_amd64.deb, in this fix wave: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.17s`
+- fedora:43 with ai-dlp-0.6.0-1.x86_64.rpm, at commit c2a89b2 (before this wave): `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.94s`
+- debian:12 with ai-dlp_0.6.0-1_amd64.deb, also at c2a89b2: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.04s`. That run used `AIDLP_E2E_DEBIAN_MIRROR=http://ftp.de.debian.org/debian`, for a machine that cannot reach deb.debian.org quickly.
+
+Also clean: `cargo fmt --check`, `cargo clippy --locked --tests --bins` and shellcheck `-S warning` on container/*.sh. No containers were left (`podman ps -a` empty) and no mitmdump was running afterwards.
 
 ## Full tier (tests/system.rs)
 

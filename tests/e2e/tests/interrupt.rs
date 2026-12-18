@@ -1,6 +1,7 @@
 //! A run killed mid-test (Ctrl-C, a CI or tool timeout) leaves no proxy running, and the
 //! next run removes the folder it left (it holds the CA key and the marker key).
 
+use aidlp_e2e::target::{skip, TargetKind};
 use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{World, WorldConfig};
 use std::io::{BufRead, BufReader, Write};
@@ -13,6 +14,12 @@ const HELPER_ENV: &str = "AIDLP_E2E_INTERRUPT_HELPER";
 #[test]
 fn interrupted_run_leaves_no_proxy_and_no_keys() {
     let kind = target_or_skip!();
+    if kind == TargetKind::Rust {
+        // `proxies_for` finds the proxy by mitmdump's `confdir=<state>` argument; the Rust
+        // proxy's command line will not have it.
+        skip("phase 2: proxy detection by confdir");
+        return;
+    }
     // This same test binary, running only the helper below: it starts a world and waits.
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([

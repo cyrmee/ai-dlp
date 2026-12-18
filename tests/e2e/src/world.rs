@@ -230,38 +230,45 @@ impl World {
             let mut proxy = ProxyProcess::spawn(kind, &root, &paths, &upstream_ca_file, &env);
             fs::write(root.join(PROXY_PID), proxy.child.id().to_string()).expect("proxy.pid");
             let client = Client::new(proxy.addr, vec![ca_pem.clone()]);
-            let ready = || match kind {
-                TargetKind::Python => {
-                    // Passed through untouched: the addon is loaded and deciding by SNI.
-                    let req = Req::get(PROBE_NAME, "/ready");
-                    let resp = client.try_send_trusting_within(
+            // Passed through untouched: the proxy decides by SNI (on python: the addon is loaded).
+            let passed_through = || {
+                let req = Req::get(PROBE_NAME, "/ready");
+                let resp = client.try_send_trusting_within(
+                    PROBE_TIMEOUT,
+                    &[upstream_ca.pem()],
+                    Some(PROBE_NAME),
+                    probe.addr(),
+                    req,
+                )?;
+                if resp.peer_cert_issuer_cn != upstream_ca.cn() {
+                    return Err(format!(
+                        "probe intercepted (issuer {:?})",
+                        resp.peer_cert_issuer_cn
+                    ));
+                }
+                Ok(())
+            };
+            // Intercepted with the world's CA and answered: mitmdump without the addon
+            // intercepts every name, and decides nothing by SNI.
+            let intercepted = || {
+                let req = Req::get(&listed, "/ready");
+                let world_ca = [ca_pem.clone()];
+                client
+                    .try_send_trusting_within(
                         PROBE_TIMEOUT,
-                        &[upstream_ca.pem()],
-                        Some(PROBE_NAME),
+                        &world_ca,
+                        Some(&listed),
                         probe.addr(),
                         req,
-                    )?;
-                    if resp.peer_cert_issuer_cn != upstream_ca.cn() {
-                        return Err(format!(
-                            "probe intercepted (issuer {:?})",
-                            resp.peer_cert_issuer_cn
-                        ));
-                    }
-                    Ok(())
-                }
-                _ => {
-                    let req = Req::get(&listed, "/ready");
-                    let world_ca = [ca_pem.clone()];
-                    client
-                        .try_send_trusting_within(
-                            PROBE_TIMEOUT,
-                            &world_ca,
-                            Some(&listed),
-                            probe.addr(),
-                            req,
-                        )
-                        .map(|_| ())
-                }
+                    )
+                    .map(|_| ())
+            };
+            let ready = || match kind {
+                TargetKind::Python => passed_through(),
+                // The Rust proxy decides by SNI as 0.6.0 does (unreachable until phase 2:
+                // `start` refuses rust above).
+                TargetKind::Rust => passed_through(),
+                TargetKind::PythonNoAddon => intercepted(),
             };
             match proxy.wait_ready(ready) {
                 Ok(()) => break proxy,
