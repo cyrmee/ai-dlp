@@ -4254,6 +4254,83 @@ class RulesFileTests(unittest.TestCase):
         self.assertGreater(len(rules), 100)
         self.assertEqual(sorted(rules & bound), [])
 
+    def test_every_free_name_is_defined(self):
+        """Every global name ai_dlp.py reads, at any depth, is bound in it, a builtin, or a
+        rule in the rules in use: a well-formed rules file that lacks a name fails here, not
+        with a NameError when the name is first used. (Simplified scoping: a name bound
+        anywhere inside a function, or in a class body, is taken as local to it.)"""
+        import ast
+        import builtins
+        tree = ast.parse((ROOT / "ai_dlp.py").read_text(encoding="utf-8"))
+        scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                  ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+        def bound_in(node, top):
+            """Names bound by node's own code (all nested code too unless top)."""
+            out = set()
+            stack = list(ast.iter_child_nodes(node))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                a = node.args
+                out |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg] if x}
+            while stack:
+                n = stack.pop()
+                if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                    out.add(n.id)
+                elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                    out |= {(a.asname or a.name).split(".")[0] for a in n.names}
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    out.add(n.name)
+                elif isinstance(n, ast.ExceptHandler) and n.name:
+                    out.add(n.name)
+                elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+                    out.add(n.name)
+                if top and isinstance(n, scopes):
+                    continue
+                stack.extend(ast.iter_child_nodes(n))
+            return out
+
+        module = bound_in(tree, True)
+        module |= {g for n in ast.walk(tree) if isinstance(n, ast.Global) for g in n.names}
+        known = module | set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__spec__", "__builtins__"}
+        free = set()
+
+        def visit(node, local):
+            if isinstance(node, scopes):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    for d in node.decorator_list:          # run in the enclosing scope
+                        visit(d, local)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    for d in node.args.defaults + [d for d in node.args.kw_defaults if d]:
+                        visit(d, local)
+                declared = {g for n in ast.walk(node) if isinstance(n, ast.Global) for g in n.names}
+                local = local | (bound_in(node, False) - declared)
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+                    body = [node.elt] + node.generators
+                elif isinstance(node, ast.DictComp):
+                    body = [node.key, node.value] + node.generators
+                elif isinstance(node, ast.ClassDef):
+                    body = node.bases + [k.value for k in node.keywords] + node.body
+                elif isinstance(node, ast.Lambda):
+                    body = [node.body]
+                else:
+                    body = node.body
+                for n in body:
+                    visit(n, local)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local | known:
+                free.add(node.id)
+            for field, value in ast.iter_fields(node):
+                if field in ("annotation", "returns"):     # not evaluated (from __future__ import annotations)
+                    continue
+                for child in value if isinstance(value, list) else [value]:
+                    if isinstance(child, ast.AST):
+                        visit(child, local)
+
+        visit(tree, frozenset())
+        rules = set(dlp.load_rules(dlp.RULES_DIR))
+        self.assertGreater(len(free & rules), 100)          # the rules are found as free names
+        self.assertEqual(sorted(free - rules), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
