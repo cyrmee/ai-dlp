@@ -208,11 +208,9 @@ async fn exchange(
         return Err(format!("CONNECT {to} refused: {status_line}"));
     }
 
-    // The name the certificate is checked against: the SNI, else the Host, else the address.
-    let verify_name = sni
-        .clone()
-        .or_else(|| req.host().map(str::to_string))
-        .unwrap_or_else(|| to.ip().to_string());
+    // The name the certificate is checked against: the SNI, else (an app that connects by
+    // address and sends no name) the address.
+    let verify_name = sni.clone().unwrap_or_else(|| to.ip().to_string());
     let server_name = ServerName::try_from(verify_name.clone())
         .map_err(|e| format!("server name {verify_name:?}: {e}"))?;
     let tls = TlsConnector::from(Arc::new(config))
