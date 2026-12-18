@@ -32,6 +32,9 @@ pub enum Reply {
     Status(u16),
     /// A WebSocket (HTTP/1.1 upgrade) that sends back every text and binary message.
     WsEcho,
+    /// Like `WsEcho`, but the upstream first sends this text frame of its own, before
+    /// anything arrives from the client.
+    WsPush(String),
 }
 
 /// One request as the upstream received it.
@@ -173,7 +176,8 @@ async fn serve(acceptor: TlsAcceptor, tcp: tokio::net::TcpStream, shared: Shared
 }
 
 async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<Body>, Infallible> {
-    let upgrade = matches!(*shared.reply, Reply::WsEcho).then(|| hyper::upgrade::on(&mut req));
+    let upgrade = matches!(*shared.reply, Reply::WsEcho | Reply::WsPush(_))
+        .then(|| hyper::upgrade::on(&mut req));
     let (parts, mut incoming) = req.into_parts();
     let (mut body, mut body_error) = (Vec::new(), None);
     while let Some(frame) = incoming.frame().await {
@@ -213,7 +217,18 @@ async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<B
         Reply::Json(body) => respond(200, "application/json", full(body.clone())),
         Reply::Status(code) => respond(*code, "", full(Vec::new())),
         Reply::Sse { chunks, gap } => respond(200, "text/event-stream", sse(chunks.clone(), *gap)),
-        Reply::WsEcho => ws_echo(&parts.headers, upgrade.expect("upgrade handle"), &shared),
+        Reply::WsEcho => ws_echo(
+            &parts.headers,
+            upgrade.expect("upgrade handle"),
+            &shared,
+            None,
+        ),
+        Reply::WsPush(text) => ws_echo(
+            &parts.headers,
+            upgrade.expect("upgrade handle"),
+            &shared,
+            Some(text.clone()),
+        ),
     })
 }
 
@@ -252,6 +267,7 @@ fn ws_echo(
     headers: &HeaderMap,
     upgrade: hyper::upgrade::OnUpgrade,
     shared: &Shared,
+    push: Option<String>,
 ) -> Response<Body> {
     let wants = headers
         .get("upgrade")
@@ -268,6 +284,15 @@ fn ws_echo(
         let Ok(upgraded) = upgrade.await else { return };
         let mut ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+        if let Some(text) = push {
+            if ws
+                .send(tokio_tungstenite::tungstenite::Message::text(text))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
         while let Some(Ok(msg)) = ws.next().await {
             if msg.is_text() || msg.is_binary() {
                 if ws.send(msg).await.is_err() {

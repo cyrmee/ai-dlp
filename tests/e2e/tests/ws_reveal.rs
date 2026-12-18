@@ -24,11 +24,13 @@ const HOST: &str = "api.anthropic.com";
 const WAIT: Duration = Duration::from_secs(10);
 
 fn setup(kind: TargetKind, options: &[(&str, &str)], reply: Reply) -> (World, FakeUpstream) {
-    let mut cfg = WorldConfig::default();
-    cfg.options = options
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let cfg = WorldConfig {
+        options: options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..Default::default()
+    };
     let world = World::start(kind, cfg);
     let up = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
@@ -213,12 +215,16 @@ fn reveal_run(kind: TargetKind, options: &[(&str, &str)]) {
     // The first request (to learn the marker) gets JSON; the stream needs the marker, so
     // the upstream is started twice: one for each.
     let world = {
-        let mut cfg = WorldConfig::default();
-        cfg.options = options
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        World::start(kind, cfg)
+        World::start(
+            kind,
+            WorldConfig {
+                options: options
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            },
+        )
     };
     let first = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
@@ -283,5 +289,24 @@ fn ws_binary_frame_with_key_is_redacted_fails_without_addon() {
     World::expect_fails_without_addon(
         "the upstream got the key",
         ws_binary_frame_with_key_is_redacted_run,
+    );
+}
+
+/// Server frames are never scanned: the upstream pushes a frame holding a key of its own
+/// and the client gets it byte for byte, with no WS event. No no-addon twin: this holds
+/// without the addon too.
+#[test]
+fn ws_server_frame_is_not_scanned() {
+    let key = Gen::new(53).aws_key();
+    let pushed = format!("{{\"server\":\"key {key} here\"}}");
+    let (world, up) = setup(target_or_skip!(), &[], Reply::WsPush(pushed.clone()));
+    let mut ws = world.client().websocket(HOST, up.addr(), "/v1/realtime");
+
+    let got = ws.recv(WAIT).expect("the upstream pushes a frame");
+
+    assert_eq!(got, WsMsg::Text(pushed), "the server frame is untouched");
+    assert!(
+        world.events().iter().all(|e| e["method"] != "WS"),
+        "a server frame leaves no WS event"
     );
 }
