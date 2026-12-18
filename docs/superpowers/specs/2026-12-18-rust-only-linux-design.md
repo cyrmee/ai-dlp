@@ -1,6 +1,6 @@
-# Rust-only ai-dlp on Linux: design
+# Rust-only ai-dlp (Linux first, then macOS and Windows): design
 
-Date: 2026-12-18. Status: draft for approval.
+Date: 2026-12-18. Status: approved 2026-12-18.
 
 ## Intent
 
@@ -31,7 +31,7 @@ Measure of success: an existing Linux user upgrades and sees no difference, exce
 
 ## Non-goals
 
-- macOS and Windows. They keep today's mitmproxy-based packages, with the Rust engine as a PyO3 module, unchanged, until their capture (network extension, WinDivert) is ported in a later project.
+- macOS and Windows in the first release. Until their phases (7 and 8) land, they keep today's mitmproxy-based packages, with the Rust engine as a PyO3 module. The end state is still all Rust on every platform.
 - QUIC/HTTP3 interception. The firewall keeps rejecting UDP 443, as today.
 - New detection rules or features. Anything new waits until after the switch.
 - Replacing gitleaks, tesseract or poppler. They stay external programs, as today.
@@ -171,6 +171,20 @@ Today, whatever the Rust engine declines or fails on is scanned by Python. Witho
    - Downgrading to 0.6.x keeps working. The Rust version keeps every file name and format 0.6.x reads: the CA files in `/var/lib/ai-dlp` (including `mitmproxy-ca.pem`), `marker.key`, learned secrets, options, lists and the request store. It adds no option 0.6.x would reject.
    - The release notes give a measured memory comparison against 0.6.0.
 
+7. **macOS in Rust.**
+   - Capture without mitmproxy: a Rust redirector on Apple's network extension. mitmproxy's own `mitmproxy_rs` redirector (MIT) is the starting point to study or reuse.
+   - Then the same `ai-dlp` binary, with launchd and the keychain as today.
+   - The `.pkg` ships no Python.
+8. **Windows in Rust.**
+   - Capture with WinDivert from Rust, as mitmproxy's local mode does today.
+   - Then the same binary, run as a SYSTEM service, with the machine certificate store.
+   - The `.msi` ships no Python.
+9. **Delete Python.**
+   - Remove `core/*.py`, the PyO3 feature, the Python tests and the Python parts of CI.
+   - The outside-in suite and the saved engine results remain the reference.
+
+Phases 7 and 8 get their own designs once Linux has shipped. Their capture layers are new work, and their CI-only testing needs its own plan.
+
 ## Commands and settings that only made sense with Python (my call)
 
 `scan-engine` (any value) and `scan-workers` stay accepted so existing `options.conf` files keep working: on Linux there is one engine, `ai-dlp engine` says so, and `scan-workers` is the most scan threads (as with the Rust engine today). The parts of `doctor`, `stats` and team reports about requests "left to Python" go away; the declined, last-resort and crash-guard cases get their own lines instead. The outside-in suite lists exactly which output lines are allowed to differ from 0.6.0.
@@ -181,7 +195,8 @@ The AUR package builds from source with cargo (no python), downloads the pinned 
 
 ## What the user decided
 
-- Rust only, no Python, on Linux. macOS and Windows later.
+- Everything in Rust, on every platform, with no Python left anywhere ("I want it all in Rust"). Linux comes first; macOS and Windows follow.
+- This design is approved (2026-12-18).
 - Our own proxy from standard Rust libraries.
 - PR #7 merged first, as the base. 0.6.0 released with Python default and Rust opt-in.
 - Scanning stays in the proxy process, with a crash guard, rather than in a separate scanner process.
