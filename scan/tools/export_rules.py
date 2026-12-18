@@ -4,7 +4,8 @@
 One-time exporter (deleted once the rules live only in core/rules/). It imports core/ai_dlp.py
 the way scan/gen_patterns.py does (every AI_DLP_* path in a temporary folder) and writes the
 names gen_patterns.py writes into the Rust file (its selection(): module-level ALL_CAPS
-constants of a supported type, without the settings in RUNTIME), in the same order, to:
+constants of a supported type, without the settings in RUNTIME, and without KEPT_IN_SOURCE),
+in the same order, to:
 
 - OUTDIR/patterns.json: every name whose value is a compiled pattern or a container holding one;
 - OUTDIR/constants.json: the rest.
@@ -24,6 +25,9 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# Names gen_patterns.py writes that stay literal lines of ai_dlp.py, not rules: VERSION is
+# the product version, which scripts read from the file's text (sed '^VERSION = "..."$').
+KEPT_IN_SOURCE = frozenset({"VERSION"})
 sys.path.insert(0, str(HERE.parent))
 import gen_patterns  # noqa: E402
 
@@ -67,7 +71,7 @@ def holds_pattern(v) -> bool:
 def export(module, outdir: Path) -> tuple[int, int]:
     patterns, constants = [], []
     for name, v, why in gen_patterns.selection(module):
-        if why is None:
+        if why is None and name not in KEPT_IN_SOURCE:
             (patterns if holds_pattern(v) else constants).append({"name": name, "value": typed(v)})
     outdir.mkdir(parents=True, exist_ok=True)
     for file, items in (("patterns.json", patterns), ("constants.json", constants)):

@@ -4121,7 +4121,7 @@ def same(a, b):
 loaded = module.load_rules(out)
 names = [n for f in ("patterns.json", "constants.json")
          for n in (i["name"] for i in json.loads((out / f).read_text(encoding="utf-8"))["items"])]
-want = [n for n, v, why in gen_patterns.selection(module) if why is None]
+want = [n for n, v, why in gen_patterns.selection(module) if why is None and n not in export_rules.KEPT_IN_SOURCE]
 print(json.dumps({"names": names, "want": want, "loaded": sorted(loaded),
                   "differ": [n for n in want if n not in loaded or not same(loaded[n], getattr(module, n))]}))
 '''
@@ -4196,6 +4196,9 @@ class RulesFileTests(unittest.TestCase):
         d = self.copy_rules("duplicate-in-file")
         rewrite(d / "patterns.json", lambda doc: doc["items"].append(doc["items"][0]))
         cases.append(("a name twice in one file", d, d / "patterns.json"))
+        d = self.copy_rules("deep")
+        (d / "patterns.json").write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+        cases.append(("JSON nested too deep", d, d / "patterns.json"))
         for what, rules_dir, path in cases:
             with self.subTest(what):
                 with self.assertRaises(dlp.RulesError) as caught:
@@ -4209,15 +4212,15 @@ class RulesFileTests(unittest.TestCase):
         import subprocess
         d = self.copy_rules()
         doc = json.loads((d / "constants.json").read_text(encoding="utf-8"))
-        [item] = [i for i in doc["items"] if i["name"] == "VERSION"]
-        item["value"] = {"str": "9.9.9-override"}
+        [item] = [i for i in doc["items"] if i["name"] == "ECHO_HEADER"]
+        item["value"] = {"str": "x-override-probe"}
         (d / "constants.json").write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
-        probe = "import sys; sys.path.insert(0, sys.argv[1]); import ai_dlp; print(ai_dlp.RULES_DIR); print(ai_dlp.VERSION)"
+        probe = "import sys; sys.path.insert(0, sys.argv[1]); import ai_dlp; print(ai_dlp.RULES_DIR); print(ai_dlp.ECHO_HEADER)"
         hermetic = {k: v for k, v in os.environ.items() if k.startswith("AI_DLP_")}
         r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True,
                            env=self.env(**hermetic, AI_DLP_RULES_DIR=str(d)), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-        self.assertEqual(r.stdout.splitlines()[-2:], [str(d), "9.9.9-override"])
+        self.assertEqual(r.stdout.splitlines()[-2:], [str(d), "x-override-probe"])
         (d / "patterns.json").unlink()
         r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True,
                            env=self.env(**hermetic, AI_DLP_RULES_DIR=str(d)), timeout=120)
@@ -4251,8 +4254,28 @@ class RulesFileTests(unittest.TestCase):
                 visit(child)
 
         visit(tree)
+        # A function rebinding a rule through `global NAME` would define it a second time too.
+        bound |= {g for n in ast.walk(tree) if isinstance(n, ast.Global) for g in n.names}
         self.assertGreater(len(rules), 100)
         self.assertEqual(sorted(rules & bound), [])
+
+    def test_version_line_is_readable_by_scripts(self):
+        """VERSION is the product version, not a rule: a literal line of ai_dlp.py, which
+        linux/ai-dlp, release.yml and the package builds read with
+        sed -n 's/^VERSION = "\\(.*\\)"$/\\1/p', and build-msi.ps1 with Select-String
+        -Pattern '^VERSION = "(.*)"$' (per line, case-insensitive, first match)."""
+        import re
+        text = (ROOT / "ai_dlp.py").read_text(encoding="utf-8")
+        sed = re.findall(r'^VERSION = "(.*)"$', text, re.MULTILINE)
+        self.assertEqual(sed, [dlp.VERSION])
+        self.assertTrue(dlp.VERSION)
+        ps = [m.group(1) for line in text.splitlines()
+              for m in [re.search(r'^VERSION = "(.*)"$', line, re.IGNORECASE)] if m]
+        self.assertTrue(ps)
+        self.assertEqual(ps[0], dlp.VERSION)
+        self.assertNotIn("VERSION", dlp.load_rules(dlp.RULES_DIR))
+        msi = (HERE.parent / "packaging" / "windows" / "build-msi.ps1").read_text(encoding="utf-8")
+        self.assertIn("-Pattern '^VERSION = \"(.*)\"$'", msi)   # the pattern mirrored above
 
     def test_every_free_name_is_defined(self):
         """Every global name ai_dlp.py reads, at any depth, is bound in it, a builtin, or a

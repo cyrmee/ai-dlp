@@ -155,6 +155,8 @@ def load_rules(rules_dir: Path) -> dict[str, object]:
             raise RulesError(path, f"cannot be read: {e.strerror or e}") from None
         except ValueError as e:   # JSONDecodeError, UnicodeDecodeError, a key given twice
             raise RulesError(path, f"not valid JSON: {e}") from None
+        except RecursionError:
+            raise RulesError(path, "not valid JSON: nested too deep") from None
         if type(doc) is not dict:
             raise RulesError(path, 'not an object {"format": 1, "items": [...]}')
         fmt = doc.get("format")
@@ -402,6 +404,7 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
+VERSION = "0.6.0"
 
 
 def _default_state_dir() -> Path:

@@ -2,12 +2,6 @@
  "format": 1,
  "items": [
   {
-   "name": "VERSION",
-   "value": {
-    "str": "0.6.0"
-   }
-  },
-  {
    "name": "GITLEAKS_TIMEOUT",
    "value": {
     "int": 120

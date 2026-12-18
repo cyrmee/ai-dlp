@@ -226,9 +226,11 @@ _suite_cases: list[Case] | None = None
 
 
 def _suite_digest() -> str:
+    """Of the files the suite's cases depend on: the tests, ai_dlp.py and its rules files."""
     h = hashlib.sha256()
-    for path in (ROOT / "tests" / "test_ai_dlp.py", ROOT / "core" / "ai_dlp.py"):
-        h.update(hashlib.sha256(path.read_bytes()).digest())
+    rules = sorted((ROOT / "core" / "rules").glob("*.json"))
+    for path in (ROOT / "tests" / "test_ai_dlp.py", ROOT / "core" / "ai_dlp.py", *rules):
+        h.update(path.name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
 
