@@ -29,3 +29,5 @@ libc = "0.2"
 brotli = "9.1.6"
 flate2 = "1.1.11"
 ruzstd = "0.9.1"
+# HMAC-SHA256 for the allow-list fingerprint (a few lines over sha2, no hmac crate).
+sha2 = "0.10"
