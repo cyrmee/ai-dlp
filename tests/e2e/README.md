@@ -2,6 +2,162 @@
 
 Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs in `src/lib.rs`.
 
+## Running
+
+Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
+
+- Unprivileged tier, from tests/e2e: `cargo test --locked`. It starts a real mitmdump with this checkout's `core/ai_dlp.py` in a temp folder, as an explicit proxy on 127.0.0.1, with fake HTTPS upstreams on 127.0.0.0/8. Nothing from the host's ai-dlp is read. `tests/engine_cases.rs` alone takes about 3 minutes.
+- Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
+- Targets:
+  - `python` (default): today's 0.6.0, mitmdump plus `core/ai_dlp.py`.
+  - `rust`: skips every test with "rust target arrives in phase 2". From phase 2 it runs the Rust proxy.
+  - `python-no-addon`: mitmdump with no addon. Run it as `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`: each `*_fails_without_addon` twin must pass, and it passes by failing inside (it proves the test would notice a proxy that scans nothing). The full tier's equivalent is `AIDLP_E2E_NO_SCAN=1`.
+- `AIDLP_E2E_KEEP=1` keeps a test's folder (config, logs, proxy.log) for a look. `AIDLP_E2E_BLESS=1` rewrites the goldens.
+
+## Coverage map
+
+Every behaviour in the design's "What it covers" (docs/superpowers/specs/2026-12-18-rust-only-linux-design.md), with the test that pins it. "U" is the unprivileged tier, "F" the full tier (tests/system.rs). Test names are the `#[test]` functions; many have a `_fails_without_addon` twin.
+
+- Passthrough of unlisted sites
+  - U tests/decisions.rs: `unlisted_sni_is_passed_through_untouched` (own certificate, body as sent), `lookalike_domain_is_not_inspected`, `no_sni_to_unknown_address_is_passed_through`.
+  - F: `system_redirect_redacts_listed_and_passes_unlisted` (through the real redirect; root's own traffic is exempt).
+- Inspection of listed names
+  - U tests/decisions.rs: `subdomain_of_listed_domain_is_inspected`; tests/redaction.rs: `listed_request_secret_is_redacted_at_upstream`.
+- Relay domains: U tests/decisions.rs `relay_domain_is_intercepted_but_not_scanned`.
+- Forced inspection: U tests/decisions.rs `no_sni_to_known_ai_address_is_inspected`. ECH is not covered, see "Not covered".
+- HTTP/1.1 and h2: U tests/http.rs `h1_and_h2_both_redact`, `h2_body_split_across_frames_is_redacted`, `concurrent_requests_each_get_their_own_redacted_body`, `large_body_is_forwarded_redacted`, `response_body_is_not_modified`, `upstream_down_fails_fast_and_proxy_survives`.
+- Chunked bodies: U tests/http.rs `chunked_h1_body_split_is_redacted`.
+- Compressed bodies: U tests/bodies.rs `gzip_body_is_decoded_and_redacted`, `deflate_...`, `br_...`, `zstd_...`, `unknown_content_encoding_with_secret_is_replaced_by_note`, and the Rust-only `unknown_content_encoding_note_has_correct_framing`.
+- Other body types and rules: U tests/bodies.rs `form_body_is_redacted`, `multipart_part_with_secret_is_redacted`, `listed_secret_value_is_redacted`, `echo_header_is_answered_locally`, `fayda_number_is_redacted_and_order_number_is_not`; tests/config.rs `image_with_secret_is_removed_when_tesseract_present` (OCR, see "Tests that can check nothing").
+- Detection corpus and seeded fuzz: U tests/engine_cases.rs `engine_cases_match_saved_results` (see "Saved engine results").
+- WebSockets: U tests/ws_reveal.rs `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned`.
+- Streamed responses: U tests/http.rs `sse_response_is_streamed`.
+- Reveal
+  - U tests/ws_reveal.rs: `reveal_off_leaves_markers`, `reveal_on_without_known_account_leaves_markers` (unidentified account: never fills).
+  - F: `reveal_fills_marker_in_streamed_tool_call`, `reveal_never_fills_text_blocks`, and `reveal on/off` inside `system_commands`.
+- Certificate refusals: U tests/records.rs `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`.
+- Events and stored requests
+  - U tests/records.rs: `event_line_never_contains_secret_values`, `request_store_skips_unidentified_account`.
+  - F: `request_store_keeps_redacted_body`, and the event `port` in `system_redirect_redacts_listed_and_passes_unlisted`.
+- Per-account learning and allow list
+  - U tests/records.rs: `learned_value_is_redacted_later_without_a_rule` (uid None), `allow_listed_value_is_not_redacted`.
+  - F: `system_learning_is_per_account`.
+- Live configuration: U tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped`, `domains_edit_removing_a_domain_stops_inspection`, `options_edit_takes_effect_without_restart`, `secrets_file_edit_takes_effect`, and the Rust-only `options_change_applies_to_a_repeated_body`.
+- A proxy killed mid-request: F `system_proxy_restart_keeps_traffic_safe` (restart within 5 s, nothing unredacted reaches the upstream). Also U tests/interrupt.rs `interrupted_run_leaves_no_proxy_and_no_keys` (the suite's own cleanup).
+
+### Every `ai-dlp` subcommand
+
+The design's list (line 20), each with the test that runs it.
+
+- `on`, `off`: F `system_commands` (needs root and systemd).
+- `status`: F `system_commands` (alice; "routing:  active", "reveal:   on/off").
+- `domains`: U tests/commands.rs `domains_lists_the_inspected_names` (golden `domains.txt`).
+- `allow`: U tests/commands.rs `allow_writes_the_fingerprints_the_proxy_uses` (also `--fp`); F `system_commands` (pipe, then the key passes).
+- `reveal`: F `system_commands`, and the reveal tests above.
+- `doctor`: U tests/commands.rs `doctor_reports_the_world_without_systemd` (`--no-live`, host lines by shape); F `system_commands` (live test and every verdict; golden `system-doctor.txt`).
+- `stats`: U tests/commands.rs `stats_counts_requests_and_redactions` (golden `stats.txt`, and `--days`).
+- `check-config`: U tests/commands.rs `check_config_names_a_bad_option_and_passes_a_clean_config`.
+- `pii`: F `system_commands` (`pii`, `pii email off`, `pii email on`, each with its effect on the next request).
+- `team`: U tests/commands.rs `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong` (`team check-policy` only). `team policy`, `report` and `sync` are not run anywhere.
+- `workers`, `engine`, `scan-memory`: F `system_commands` (options.conf value, next request still redacted; the proxy's log wording is checked on python only).
+- `add-secrets`: F `system_commands` (from a pipe, then the value is redacted).
+- `test` (`selftest`, a live request through the system proxy): no test runs it by name. F `system_commands` runs `doctor` with its live test, which sends fake secrets to api.anthropic.com through the real redirect and checks they come back redacted: the same check. Not covered as a command.
+- `log`: not run anywhere. It is `journalctl -u ai-dlp-proxy | grep` (root or the journal), a filter over the proxy's own output with nothing of ai-dlp's to pin.
+- `harvest` (`add`, `remove`, `now`, and the listing): not run anywhere. `add`/`remove` edit `~/.config/ai-dlp/harvest.conf`, `now` starts the root `ai-dlp-harvest` service, and the listing reads its journal. The unprivileged tests only pass `harvest.conf`'s path to `doctor`/`check-config`; the full tier does not start the harvest service.
+- `containers` (`on`, `off`, and the listing): not run anywhere. It is `set-option containers`, which needs the `:18444` listener and the container-network firewall rules; the full tier does not create container networks.
+- Root helpers behind these commands: `set-option` runs under `pii`, `workers`, `engine`, `scan-memory` and `reveal`, and `allow-values` under `allow`, in `system_commands`; `ai-dlp-secrets` (the `add-secrets` helper) under `add-secrets`; `team-set` and `renew-ca` are not run anywhere (`merge-secrets` and `harvest` belong to the harvest service, which is not run).
+
+## Tier limits
+
+In the explicit-proxy tier the proxy cannot identify the requesting account: the app's socket points at the proxy, not at the AI address, so `client_uid` is None. That affects reveal filling, the request store, per-account learning and the event `port`. Those are pinned in the full tier (tests/system.rs), where the redirect makes the account known (alice, bob). The unprivileged tier pins the "unidentified account" behaviour instead: reveal never fills, nothing is stored, learning works for uid None, and the event has no `port`.
+
+## Log contracts the Rust proxy must honour
+
+Some tests wait on text that 0.6.0 writes to `proxy.log` (or the journal). The Rust proxy must write the same text, or those tests time out.
+
+- `listening at <addr>` in proxy.log: the world's readiness check (src/world.rs, `wait_ready`), every unprivileged test.
+- `ai-dlp ... running` (a line containing "ai-dlp " and ending " running") in the unit's journal: the full tier's readiness check (src/system.rs).
+- `The client disconnected during the handshake`: tests/records.rs `three_hangups_in_two_minutes_count_as_refusal`; one line per hang-up, counted before checking that two hang-ups record nothing. 0.6.0 logs nothing for a hang-up it does not count as the third.
+- `known secret(s) from secrets.txt` (the line `loaded N known secret(s) from secrets.txt`): src/fixtures.rs, used by tests/engine_cases.rs for each of the 1,008 cases (exactly one such line per case, logged when the case's own secrets.txt is read at its request). Also tests/config.rs `secrets_file_edit_takes_effect` waits on the reload, by the result.
+- `NOT inspecting <domain>`: tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped` (the new domain is not covered by the CA, so it is logged and passed on).
+- Python-only journal lines in `system_commands` (checked only when the target is python, and not a contract for Rust): `ai-dlp: scanning with N worker process(es)`, `ai-dlp: scanning with the Rust engine (up to N threads, `, `ai-dlp: Rust engine limits: up to N threads, N MB for scans in progress`.
+
+## ALLOWED_DIFFS
+
+Command output is compared with the goldens in `golden/` (`cmd::compare_golden`). Each test passes a list `ALLOWED_DIFFS` of line prefixes that may differ, or be missing, only on the Rust target. On python every line must match exactly. The design drops the engine and worker lines and the "left to Python" lines, so these are the only permitted differences. The lists live in:
+
+- `ENGINE_LINES` in src/cmd.rs: the scan engine and workers lines of `doctor` and `stats` (`  PASS  scans run in`, `  WARN  scans run in`, `  PASS  the Rust engine declined `, and the like). Used by `stats_counts_requests_and_redactions` and `doctor_reports_the_world_without_systemd` in tests/commands.rs and by the `system-doctor` golden in tests/system.rs.
+- `ALLOWED_DIFFS` in tests/commands.rs: `&[]` (no difference allowed) for `check-config`, `domains` and `team check-policy`; `ENGINE_LINES` for `stats` and `doctor`.
+- `ALLOWED_DIFFS` in tests/system.rs `system_commands`: `scan-workers = `, `scan-engine = `, `scan-memory = ` (how `set-option` and `workers` print them).
+
+## Rust-only tests
+
+Skipped on the python targets because 0.6.0 has the bug; each matches a bullet in KNOWN_0_6_0_BUGS below. They print "skipped: 0.6.0 bug: ..." and pass on python.
+
+- `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs).
+- `options_change_applies_to_a_repeated_body` (tests/config.rs).
+
+## Not covered
+
+- Several h2 streams multiplexed on ONE connection. The client opens one connection per request, so h2 is pinned per request and for a body split across frames, not for interleaved streams. To be added in phase 2.
+- `target_or_skip!` skips (the rust target before phase 2, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart.
+- ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
+- Subcommands not run anywhere: `log`, `harvest`, `containers`, `team policy|report|sync`, and the root helpers `team-set`, `renew-ca` and `merge-secrets`; `test` (selftest) runs only as `doctor`'s live test. Reasons are in the subcommand list above.
+- QUIC/HTTP3 and the firewall rules themselves: a non-goal of the design (UDP 443 is rejected today); the full tier exercises only the TCP redirect.
+- macOS and Windows: not in scope for Linux phase 0.
+
+## Last run
+
+2026-12-18, mitmproxy 12.3.1, gitleaks 8.30.1 (the pinned version), checkout at commit c2a89b2 plus this README.
+
+Unprivileged, `cargo test --locked` (the 15 unit tests, then the 11 test files in alphabetical order: bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal; the empty lines are the bin and doc-test targets). The ignored ones are the no-addon twins, and the 7 full-tier tests in system.rs:
+
+```
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 3.20s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.63s
+test result: ok. 6 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.81s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.50s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 173.32s
+test result: ok. 8 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 25.55s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.05s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 3.32s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.44s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+No-addon twins, `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored` (the twins pass by failing inside; system.rs shows 7 passed because its tests skip outside a container):
+
+```
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 2.46s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.24s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 11.65s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.37s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 21.65s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 2.48s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 13.16s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.15s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.11s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Full tier, `container/run.sh`, 7 passed, 0 failed on each platform:
+
+- ubuntu:24.04 with ai-dlp_0.6.0-1_amd64.deb: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.09s`
+- fedora:43 with ai-dlp-0.6.0-1.x86_64.rpm: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.94s`
+- debian:12 with ai-dlp_0.6.0-1_amd64.deb: `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.04s`, run with `AIDLP_E2E_DEBIAN_MIRROR=http://ftp.de.debian.org/debian` (the default deb.debian.org is very slow from the machine this was run on).
+
+`cargo fmt --check` is clean. No containers were left (`podman ps -a` empty) and no mitmdump was running afterwards.
+
 ## Full tier (tests/system.rs)
 
 `container/run.sh IMAGE PACKAGE` installs a package in a systemd container with the real nftables
