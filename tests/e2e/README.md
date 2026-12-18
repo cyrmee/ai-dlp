@@ -2,11 +2,27 @@
 
 Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs in `src/lib.rs`.
 
+## Prerequisites
+
+- Rust 1.100.0 (tests/e2e/rust-toolchain.toml).
+- mitmdump 12.x on PATH. The reference is MITMPROXY_VERSION in packaging/runtime.env (12.2.3).
+- The Python that mitmdump runs with, with `cryptography` 42 or later. The suite runs core/make_ca.py and core/aidlp_tool.py with that Python (`-I`), as an installed ai-dlp does (src/target.rs, `python`). It is read from mitmdump's `#!` line, and is /usr/bin/python3 when that line names no Python. A venv's mitmdump brings its own Python. Ubuntu 24.04's /usr/bin/python3 has apt's `cryptography` 41, with which `ai-dlp doctor` cannot read the CA.
+- gitleaks on PATH at GITLEAKS_VERSION (packaging/runtime.env, 8.30.1).
+- Optional: ImageMagick (`magick` or `convert`) and `tesseract`, in /usr/bin, /usr/local/bin or /bin. Without them the OCR test skips (see "Tests that can check nothing").
+- For the full tier and the reference-stack script: podman (rootless is enough) or docker.
+
 ## Running
 
 Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
 
-- Unprivileged tier, from tests/e2e: `cargo test --locked`. It starts a real mitmdump with this checkout's `core/ai_dlp.py` in a temp folder, as an explicit proxy on 127.0.0.1, with fake HTTPS upstreams on 127.0.0.0/8. Nothing from the host's ai-dlp is read. `tests/engine_cases.rs` alone takes about 3 minutes.
+- Unprivileged tier, from tests/e2e: `cargo test --locked`. It starts a real mitmdump with this checkout's `core/ai_dlp.py` in a temp folder, as an explicit proxy on 127.0.0.1, with fake HTTPS upstreams on 127.0.0.0/8. Nothing from the host's ai-dlp is read. `tests/engine_cases.rs` alone takes about 3 minutes on a machine whose gitleaks starts fast, and about 9 minutes with the pinned release binary (it takes about 0.35 s to start, once per case).
+- Reference stack: `container/run-unprivileged.sh [CARGO-ARGS...]` runs the unprivileged tier in an ubuntu:24.04 container on the stack that CI's `e2e` job installs. That stack is Ubuntu's Python 3.12, mitmproxy 12.2.3 from pip in a venv, gitleaks 8.30.1 (the release binary, checksum checked against ci.yml), tesseract and ImageMagick.
+  - The arguments go to cargo; the default is `test --locked`. For example, `AIDLP_E2E_TARGET=python-no-addon container/run-unprivileged.sh test --locked -- --ignored`.
+  - `--exec COMMAND...` runs a command instead.
+  - It runs as your uid, with the checkout read-only and the build in target/reference.
+  - `AIDLP_E2E_BLESS=1` makes golden/ and fixtures/ writable.
+  - The first run builds the image `localhost/aidlp-e2e-reference-ubuntu-24.04:<hash>` (apt and pip downloads). Later runs reuse it.
+  - The fixture and the goldens hold on this stack. If it and your machine's stack disagree, the reference stack wins.
 - Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
 - Targets:
   - `python` (default): today's 0.6.0, mitmdump plus `core/ai_dlp.py`.
@@ -89,6 +105,7 @@ Command output is compared with the goldens in `golden/` (`cmd::compare_golden`)
 - `ENGINE_LINES` in src/cmd.rs: the scan engine and workers lines of `doctor` and `stats` (`  PASS  scans run in`, `  WARN  scans run in`, `  PASS  the Rust engine declined `, and the like). Used by `stats_counts_requests_and_redactions` and `doctor_reports_the_world_without_systemd` in tests/commands.rs and by the `system-doctor` golden in tests/system.rs.
 - `ALLOWED_DIFFS` in tests/commands.rs: `&[]` (no difference allowed) for `check-config`, `domains` and `team check-policy`; `ENGINE_LINES` for `stats` and `doctor`.
 - `ALLOWED_DIFFS` in tests/system.rs `system_commands`: `scan-workers = `, `scan-engine = `, `scan-memory = ` (how `set-option` and `workers` print them).
+
 
 ## Rust-only tests
 
@@ -200,9 +217,21 @@ The OCR tests (`image_with_secret_is_removed_when_tesseract_present` and its twi
 
 ## Saved engine results
 
-`tests/engine_cases.rs` replays `fixtures/engine-cases.bin` (1,008 scan cases with 0.6.0's answers; format in `src/fixtures.rs`) through one world in file order, about 3 minutes. The fixture's fake keys are XORed with a keystream so that secret scanners do not match them. To repeat the checks on the committed file (from tests/e2e):
+`tests/engine_cases.rs` replays `fixtures/engine-cases.bin` (1,008 scan cases with 0.6.0's answers; format in `src/fixtures.rs`) through one world in file order. It takes 3 to 9 minutes, depending on how fast gitleaks starts.
+
+Recording environment (src/fixtures.rs, `RECORDED_ON` and `REPLAYED_ON_REFERENCE_STACK`):
+- The answers were recorded on Python 3.14.10, mitmproxy 12.3.1 and gitleaks 8.30.1 (Arch Linux packages).
+- On 2026-12-18 they were replayed with `container/run-unprivileged.sh` on the reference stack: Python 3.12.3, mitmproxy 12.2.3 and gitleaks 8.30.1 (the release binary) on ubuntu:24.04. All 1,008 cases gave the recorded answers, so the fixture was not recorded again.
+
+The answers depend on the Python the addon runs on (`unicodedata` through `str.isalnum`, `re`, `email`, `binascii`), on mitmproxy and on gitleaks. Record again on the reference stack, and update both constants. The fixture's fake keys are XORed with a keystream so that secret scanners do not match them. To repeat the checks on the committed file (from tests/e2e):
 
 - Obfuscation: `gitleaks stdin --no-banner < fixtures/engine-cases.bin` must report no leaks. (`gitleaks dir fixtures` skips the binary file and scans nothing; a plain `grep -c '[REDACTED:'` is an invalid pattern.)
-- Inputs: `/usr/bin/python3 -I tools/export_cases.py /tmp/export.bin`, then `cargo run --locked --bin record_engine_cases -- --check fixtures/engine-cases.bin --against /tmp/export.bin`. It prints counts and case ids only. The `[REDACTED:` count in the inputs is not 0: the fuzzer's fake markers and the suite's marker tests hold marker-shaped text on purpose. What must hold is the last line, "ok: every input is exactly what the generators make": then no marker in them came from output this machine's ai-dlp redacted. Without `--against` (once the exporter is gone, phase 9) it only counts.
+- Inputs: `/usr/bin/python3 -I tools/export_cases.py /tmp/export.bin` (any Python with `cryptography`), then `cargo run --locked --bin record_engine_cases -- --check fixtures/engine-cases.bin --against /tmp/export.bin`. It prints counts and case ids only. The `[REDACTED:` count in the inputs is not 0: the fuzzer's fake markers and the suite's marker tests hold marker-shaped text on purpose. What must hold is the last line, "ok: every input is exactly what the generators make": then no marker in them came from output this machine's ai-dlp redacted. Without `--against` (once the exporter is gone, phase 9) it only counts.
+  - The "suite" cases (the `redact()` calls of tests/test_ai_dlp.py) do not come out the same from one recording of that suite to the next: its tests make some values at random. The exporter records them once and keeps them in `scan/target/suite_cases.pickle`. So `--against` holds only with an export that reuses the cache the fixture was exported with, the one on the machine that recorded it.
+  - On 2026-12-18, two fresh recordings on the reference stack differed from each other in 220 suite cases, and from the fixture in 224. Each gave 379 suite cases, against the fixture's 383. The corpus, fuzz, multipart and media cases were identical on Python 3.12 and 3.14.
 
-To record again: `/usr/bin/python3 -I tools/export_cases.py fixtures/engine-cases.bin`, then `cargo run --locked --bin record_engine_cases -- fixtures/engine-cases.bin`.
+To record again, on the reference stack, run these from the checkout with `AIDLP_E2E_BLESS=1`, which makes fixtures/ writable. The suite cases are then recorded afresh, into the container's own cache, target/reference/scan-target:
+1. `tests/e2e/container/run-unprivileged.sh --exec /opt/mitmproxy/bin/python -I tools/export_cases.py fixtures/engine-cases.bin`
+2. `tests/e2e/container/run-unprivileged.sh run --locked --bin record_engine_cases -- fixtures/engine-cases.bin`
+
+Then run the `--check ... --against` step above.

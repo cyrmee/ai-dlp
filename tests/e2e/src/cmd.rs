@@ -13,7 +13,7 @@
 //! a deliberate change, run the test with `AIDLP_E2E_BLESS=1`.
 
 use crate::checkout;
-use crate::target::{TargetKind, PYTHON};
+use crate::target::{python, TargetKind};
 use crate::world::World;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -146,7 +146,7 @@ impl Cli {
             ),
         }
         // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
-        let mut child = Command::new(PYTHON)
+        let mut child = Command::new(python())
             .args(["-I", "-B"])
             .arg(&self.tool)
             .args(&tool)
@@ -157,7 +157,7 @@ impl Cli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|e| panic!("run {PYTHON} core/aidlp_tool.py: {e}"));
+            .unwrap_or_else(|e| panic!("run {} core/aidlp_tool.py: {e}", python().display()));
         let mut input = child.stdin.take().expect("stdin");
         let data = stdin.as_bytes().to_vec();
         let writer = std::thread::spawn(move || {

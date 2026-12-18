@@ -58,8 +58,43 @@ macro_rules! target_or_skip {
     }};
 }
 
-/// The Python every ai-dlp script runs with (the one the installed mitmproxy uses).
-pub const PYTHON: &str = "/usr/bin/python3";
+/// The Python an ai-dlp script runs with when [`python`] finds no other.
+pub const DEFAULT_PYTHON: &str = "/usr/bin/python3";
+
+/// The Python every ai-dlp script (core/make_ca.py, core/aidlp_tool.py) runs with: the one
+/// the mitmdump on PATH runs with, always with `-I`. That is what an install does: linux/install.sh
+/// points every script at the Python of the mitmproxy it uses (`/opt/ai-dlp/venv/bin/python`
+/// in the .deb and .rpm, Python 3.12 with mitmproxy's own `cryptography`; `/usr/bin/python3`
+/// with Arch's mitmproxy). On Ubuntu 24.04, `/usr/bin/python3` has apt's `cryptography` 41,
+/// with which `ai-dlp doctor` cannot read the CA: no installed 0.6.0 runs that way.
+/// Read from mitmdump's `#!` line; [`DEFAULT_PYTHON`] when that line names no Python by an
+/// absolute path, or there is no mitmdump.
+pub fn python() -> PathBuf {
+    static PYTHON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PYTHON
+        .get_or_init(|| {
+            which("mitmdump")
+                .and_then(|m| shebang_python(&m))
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_PYTHON))
+        })
+        .clone()
+}
+
+/// The interpreter a script's `#!` line names, if it is an executable Python given by an
+/// absolute path (`#!/usr/bin/env python3` is not).
+fn shebang_python(script: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut head = [0u8; 256];
+    let n = std::fs::File::open(script).ok()?.read(&mut head).ok()?;
+    let line = head[..n].split(|b| *b == b'\n').next()?;
+    let line = std::str::from_utf8(line.strip_prefix(b"#!")?).ok()?;
+    let interpreter = PathBuf::from(line.split_whitespace().next()?);
+    let named_python = interpreter
+        .file_name()
+        .is_some_and(|f| f.to_string_lossy().starts_with("python"));
+    (interpreter.is_absolute() && named_python && is_executable(&interpreter))
+        .then_some(interpreter)
+}
 
 /// `name` found on PATH, like `which`.
 pub fn which(name: &str) -> Option<PathBuf> {

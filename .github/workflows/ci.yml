@@ -130,9 +130,11 @@ jobs:
   # The outside-in suite (tests/e2e): a real ai-dlp 0.6.0 (mitmdump with core/ai_dlp.py)
   # in a temp folder, real TLS requests through it to fake upstreams on 127.0.0.0/8. The
   # second pass runs the #[ignore]d twins, which prove each test fails against mitmdump
-  # without the addon.
+  # without the addon. It runs on the reference stack, pinned: Ubuntu 24.04's Python 3.12
+  # with mitmproxy and gitleaks at the packaging pins (the engine fixture was checked there;
+  # tests/e2e/container/run-unprivileged.sh runs the same stack locally).
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # For GITLEAKS_VERSION in packaging/runtime.env (the same as the real-gitleaks job's).
       GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
@@ -146,12 +148,13 @@ jobs:
             echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
             echo "RUST_VERSION=$RUST_VERSION"
           } >> "$GITHUB_ENV"
-      # mitmdump from a venv on PATH; make_ca.py runs as /usr/bin/python3 -I, which needs
-      # the system cryptography package.
+      # mitmdump from a venv on PATH. The suite runs core/make_ca.py and core/aidlp_tool.py
+      # with mitmdump's own Python (the venv's, with mitmproxy's cryptography), as an installed
+      # ai-dlp does.
       - name: mitmproxy (pinned)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv python3-cryptography
+          sudo apt-get install -y --no-install-recommends python3-venv
           /usr/bin/python3 -m venv "$RUNNER_TEMP/mitmproxy"
           "$RUNNER_TEMP/mitmproxy/bin/pip" install --disable-pip-version-check "mitmproxy==$MITMPROXY_VERSION"
           "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version

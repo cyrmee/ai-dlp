@@ -14,6 +14,10 @@
 //! tests/e2e/tools/export_cases.py writes the same format (with `expect` empty).
 //!
 //! [`Replay`] sends cases through a world the way the recorder and the test both do.
+//!
+//! Recording environment: see [`RECORDED_ON`] and [`REPLAYED_ON_REFERENCE_STACK`]. The
+//! answers depend on the Python the addon runs on (`unicodedata` through `str.isalnum`, `re`,
+//! `email`, `binascii`), on mitmproxy and on gitleaks, so a re-recording names its stack there.
 
 use crate::client::{Req, Version};
 use crate::upstream::{FakeUpstream, Reply};
@@ -24,6 +28,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// The stack the expected answers were recorded on (2026-12-18, `record_engine_cases`, the
+/// inputs exported by Python 3.14.10): this development machine's Arch Linux packages.
+pub const RECORDED_ON: &str = "Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1 (Arch Linux)";
+
+/// The reference stack (CI's `e2e` job; packaging/runtime.env's PYTHON_VERSION,
+/// MITMPROXY_VERSION and GITLEAKS_VERSION), where the fixture was replayed unchanged
+/// (container/run-unprivileged.sh, 2026-12-18): every one of the 1,008 cases gave the
+/// recorded answer, so it was not recorded again.
+pub const REPLAYED_ON_REFERENCE_STACK: &str =
+    "Python 3.12.3, mitmproxy 12.2.3, gitleaks 8.30.1 (release binary), ubuntu:24.04";
 
 /// What a case's keystream blocks are made from (followed by the block number).
 pub const KEYSTREAM_LABEL: &[u8] = b"ai-dlp e2e fixture";

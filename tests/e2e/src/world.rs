@@ -4,7 +4,7 @@
 use crate::ca::{certs_from_pem, subject_cn, TestCa};
 use crate::checkout;
 use crate::client::{Client, Req};
-use crate::target::{which, TargetKind, PYTHON, RUST_SKIP};
+use crate::target::{python, which, TargetKind, RUST_SKIP};
 use crate::upstream::{FakeUpstream, Reply};
 use std::fs;
 use std::io::Write;
@@ -189,7 +189,7 @@ impl World {
         fs::write(&upstream_ca_file, upstream_ca.pem()).expect("upstream CA file");
 
         let env = proxy_env(&root, &paths, &cfg);
-        let mut make_ca = Command::new(PYTHON);
+        let mut make_ca = Command::new(python());
         without_inherited_ai_dlp_env(&mut make_ca);
         let make_ca = make_ca
             // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
@@ -200,7 +200,7 @@ impl World {
             .arg(&paths.ca_pem)
             .envs(env.iter().cloned())
             .output()
-            .unwrap_or_else(|e| panic!("run {PYTHON} core/make_ca.py: {e}"));
+            .unwrap_or_else(|e| panic!("run {} core/make_ca.py: {e}", python().display()));
         assert!(
             make_ca.status.success(),
             "core/make_ca.py failed: {}{}",
