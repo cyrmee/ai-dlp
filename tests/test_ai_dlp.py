@@ -2800,7 +2800,7 @@ class WorkerTests(unittest.TestCase):
         EVENTS.unlink(missing_ok=True)
         dlp.http = type("http", (), {"Response": AddonHookTests.FakeResponse})
         dlp.SCAN_WORKERS = "2"
-        # Worker processes are what auto means without the Rust engine; none is installed here.
+        # Worker processes are what auto (and python) means; no Rust engine module here either.
         saved_module = dlp.scan_module
         self.addCleanup(setattr, dlp, "scan_module", saved_module)
         dlp.scan_module = lambda: None
@@ -3368,7 +3368,7 @@ class EngineChoiceTests(unittest.TestCase):
 
     def test_choice(self):
         mod = object()
-        self.assertEqual(dlp.scan_engine_choice("auto", mod), "rust")
+        self.assertEqual(dlp.scan_engine_choice("auto", mod), "python")   # (the Rust engine is opt-in)
         self.assertEqual(dlp.scan_engine_choice("auto", None), "python")
         self.assertEqual(dlp.scan_engine_choice("rust", mod), "rust")
         self.assertEqual(dlp.scan_engine_choice("rust", None), "python")
@@ -3743,13 +3743,25 @@ class EngineChoiceTests(unittest.TestCase):
         self.send(body_of("hello"))
         self.assertEqual((mod.created, mod.calls), ([], []))
 
-    def test_auto_uses_the_engine_when_installed(self):
-        mod = self.use(FakeEngineModule())
+    def use_counted(self, mod):
+        """mod as the module, and the list of scan_module() calls (one None each)."""
+        imports = []
+        dlp.scan_module = lambda: imports.append(None) or mod
+        return imports
+
+    def test_auto_scans_with_python_when_the_engine_is_installed(self):
+        """The Rust engine is opt-in: auto (the default) never imports, makes or asks it."""
+        mod = FakeEngineModule()
+        imports = self.use_counted(mod)
+        listed = self.listed(rnd(18).encode())
         for setting in ("", "scan-engine = auto\n"):
             self.options(setting)
-            self.send(body_of("hello"))
-        self.assertEqual(len(mod.calls), 2)
-        self.assertEqual(self.addon.workers.workers, [])   # (no worker processes with the engine)
+            out = self.send(body_of(f"use {listed} here"))
+            self.assertNotIn(listed.encode(), out)
+            self.assertNotIn("notes", self.events()[-1])
+        self.assertEqual((mod.attempts, mod.created, mod.calls, mod.limits), (0, [], [], []))
+        self.assertEqual(imports, [])
+        self.assertIsNone(self.addon._rust)
 
     def test_auto_without_the_module_scans_with_python(self):
         self.use(None)
@@ -3761,31 +3773,41 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertNotIn(listed.encode(), out)
         self.assertNotIn("notes", self.events()[-1])   # (not installed is no engine failure: no note)
 
-    def running_under_auto(self, mod):
-        """running() called inside a running event loop (as mitmproxy does), scan-engine = auto."""
+    def running_under_auto(self, mod, setting="scan-engine = auto\n"):
+        """running() called inside a running event loop (as mitmproxy does), scan-engine =
+        auto; the scan_module() calls it made."""
         saved = dlp.SCAN_WORKERS
         self.addCleanup(setattr, dlp, "SCAN_WORKERS", saved)
         dlp.SCAN_WORKERS = "2"
-        self.use(mod)
-        self.options("scan-engine = auto\n")
+        imports = self.use_counted(mod)
+        self.options(setting)
         self.addon._resolver = object()   # (no DNS lookups in tests)
 
         async def main():
             self.addon.running()
-            await asyncio.sleep(0.5)   # (the module's import finishes on a waiter thread)
-            if mod is None:
-                deadline = time.time() + 10
-                while time.time() < deadline and len(self.addon.workers.workers) < 2:
-                    await asyncio.sleep(0.05)
+            await asyncio.sleep(0.5)   # (an import would finish on a waiter thread)
+            deadline = time.time() + 10
+            while time.time() < deadline and len(self.addon.workers.workers) < 2:
+                await asyncio.sleep(0.05)
         asyncio.run(main())
+        return imports
 
     def test_auto_running_without_the_module_starts_workers(self):
         self.running_under_auto(None)
         self.assertEqual(len(self.addon.workers.workers), 2)
 
-    def test_auto_running_with_the_module_starts_no_workers(self):
-        self.running_under_auto(FakeEngineModule())
-        self.assertEqual(self.addon.workers.workers, [])
+    def test_auto_running_with_the_module_starts_workers(self):
+        """Auto is the Python engine even with the module installed: its worker processes
+        start, and the module is neither imported nor made into an engine."""
+        for setting in ("scan-engine = auto\n", ""):
+            with self.subTest(setting=setting):
+                mod = FakeEngineModule()
+                imports = self.running_under_auto(mod, setting)
+                self.assertEqual(len(self.addon.workers.workers), 2)
+                self.assertEqual(imports, [])
+                self.assertEqual((mod.attempts, mod.created), (0, []))
+                self.assertIsNone(self.addon._rust)
+                self.addon.workers.resize(0)
 
     def test_rust_without_the_module_scans_with_python(self):
         self.use(None)
@@ -3803,11 +3825,11 @@ class EngineChoiceTests(unittest.TestCase):
         conf = TMP / f"conf-{rnd(6)}"
         conf.mkdir()
 
-        def line(text, mod, why=None):
+        def line(text, mod, why=None, platform="linux"):
             (conf / "options.conf").write_text(text)
             aidlp_tool.scan_module = lambda: mod
             aidlp_tool.scan_module_refusal = lambda: why
-            return aidlp_tool.scan_engine_line(dlp.Options(conf / "options.conf"))
+            return aidlp_tool.scan_engine_line(dlp.Options(conf / "options.conf"), platform)
         self.assertEqual(line("scan-engine = rust\nscan-workers = 3\nscan-memory = 512M\n", FakeEngineModule()),
                          ("PASS", "scans run in the Rust engine: up to 3 threads, 512 MB for scans in progress "
                                   "(scan-engine = rust, scan-workers = 3, scan-memory = 512m)"))
@@ -3820,21 +3842,31 @@ class EngineChoiceTests(unittest.TestCase):
                              ("WARN", f"scan-engine = rust but the Rust engine was refused ({why}): "
                                       "scans run in Python"))
         self.assertEqual(line("scan-engine = python\nscan-workers = 2\n", FakeEngineModule()),
-                         ("PASS", "scans run in 2 worker process(es) (scan-engine = python)"))
-        self.assertEqual(line("scan-workers = 0\n", None),
-                         ("PASS", "scans run in the proxy itself (scan-engine = auto; the Rust engine is not "
-                                  "installed, scan-workers = 0)"))
-        self.assertEqual(line("scan-workers = 2\n", None),
-                         ("PASS", "scans run in 2 worker process(es) (scan-engine = auto; the Rust engine is not "
-                                  "installed)"))
-        self.assertEqual(line("scan-workers = 2\n", None, "ImportError: broken"),
-                         ("WARN", "scan-engine = auto but the Rust engine was refused (ImportError: broken): "
-                                  "scans run in Python"))
-        self.assertEqual(line("scan-workers = 3\n", FakeEngineModule()),
-                         ("PASS", "scans run in the Rust engine: up to 3 threads, %d MB for scans in progress "
-                                  "(scan-engine = auto, scan-workers = 3, scan-memory = auto)"
-                                  % (dlp.rust_scan_limits({"scan-workers": "3"}, os.cpu_count() or 2,
-                                                          dlp.total_ram())[1] >> 20)))
+                         ("PASS", "scans run in 2 Python worker process(es) (scan-engine = python)"))
+        self.assertEqual(line("scan-engine = python\nscan-workers = 0\n", None),
+                         ("PASS", "scans run in Python in the proxy itself (scan-engine = python, scan-workers = 0)"))
+        # auto (the default) is the Python engine; the Rust engine is opt-in.
+        for text in ("", "scan-engine = auto\n"):
+            with self.subTest(text=text):
+                # Not installed.
+                self.assertEqual(line(text + "scan-workers = 2\n", None),
+                                 ("PASS", "scans run in 2 Python worker process(es) (scan-engine = auto)"))
+                self.assertEqual(line(text + "scan-workers = 0\n", None),
+                                 ("PASS", "scans run in Python in the proxy itself (scan-engine = auto, "
+                                          "scan-workers = 0)"))
+                # Installed and accepted: how to turn it on.
+                self.assertEqual(line(text + "scan-workers = 2\n", FakeEngineModule()),
+                                 ("PASS", "scans run in 2 Python worker process(es) (scan-engine = auto); the Rust "
+                                          "engine is installed: turn it on with ai-dlp engine rust"))
+                for platform in ("darwin", "win32"):
+                    self.assertEqual(line(text + "scan-workers = 2\n", FakeEngineModule(), platform=platform),
+                                     ("PASS", "scans run in 2 Python worker process(es) (scan-engine = auto); the "
+                                              "Rust engine is installed: turn it on with scan-engine = rust in "
+                                              "options.conf"))
+                # Installed but refused: why.
+                self.assertEqual(line(text + "scan-workers = 2\n", None, "ImportError: broken"),
+                                 ("WARN", "scans run in 2 Python worker process(es) (scan-engine = auto); the Rust "
+                                          "engine is installed but was refused (ImportError: broken)"))
 
     def worker_processes(self, setting=""):
         """AI_DLP_SCAN_WORKERS as given ("": the scan-workers option decides), and every

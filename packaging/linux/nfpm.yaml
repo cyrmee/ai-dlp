@@ -24,7 +24,7 @@ contents:
   - src: /opt/ai-dlp
     dst: /opt/ai-dlp
     type: tree
-  # The Rust scan engine (scan-engine = auto|rust); the folder is the package's, so that
+  # The Rust scan engine (used when scan-engine = rust); the folder is the package's, so that
   # removing it removes the folder too (rpm).
   - dst: /usr/lib/ai-dlp
     type: dir
