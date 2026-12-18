@@ -24,3 +24,8 @@ serde_json = "1"
 tempfile = "3.27"
 # prctl(PR_SET_PDEATHSIG), kill and getuid: the proxy must die with the test process.
 libc = "0.2"
+
+[dev-dependencies]
+brotli = "9.1.6"
+flate2 = "1.1.11"
+ruzstd = "0.9.1"
