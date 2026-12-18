@@ -3,7 +3,7 @@
 
 use crate::ca::{certs_from_pem, issuer_cn};
 use crate::rt;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame};
@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 
 /// How long one request may take, CONNECT to the last body byte.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -183,6 +186,22 @@ impl Client {
         req: Req,
     ) -> Result<Resp, String> {
         self.exchange(timeout, roots, sni, to, req)
+    }
+
+    /// `CONNECT to`, TLS with `sni` (HTTP/1.1 only), then a WebSocket upgrade of `path` on
+    /// host `sni`. Panics on any error.
+    pub fn websocket(&self, sni: &str, to: SocketAddr, path: &str) -> WsConn {
+        let config = tls_config(&self.roots, true, Version::HTTP_11)
+            .unwrap_or_else(|e| panic!("websocket TLS config: {e}"));
+        let fut = ws_connect(self.proxy, config, sni.to_string(), to, path.to_string());
+        let ws = rt()
+            .block_on(async {
+                tokio::time::timeout(REQUEST_TIMEOUT, fut)
+                    .await
+                    .map_err(|_| "timed out".to_string())?
+            })
+            .unwrap_or_else(|e| panic!("websocket through the proxy failed: {e}"));
+        WsConn { ws }
     }
 
     fn exchange(
@@ -370,4 +389,82 @@ async fn read_head(tcp: &mut TcpStream) -> Result<String, String> {
         }
     }
     Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// A message the client received on a WebSocket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsMsg {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// A WebSocket opened through the proxy.
+pub struct WsConn {
+    ws: WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+}
+
+impl WsConn {
+    pub fn send_text(&mut self, text: &str) {
+        rt().block_on(self.ws.send(Message::text(text)))
+            .unwrap_or_else(|e| panic!("send a WebSocket text frame: {e}"));
+    }
+
+    pub fn send_binary(&mut self, data: &[u8]) {
+        rt().block_on(self.ws.send(Message::binary(data.to_vec())))
+            .unwrap_or_else(|e| panic!("send a WebSocket binary frame: {e}"));
+    }
+
+    /// The next text or binary message, or `None` if none arrives within `timeout` or the
+    /// connection ends.
+    pub fn recv(&mut self, timeout: Duration) -> Option<WsMsg> {
+        rt().block_on(async {
+            tokio::time::timeout(timeout, async {
+                while let Some(Ok(msg)) = self.ws.next().await {
+                    match msg {
+                        Message::Text(t) => return Some(WsMsg::Text(t.as_str().to_string())),
+                        Message::Binary(b) => return Some(WsMsg::Binary(b.to_vec())),
+                        Message::Close(_) => return None,
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .await
+            .unwrap_or(None)
+        })
+    }
+}
+
+async fn ws_connect(
+    proxy: SocketAddr,
+    config: ClientConfig,
+    sni: String,
+    to: SocketAddr,
+    path: String,
+) -> Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>, String> {
+    let mut tcp = TcpStream::connect(proxy)
+        .await
+        .map_err(|e| format!("connect to the proxy {proxy}: {e}"))?;
+    tcp.set_nodelay(true).ok();
+    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
+        .await
+        .map_err(|e| format!("send CONNECT: {e}"))?;
+    let head = read_head(&mut tcp).await?;
+    let status_line = head.lines().next().unwrap_or_default();
+    if status_line.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("CONNECT {to} refused: {status_line}"));
+    }
+    let server_name =
+        ServerName::try_from(sni.clone()).map_err(|e| format!("server name {sni:?}: {e}"))?;
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake (as {sni}): {e}"))?;
+    let request = format!("wss://{sni}{path}")
+        .into_client_request()
+        .map_err(|e| format!("build the upgrade request: {e}"))?;
+    let (ws, _) = tokio_tungstenite::client_async(request, tls)
+        .await
+        .map_err(|e| format!("WebSocket upgrade: {e}"))?;
+    Ok(ws)
 }
