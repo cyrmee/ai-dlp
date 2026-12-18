@@ -127,6 +127,51 @@ jobs:
             || { python .github/annotate.py "detection corpus (Rust engine)" corpus-rust.log 40; exit 1; }
           python -c "import json, sys; a, b = (json.load(open(f))['results'] for f in ('corpus.json', 'corpus-rust.json')); sys.exit(a != b and 'the Rust engine differs from the Python engine on the corpus')"
 
+  # The outside-in suite (tests/e2e): a real ai-dlp 0.6.0 (mitmdump with core/ai_dlp.py)
+  # in a temp folder, real TLS requests through it to fake upstreams on 127.0.0.0/8. The
+  # second pass runs the #[ignore]d twins, which prove each test fails against mitmdump
+  # without the addon.
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      # For GITLEAKS_VERSION in packaging/runtime.env (the same as the real-gitleaks job's).
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@v5
+      - name: pins (packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          {
+            echo "MITMPROXY_VERSION=$MITMPROXY_VERSION"
+            echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
+            echo "RUST_VERSION=$RUST_VERSION"
+          } >> "$GITHUB_ENV"
+      # mitmdump from a venv on PATH; make_ca.py runs as /usr/bin/python3 -I, which needs
+      # the system cryptography package.
+      - name: mitmproxy (pinned)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-cryptography
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/mitmproxy"
+          "$RUNNER_TEMP/mitmproxy/bin/pip" install --disable-pip-version-check "mitmproxy==$MITMPROXY_VERSION"
+          "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version
+          echo "$RUNNER_TEMP/mitmproxy/bin" >> "$GITHUB_PATH"
+      - name: gitleaks (pinned, checksum verified)
+        run: |
+          tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
+          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks" && tar -xzf "$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: e2e tests (target python)
+        working-directory: tests/e2e
+        run: cargo test --locked
+      - name: e2e tests fail without the addon
+        working-directory: tests/e2e
+        run: cargo test --locked -- --ignored
+
   shell-scripts:
     runs-on: ubuntu-latest
     steps:

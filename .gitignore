@@ -8,3 +8,4 @@ scan/dist/
 scan/src/pytables.rs
 .superpowers/
 scan/src/pypatterns.rs
+tests/e2e/target/

@@ -1,0 +1,24 @@
+[package]
+name = "aidlp-e2e"
+version = "0.0.0"
+edition = "2021"   # 2024 reserves `gen`, the name the suite uses for gen::Gen
+publish = false
+description = "Outside-in tests: drive a real ai-dlp through real TLS and check what arrives"
+
+# Standalone: not part of any workspace.
+[workspace]
+
+[dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+hyper = { version = "1.13", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+# hyper 1 needs a body type to send and collect bodies; hyper itself ships none.
+http-body-util = "0.1.5"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tokio-tungstenite = "0.30"
+# Stream/Sink traits for tokio-tungstenite's WebSocketStream, and the SSE body stream.
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+serde_json = "1"
+tempfile = "3.27"
