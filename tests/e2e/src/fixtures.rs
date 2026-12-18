@@ -23,6 +23,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// What a case's keystream blocks are made from (followed by the block number).
 pub const KEYSTREAM_LABEL: &[u8] = b"ai-dlp e2e fixture";
@@ -238,17 +239,28 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How long a case's secrets reload may take to show in proxy.log after its answer.
+pub const RELOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// What one case got.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    /// What the proxy answered, or what went wrong (never the body or the secrets).
+    pub got: Result<Expect, String>,
+    /// Whether secrets.txt was reloaded exactly once for this case (see `Replay::run`).
+    /// Err names the case. Not checked (Ok) when the case got no answer at all.
+    pub reload: Result<(), String>,
+}
+
 /// Sends cases through a world one by one, as the recorder did: `secrets.txt` set to the
 /// case's secrets, then the body with the echo header (`x-ai-dlp-echo: 1`), which the
-/// proxy answers itself with the redacted body. Also counts the proxy's secrets reloads
-/// (its "loaded N known secret(s) from secrets.txt" lines), which show that every case's
-/// secrets were in effect.
+/// proxy answers itself with the redacted body.
 pub struct Replay<'a> {
     world: &'a World,
     upstream: FakeUpstream,
-    /// How far events.jsonl and proxy.log had got when the replay started / last looked.
+    /// How far events.jsonl and proxy.log have been read.
     events_at: u64,
-    log_from: u64,
+    log_at: u64,
 }
 
 impl<'a> Replay<'a> {
@@ -265,13 +277,23 @@ impl<'a> Replay<'a> {
             world,
             upstream,
             events_at: len(world.paths().log.join("events.jsonl")),
-            log_from: len(world.paths().log.join("proxy.log")),
+            log_at: len(world.paths().log.join("proxy.log")),
         }
     }
 
-    /// Sends `case` and returns what the proxy answered. The error says what went wrong
-    /// without the body or the secrets.
-    pub fn run(&mut self, case: &EngineCase) -> Result<Expect, String> {
+    /// Sends `case`: what the proxy answered, and whether the case's own secrets were
+    /// reloaded for it.
+    ///
+    /// The reload check: `set_secrets` moves secrets.txt's mtime forward, and the proxy
+    /// logs "loaded N known secret(s) from secrets.txt" when it sees the change. This
+    /// checks that exactly one such line was logged between sending this case and
+    /// sending the next (waiting up to `RELOAD_WAIT` after the answer for the log). The
+    /// reload therefore came with this case's request and no other, and it read this
+    /// case's file. That it was in effect for this request's scan rests on 0.6.0 itself:
+    /// it checks the mtime at the start of each scanned request, before the scan
+    /// (core/ai_dlp.py: request() -> _scan() -> self.secrets.current()), and passes the
+    /// values it loaded to that scan.
+    pub fn run(&mut self, case: &EngineCase) -> Answer {
         self.world.set_secrets(&case.secrets);
         let mut headers = vec![("host".to_string(), HOST.to_string())];
         if !case.content_type.is_empty() {
@@ -292,56 +314,91 @@ impl<'a> Replay<'a> {
             .try_send(Some(HOST), self.upstream.addr(), req);
         // The event is written before the echo is answered: no wait needed.
         let events = self.new_events();
-        let resp = resp.map_err(|e| format!("request failed: {e}"))?;
-        if resp.status != 200 {
-            return Err(format!("status {}", resp.status));
-        }
-        let [event] = events.as_slice() else {
-            return Err(format!("{} new events (expected 1)", events.len()));
+        let got = answer(resp, &events);
+        // A case that got no event was never scanned (no proxy, or no addon): there is
+        // no reload to wait for.
+        let reload = if events.is_empty() {
+            self.new_reloads();
+            Ok(())
+        } else {
+            let end = Instant::now() + RELOAD_WAIT;
+            let mut n = self.new_reloads();
+            while n == 0 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+                n += self.new_reloads();
+            }
+            match n {
+                1 => Ok(()),
+                0 => Err(format!("secrets reload not seen for case {}", case.id)),
+                n => Err(format!("secrets reloaded {n} times for case {}", case.id)),
+            }
         };
-        let action = event["action"]
-            .as_str()
-            .ok_or("the event has no action")?
-            .to_string();
-        Ok(Expect {
-            sha256: sha256_hex(&resp.body),
-            events_action: action,
-        })
+        Answer { got, reload }
     }
 
     /// The events.jsonl lines written since the last look.
     fn new_events(&mut self) -> Vec<serde_json::Value> {
-        let file = self.world.paths().log.join("events.jsonl");
-        let Ok(mut f) = fs::File::open(&file) else {
-            return Vec::new();
-        };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < self.events_at {
-            self.events_at = 0; // rotated (at 20 MB)
-        }
-        let mut text = String::new();
-        f.seek(SeekFrom::Start(self.events_at))
-            .and_then(|_| f.read_to_string(&mut text))
-            .unwrap_or_else(|e| panic!("read events.jsonl: {e}"));
-        // Only whole lines; a partial one is read next time.
-        let whole = text.rfind('\n').map_or(0, |i| i + 1);
-        self.events_at += whole as u64;
-        text[..whole]
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap_or(serde_json::Value::Null))
-            .collect()
+        new_lines(
+            &self.world.paths().log.join("events.jsonl"),
+            &mut self.events_at,
+        )
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or(serde_json::Value::Null))
+        .collect()
     }
 
-    /// How many times the proxy reloaded secrets.txt since the replay started. Each
-    /// `run` changes its mtime, so after n runs this must be n.
-    pub fn secrets_reloads(&self) -> usize {
-        let bytes = fs::read(self.world.paths().log.join("proxy.log")).unwrap_or_default();
-        let ours = String::from_utf8_lossy(bytes.get(self.log_from as usize..).unwrap_or_default());
-        ours.lines()
+    /// The secrets reloads proxy.log shows since the last look.
+    fn new_reloads(&mut self) -> usize {
+        new_lines(&self.world.paths().log.join("proxy.log"), &mut self.log_at)
+            .iter()
             .filter(|l| l.contains("known secret(s) from secrets.txt"))
             .count()
     }
+}
+
+/// What the response and the case's new events say (the error names no body).
+fn answer(
+    resp: Result<crate::client::Resp, String>,
+    events: &[serde_json::Value],
+) -> Result<Expect, String> {
+    let resp = resp.map_err(|e| format!("request failed: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("status {}", resp.status));
+    }
+    let [event] = events else {
+        return Err(format!("{} new events (expected 1)", events.len()));
+    };
+    let action = event["action"]
+        .as_str()
+        .ok_or("the event has no action")?
+        .to_string();
+    Ok(Expect {
+        sha256: sha256_hex(&resp.body),
+        events_action: action,
+    })
+}
+
+/// The whole lines added to `file` since `*at` (moved past them; a partial last line is
+/// read next time). A file now shorter than `*at` was rotated: read from its start.
+fn new_lines(file: &Path, at: &mut u64) -> Vec<String> {
+    let Ok(mut f) = fs::File::open(file) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < *at {
+        *at = 0;
+    }
+    let mut bytes = Vec::new();
+    f.seek(SeekFrom::Start(*at))
+        .and_then(|_| f.read_to_end(&mut bytes))
+        .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+    let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    *at += whole as u64;
+    String::from_utf8_lossy(&bytes[..whole])
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

@@ -17,6 +17,11 @@ are kept without their OCR text: the proxy runs its own OCR, and their images (1
 a PDF that is not a real one) give it no text, so their results do not depend on OCR.
 Cases whose result needs tesseract (NEEDS_OCR) are left out, so the fixture gives the
 same answers on a machine without it.
+
+Side effect: importing tests/scan_cases.py imports tests/test_ai_dlp.py, and
+suite_cases() runs that suite once and writes its cache, scan/target/suite_cases.pickle
+(reused while tests/test_ai_dlp.py and core/ai_dlp.py are unchanged). It writes nothing
+else in the checkout (no __pycache__: bytecode writing is off below).
 """
 import base64
 import hashlib

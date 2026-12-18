@@ -3,7 +3,8 @@
 //!
 //! One world, in order, because 0.6.0 carries state from request to request: values it
 //! learned from earlier cases, its per-text result cache, and the listed secrets (set
-//! before each case). The fixture was recorded the same way by
+//! before each case, and checked per case to have been reloaded for it: see
+//! `fixtures::Replay::run`). The fixture was recorded the same way by
 //! `cargo run --bin record_engine_cases -- fixtures/engine-cases.bin` (see src/fixtures.rs).
 //! Failures name case ids only, never a body or a secret.
 
@@ -12,7 +13,7 @@ use aidlp_e2e::target::TargetKind;
 use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{World, WorldConfig};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// At most this many ids are listed in a failure message.
 const IDS_SHOWN: usize = 40;
@@ -60,12 +61,18 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
     let started = Instant::now();
     let mut differ = Vec::new();
     let mut failed = Vec::new();
+    let mut reloads = Vec::new();
     for case in &cases {
-        match replay.run(case) {
+        let answer = replay.run(case);
+        match answer.got {
             Ok(got) if got == case.expect => {}
             Ok(_) => differ.push(case.id.as_str()),
             // What went wrong (a status, a count of events, a transport error): never the body.
             Err(why) => failed.push(format!("{} ({why})", case.id)),
+        }
+        // Checked per case, whatever the body did: the case ran with its own secrets.
+        if let Err(why) = answer.reload {
+            reloads.push(why);
         }
     }
     eprintln!(
@@ -74,29 +81,28 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
         started.elapsed()
     );
     let failed: Vec<&str> = failed.iter().map(String::as_str).collect();
-    assert!(
-        differ.is_empty() && failed.is_empty(),
-        "{} of {} cases differ from the saved 0.6.0 results: {} answered otherwise (ids: {}); \
-         {} got no answer (ids: {})",
-        differ.len() + failed.len(),
-        cases.len(),
-        differ.len(),
-        listed(&differ),
-        failed.len(),
-        listed(&failed)
-    );
-
-    // Every case's secrets were in effect: the proxy reloaded secrets.txt once per case
-    // (logged as it happens; give the log a moment).
-    let end = Instant::now() + Duration::from_secs(5);
-    while replay.secrets_reloads() < cases.len() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(100));
+    let reloads: Vec<&str> = reloads.iter().map(String::as_str).collect();
+    let mut problems = Vec::new();
+    if !differ.is_empty() || !failed.is_empty() {
+        problems.push(format!(
+            "{} of {} cases differ from the saved 0.6.0 results: {} answered otherwise (ids: {}); \
+             {} got no answer (ids: {})",
+            differ.len() + failed.len(),
+            cases.len(),
+            differ.len(),
+            listed(&differ),
+            failed.len(),
+            listed(&failed)
+        ));
     }
-    assert_eq!(
-        replay.secrets_reloads(),
-        cases.len(),
-        "the proxy did not reload secrets.txt exactly once per case"
-    );
+    if !reloads.is_empty() {
+        problems.push(format!(
+            "{} cases did not run with exactly one secrets reload of their own: {}",
+            reloads.len(),
+            listed(&reloads)
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("; "));
 }
 
 #[test]
