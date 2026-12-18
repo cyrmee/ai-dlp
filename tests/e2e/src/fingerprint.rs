@@ -24,3 +24,29 @@ pub fn fingerprint(key: &[u8], value: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::fingerprint;
+
+    // RFC 4231 HMAC-SHA256 test cases 1, 2 and 6 (6: a key longer than the 64-byte block,
+    // which is hashed first).
+    #[test]
+    fn rfc_4231_known_answers() {
+        assert_eq!(
+            fingerprint(&[0x0b; 20], "Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            fingerprint(b"Jefe", "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            fingerprint(
+                &[0xaa; 131],
+                "Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+}

@@ -306,7 +306,7 @@ impl World {
     /// must fail on that assertion.
     pub fn expect_fails_without_addon(expected: &str, body: impl FnOnce(TargetKind)) {
         if let Some(why) = TargetKind::from_env().skip_reason() {
-            eprintln!("skipped: {why}");
+            crate::target::skip(why);
             return;
         }
         let outcome =

@@ -370,6 +370,23 @@ fn echo_header_is_answered_locally_run(kind: TargetKind) {
     let v: serde_json::Value =
         serde_json::from_slice(&resp.body).expect("the echo is the JSON body");
     assert_eq!(v["messages"][0]["role"], "user");
+
+    // Settle: one ordinary request after it. Exactly that one reaches the upstream, so the
+    // echoed request was not forwarded late either.
+    let plain = json_with("hello after the echo");
+    let resp = send(
+        &world,
+        &up,
+        Req::post_json(HOST, "/v1/messages", plain.clone()),
+    );
+    assert_eq!(resp.status, 200);
+    let got = up.requests();
+    assert_eq!(
+        got.len(),
+        1,
+        "after the echo and one ordinary request, the upstream must have got that one only"
+    );
+    assert_eq!(got[0].body, plain, "the upstream got the ordinary request");
 }
 
 #[test]
@@ -432,7 +449,7 @@ fn unknown_content_encoding_note_has_correct_framing() {
     const NOTE: &[u8] = b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
     let kind = target_or_skip!();
     if kind != TargetKind::Rust {
-        eprintln!("skipped: 0.6.0 bug: note path keeps the old content-length");
+        aidlp_e2e::target::skip_expected("0.6.0 bug: note path keeps the old content-length");
         return;
     }
     let (world, up) = setup(kind);

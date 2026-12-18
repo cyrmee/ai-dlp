@@ -83,8 +83,14 @@ macro_rules! system_or_skip {
     () => {{
         let kind = $crate::target_or_skip!();
         match $crate::system::skip_reason(kind) {
+            // Outside its container the full tier is expected to skip (it has its own CI
+            // job); a no-addon run of it is not.
+            Some(why) if !$crate::system::enabled() => {
+                $crate::target::skip_expected(why);
+                return;
+            }
             Some(why) => {
-                eprintln!("skipped: {why}");
+                $crate::target::skip(why);
                 return;
             }
             None => $crate::system::SystemWorld::start(kind),

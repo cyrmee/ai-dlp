@@ -22,7 +22,7 @@
 # Rust 1.100.0 (tests/e2e/rust-toolchain.toml) comes from this machine's rustup with its crate
 # cache, read-only (no download); else rustup-init at the pinned version and checksum
 # (packaging/runtime.env) is downloaded inside, and kept in /out.
-# Passed in: AIDLP_E2E_TARGET, AIDLP_E2E_BLESS, AIDLP_E2E_KEEP, RUST_BACKTRACE.
+# Passed in: AIDLP_E2E_TARGET, AIDLP_E2E_BLESS, AIDLP_E2E_KEEP, AIDLP_E2E_STRICT, RUST_BACKTRACE.
 # AIDLP_E2E_ENGINE=podman|docker chooses the container engine (default: podman if present).
 # The container is removed afterwards, whatever happens; the image is kept as
 # localhost/aidlp-e2e-reference-ubuntu-24.04:<hash of its recipe>.
@@ -102,7 +102,7 @@ else
   user=(--user "$(id -u):$(id -g)")
 fi
 envs=()
-for v in AIDLP_E2E_TARGET AIDLP_E2E_BLESS AIDLP_E2E_KEEP RUST_BACKTRACE; do
+for v in AIDLP_E2E_TARGET AIDLP_E2E_BLESS AIDLP_E2E_KEEP AIDLP_E2E_STRICT RUST_BACKTRACE; do
   [[ -n ${!v:-} ]] && envs+=(-e "$v=${!v}")
 done
 

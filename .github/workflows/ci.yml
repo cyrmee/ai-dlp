@@ -135,9 +135,14 @@ jobs:
   # tests/e2e/container/run-unprivileged.sh runs the same stack locally).
   e2e:
     runs-on: ubuntu-24.04
+    # engine_cases alone takes about 9 minutes on this stack (the pinned gitleaks release
+    # binary takes about 0.35 s to start, and it runs for each of the 1,008 cases).
+    timeout-minutes: 30
     env:
       # For GITLEAKS_VERSION in packaging/runtime.env (the same as the real-gitleaks job's).
       GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      # A test that would skip (and check nothing) fails instead; see tests/e2e/README.md.
+      AIDLP_E2E_STRICT: "1"
     steps:
       - uses: actions/checkout@v5
       - name: pins (packaging/runtime.env)
@@ -150,11 +155,11 @@ jobs:
           } >> "$GITHUB_ENV"
       # mitmdump from a venv on PATH. The suite runs core/make_ca.py and core/aidlp_tool.py
       # with mitmdump's own Python (the venv's, with mitmproxy's cryptography), as an installed
-      # ai-dlp does.
-      - name: mitmproxy (pinned)
+      # ai-dlp does. tesseract and ImageMagick: the OCR test runs instead of skipping.
+      - name: mitmproxy (pinned), OCR tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv
+          sudo apt-get install -y --no-install-recommends python3-venv tesseract-ocr imagemagick
           /usr/bin/python3 -m venv "$RUNNER_TEMP/mitmproxy"
           "$RUNNER_TEMP/mitmproxy/bin/pip" install --disable-pip-version-check "mitmproxy==$MITMPROXY_VERSION"
           "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version

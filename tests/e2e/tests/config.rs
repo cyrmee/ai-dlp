@@ -363,9 +363,8 @@ fn render_png(magick: &str, text: &str, out: &Path) -> Result<(), String> {
 fn ocr_tools() -> Result<String, &'static str> {
     let magick = have("magick")
         .or_else(|| have("convert"))
-        .ok_or("skipped (checks nothing): neither ImageMagick magick nor convert is installed")?;
-    have("tesseract")
-        .ok_or("skipped (checks nothing): tesseract is not installed, so there is no OCR")?;
+        .ok_or("checks nothing: neither ImageMagick magick nor convert is installed")?;
+    have("tesseract").ok_or("checks nothing: tesseract is not installed, so there is no OCR")?;
     Ok(magick)
 }
 
@@ -413,7 +412,7 @@ fn image_with_secret_is_removed_run(kind: TargetKind) {
 fn image_with_secret_is_removed_when_tesseract_present() {
     let kind = target_or_skip!();
     if let Err(why) = ocr_tools() {
-        eprintln!("{why}");
+        aidlp_e2e::target::skip(why);
         return;
     }
     image_with_secret_is_removed_run(kind);
@@ -422,7 +421,7 @@ fn image_with_secret_is_removed_when_tesseract_present() {
 #[ignore = "no-addon proof: run with --ignored"]
 fn image_with_secret_is_removed_when_tesseract_present_fails_without_addon() {
     if let Err(why) = ocr_tools() {
-        eprintln!("{why}");
+        aidlp_e2e::target::skip(why);
         return;
     }
     World::expect_fails_without_addon(
@@ -439,7 +438,9 @@ fn image_with_secret_is_removed_when_tesseract_present_fails_without_addon() {
 fn options_change_applies_to_a_repeated_body() {
     let kind = target_or_skip!();
     if kind != TargetKind::Rust {
-        eprintln!("skipped: 0.6.0 bug: options change does not reach a body already scanned (result cache)");
+        aidlp_e2e::target::skip_expected(
+            "0.6.0 bug: options change does not reach a body already scanned (result cache)",
+        );
         return;
     }
     let world = World::start(kind, WorldConfig::default());

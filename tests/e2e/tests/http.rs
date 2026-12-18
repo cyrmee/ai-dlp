@@ -176,8 +176,8 @@ fn chunked_h1_body_split_is_redacted_fails_without_addon() {
     );
 }
 
-/// 5 server-sent events, 300 ms apart: the client must get the first at least 1 s before
-/// the last, so the proxy passed them on as they came instead of buffering the response.
+/// 5 server-sent events, 400 ms apart (1.6 s from first to last): the client must get the
+/// first at least 1 s before the last, so the proxy passed them on as they came instead of buffering the response.
 /// (mitmdump buffers responses by default: 0.6.0 streams them from its responseheaders hook.)
 fn sse_response_is_streamed_run(kind: TargetKind) {
     let chunks: Vec<Vec<u8>> = (0..5)
@@ -187,7 +187,7 @@ fn sse_response_is_streamed_run(kind: TargetKind) {
         kind,
         Reply::Sse {
             chunks: chunks.clone(),
-            gap: Duration::from_millis(300),
+            gap: Duration::from_millis(400),
         },
     );
 

@@ -40,8 +40,35 @@ impl TargetKind {
     }
 }
 
+/// Whether `AIDLP_E2E_STRICT=1`: then a test that would skip (and pass without checking
+/// anything) fails instead, so a CI run cannot go green on tests that checked nothing. Only
+/// [`skip_expected`] skips are let through. CI's python `e2e` job sets it.
+pub fn strict() -> bool {
+    std::env::var_os("AIDLP_E2E_STRICT").is_some_and(|v| v == "1")
+}
+
+/// A test is about to return without checking anything: prints `skipped: <why>`, the
+/// wording every skip uses. Under `AIDLP_E2E_STRICT=1` it panics instead. The caller returns
+/// right after.
+pub fn skip(why: &str) {
+    eprintln!("skipped: {why}");
+    assert!(
+        !strict(),
+        "AIDLP_E2E_STRICT=1: this test would have skipped: {why}"
+    );
+}
+
+/// A skip that is the expected outcome, never an error even under `AIDLP_E2E_STRICT=1`:
+/// the Rust-only tests on the python targets (`why` starts with "0.6.0 bug:", see
+/// KNOWN_0_6_0_BUGS in the README), and the full tier outside its container (it runs in
+/// container/run.sh, CI's `e2e-system` job). Prints `skipped: <why>`; the caller returns.
+pub fn skip_expected(why: &str) {
+    eprintln!("skipped: {why}");
+}
+
 /// The target from `AIDLP_E2E_TARGET`; on a target that cannot run yet, prints why and
-/// returns from the calling test (which then passes as skipped). Start every test with it:
+/// returns from the calling test (which then passes as skipped; see [`skip`]). Start every
+/// test with it:
 ///
 /// ```text
 /// let kind = aidlp_e2e::target_or_skip!();
@@ -51,7 +78,7 @@ macro_rules! target_or_skip {
     () => {{
         let kind = $crate::target::TargetKind::from_env();
         if let Some(why) = kind.skip_reason() {
-            eprintln!("skipped: {why}");
+            $crate::target::skip(why);
             return;
         }
         kind

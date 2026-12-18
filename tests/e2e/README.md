@@ -29,6 +29,9 @@ Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
   - `rust`: skips every test with "rust target arrives in phase 2". From phase 2 it runs the Rust proxy.
   - `python-no-addon`: mitmdump with no addon. Run it as `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`: each `*_fails_without_addon` twin must pass, and it passes by failing inside (it proves the test would notice a proxy that scans nothing). The full tier's equivalent is `AIDLP_E2E_NO_SCAN=1`.
 - `AIDLP_E2E_KEEP=1` keeps a test's folder (config, logs, proxy.log) for a look. `AIDLP_E2E_BLESS=1` rewrites the goldens.
+- `AIDLP_E2E_STRICT=1`: a test that would skip fails instead. CI's `e2e` job sets it. Every skip prints a line that starts with `skipped:` (src/target.rs, `skip`). Two kinds are exempt, because they are the expected outcome (`skip_expected`):
+  - the Rust-only "0.6.0 bug:" tests on the python targets;
+  - the full tier outside its container. It runs in container/run.sh, CI's `e2e-system` job.
 
 ## Coverage map
 
@@ -124,7 +127,7 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 ## Not covered
 
 - Several h2 streams multiplexed on ONE connection. The client opens one connection per request, so h2 is pinned per request and for a body split across frames, not for interleaved streams. To be added in phase 2.
-- `target_or_skip!` skips (the rust target before phase 2, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart.
+- `target_or_skip!` skips (the rust target before phase 2, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart, or set `AIDLP_E2E_STRICT=1` (as CI does): then a skip fails, except the expected ones.
 - ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
 - Subcommands not run anywhere: `log`, `harvest`, `containers`, `team policy|report|sync`, and the root helpers `team-set`, `renew-ca` and `merge-secrets`; `test` (selftest) runs only as `doctor`'s live test. Reasons are in the subcommand list above.
 - QUIC/HTTP3 and the firewall rules themselves: a non-goal of the design (UDP 443 is rejected today); the full tier exercises only the TCP redirect.
@@ -220,7 +223,7 @@ Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix i
 
 ## Tests that can check nothing
 
-The OCR tests (`image_with_secret_is_removed_when_tesseract_present` and its twin) pass without checking anything when ImageMagick (`magick` or `convert`) or `tesseract` is missing; they print a "skipped (checks nothing)" line.
+The OCR tests (`image_with_secret_is_removed_when_tesseract_present` and its twin) pass without checking anything when ImageMagick (`magick` or `convert`) or `tesseract` is missing. They print a `skipped: checks nothing: ...` line, and fail under `AIDLP_E2E_STRICT=1`. CI's `e2e` job installs both tools, so the test runs there.
 
 ## Saved engine results
 
