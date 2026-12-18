@@ -3,16 +3,19 @@
 
 use crate::ca::{certs_from_pem, issuer_cn};
 use crate::rt;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use futures_util::StreamExt;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame};
 use hyper::Request;
 pub use hyper::{HeaderMap, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -30,6 +33,9 @@ pub struct Req {
     pub body: Vec<u8>,
     /// `HTTP_11` offers ALPN http/1.1 only; `HTTP_2` offers h2 only.
     pub version: Version,
+    /// Offsets into `body` where a new piece starts (see `split_at`). Empty: one piece,
+    /// sent with a content-length.
+    pub split_at: Vec<usize>,
 }
 
 impl Req {
@@ -44,6 +50,7 @@ impl Req {
             ],
             body,
             version: Version::HTTP_11,
+            split_at: Vec::new(),
         }
     }
 
@@ -55,6 +62,7 @@ impl Req {
             headers: vec![("host".into(), host.into())],
             body: Vec::new(),
             version: Version::HTTP_11,
+            split_at: Vec::new(),
         }
     }
 
@@ -68,6 +76,28 @@ impl Req {
     pub fn with_header(mut self, name: &str, value: &str) -> Req {
         self.headers.push((name.into(), value.into()));
         self
+    }
+
+    /// The same request with its body sent in pieces, cut at these offsets (ascending,
+    /// inside the body): one h2 DATA frame or one HTTP/1.1 chunk per piece
+    /// (`transfer-encoding: chunked`, no content-length), with `PIECE_GAP` between them so
+    /// no layer below can join them.
+    pub fn split_at(mut self, offsets: &[usize]) -> Req {
+        assert!(
+            offsets.windows(2).all(|w| w[0] < w[1])
+                && offsets.iter().all(|&o| o > 0 && o < self.body.len()),
+            "split offsets must be ascending and inside the body"
+        );
+        self.split_at = offsets.to_vec();
+        self
+    }
+
+    /// The body's pieces, as `split_at` cuts it.
+    pub fn pieces(&self) -> Vec<&[u8]> {
+        let mut bounds = vec![0];
+        bounds.extend(&self.split_at);
+        bounds.push(self.body.len());
+        bounds.windows(2).map(|w| &self.body[w[0]..w[1]]).collect()
     }
 
     fn host(&self) -> Option<&str> {
@@ -88,7 +118,13 @@ pub struct Resp {
     /// when the proxy intercepted, the upstream's CA when it passed the connection through.
     pub peer_cert_issuer_cn: String,
     pub version: Version,
+    /// Each piece of the body as it arrived: when (from the moment the response head
+    /// arrived) and how many bytes. Shows whether a response was streamed or buffered.
+    pub body_frames: Vec<(Duration, usize)>,
 }
+
+/// The pause between the pieces of a split request body.
+pub const PIECE_GAP: Duration = Duration::from_millis(50);
 
 /// Sends requests through one proxy, trusting a set of roots (PEM).
 #[derive(Clone, Debug)]
@@ -255,8 +291,26 @@ async fn exchange(
     if !h2 && req.host().is_none() {
         builder = builder.header("host", authority.as_str());
     }
+    let body: BoxBody<Bytes, Infallible> = if req.split_at.is_empty() {
+        Full::new(Bytes::from(req.body)).boxed()
+    } else {
+        let pieces: Vec<Bytes> = req
+            .pieces()
+            .into_iter()
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let frames = futures_util::stream::iter(pieces.into_iter().enumerate()).then(
+            |(i, piece)| async move {
+                if i > 0 {
+                    tokio::time::sleep(PIECE_GAP).await;
+                }
+                Ok::<_, Infallible>(Frame::data(piece))
+            },
+        );
+        BodyExt::boxed(StreamBody::new(frames))
+    };
     let request = builder
-        .body(Full::new(Bytes::from(req.body)))
+        .body(body)
         .map_err(|e| format!("build request: {e}"))?;
 
     let io = TokioIo::new(tls);
@@ -274,19 +328,25 @@ async fn exchange(
         sender.send_request(request).await
     }
     .map_err(|e| format!("send request: {e}"))?;
-    let (parts, body) = response.into_parts();
-    let body = body
-        .collect()
-        .await
-        .map_err(|e| format!("read response body: {e}"))?
-        .to_bytes()
-        .to_vec();
+    let (parts, mut incoming) = response.into_parts();
+    let head_at = Instant::now();
+    let (mut body, mut body_frames) = (Vec::new(), Vec::new());
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|e| format!("read response body: {e}"))?;
+        if let Ok(data) = frame.into_data() {
+            if !data.is_empty() {
+                body_frames.push((head_at.elapsed(), data.len()));
+                body.extend_from_slice(&data);
+            }
+        }
+    }
     Ok(Resp {
         status: parts.status.as_u16(),
         headers: parts.headers,
         body,
         peer_cert_issuer_cn: issuer,
         version: parts.version,
+        body_frames,
     })
 }
 
