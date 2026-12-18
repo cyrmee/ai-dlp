@@ -4090,5 +4090,170 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertEqual(self.addon.workers.workers, [])
 
 
+# Run in a fresh interpreter by RulesFileTests: imports core/ai_dlp.py as scan/gen_patterns.py
+# does, exports its rules with scan/tools/export_rules.py into argv[1], loads them back with
+# ai_dlp.load_rules and prints, as JSON, the names whose loaded value differs from the module's.
+_ROUND_TRIP = r'''
+import json, re, sys
+from pathlib import Path
+scan = Path(sys.argv[2])
+sys.path[:0] = [str(scan), str(scan / "tools")]
+import gen_patterns, export_rules
+module = gen_patterns.load_ai_dlp()
+out = Path(sys.argv[1])
+export_rules.export(module, out)
+
+def same(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, re.Pattern):
+        return type(a.pattern) is type(b.pattern) and a.pattern == b.pattern and a.flags == b.flags
+    if type(a) in (tuple, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if type(a) in (set, frozenset):
+        return a == b and same(sorted(a), sorted(b))
+    if type(a) is dict:
+        return len(a) == len(b) and all(same(k, j) and same(x, y) for (k, x), (j, y) in zip(a.items(), b.items()))
+    if type(a) is float:
+        return repr(a) == repr(b)
+    return a == b
+
+loaded = module.load_rules(out)
+names = [n for f in ("patterns.json", "constants.json")
+         for n in (i["name"] for i in json.loads((out / f).read_text(encoding="utf-8"))["items"])]
+want = [n for n, v, why in gen_patterns.selection(module) if why is None]
+print(json.dumps({"names": names, "want": want, "loaded": sorted(loaded),
+                  "differ": [n for n in want if n not in loaded or not same(loaded[n], getattr(module, n))]}))
+'''
+
+
+class RulesFileTests(unittest.TestCase):
+    """core/rules/*.json: the patterns and constants ai_dlp.py loads at import (load_rules)."""
+
+    SCAN = HERE.parent / "scan"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ai-dlp-rules-"))
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+
+    def env(self, **extra):
+        """This environment without AI_DLP_* (the child sets its own), plus extra."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AI_DLP_")}
+        env.update(TMPDIR=str(self.tmp), **extra)
+        return env
+
+    def copy_rules(self, name: str = "rules") -> Path:
+        dest = self.tmp / name
+        __import__("shutil").copytree(dlp.RULES_DIR, dest)
+        return dest
+
+    def test_rules_round_trip_equals_the_module(self):
+        """Every name gen_patterns.py writes is exported, and loads back as the module's own
+        value: same type, same pattern text and flags, same container kinds and order. Run
+        on the module as it is now, the exporter writes core/rules/ byte for byte."""
+        import subprocess
+        out = self.tmp / "exported"
+        r = subprocess.run([sys.executable, "-I", "-c", _ROUND_TRIP, str(out), str(self.SCAN)],
+                           capture_output=True, text=True, env=self.env(), timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["names"], res["want"])          # the same names, in the same order
+        self.assertEqual(res["loaded"], sorted(res["want"]))
+        self.assertGreater(len(res["want"]), 100)
+        self.assertEqual(res["differ"], [])
+        for f in ("patterns.json", "constants.json"):
+            self.assertEqual((out / f).read_bytes(), (ROOT / "rules" / f).read_bytes(), f)
+
+    def test_bad_rules_refuse(self):
+        """A missing file, bad JSON, another format, an unknown tag or a name given twice:
+        RulesError naming the file, never partial rules."""
+        def first_item(path):
+            return json.loads(path.read_text(encoding="utf-8"))["items"][0]
+
+        def rewrite(path, change):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            change(doc)
+            path.write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
+
+        cases = []
+        d = self.copy_rules()
+        (d / "patterns.json").unlink()
+        cases.append(("missing patterns.json", d, d / "patterns.json"))
+        d = self.copy_rules("truncated")
+        data = (d / "constants.json").read_bytes()
+        (d / "constants.json").write_bytes(data[:len(data) // 2])
+        cases.append(("truncated JSON", d, d / "constants.json"))
+        d = self.copy_rules("format2")
+        (d / "patterns.json").write_text('{"format": 2}', encoding="utf-8")
+        cases.append(("format 2", d, d / "patterns.json"))
+        d = self.copy_rules("unknown-tag")
+        rewrite(d / "constants.json", lambda doc: doc["items"][0].update(value={"regex": "x"}))
+        cases.append(("unknown tag", d, d / "constants.json"))
+        d = self.copy_rules("duplicate")
+        dup = first_item(d / "patterns.json")
+        rewrite(d / "constants.json", lambda doc: doc["items"].append(dup))
+        cases.append(("a name in both files", d, d / "constants.json"))
+        d = self.copy_rules("duplicate-in-file")
+        rewrite(d / "patterns.json", lambda doc: doc["items"].append(doc["items"][0]))
+        cases.append(("a name twice in one file", d, d / "patterns.json"))
+        for what, rules_dir, path in cases:
+            with self.subTest(what):
+                with self.assertRaises(dlp.RulesError) as caught:
+                    dlp.load_rules(rules_dir)
+                self.assertEqual(caught.exception.path, path)
+                self.assertIn(str(path), str(caught.exception))
+
+    def test_rules_dir_override(self):
+        """AI_DLP_RULES_DIR is used instead of rules/ next to ai_dlp.py; a bad one makes the
+        import (so the addon) fail with the file named."""
+        import subprocess
+        d = self.copy_rules()
+        doc = json.loads((d / "constants.json").read_text(encoding="utf-8"))
+        [item] = [i for i in doc["items"] if i["name"] == "VERSION"]
+        item["value"] = {"str": "9.9.9-override"}
+        (d / "constants.json").write_text(json.dumps(doc, ensure_ascii=True), encoding="utf-8")
+        probe = "import sys; sys.path.insert(0, sys.argv[1]); import ai_dlp; print(ai_dlp.RULES_DIR); print(ai_dlp.VERSION)"
+        hermetic = {k: v for k, v in os.environ.items() if k.startswith("AI_DLP_")}
+        r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True,
+                           env=self.env(**hermetic, AI_DLP_RULES_DIR=str(d)), timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertEqual(r.stdout.splitlines()[-2:], [str(d), "9.9.9-override"])
+        (d / "patterns.json").unlink()
+        r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)], capture_output=True, text=True,
+                           env=self.env(**hermetic, AI_DLP_RULES_DIR=str(d)), timeout=120)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("RulesError", r.stderr)
+        self.assertIn(str(d / "patterns.json"), r.stderr)
+        self.assertEqual(dlp.RULES_DIR, ROOT / "rules")       # this process: next to ai_dlp.py
+
+    def test_no_rule_defined_twice(self):
+        """No name the rules files define is also bound at module level in ai_dlp.py."""
+        import ast
+        rules = set()
+        for f in ("patterns.json", "constants.json"):
+            rules |= {i["name"] for i in json.loads((ROOT / "rules" / f).read_text(encoding="utf-8"))["items"]}
+        tree = ast.parse((ROOT / "ai_dlp.py").read_text(encoding="utf-8"))
+        bound = set()
+
+        def visit(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+                for d in node.decorator_list:
+                    visit(d)
+                return
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                bound.update((a.asname or a.name).split(".")[0] for a in node.names)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bound.add(node.id)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        visit(tree)
+        self.assertGreater(len(rules), 100)
+        self.assertEqual(sorted(rules & bound), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

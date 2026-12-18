@@ -67,6 +67,328 @@ try:
 except ImportError:  # workers, and unit tests without mitmproxy installed
     http = None
 
+
+class RulesError(Exception):
+    """A rules file (rules/*.json) that is missing or not valid: ai-dlp refuses to load,
+    rather than run with partial rules."""
+
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"ai-dlp rules file {path}: {reason}")
+        self.path, self.reason = Path(path), reason
+
+
+# The patterns and constants of the scanner: data, shared with the Rust scan engine (scan/
+# builds them in). rules/ next to this file; AI_DLP_RULES_DIR overrides it.
+RULES_DIR = Path(os.environ.get("AI_DLP_RULES_DIR") or Path(__file__).with_name("rules"))
+_rule_name = re.compile(r"_?[A-Z][A-Z0-9_]*").fullmatch   # (not ALL_CAPS: not a rule itself)
+
+
+def _rule_value(t):
+    """The Python value of one TYPED item of a rules file (see load_rules); ValueError if bad."""
+    if type(t) is not dict or len(t) != 1:
+        raise ValueError(f"a value must be an object with one tag, not {json.dumps(t)[:80]}")
+    [(tag, v)] = t.items()
+    if tag == "str" and type(v) is str:
+        return v
+    if tag == "bytes" and type(v) is str:
+        try:
+            return base64.b64decode(v.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            raise ValueError("a bytes value that is not base64") from None
+    if tag == "int" and type(v) is int:
+        return v
+    if tag == "float" and type(v) is str:
+        return float(v)
+    if tag == "bool" and type(v) is bool:
+        return v
+    if tag == "none" and v is None:
+        return None
+    if tag == "pattern" and type(v) is dict and set(v) == {"text", "flags"} and type(v["flags"]) is int:
+        text = _rule_value(v["text"])
+        if type(text) not in (str, bytes):
+            raise ValueError("a pattern's text must be a str or bytes value")
+        try:
+            return re.compile(text, v["flags"])
+        except (re.error, ValueError, TypeError) as e:
+            raise ValueError(f"a pattern that does not compile: {e}") from None
+    if tag in ("tuple", "list", "set", "frozenset") and type(v) is list:
+        items = [_rule_value(x) for x in v]
+        try:
+            return {"tuple": tuple, "list": list, "set": set, "frozenset": frozenset}[tag](items)
+        except TypeError as e:
+            raise ValueError(f"a {tag} of unhashable items: {e}") from None
+    if tag == "dict" and type(v) is list:
+        if not all(type(kv) is list and len(kv) == 2 for kv in v):
+            raise ValueError("a dict must be a list of [key, value] pairs")
+        try:
+            return {_rule_value(k): _rule_value(x) for k, x in v}
+        except TypeError as e:
+            raise ValueError(f"a dict with an unhashable key: {e}") from None
+    if tag in ("str", "bytes", "int", "float", "bool", "none", "pattern", "tuple", "list", "set", "frozenset", "dict"):
+        raise ValueError(f"a {tag} value of the wrong form: {json.dumps(v)[:80]}")
+    raise ValueError(f"unknown tag {tag!r}")
+
+
+def _no_duplicate_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"an object with a key given twice: {sorted(k for k in set(keys) if keys.count(k) > 1)}")
+    return dict(pairs)
+
+
+def load_rules(rules_dir: Path) -> dict[str, object]:
+    """The rules in rules_dir (patterns.json, then constants.json), by name, as Python values.
+
+    Each file is {"format": 1, "items": [{"name": NAME, "value": TYPED}, ...]}, TYPED being one
+    of {"str": s}, {"bytes": base64}, {"int": n}, {"float": repr}, {"bool": b}, {"none": null},
+    {"pattern": {"text": TYPED str or bytes, "flags": int}} (re.compile(text, flags)),
+    {"tuple"|"list"|"set"|"frozenset": [TYPED, ...]} or {"dict": [[TYPED, TYPED], ...]}.
+    Raises RulesError naming the file for a missing or unreadable file, bad JSON, another
+    format, an unknown tag or a malformed value, or a name defined twice."""
+    out: dict[str, object] = {}
+    for file in ("patterns.json", "constants.json"):
+        path = Path(rules_dir) / file
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f, object_pairs_hook=_no_duplicate_keys)
+        except OSError as e:
+            raise RulesError(path, f"cannot be read: {e.strerror or e}") from None
+        except ValueError as e:   # JSONDecodeError, UnicodeDecodeError, a key given twice
+            raise RulesError(path, f"not valid JSON: {e}") from None
+        if type(doc) is not dict:
+            raise RulesError(path, 'not an object {"format": 1, "items": [...]}')
+        fmt = doc.get("format")
+        if not (type(fmt) is int and fmt == 1):
+            raise RulesError(path, f"format {json.dumps(fmt)}, this ai-dlp reads format 1")
+        if set(doc) != {"format", "items"} or type(doc["items"]) is not list:
+            raise RulesError(path, 'not an object {"format": 1, "items": [...]}')
+        for item in doc["items"]:
+            if type(item) is not dict or set(item) != {"name", "value"} or type(item["name"]) is not str:
+                raise RulesError(path, f'an item that is not {{"name": ..., "value": ...}}: {json.dumps(item)[:80]}')
+            name = item["name"]
+            if not _rule_name(name):
+                raise RulesError(path, f"{name!r} is not an ALL_CAPS name")
+            if name in out:
+                raise RulesError(path, f"{name} is defined twice")
+            try:
+                out[name] = _rule_value(item["value"])
+            except (ValueError, RecursionError) as e:
+                raise RulesError(path, f"{name}: {e}") from None
+    return out
+
+
+# Where the rules come from: every module-level pattern and constant of the scanner is
+# loaded from rules/ (patterns.json: compiled patterns and containers holding one;
+# constants.json: everything else), data shared with the Rust scan engine. The files are
+# written by code, never by hand. What the rules are for, by name:
+#
+# GITLEAKS_CHUNK: characters per gitleaks run; big requests are split and run in parallel
+# GITLEAKS_PARALLEL: gitleaks processes at once, across all requests
+# MIN_LEN, SHORT_LEN, CACHE_SIZE:
+#   Shortest secret value that is matched exactly. Values shorter than SHORT_LEN only
+#   match as whole words, so a 4-character password does not redact every word that
+#   happens to contain it.
+# EVENTS_MAX_BYTES: with events.jsonl.1: about a week of history
+# MARKER_RX, _MARKER_RX_B: Any marker ai-dlp writes, with or without an id.
+# _ID_LABEL, _NON_DIGITS:
+#   Matching errs towards redaction: a label found by accident (e.g. "fin" in "define")
+#   only means the number is redacted, as it was before check digits were used.
+# LEARN_TTL: a value found once is redacted everywhere for this long
+# LEARN_MAX: per account
+# LEARN_SAVE_EVERY: seconds
+# GITLEAKS_STRETCH, GITLEAKS_WINDOW, GITLEAKS_OVERLAP, _GITLEAKS_SLACK, _BLANK_LINE:
+#   gitleaks reads its input in pieces: up to 10 KB, then on to the next blank line, but at
+#   most 25 KB further. In a stretch without a blank line longer than that (a log, a CSV, a
+#   minified file, one long line) it cuts wherever it is, and a secret across the cut is
+#   not found: 24 of 40,000 test keys in 900 KB. Such stretches are sent as overlapping
+#   windows with blank lines between them instead, so gitleaks cuts only there, and every
+#   piece of text up to GITLEAKS_OVERLAP bytes long is whole in one of the windows.
+# GITLEAKS_STRETCH: bytes without a blank line that gitleaks handles whole
+# GITLEAKS_WINDOW: the most bytes in one window
+# GITLEAKS_OVERLAP: bytes two neighbouring windows share: the longest secret kept whole
+# _GITLEAKS_SLACK: a window runs on to the end of its line, at most this far
+# _SCHEMA_NUMBER_KEYS:
+#   JSON-schema limit keywords. Inside the request's top-level "tools" (tool definitions)
+#   their numbers are bounds, not data: not scanned or rewritten, so redaction cannot turn a
+#   schema's "maximum" into a string. Everywhere else, and for data keywords such as
+#   default/const/enum/examples, numbers are scanned as usual.
+# OCR_MAX_PAGES: PDF pages OCR'd per document (text-less pages and pages with images)
+# OCR_MAX_PIXELS: larger images are refused rather than OCR'd
+# OCR_DPI: PDF pages are rendered at this resolution, never shrunk to fit
+# OCR_MAX_PDF_IMAGES: embedded images OCR'd (at native resolution) per PDF
+# OCR_TIMEOUT: seconds per tool run
+# OCR_REQUEST_DEADLINE: seconds of OCR per request, in total
+# OCR_MAX_ITEMS: new (not cached) images/PDFs OCR'd per request
+# OCR_MEMORY: address-space limit for OCR tools (POSIX)
+# OCR_FILE_SIZE: largest file an OCR tool may write (POSIX)
+# _B64_CRED_BEFORE, _B64_CRED, B64_RUN_MAX, B64_RUNS_PER_TEXT:
+#   What makes a run a credential by position: "Basic <run>", or an "auth" setting.
+# B64_RUN_MAX: longer runs are files (images, archives), handled elsewhere
+# _ESCAPE_BEFORE:
+#   In a raw JSON body the text "line\n1234" is stored as "line\\n1234": the escape ends in a
+#   letter. When rewriting raw bytes, a JSON escape right before a value counts as a boundary,
+#   exactly as the newline it stands for does in the decoded text that detection sees.
+# MARKER_LABELS:
+#   Labels ai-dlp writes into markers: "known-secret" plus every rule id gitleaks has
+#   reported (ids come from the rules, never from request content).
+# MARKER_LABELS: the last two: 0.3.1 names
+# _NUM_BEFORE, _NUM_AFTER, _WORD_BEFORE_U, _WORD_AFTER_U, _WORD_BEFORE, _WORD_AFTER, _ESC_BEFORE:
+#   Boundaries, as in _number_rx and _word_rx (the bytes forms also accept a JSON escape
+#   such as \n right before a value, as a boundary).
+# _WORD_BEFORE_U: str patterns: letters and digits of any script
+# _STR_LITERAL:
+#   A JSON string literal (an unterminated one runs to the end, as _json_string_spans reads it).
+# PRESENCE_CACHE_SIZE: about 15 MB a process when full
+# SEG_CACHE_BYTES: of rewritten pieces kept (a piece can be tens of kilobytes)
+# MAX_REPLACE_PASSES:
+#   Values written back to back (a marker followed directly by another value) only get their boundaries once a
+#   neighbour has been replaced, as when values were replaced one at a time: the pass is
+#   repeated while it still changes something (rarely more than twice).
+# _FALLBACK_RULES, _FALLBACK_PLACEHOLDERS:
+#   Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
+#   rather than blocked or sent unscanned. (rule id, pattern, group holding the secret)
+# _FALLBACK_PW_PLACEHOLDERS, _FALLBACK_URL_PLACEHOLDERS, _FALLBACK_VARREF, _FALLBACK_CODE, _FALLBACK_URLVAR:
+#   As in gitleaks.toml: variable references and templates (any password value), code
+#   (only an unquoted password-assignment value, checked on the whole match) and, for
+#   URL passwords, only an environment variable.
+#   Placeholders: the same patterns as the rules' allowlists in gitleaks.toml (tested).
+# _FALLBACK_PWD, _PWD_LINE_START, PASSWORD_RULES:
+#   As in gitleaks.toml: the shell's working folder in `env` output is not a password.
+# API_WORDS:
+#   Words of the AI services' APIs (content block types, encodings, roles, media types).
+#   A finding equal to one of these is not a secret, and redacting it everywhere would break
+#   the request (an image block's source type is the name of its encoding). A fixed list:
+#   nothing a request contains can add to it.
+# PII_CATEGORIES: category -> (rule id, on by default)
+# _PII_BEFORE, _PII_AFTER:
+#   Numbers stand alone: not next to letters, digits, '_', '-', '+' or '.', and not followed
+#   by '.' + digit (so a decimal, a version or a longer number is never matched).
+# _PII_GAP, _PII_RX:
+#   Between a label and its value: quotes, ':', '=', '#', spaces, and a filler word
+#   ("TIN is 0012345678", "account number: ...").
+# _PII_RX: Ethiopian mobile numbers (Ethio telecom 09, Safaricom 07): 0911 234 567,
+# _PII_RX: +251 911 234 567, 00251911234567, (+251) 911-23-45-67.
+# _PII_RX: Tax identification number (10 digits), only after a TIN label.
+# _PII_RX: Bank account numbers (8-18 digits), only after an account-number label: plain
+# _PII_RX: "account_id" or "account: 42" are not one.
+# _PII_RX: Passport numbers (EP1234567), only after a passport label.
+# _PII_RX: Card numbers, kept only with a valid Luhn check digit and a card network's prefix.
+# _PII_RX: IBANs, kept only when the mod-97 check passes.
+# _PII_RX: Names after a person-name label (full_name, firstName, father's name: ...): one to
+# _PII_RX: five capitalised words, Latin or Ethiopic. Off by default.
+# _NAME_NOT: Type names and code that follow a name label in source code (firstName: String).
+# _EMAIL_SYSTEM_USERS, _EMAIL_NOREPLY, _EMAIL_DOMAINS_EXEMPT:
+#   Addresses that are not a person's: system accounts (git@github.com:org/repo), no-reply
+#   senders, and the reserved example and test domains.
+# _URL_USER_BEFORE, _SSH_BEFORE, _REMOTE_PATH_AFTER:
+#   user@host is a login, not an email address: right after "scheme://", as the target of
+#   ssh/sftp/mosh/ssh-copy-id (options may come first), or followed by ":" and a path.
+# _TIME_AFTER, _DATE_AND_HOUR:
+#   A date followed by a time has a phone number's digits: "09-07-2026 14:30" is 09 and eight
+#   more. Left alone when a time's ":" follows, or when it is DD-MM-YYYY and an hour.
+# _AUDIT_ASSIGN:
+#   (The value also ends at a written-out line break, \n in source code or in JSON inside JSON, when a
+#   new setting or the end of the value follows it. Elsewhere a backslash is part of the value.)
+# _AUDIT_KEY_SKIP, _AUDIT_CLI:
+#   Key names that hold counts, limits, names or locations, not credentials.
+# _AUDIT_BASIC: A "name" that starts with "+" is a format, not a login: `date -u +%Y-%m-%dT%H:%M`.
+# _AUDIT_TOKEN, _WORDISH:
+#   24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
+#   that long have known formats gitleaks already finds (JWTs, keys).
+#   "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
+#   is a name or more data.
+# _AUDIT_RUN_END, _AUDIT_NAME_PREFIX, _AUDIT_TOKEN_SKIP, _AUDIT_UUIDISH, _AUDIT_CODEISH, AUDIT_SKIP_KEYS, AUDIT_CACHE_MAX:
+#   A token stands on its own: the run of text around it, up to whitespace, quotes or
+#   brackets, is the token itself (or name=token / name: token). A random-looking piece of
+#   a longer run is part of encoded data (a Cloudflare challenge, a signed blob), not a key:
+#   cutting it out breaks the request and protects nothing.
+# _AUDIT_WORDS:
+#   Words and identifiers (channels, fake-key, settings.token): code or prose, not passwords.
+# _AUDIT_TEMPLATE:
+#   Template placeholders: f-strings and format strings ({token}, {self.api_key}, {0}).
+# _AUDIT_PATH:
+#   File paths (/usr/lib/ai-dlp/merge-secrets, ~/.config/x, ./run.sh): segments of plain names.
+# _NOT_SECRET_ALTS, _AUDIT_NOT_SECRET:
+#   Values that are not secrets, whatever the setting is called: algorithm and encoding names
+#   (password_hash = sha256), versions and dates (secret_version = 1.2.3, password_changed_at:
+#   2026-01-01), code (lambda:) and SQL placeholders (:api_key, @token, #{token}).
+# _NOT_SECRET_ALTS:
+#   versions (1.2.3, v2.0, 1.2.3-rc.1) and dates; a longer suffix could be a password
+# _NOT_SECRET_ALTS: (also as a dependency range: ^9.0.2, ~1.2.3, >=2.0.0 after "jsonwebtoken":)
+# _NOT_SECRET_ALTS: code and SQL placeholders: names made of letters only ("@dmin123" is a password)
+# _NOT_SECRET_ALTS:
+#   the start of a call that goes on over the next lines: SECRET_RX = module.function(
+# _FALLBACK_NOT_SECRET:
+#   The same for the password rule, in gitleaks.toml too (tested equal): only an UNQUOTED
+#   value at the end of the match, right after the first ":" or "=". A quoted value is a
+#   real string and is always redacted.
+# _SSH_PUBLIC_BLOB, _FINGERPRINT_BEFORE:
+#   SSH public keys ("ssh-ed25519 AAAAC3Nza...") and key fingerprints ("SHA256:...") are public.
+# _FINGERPRINT_BEFORE: followed by exactly 43 characters (an unpadded SHA-256)
+# _AUDIT_PHRASE, _PHRASE_EVERYDAY:
+#   A quoted phrase of 3 to 24 lower-case words (a diceware passphrase, a wallet seed phrase)
+#   after a password-like name. Sentences ("enter your password") are left alone: they
+#   hold one of the everyday words below.
+# _AUDIT_YAML_BLOCK:
+#   YAML block values:  password: >-  /  password: |   with the value alone on the next line.
+# _AUDIT_NEXT_LINE: A password alone on the line after its label ("Password:" then the value).
+# _AUDIT_COOKIE, _COOKIE_PAIR, _COOKIE_NAME:
+#   Cookies: the value of a session-like cookie in a Cookie / Set-Cookie header or curl -b.
+# _AUDIT_BEARER:
+#   A value named as a credential by what stands around it, however plain it looks:
+#     Authorization: Bearer <value>   /   "Authorization": "Token <value>"
+# _AUDIT_FLAG:   --token <value>, --api-key=<value>     (--token-file, --token-ttl are other flags)
+# _AUDIT_XML:
+#     <password>value</password>     (Maven settings.xml, Spring and .NET XML configuration)
+# _AUDIT_XML_ATTR:   <add key="DbPassword" value="value" />
+# _AUDIT_PROSE:
+#     "the password is value"     (a plain word after it is prose: "the password is required")
+# _PROSE_DESCRIBES, _PROSE_UNIT_AFTER, _PROSE_PART:
+#   In a sentence, what follows "is" is often a description, not the value ("the token is
+#   HASH-signed", "is 128-bit", "is 200000 characters"). Left alone: a compound with a
+#   describing word in it, a number under 8 digits, and a number followed by a unit.
+#   Everything else that passes the usual checks is a credential ("is Summer-2024!").
+# REVEAL_HOLD: longest marker that may still be cut off at a fragment's end
+# ECH_EXTENSION: TLS Encrypted Client Hello
+# RESOLVE_EVERY: seconds between DNS refreshes of the listed domains
+# _SAFE_HEADERS:
+#   Only these headers keep their values in stored copies; every other header is shown as
+#   [hidden] (login headers, cookies, and anything whose purpose is not known to be harmless).
+# LOOSE_LOG_MAX_BYTES, LOOSE_CONTEXT:
+#   What the loose patterns redacted, for tuning them later (false positives, misses): one
+#   line per value, first time it is caught. Never the value: its rule, the key or flag it
+#   followed, its shape, its keyed fingerprint (matches allow.txt) and the text around it as
+#   it was sent (already redacted). Kept beside the stored requests, so readable by their
+#   owner only; the bar widget copies new lines to ~/ai-dlp-logs/loose-hits.jsonl.
+# UNDECODABLE_NOTE:
+#   The note of a request whose body could not be decoded: it was not scanned by either engine.
+# WORKER_TIMEOUT: a scan longer than this is a hung worker
+# PLACED_MAX: conversations whose worker is remembered
+# SMALL_BODY: smaller requests go to any free worker and are not counted as load
+# LOAD_HALF_LIFE: seconds after which bytes a worker scanned count half
+# AFFINITY_SCAN_MAX: bytes of the message list looked at for the key
+# MAX_THREADS_CAP: the most engine threads (scan-workers = auto: one per core, up to this)
+# RUST_WAITERS: Python threads that wait for engine calls (not a limit on scans)
+# RUST_RETRY: seconds before making the engine again after it could not be made
+# RUST_HUNG_NOTE:
+#   The note of a request the engine did not answer in time while no other request's engine
+#   call ended either, and of every request after it: a hung engine is turned off until the proxy
+#   restarts (`ai-dlp doctor` looks for it).
+# RUST_BUSY_NOTE:
+#   The note of a request the engine did not answer in time while other requests' engine calls
+#   ended:
+#   the engine is busy (the request waited behind others), not hung, and stays on.
+# FALLBACK_WORKER_IDLE:
+#   A worker process started for a request the engine declined or failed stops again once
+#   the engine has scanned requests for this long without needing it.
+# MMAP_THRESHOLD: allocations from this size up are mapped, and unmapped when freed
+# VAULT_MAX: markers remembered per account for reveal
+# REJECTED_EVERY: seconds between "certificate refused" events for one host
+# HANGUPS_TO_REPORT: hang-ups in a row during the handshake that count as a refusal
+# HANGUP_WINDOW: seconds within which they must happen
+globals().update(load_rules(RULES_DIR))
+
+
 def _default_dirs() -> tuple[Path, Path]:
     """(config dir, log dir) for this platform; AI_DLP_CONFIG_DIR / AI_DLP_LOG_DIR override."""
     if sys.platform == "darwin":
@@ -80,7 +402,6 @@ def _default_dirs() -> tuple[Path, Path]:
 
 
 CONFIG_DIR, LOG_DIR = _default_dirs()
-VERSION = "0.6.0"
 
 
 def _default_state_dir() -> Path:
@@ -110,29 +431,16 @@ GITLEAKS_CONFIG = Path(os.environ.get("AI_DLP_GITLEAKS_CONFIG", CONFIG_DIR / "gi
 POLICY_DIR = Path(os.environ.get("AI_DLP_POLICY_DIR", CONFIG_DIR / "policy"))
 # The gitleaks command (a list, so tests can run a script through the interpreter).
 GITLEAKS_CMD = [os.environ.get("AI_DLP_GITLEAKS") or shutil.which("gitleaks") or "gitleaks"]
-GITLEAKS_TIMEOUT = 120
-GITLEAKS_CHUNK = 400_000      # characters per gitleaks run; big requests are split and run in parallel
-GITLEAKS_PARALLEL = 4         # gitleaks processes at once, across all requests
-# Shortest secret value that is matched exactly. Values shorter than SHORT_LEN only
-# match as whole words, so a 4-character password does not redact every word that
-# happens to contain it.
-MIN_LEN = 4
-SHORT_LEN = 8
-CACHE_SIZE = 50_000
 # Domains (and their subdomains) whose traffic is decrypted and inspected, one per
 # line. Everything else passes through untouched. Reloaded when the file changes.
 DOMAINS_FILE = Path(os.environ.get("AI_DLP_DOMAINS", CONFIG_DIR / "domains.txt"))
-DEFAULT_DOMAINS = ("anthropic.com", "claude.ai", "claude.com")
 # The CA only vouches for the names it was created with (installer: from the same
 # list). A listed domain the CA does not cover is NOT intercepted, or the site would
 # fail to load; it is passed through and a warning tells you to re-run the installer.
 CA_FILE = Path(os.environ.get("AI_DLP_CA", CONFIG_DIR / "ca.pem"))
-_DOMAIN_RX = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
-ECHO_HEADER = "x-ai-dlp-echo"
 # One JSON line per request (action, host, path, rule names/counts; never values),
 # read by the Omarchy bar widget. Rotated to events.jsonl.1 past EVENTS_MAX_BYTES.
 EVENTS_FILE = Path(os.environ.get("AI_DLP_EVENTS", LOG_DIR / "events.jsonl"))
-EVENTS_MAX_BYTES = 20_000_000   # with events.jsonl.1: about a week of history
 
 log = logging.getLogger("ai-dlp")
 
@@ -281,7 +589,6 @@ class ScanError(Exception):
 # another, and resent conversation history stays byte-for-byte identical (prompt caching).
 # The id is an HMAC with a key kept on this machine: it reveals nothing about the value.
 MARKER_IDS = os.environ.get("AI_DLP_MARKER_IDS", "1") != "0"
-MARKER_ID_LEN = 4
 _marker_key: bytes | None = None
 
 
@@ -323,11 +630,6 @@ def placeholder(rule: str, secret: str | None = None) -> bytes:
     return b"[REDACTED:" + tag.encode() + b"]"
 
 
-# Any marker ai-dlp writes, with or without an id.
-MARKER_RX = re.compile(r"\[REDACTED:([A-Za-z0-9_.\-]{1,64})(?::([0-9a-f]{%d}))?\]" % MARKER_ID_LEN)
-_MARKER_RX_B = re.compile(MARKER_RX.pattern.encode())
-
-
 def _subn_outside_markers(rx, repl, data):
     """rx.subn on data, leaving existing markers untouched (a short secret such as "3f9a"
     must not rewrite the id inside [REDACTED:rule:3f9a])."""
@@ -347,18 +649,6 @@ def _subn_outside_markers(rx, repl, data):
 # FIN/UIN and VID numbers end in a Verhoeff check digit. A 12- or 16-digit number is
 # redacted when its check digit is right, or when an ID label (uin, fin, vid, fan, ...)
 # stands just before it; other numbers of that length (order numbers, timestamps) are not.
-_VERHOEFF_D = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
-               [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
-               [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
-               [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]]
-_VERHOEFF_P = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
-               [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
-               [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8]]
-CHECKSUM_RULES = ("fayda-fin-uin", "fayda-fan-vid")
-# Matching errs towards redaction: a label found by accident (e.g. "fin" in "define")
-# only means the number is redacted, as it was before check digits were used.
-_ID_LABEL = re.compile(r"(?i)(uin|fin|vid|fan|individual.?id|national.?id|fayda|regid|\brid)[^0-9\n]{0,25}$")
-_NON_DIGITS = re.compile(r"[^0-9]")
 
 
 def verhoeff_ok(digits: str) -> bool:
@@ -612,10 +902,6 @@ class Options:
         return option_problems(self._read(self.path))
 
 
-_ON_OFF = ("on", "off", "true", "false", "yes", "no", "1", "0")
-_DOMAIN_LIST_RX = re.compile(r"^\s*(?:[a-z0-9.\-]+\s*(?:[,;]\s*[a-z0-9.\-]+\s*)*)?$")
-
-
 def _small_number(value: str) -> bool:
     """value is 1 or 2 ASCII digits (str.isdigit alone also accepts "²" and "٣", which int()
     refuses or reads, and any length)."""
@@ -635,10 +921,6 @@ def _known_option(key: str) -> str | None:
     if key == "scan-memory":
         return "auto, or a size from 64M to 16G"
     return None
-
-
-SCAN_MEMORY_MIN = 64 << 20
-SCAN_MEMORY_MAX = 16 << 30
 
 
 def parse_size(value: str) -> int | None:
@@ -668,11 +950,6 @@ def option_problems(values: dict[str, str]) -> list[str]:
         elif key == "scan-memory" and value != "auto" and parse_size(value) is None:
             out.append(f"option scan-memory = {value!r}: expected {want}")
     return out
-
-
-LEARN_TTL = 7 * 86400      # a value found once is redacted everywhere for this long
-LEARN_MAX = 5_000          # per account
-LEARN_SAVE_EVERY = 30      # seconds
 
 
 def learnable(value: str) -> bool:
@@ -761,19 +1038,6 @@ class LearnedSecrets:
             os.replace(tmp, self.path)
         except OSError as e:
             log.warning("ai-dlp: could not save learned secrets: %s", e)
-
-
-# gitleaks reads its input in pieces: up to 10 KB, then on to the next blank line, but at
-# most 25 KB further. In a stretch without a blank line longer than that (a log, a CSV, a
-# minified file, one long line) it cuts wherever it is, and a secret across the cut is
-# not found: 24 of 40,000 test keys in 900 KB. Such stretches are sent as overlapping
-# windows with blank lines between them instead, so gitleaks cuts only there, and every
-# piece of text up to GITLEAKS_OVERLAP bytes long is whole in one of the windows.
-GITLEAKS_STRETCH = 20_000    # bytes without a blank line that gitleaks handles whole
-GITLEAKS_WINDOW = 16_000     # the most bytes in one window
-GITLEAKS_OVERLAP = 4_096     # bytes two neighbouring windows share: the longest secret kept whole
-_GITLEAKS_SLACK = 2_000      # a window runs on to the end of its line, at most this far
-_BLANK_LINE = re.compile(r"\n[ \t\r]*\n")
 
 
 def gitleaks_text(text: str) -> str:
@@ -957,37 +1221,17 @@ class Gitleaks:
         return found
 
 
-# JSON-schema limit keywords. Inside the request's top-level "tools" (tool definitions)
-# their numbers are bounds, not data: not scanned or rewritten, so redaction cannot turn a
-# schema's "maximum" into a string. Everywhere else, and for data keywords such as
-# default/const/enum/examples, numbers are scanned as usual.
-_SCHEMA_NUMBER_KEYS = frozenset({
-    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength",
-    "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains",
-    "maxContains",
-})
-
-
 class _Pairs(list):
     """A JSON object as the full list of its (key, value) pairs, duplicates included."""
-
-
-_B64_RX = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 
 def _is_base64(data: str) -> bool:
     return len(data) % 4 == 0 and _B64_RX.fullmatch(data) is not None
 
 
-_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"%PDF-")
-
-
 def _is_image_or_pdf(head: bytes) -> bool:
     """True if the bytes really start like a PNG, JPEG, GIF, WebP or PDF file."""
     return head.startswith(_MAGIC) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
-
-
-_PRINTABLE_RUN = re.compile(rb"[\x20-\x7e]{8,}")
 
 
 def _readable_runs(raw: bytes) -> str:
@@ -1006,18 +1250,6 @@ def _note(text: str) -> None:
     notes = _NOTES.get()
     if notes is not None and text not in notes and len(notes) < 20:
         notes.append(text[:200])
-
-OCR_MAX_BYTES = 25_000_000
-OCR_MAX_PAGES = 20          # PDF pages OCR'd per document (text-less pages and pages with images)
-OCR_MAX_PIXELS = 40_000_000 # larger images are refused rather than OCR'd
-OCR_DPI = 200               # PDF pages are rendered at this resolution, never shrunk to fit
-OCR_MAX_PDF_IMAGES = 50     # embedded images OCR'd (at native resolution) per PDF
-OCR_TIMEOUT = 60            # seconds per tool run
-OCR_REQUEST_DEADLINE = 180  # seconds of OCR per request, in total
-OCR_MAX_ITEMS = 20          # new (not cached) images/PDFs OCR'd per request
-OCR_MEMORY = 2 << 30        # address-space limit for OCR tools (POSIX)
-OCR_FILE_SIZE = 512 << 20   # largest file an OCR tool may write (POSIX)
-OCR_CACHE = 2_000
 
 
 def image_size(raw: bytes) -> tuple[int, int] | None:
@@ -1309,12 +1541,6 @@ def texts_of(body: bytes, content_type: str = "") -> list[str]:
 # command, a docker config "auth", a Kubernetes Secret's data, a JWT's claims) is decoded
 # and scanned too; when the decoded text holds a secret, the encoded original is redacted.
 # A run may follow '=' (KEY=<base64>, auth=<base64>); not the middle of a longer run.
-_B64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])([A-Za-z0-9+/_\-]{16,}={0,2})(?![A-Za-z0-9+/=_\-])")
-# What makes a run a credential by position: "Basic <run>", or an "auth" setting.
-_B64_CRED_BEFORE = re.compile(r"(?i)(?:\bbasic[ \t]+|\bauth[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?)$")
-_B64_CRED = re.compile(r"^([^:\s]{1,256}):(\S{1,256})$")
-B64_RUN_MAX = 100_000        # longer runs are files (images, archives), handled elsewhere
-B64_RUNS_PER_TEXT = 200
 _DECODED_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
@@ -1409,12 +1635,6 @@ def _plain_texts_of(body: bytes, content_type: str = "") -> list[str]:
     return out
 
 
-# In a raw JSON body the text "line\n1234" is stored as "line\\n1234": the escape ends in a
-# letter. When rewriting raw bytes, a JSON escape right before a value counts as a boundary,
-# exactly as the newline it stands for does in the decoded text that detection sees.
-_ESCAPE_BEFORE = rb'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
-
-
 def _word_rx(value: str | bytes):
     """Match value only where it is not part of a longer word (for short secrets)."""
     if isinstance(value, bytes):
@@ -1422,12 +1642,6 @@ def _word_rx(value: str | bytes):
     # Letters and digits of any script: a short value glued to Ethiopic or accented letters
     # is part of a longer word, not the value.
     return re.compile(_WORD_BEFORE_U + re.escape(value) + _WORD_AFTER_U)
-
-
-# Labels ai-dlp writes into markers: "known-secret" plus every rule id gitleaks has
-# reported (ids come from the rules, never from request content).
-MARKER_LABELS: set[str] = {"known-secret", "url-password", "password-assignment", "password-like", "token-like",
-                            "possible-password", "possible-token"}  # the last two: 0.3.1 names
 
 
 def is_own_marker(value: str) -> bool:
@@ -1448,9 +1662,6 @@ def _without_markers(text: str, labels) -> str:
     marker = re.compile(r"\[REDACTED:(?:" + "|".join(map(re.escape, sorted(labels))) + r")(?::[0-9a-f]{%d})?\]"
                         % MARKER_ID_LEN)
     return marker.sub(" ", text)
-
-
-_DIGITS = re.compile(r"[0-9][0-9 \-]*[0-9]")
 
 
 def _is_number(secret: str) -> bool:
@@ -1504,10 +1715,6 @@ def _inside(spans: list[tuple[int, int]], pos: int) -> bool:
     import bisect
     k = bisect.bisect_right(spans, (pos, float("inf"))) - 1
     return k >= 0 and spans[k][0] < pos < spans[k][1]
-
-
-_SCHEMA_KEY_BEFORE = re.compile(rb'"(' + b"|".join(k.encode() for k in sorted(_SCHEMA_NUMBER_KEYS))
-                                + rb')"\s*:\s*$')
 
 
 def _tools_span(body: bytes) -> tuple[int, int] | None:
@@ -1597,7 +1804,6 @@ def _replace_number(body: bytes, secret: str, mark: bytes) -> tuple[bytes, int]:
 # words, longer ones match anywhere. ai-dlp's own markers are matched first and left as
 # they are, and at each position the longest value wins.
 _MATCHER_CACHE: OrderedDict[tuple, "re.Pattern"] = OrderedDict()
-MATCHER_CACHE_SIZE = 64
 
 
 def _trie_rx(words) -> str:
@@ -1622,17 +1828,6 @@ def _trie_rx(words) -> str:
         body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
         return "".join(lit) + ("(?:" + body + ")?" if end else body)
     return build(root) if root else "(?!)"
-
-
-# Boundaries, as in _number_rx and _word_rx (the bytes forms also accept a JSON escape
-# such as \n right before a value, as a boundary).
-_NUM_BEFORE = r"(?<![0-9A-Za-z_.\-])"
-_NUM_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
-_WORD_BEFORE_U = r"(?<![^\W_])"    # str patterns: letters and digits of any script
-_WORD_AFTER_U = r"(?![^\W_])"
-_WORD_BEFORE = r"(?<![A-Za-z0-9])"
-_WORD_AFTER = r"(?![A-Za-z0-9])"
-_ESC_BEFORE = r'(?<=\\[ntrbf/"\\])|(?<=\\u[0-9A-Fa-f]{4})'
 
 
 def _matcher(numbers, short, long, as_bytes: bool, find_all: bool = False, markers_first: bool = False):
@@ -1721,8 +1916,6 @@ def present_values(texts, values) -> set[str]:
 # keeps one thread running at a time, and a long regex call holds it: the proxy's other
 # connections would wait for it).
 
-# A JSON string literal (an unterminated one runs to the end, as _json_string_spans reads it).
-_STR_LITERAL = re.compile(rb'"[^"\\]*(?:\\(?:.|\Z)[^"\\]*)*(?:"|\Z)', re.DOTALL)
 _LAST_SEGMENTS: list = []   # [(digest of the body, its segments)]: the same body is split once
 
 
@@ -1748,7 +1941,6 @@ def _segments(body: bytes) -> list[tuple[int, int, bool]] | None:
 
 
 _PRESENCE: OrderedDict = OrderedDict()   # (kind, digest of a text) -> (forms checked, forms present)
-PRESENCE_CACHE_SIZE = 60_000            # about 15 MB a process when full
 _NONE_PRESENT: frozenset = frozenset()  # shared: most pieces hold none of the values
 _FORM_SETS: dict = {}                    # one object per distinct set of forms (cheap identity checks)
 
@@ -1833,8 +2025,6 @@ def present_in_views(views: list[str], values) -> set[str]:
 
 
 _SEG_DONE: OrderedDict = OrderedDict()   # key -> (rewritten piece, counts per rule)
-SEG_CACHE_SIZE = 50_000
-SEG_CACHE_BYTES = 32_000_000   # of rewritten pieces kept (a piece can be tens of kilobytes)
 _seg_bytes = 0
 
 
@@ -1932,15 +2122,6 @@ def _replace_whole(body, marks, kind, counts) -> bytes:
     return body
 
 
-# Values written back to back (a marker followed directly by another value) only get their boundaries once a
-# neighbour has been replaced, as when values were replaced one at a time: the pass is
-# repeated while it still changes something (rarely more than twice).
-MAX_REPLACE_PASSES = 4
-
-
-_U_ESCAPE = re.compile(rb"\\u([0-9A-Fa-f]{4})")
-
-
 def _escape_at(data: bytes, i: int):
     """The code unit of a JSON \\uXXXX escape starting at i, or None (also when the
     backslash is itself escaped: an odd number of backslashes before it)."""
@@ -2001,46 +2182,6 @@ def _sub_pass(rx, data: bytes, marks, counts, bare_at, limit_at) -> bytes:
     return rx.sub(repl, data)
 
 
-# Built-in patterns, used only if gitleaks itself fails, so a request is still redacted
-# rather than blocked or sent unscanned. (rule id, pattern, group holding the secret)
-_FALLBACK_RULES = [(rule, re.compile(rx), group) for rule, rx, group in [
-    ("private-key", r"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END[A-Z0-9 ]{0,40}PRIVATE KEY-----", 0),
-    ("anthropic-api-key", r"sk-ant-[A-Za-z0-9]{2,12}-[A-Za-z0-9_\-]{30,}", 0),
-    ("openai-api-key", r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{30,}", 0),
-    ("aws-access-token", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b", 0),
-    ("github-pat", r"\bgh[pousr]_[A-Za-z0-9]{36,255}\b", 0),
-    ("github-fine-grained-pat", r"\bgithub_pat_[A-Za-z0-9_]{50,255}\b", 0),
-    ("gitlab-pat", r"\bglpat-[A-Za-z0-9_\-]{20,}\b", 0),
-    ("slack-token", r"\bxox[abposr]-[A-Za-z0-9\-]{10,}", 0),
-    ("gcp-api-key", r"\bAIza[0-9A-Za-z_\-]{35}\b", 0),
-    ("stripe-access-token", r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b", 0),
-    ("jwt", r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", 0),
-    ("url-password", r"(?i)[a-z][a-z0-9+.\-]{1,20}://[^\s:/@\"'\\]{1,64}:([^\s@/\"'\\<>{}]{3,128})@", 1),
-    ("password-assignment", r"(?i)(?:password|passwd|pwd|secret)[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
-                            r"(?:\"([^\"\s]{4,200})\"|'([^'\s]{4,200})'|([^\s\"'`]{4,200})(?=[\r\n]|$))", None),
-    ("fayda-regid", r"(?<![0-9A-Za-z_.\-])([0-9]{29})(?![0-9A-Za-z_\-]|\.[0-9])", 1),
-    ("fayda-fan-vid", r"(?<![0-9A-Za-z_.\-])([0-9]{16}|[0-9]{4}[ \-][0-9]{4}[ \-][0-9]{4}[ \-][0-9]{4})(?![0-9A-Za-z_\-]|\.[0-9])", 1),
-    ("fayda-fin-uin", r"(?<![0-9A-Za-z_.\-])([0-9]{12}|[0-9]{4}[ \-][0-9]{4}[ \-][0-9]{4})(?![0-9A-Za-z_\-]|\.[0-9])", 1),
-]]
-_FALLBACK_PLACEHOLDERS = re.compile(r"(?i)^(null|none|true|false|password|secret|changeme|example|x+|\*+|<[^>]*>|\[REDACTED:[^\]]*\]"
-                                    r"|9007199254740991|9007199254740992|4503599627370496)$")
-# As in gitleaks.toml: variable references and templates (any password value), code
-# (only an unquoted password-assignment value, checked on the whole match) and, for
-# URL passwords, only an environment variable.
-# Placeholders: the same patterns as the rules' allowlists in gitleaks.toml (tested).
-_FALLBACK_PW_PLACEHOLDERS = re.compile(r"""(?i)^(null|none|nil|true|false|undefined|empty|string|required|optional|changeme|change_me|password|passwd|secret|example|placeholder|redacted|(your|my)[_-]?(password|passwd|pass|secret|token|key|api[_-]?key|value)|x+|\*+|\.+|<[^>]*>)$""")
-_FALLBACK_URL_PLACEHOLDERS = re.compile(r"""(?i)^(password|passwd|pass|pwd|secret|changeme|change_me|example|placeholder|redacted|(your|my)[_-]?(password|passwd|pass|secret|token|key|api[_-]?key|value)|x+|\*+|\.+)$""")
-_FALLBACK_VARREF = re.compile(r"^(\$\{[^}]*\}|\$[A-Z_][A-Z0-9_]*|\$\([^)]*\)|\{\{.*\}\}|%\([^)]*\)s)$")
-_FALLBACK_CODE = re.compile(r"""(?i)[:=][ \t]{0,3}([a-z_][a-z_.]*(\([^()"']*\)[);,]*|[);,]+)|\$[0-9]+)[\r\n]?$""")
-_FALLBACK_URLVAR = re.compile(r"^\$[A-Z_][A-Z0-9_]*$")
-
-
-# As in gitleaks.toml: the shell's working folder in `env` output is not a password.
-_FALLBACK_PWD = re.compile(r"^PWD=(?:~|/)[A-Za-z0-9_.\-/~]*$")
-_PWD_LINE_START = re.compile(r"(?:^|\n)(?:export[ \t]+|declare -x[ \t]+)?(?:OLD)?$")
-PASSWORD_RULES = ("password-assignment", "url-password")
-
-
 def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[str, str]]:
     found = set()
     rules = [r for r in _FALLBACK_RULES if not only or r[0] in only]
@@ -2064,20 +2205,6 @@ def fallback_scan(texts: list[str], only: tuple[str, ...] = ()) -> list[tuple[st
                     continue
                 found.add((rule, secret))
     return sorted(found, key=lambda rs: len(rs[1]), reverse=True)
-
-
-# Words of the AI services' APIs (content block types, encodings, roles, media types).
-# A finding equal to one of these is not a secret, and redacting it everywhere would break
-# the request (an image block's source type is the name of its encoding). A fixed list:
-# nothing a request contains can add to it.
-API_WORDS = frozenset({
-    "ba" + "se64", "url", "file", "text", "image", "document", "tool_use", "tool_result",
-    "server_tool_use", "web_search_tool_result", "thinking", "redacted_thinking", "ephemeral",
-    "user", "assistant", "system", "developer", "tool", "function", "auto", "any", "none",
-    "input_text", "input_image", "input_file", "output_text", "image_url", "function_call",
-    "function_call_output", "message", "json_object", "json_schema",
-    "image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain",
-})
 
 
 _PASSWORD_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
@@ -2104,73 +2231,6 @@ def password_rules_cached(texts: list[str]) -> list[tuple[str, str]]:
 # Built-in rules (not gitleaks rules: they need check digits and per-category settings),
 # run on every request. Each category can be turned off in options.conf
 # ("pii-email = off"); names are off unless turned on ("pii-names = on").
-PII_CATEGORIES = {  # category -> (rule id, on by default)
-    "phone": ("et-phone", True),
-    "email": ("email-address", True),
-    "card": ("credit-card", True),
-    "iban": ("iban", True),
-    "tin": ("et-tin", True),
-    "bank-account": ("bank-account", True),
-    "passport": ("passport-number", True),
-    "names": ("person-name", False),
-}
-PII_RULES = frozenset(rule for rule, _ in PII_CATEGORIES.values())
-PII_DEFAULT = frozenset(rule for rule, on in PII_CATEGORIES.values() if on)
-MARKER_LABELS.update(PII_RULES | {"basic-auth"})
-
-# Numbers stand alone: not next to letters, digits, '_', '-', '+' or '.', and not followed
-# by '.' + digit (so a decimal, a version or a longer number is never matched).
-_PII_BEFORE = r"(?<![0-9A-Za-z_.+\-])"
-_PII_AFTER = r"(?![0-9A-Za-z_\-]|\.[0-9])"
-# Between a label and its value: quotes, ':', '=', '#', spaces, and a filler word
-# ("TIN is 0012345678", "account number: ...").
-_PII_GAP = r"[\"']?[^0-9A-Za-z\n]{0,15}(?:(?:is|was|number|no|num|nr)[^0-9A-Za-z\n]{1,5})?"
-_PII_RX = {
-    # Ethiopian mobile numbers (Ethio telecom 09, Safaricom 07): 0911 234 567,
-    # +251 911 234 567, 00251911234567, (+251) 911-23-45-67.
-    "et-phone": re.compile(_PII_BEFORE + r"((?:(?:\+|00)251|\(\+?251\)|251)[ \-]?[79](?:[ \-]?[0-9]){8}"
-                           r"|0[79](?:[ \-]?[0-9]){8})" + _PII_AFTER),
-    # Tax identification number (10 digits), only after a TIN label.
-    "et-tin": re.compile(r"(?i:\b(?:tin(?:[ _\-]?(?:no|num|number))?|tax[ _\-]?(?:payer[ _\-]?)?(?:id|number|no"
-                         r"|identification(?:[ _\-]?(?:no|number))?|registration(?:[ _\-]?(?:no|number))?))\b)"
-                         + _PII_GAP + r"((?:[0-9][ \-]?){9}[0-9])" + _PII_AFTER),
-    # Bank account numbers (8-18 digits), only after an account-number label: plain
-    # "account_id" or "account: 42" are not one.
-    "bank-account": re.compile(r"(?i:\b(?:bank[ _\-]?(?:account|acct|acc)(?:[ _\-]?(?:no|num|number))?"
-                               r"|(?:account|acct|acc|a/c)[ _\-]?(?:no|num|number)|(?:account|acct|a/c)[ _]?#))"
-                               r"\.?" + _PII_GAP + r"([0-9](?:[ \-]?[0-9]){7,17})" + _PII_AFTER),
-    # Passport numbers (EP1234567), only after a passport label.
-    "passport-number": re.compile(r"(?i:\bpassport(?:[ _\-]?(?:no|num|number|id|#))?)\.?" + _PII_GAP
-                                  + r"([A-Za-z]{1,2}[0-9]{6,9})(?![0-9A-Za-z_\-])"),
-    "email-address": re.compile(r"(?<![A-Za-z0-9._%+\-])([A-Za-z0-9](?:[A-Za-z0-9._%+\-]{0,62}[A-Za-z0-9_%+\-])?@"
-                                r"(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})"
-                                r"(?![A-Za-z0-9\-]|\.[A-Za-z0-9])"),
-    # Card numbers, kept only with a valid Luhn check digit and a card network's prefix.
-    "credit-card": re.compile(_PII_BEFORE + r"([0-9]{13,19}|[0-9]{4}(?:[ \-][0-9]{4}){2,3}(?:[ \-][0-9]{1,3})?"
-                              r"|[0-9]{4}[ \-][0-9]{6}[ \-][0-9]{4,5})" + _PII_AFTER),
-    # IBANs, kept only when the mod-97 check passes.
-    "iban": re.compile(r"(?<![0-9A-Za-z_])([A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?)(?![0-9A-Za-z_])"),
-    # Names after a person-name label (full_name, firstName, father's name: ...): one to
-    # five capitalised words, Latin or Ethiopic. Off by default.
-    "person-name": re.compile(r"(?i:\b(?:full|first|last|middle|given|family|sur|maiden|father'?s?"
-                              r"|grand[ _\-]?father'?s?|mother'?s?|person|customer|applicant|citizen|holder"
-                              r"|account[ _\-]?holder|resident|beneficiary|patient|employee|student)[ _\-]?name)"
-                              r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?"
-                              r"((?:[A-Z][a-z'\-]{1,30}|[\u1200-\u137F]{2,30})(?: (?:[A-Z][a-z'\-]{1,30}|[\u1200-\u137F]{2,30})){0,4})"
-                              r"(?![A-Za-z\u1200-\u137F])"),
-}
-# Type names and code that follow a name label in source code (firstName: String).
-_NAME_NOT = frozenset({"String", "Str", "Optional", "Text", "Varchar", "Char", "Number", "Integer", "None",
-                       "Null", "True", "False", "Required", "Field", "Column", "Unknown", "Any", "Object",
-                       "Name", "Value", "Undefined", "Nullable", "Mapped", "Type", "Example", "John Doe",
-                       "Jane Doe"})
-# Addresses that are not a person's: system accounts (git@github.com:org/repo), no-reply
-# senders, and the reserved example and test domains.
-_EMAIL_SYSTEM_USERS = frozenset({"git", "root", "ubuntu", "ec2-user", "centos", "debian", "fedora", "postgres",
-                                 "www-data", "nobody", "mailer-daemon", "postmaster"})
-_EMAIL_NOREPLY = re.compile(r"(?i)^(?:no-?reply|do-?not-?reply|bounces?)(?:[+._\-].*)?$")
-_EMAIL_DOMAINS_EXEMPT = ("example.com", "example.org", "example.net", "example", "test", "invalid", "localhost",
-                         "local", "users.noreply.github.com", "gserviceaccount.com", "yourdomain.com", "yourcompany.com", "domain.com")
 
 
 def luhn_ok(digits: str) -> bool:
@@ -2250,17 +2310,6 @@ def _pii_candidates(text: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
-# user@host is a login, not an email address: right after "scheme://", as the target of
-# ssh/sftp/mosh/ssh-copy-id (options may come first), or followed by ":" and a path.
-_URL_USER_BEFORE = re.compile(r"(?i)(?<![A-Za-z0-9+.\-])(?:ssh|sftp|scp|git|git\+ssh|rsync|rediss?|amqps?|mongodb(?:\+srv)?"
-                              r"|postgres(?:ql)?|mysql|mariadb|ftps?|smb|ldaps?|smtps?|imaps?|nats|mqtts?|kafka)://$")
-_SSH_BEFORE = re.compile(r"(?:^|[\s;&|(`$])(?:ssh|sftp|mosh|ssh-copy-id)[ \t]+(?:-[A-Za-z0-9]+(?:[ \t]+[^\s\-]\S*)?[ \t]+)*$")
-_REMOTE_PATH_AFTER = re.compile(r":(?:~|/|\./|[A-Za-z0-9._\-]+/)")
-
-
-_COPY_COMMAND = re.compile(r"(?:^|[\s;&|(`$])(?:scp|rsync|sftp|git|rclone|borg|restic)(?=\s)")
-
-
 def _login_not_email(text: str, start: int, end: int) -> bool:
     before = text[max(text.rfind("\n", 0, start) + 1, start - 300):start]   # this line only
     if _URL_USER_BEFORE.search(before) or _SSH_BEFORE.search(before):
@@ -2280,10 +2329,6 @@ def _url_password_spans(text: str) -> set[tuple[int, int]]:
         if not (_FALLBACK_PLACEHOLDERS.match(pw) or _FALLBACK_URLVAR.match(pw) or _FALLBACK_URL_PLACEHOLDERS.match(pw)):
             spans.add((m.start(1), m.end(1)))
     return spans
-# A date followed by a time has a phone number's digits: "09-07-2026 14:30" is 09 and eight
-# more. Left alone when a time's ":" follows, or when it is DD-MM-YYYY and an hour.
-_TIME_AFTER = re.compile(r":[0-5][0-9]")
-_DATE_AND_HOUR = re.compile(r"^[0-3][0-9][ \-][0-3][0-9][ \-](?:19|20)[0-9]{2}[ \-][0-2][0-9]$")
 _PII_CACHE: OrderedDict[bytes, tuple] = OrderedDict()
 
 
@@ -2313,10 +2358,6 @@ def pii_scan(texts: list[str], enabled=PII_DEFAULT, email_allow=()) -> list[tupl
     return sorted(((r, v) for v, r in best.items()), key=lambda rs: len(rs[1]), reverse=True)
 
 
-_PII_PRIORITY = ("person-name", "passport-number", "et-tin", "bank-account", "iban", "credit-card",
-                 "email-address", "et-phone")
-
-
 def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
     """(enabled rule ids, email domains not redacted) from options.conf:
     "pii-<category> = on|off" and "email-allow = example.org, other.org"."""
@@ -2337,73 +2378,6 @@ def pii_settings(options) -> tuple[frozenset, tuple[str, ...]]:
 # token-like) and learned; a false positive is let through by marking it as not a secret.
 # Nothing is checked after a request has left: what these patterns can see never leaves.
 # (Also with a dot between the words: Spring's app.api.key, jwt.signing.key.)
-_AUDIT_KEY_WORDS = (r"pass(?:word|wd|phrase)?|pwd|secret|token|api[_.\-]?key|access[_.\-]?key|private[_.\-]?key"
-                    r"|credentials?|auth[_.\-]?key|client[_.\-]?secret|signing[_.\-]?key|encryption[_.\-]?key"
-                    r"|master[_.\-]?key")
-# (The value also ends at a written-out line break, \n in source code or in JSON inside JSON, when a
-# new setting or the end of the value follows it. Elsewhere a backslash is part of the value.)
-_AUDIT_ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]*)"
-                           r"[\"']?[ \t]{0,3}[:=][ \t]{0,3}[\"']?((?:(?!(?:\\[nrt])+(?:[A-Za-z_][\w.\-]*[ \t]{0,3}[:=]|[\s\"'`]|$))[^\s\"'`]){6,200})")
-# Key names that hold counts, limits, names or locations, not credentials.
-_AUDIT_KEY_SKIP = re.compile(r"(?i)(tokens|count|max|min|limit|budget|usage|type|method|policy|length|url|uri"
-                             r"|endpoint|file|path|dir|name|header|expir|ttl|timeout|enabled|required|field|label"
-                             r"|hint|reset|rule|strength|regex|pattern|mode|kind|format)")
-_AUDIT_CLI = re.compile(r"(?:(?<=\s)-p|--password[= ]|\b(?:PGPASSWORD|MYSQL_PWD|REDISCLI_AUTH)=|\bsshpass\s+-p\s*)"
-                        r"['\"]?([^\s'\"]{4,200})")
-# A "name" that starts with "+" is a format, not a login: `date -u +%Y-%m-%dT%H:%M`.
-_AUDIT_BASIC = re.compile(r"(?<=\s)(?:-u|--user)\s+['\"]?(?!\+)[^\s:'\"@]{1,64}:([^\s'\"@]{4,200})")
-# 24-100 characters: longer runs are data (base64 blobs, hashes), and real credentials
-# that long have known formats gitleaks already finds (JWTs, keys).
-# "=" may come before a token (NAME=token): _stands_alone decides whether what precedes it
-# is a name or more data.
-_AUDIT_TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-.~])([A-Za-z0-9+_\-~]{24,100}={0,2})(?![A-Za-z0-9+/=_\-.~])")
-_WORDISH = re.compile(r"[a-z]{4,}|[A-Z][a-z]{3,}")
-# A token stands on its own: the run of text around it, up to whitespace, quotes or
-# brackets, is the token itself (or name=token / name: token). A random-looking piece of
-# a longer run is part of encoded data (a Cloudflare challenge, a signed blob), not a key:
-# cutting it out breaks the request and protects nothing.
-_AUDIT_RUN_END = " \t\r\n\"'`<>()[]{},;|"
-_AUDIT_NAME_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}[=:]")
-_AUDIT_TOKEN_SKIP = re.compile(r"(?i)^(toolu_|srvtoolu_|msg_|req_|call_|chatcmpl-|file_|sha\d+-|run_|resp_|thread_"
-                               r"|asst_|org-|user_|sess_|evt_|[0-9a-f-]+$)")
-_AUDIT_UUIDISH = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
-_AUDIT_CODEISH = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*[();,]*$|.*\(|^[A-Za-z_]+[;,]$"
-                            r"|^[A-Za-z_][A-Za-z0-9_.]*\[")
-AUDIT_SKIP_KEYS = frozenset({"signature", "data", "encrypted_content", "id", "tool_use_id", "request_id", "uuid",
-                             "session_id", "file_id", "media_type", "type", "model", "role", "name", "stop_reason",
-                             "cache_control", "url", "source", "citations", "metadata", "user_id",
-                             "additional_metadata", "device_id", "anonymous_id", "event_id", "trace_id",
-                             "span_id", "parent_id", "message_id", "conversation_id", "organization_uuid"})
-AUDIT_CACHE_MAX = 50_000
-# Words and identifiers (channels, fake-key, settings.token): code or prose, not passwords.
-_AUDIT_WORDS = re.compile(r"^[A-Za-z]+(?:[_.\-][A-Za-z]+)*$")
-# Template placeholders: f-strings and format strings ({token}, {self.api_key}, {0}).
-_AUDIT_TEMPLATE = re.compile(r"^\{[^{}\s]*\}$")
-# File paths (/usr/lib/ai-dlp/merge-secrets, ~/.config/x, ./run.sh): segments of plain names.
-_AUDIT_PATH = re.compile(r"^(?:~|\.{1,2})?(?:/[A-Za-z0-9_.\-]+)+/?$")
-
-
-# Values that are not secrets, whatever the setting is called: algorithm and encoding names
-# (password_hash = sha256), versions and dates (secret_version = 1.2.3, password_changed_at:
-# 2026-01-01), code (lambda:) and SQL placeholders (:api_key, @token, #{token}).
-_NOT_SECRET_ALTS = (
-    r"sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?"
-    r"|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\d+)?|hmac[-_]?sha\d+|[hrep]s(?:256|384|512)"
-    r"|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519"
-    r"|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2"
-    # versions (1.2.3, v2.0, 1.2.3-rc.1) and dates; a longer suffix could be a password
-    # (also as a dependency range: ^9.0.2, ~1.2.3, >=2.0.0 after "jsonwebtoken":)
-    r"|(?:[\^~]|[<>]=?)?v?\d+(?:\.\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\.?\d{0,4})?"
-    r"|\d{4}-\d{2}-\d{2}(?:[t_]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?"
-    # code and SQL placeholders: names made of letters only ("@dmin123" is a password)
-    r"|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\{[a-z_]+(?:\.[a-z_]+)*\}?"
-    # the start of a call that goes on over the next lines: SECRET_RX = module.function(
-    r"|[a-z_][a-z0-9_.]*\(")
-_AUDIT_NOT_SECRET = re.compile(r"(?i)^(?:" + _NOT_SECRET_ALTS + r")$")
-# The same for the password rule, in gitleaks.toml too (tested equal): only an UNQUOTED
-# value at the end of the match, right after the first ":" or "=". A quoted value is a
-# real string and is always redacted.
-_FALLBACK_NOT_SECRET = re.compile(r"(?i)^[^:=]*[:=][ \t]{0,3}(?:" + _NOT_SECRET_ALTS + r")[\r\n]?$")
 
 
 def not_a_secret_value(value: str) -> bool:
@@ -2412,59 +2386,6 @@ def not_a_secret_value(value: str) -> bool:
     the loose patterns, and to decide what is remembered (learnable); a value a rule finds
     in quotes is still redacted where it stands."""
     return bool(_AUDIT_NOT_SECRET.match(value))
-
-
-# SSH public keys ("ssh-ed25519 AAAAC3Nza...") and key fingerprints ("SHA256:...") are public.
-_SSH_PUBLIC_BLOB = ("AAAAB3NzaC1", "AAAAC3NzaC1", "AAAAE2VjZHNh", "AAAAGnNrLXNz", "AAAAInNrLWVj")
-_FINGERPRINT_BEFORE = "SHA256:"   # followed by exactly 43 characters (an unpadded SHA-256)
-
-# A quoted phrase of 3 to 24 lower-case words (a diceware passphrase, a wallet seed phrase)
-# after a password-like name. Sentences ("enter your password") are left alone: they
-# hold one of the everyday words below.
-_AUDIT_PHRASE = re.compile(r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.\-]*(?:pass(?:word|wd|phrase)|pwd|secret|mnemonic"
-                           r"|(?:seed|recovery)[_-]?phrase)[A-Za-z0-9_.\-]*)[\"']?[ \t]{0,3}[:=][ \t]{0,3}"
-                           r"([\"'])((?-i:[a-z]+(?: [a-z]+){2,23}))\2")
-_PHRASE_EVERYDAY = frozenset(
-    "the a an is are was be been your you my our their this that these those it its to of for in on at by with "
-    "from and or not no must should can will please enter type choose set new old current confirm repeat "
-    "invalid required wrong incorrect password passphrase secret token key here there example sample test "
-    "changeme value text string none null".split())
-# YAML block values:  password: >-  /  password: |   with the value alone on the next line.
-_AUDIT_YAML_BLOCK = re.compile(r"(?im)^([ \t]*)(?:- )?[\"']?([A-Za-z0-9_.\-]*(?:" + _AUDIT_KEY_WORDS
-                               + r")[A-Za-z0-9_.\-]*)[\"']?:[ \t]*[>|][+\-]?[0-9]?[ \t]*\r?\n\1[ \t]+(\S{6,200})[ \t]*\r?$")
-# A password alone on the line after its label ("Password:" then the value).
-_AUDIT_NEXT_LINE = re.compile(r"(?im)^[ \t>*\-#]*(?:pass(?:word|phrase)|passwd)[ \t]*:[ \t]*\r?\n[ \t]*(\S{6,200})[ \t]*\r?$")
-# Cookies: the value of a session-like cookie in a Cookie / Set-Cookie header or curl -b.
-_AUDIT_COOKIE = re.compile(r"(?i)(?:\b(?:set-cookie|cookie)[\"']?[ \t]*:|(?<=\s)(?:-b|--cookie)[ \t])[ \t]*[\"']?([^\r\n\"']{8,4000})")
-_COOKIE_PAIR = re.compile(r"(?:^|;)[ \t]*([A-Za-z0-9_.\-]{1,64})=([^;\s\"']{16,2000})")
-_COOKIE_NAME = re.compile(r"(?i)sess|sid$|auth|token|jwt|csrf|xsrf|login|remember|secret")
-
-
-# A value named as a credential by what stands around it, however plain it looks:
-#   Authorization: Bearer <value>   /   "Authorization": "Token <value>"
-_AUDIT_BEARER = re.compile(r"(?i)\bauthorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:bearer|token|apikey|api-key)[ \t]+([^\s\"'`,;]{8,400})")
-#   --token <value>, --api-key=<value>     (--token-file, --token-ttl are other flags)
-_AUDIT_FLAG = re.compile(r"(?<=\s)--(?:token|api-?key|api-token|access-token|auth-token|client-secret|secret-key)"
-                         r"(?:=|[ \t]+)['\"]?([^\s'\"]{6,200})")
-#   <password>value</password>     (Maven settings.xml, Spring and .NET XML configuration)
-_AUDIT_XML = re.compile(r"(?i)<([A-Za-z0-9_.\-:]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[A-Za-z0-9_.\-]{0,60})>([^<>\s]{6,200})</")
-#   <add key="DbPassword" value="value" />
-_AUDIT_XML_ATTR = re.compile(r"(?i)\b(?:key|name)=[\"']([^\"'<>]{0,60}(?:" + _AUDIT_KEY_WORDS + r")[^\"'<>]{0,60})[\"']"
-                             r"[ \t]+value=[\"']([^\"'<>]{6,200})[\"']")
-#   "the password is value"     (a plain word after it is prose: "the password is required")
-_AUDIT_PROSE = re.compile(r"(?i)\b(pass(?:word|phrase|code)|pwd|secret|token|api[ _\-]?key)[ \t]+(?:is|was)[ \t]+[\"'`]?([^\s\"'`]{6,200})")
-
-
-# In a sentence, what follows "is" is often a description, not the value ("the token is
-# HASH-signed", "is 128-bit", "is 200000 characters"). Left alone: a compound with a
-# describing word in it, a number under 8 digits, and a number followed by a unit.
-# Everything else that passes the usual checks is a credential ("is Summer-2024!").
-_PROSE_DESCRIBES = frozenset(
-    "encoded encrypted signed hashed salted based backed bound scoped safe sensitive lived dated tested "
-    "defined generated derived issued prefixed suffixed formatted compatible compliant "
-    "bit bits byte bytes chars character characters digit digits minimum maximum".split())
-_PROSE_UNIT_AFTER = re.compile(r"[ \t]+(?:characters?|chars|bytes?|bits?|digits?|seconds?|minutes?|hours?|days?|tokens|long)\b")
-_PROSE_PART = re.compile(r"[-_/.]")
 
 
 def _prose_value_ok(value: str, after: str = "") -> bool:
@@ -2672,7 +2593,6 @@ def audit_hits(body: bytes, content_type: str = "") -> dict[tuple[str, str], str
 # account's own requests are filled in, and only inside tool-call input (never text).
 # Off by default: a model tricked by injected instructions could also write the marker
 # into a command that sends it somewhere else.
-REVEAL_HOLD = 96              # longest marker that may still be cut off at a fragment's end
 
 
 class RevealStream:
@@ -2829,10 +2749,6 @@ def _rebuild_form(body: bytes, secrets, counts: Counter) -> bytes:
     pairs = parse_qsl(body.decode("utf-8", errors="replace"), keep_blank_values=True)
     return urlencode([(_redact_str(k, secrets, counts), _redact_str(v, secrets, counts)) for k, v in pairs],
                      quote_via=quote).encode()
-
-
-_BOUNDARY = re.compile(r'boundary="?([^";]+)"?', re.I)
-_BASE64_TRANSFER = re.compile(rb"(?im)^content-transfer-encoding:\s*base64")
 
 
 def _rebuild_multipart(body: bytes, content_type: str, secrets, removals: dict, counts: Counter) -> bytes:
@@ -3105,12 +3021,6 @@ def _summary(counts: Counter) -> str:
     return ", ".join(f"{rule} x{n}" for rule, n in sorted(counts.items()))
 
 
-ATTACHMENTS_SEEN_MAX = 20_000
-_MULTIPART_PART = re.compile(
-    rb'Content-Disposition:([^\r\n]*)\r?\n(?:[^\r\n]+\r?\n)*?Content-Type:\s*([\w.+\-]+/[\w.+\-]+)', re.I)
-_FILENAME = re.compile(rb'filename="([^"\r\n]{0,200})"', re.I)
-
-
 def _kind(media: str) -> str:
     media = media.lower()
     if media.startswith("image/"):
@@ -3199,11 +3109,6 @@ class AttachmentTracker:
             self._walk(value, found)
 
 
-ECH_EXTENSION = 0xFE0D       # TLS Encrypted Client Hello
-AI_ADDRESSES_MAX = 20_000
-RESOLVE_EVERY = 600          # seconds between DNS refreshes of the listed domains
-
-
 def _address_ip(conn) -> str | None:
     address = getattr(conn, "address", None)
     return address[0] if isinstance(address, tuple) and address else None
@@ -3214,20 +3119,9 @@ def _address_ip(conn) -> str | None:
 # left the machine is stored (redacted); login headers are masked.
 REQUESTS_DIR = Path(os.environ.get("AI_DLP_REQUESTS_DIR", LOG_DIR / "requests"))
 KEEP_REQUESTS = int(os.environ.get("AI_DLP_KEEP_REQUESTS", "0") or 0)
-REQUEST_MAX_BYTES = 1_000_000
-# Only these headers keep their values in stored copies; every other header is shown as
-# [hidden] (login headers, cookies, and anything whose purpose is not known to be harmless).
-_SAFE_HEADERS = frozenset({
-    "host", "content-type", "content-length", "content-encoding", "accept", "accept-encoding",
-    "accept-language", "user-agent", "origin", "connection", "te", "priority", "cache-control",
-    "pragma", "dnt", "anthropic-version", "anthropic-beta", "openai-beta", "x-app",
-    "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-ch-ua", "sec-ch-ua-mobile",
-    "sec-ch-ua-platform",
-})
 # Stored copies are kept only for this account (set by the installer): the proxy sees every
 # user's traffic, and no one should be able to read another user's requests.
 REQUESTS_UID = int(os.environ.get("AI_DLP_REQUESTS_UID", "-1") or -1)
-_REQUEST_ID = re.compile(r"^\d{13}-[0-9a-f]{8}$")
 _last_request_ms = 0
 
 
@@ -3358,15 +3252,6 @@ def store_request(method: str, host: str, path: str, headers: list[list[str]],
     return rid
 
 
-# What the loose patterns redacted, for tuning them later (false positives, misses): one
-# line per value, first time it is caught. Never the value: its rule, the key or flag it
-# followed, its shape, its keyed fingerprint (matches allow.txt) and the text around it as
-# it was sent (already redacted). Kept beside the stored requests, so readable by their
-# owner only; the bar widget copies new lines to ~/ai-dlp-logs/loose-hits.jsonl.
-LOOSE_LOG_MAX_BYTES = 5_000_000
-LOOSE_CONTEXT = 80
-
-
 def _shape(value: str) -> dict:
     return {"length": len(value), "upper": sum(c.isupper() for c in value),
             "lower": sum(c.islower() for c in value), "digits": sum(c.isdigit() for c in value),
@@ -3407,10 +3292,6 @@ def write_loose_log(lines: list[dict]) -> None:
         log.warning("ai-dlp: could not write the loose-pattern log: %s", e)
 
 
-# The note of a request whose body could not be decoded: it was not scanned by either engine.
-UNDECODABLE_NOTE = "undecodable content-encoding: "
-
-
 def record_event(action: str, host: str, path: str, method: str = "", size: int = 0,
                  counts: Counter | None = None, reason: str = "", test: bool = False,
                  attachments: list[dict] | None = None, request_id: str | None = None,
@@ -3438,9 +3319,6 @@ def record_event(action: str, host: str, path: str, method: str = "", size: int 
             f.write(json.dumps(event) + "\n")
     except OSError as e:
         log.warning("ai-dlp: could not write event log: %s", e)
-
-
-SWITCH_INTERVAL = 0.001
 
 
 class Scanner:
@@ -3502,12 +3380,6 @@ class Scanner:
 # Workers are this file run with --worker, talking over their stdin and stdout (pickled
 # frames; both ends are this proxy). They log to stderr, so to the proxy's own log.
 SCAN_WORKERS = os.environ.get("AI_DLP_SCAN_WORKERS", "")   # overrides the option (tests)
-WORKER_TIMEOUT = OCR_REQUEST_DEADLINE + GITLEAKS_TIMEOUT + 60   # a scan longer than this is a hung worker
-WORKER_MAX_AUTO = 6
-PLACED_MAX = 10_000          # conversations whose worker is remembered
-SMALL_BODY = 16_384          # smaller requests go to any free worker and are not counted as load
-LOAD_HALF_LIFE = 600         # seconds after which bytes a worker scanned count half
-_AFFINITY_KEY = re.compile(rb'"messages"\s*:\s*\[')
 
 
 def scan_worker_count(setting: str) -> int:
@@ -3515,10 +3387,6 @@ def scan_worker_count(setting: str) -> int:
     if _small_number(setting):
         return min(int(setting), 16)
     return max(1, min(WORKER_MAX_AUTO, (os.cpu_count() or 2) // 2))
-
-
-_JSON_TOKEN = re.compile(_STR_LITERAL.pattern + rb"|[{}\[\]]", re.DOTALL)
-AFFINITY_SCAN_MAX = 1_000_000   # bytes of the message list looked at for the key
 
 
 def affinity(host: str, body: bytes) -> int:
@@ -3717,19 +3585,6 @@ class WorkerPool:
 # other error (a panic included) is an engine failure: the request is then scanned by the
 # Python engine instead, in a worker process (see AiDLP._scan): nothing is sent unscanned,
 # and nothing blocked.
-MAX_THREADS_CAP = 16          # the most engine threads (scan-workers = auto: one per core, up to this)
-SCAN_MEMORY_AUTO_MIN = 256 << 20
-SCAN_MEMORY_AUTO_MAX = 1 << 30
-RUST_WAITERS = 64             # Python threads that wait for engine calls (not a limit on scans)
-RUST_RETRY = 60               # seconds before making the engine again after it could not be made
-# The note of a request the engine did not answer in time while no other request's engine
-# call ended either, and of every request after it: a hung engine is turned off until the proxy
-# restarts (`ai-dlp doctor` looks for it).
-RUST_HUNG_NOTE = "Rust scan engine failed (TimeoutError); scanned by the Python engine"
-# The note of a request the engine did not answer in time while other requests' engine calls
-# ended:
-# the engine is busy (the request waited behind others), not hung, and stays on.
-RUST_BUSY_NOTE = "Rust scan engine too busy (TimeoutError); scanned by the Python engine"
 
 
 def rust_fallback_kind(note: str) -> str | None:
@@ -3748,9 +3603,6 @@ def rust_fallback_kind(note: str) -> str | None:
     return None
 
 
-# A worker process started for a request the engine declined or failed stops again once
-# the engine has scanned requests for this long without needing it.
-FALLBACK_WORKER_IDLE = 300
 _rust_missing_warned = False
 
 
@@ -3934,9 +3786,6 @@ class RustEngine:
         return cleaned, counts
 
 
-MMAP_THRESHOLD = 1 << 20     # allocations from this size up are mapped, and unmapped when freed
-
-
 def _fixed_mmap_threshold() -> None:
     """Python objects of MMAP_THRESHOLD bytes or more get memory of their own, given back
     when they are freed (Linux with glibc; elsewhere nothing happens). glibc otherwise raises
@@ -3997,12 +3846,6 @@ def _worker_main() -> int:
         _send_frame(stdout, reply)
         del reply
         _release_memory()
-
-
-VAULT_MAX = 2_000            # markers remembered per account for reveal
-REJECTED_EVERY = 600         # seconds between "certificate refused" events for one host
-HANGUPS_TO_REPORT = 3        # hang-ups in a row during the handshake that count as a refusal
-HANGUP_WINDOW = 120          # seconds within which they must happen
 
 
 def refusal_kind(error: str) -> str | None:
