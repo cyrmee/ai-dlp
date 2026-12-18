@@ -4,11 +4,13 @@
 //! Outputs are pinned as goldens in `golden/<command>.txt` after normalising what varies
 //! (see `cmd::normalize`). Rewrite one deliberately with `AIDLP_E2E_BLESS=1`.
 //!
-//! `ALLOWED_DIFFS` in each test: line prefixes of the golden that may differ, or be missing,
-//! in the Rust version (applied on the Rust target only; on Python every line must match).
+//! `ALLOWED_DIFFS` (`allowed_diffs` in the doctor test) in each test: line prefixes of the
+//! golden that may differ, or be missing, in the Rust version (applied on the Rust target only;
+//! on Python every line must match). The goldens mask the ai-dlp version; the doctor test
+//! checks 0.6.0 itself on python.
 
 use aidlp_e2e::client::Req;
-use aidlp_e2e::cmd::{compare_golden, normalize, Cli, ENGINE_LINES};
+use aidlp_e2e::cmd::{compare_golden, normalize, Cli, ENGINE_LINES, PLATFORM_LINES};
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::target::TargetKind;
@@ -276,12 +278,12 @@ fn doctor_reports_the_world_without_systemd() {
     let cli = Cli::new(&world);
     let out = cli.run(&["doctor"]);
     assert_eq!(out.stderr, "");
-    assert!(
-        out.stdout
-            .contains("  PASS  ai-dlp 0.6.0 on linux, Python "),
-        "{}",
-        out.stdout
-    );
+    // The golden masks the version (and allows this line to differ on rust): 0.6.0 is checked here.
+    let version_line = match kind {
+        TargetKind::Rust => "  PASS  ai-dlp ",
+        TargetKind::Python | TargetKind::PythonNoAddon => "  PASS  ai-dlp 0.6.0 on linux, Python ",
+    };
+    assert!(out.stdout.starts_with(version_line), "{}", out.stdout);
     assert!(
         out.stdout
             .contains(&format!("CA {}/etc/ca.pem valid for", cli.root().display())),
@@ -313,12 +315,12 @@ fn doctor_reports_the_world_without_systemd() {
     } else {
         "No problems found."
     }));
-    const ALLOWED_DIFFS: &[&str] = ENGINE_LINES;
+    let allowed_diffs = [ENGINE_LINES, PLATFORM_LINES].concat();
     compare_golden(
         kind,
         "doctor",
         &without_host_lines(&normalize(&out.stdout, cli.root())),
-        ALLOWED_DIFFS,
+        &allowed_diffs,
     );
 }
 

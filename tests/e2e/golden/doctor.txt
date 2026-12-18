@@ -1,4 +1,4 @@
-  PASS  ai-dlp 0.6.0 on linux, Python <VER>
+  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>
   PASS  CA <WORLD>/etc/ca.pem valid for <N> more day(s)
   WARN  OCR tools missing (tesseract, pdftotext, pdftoppm): images and PDFs get the readable-text scan only
   PASS  settings are valid

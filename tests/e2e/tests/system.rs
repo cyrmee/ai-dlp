@@ -10,7 +10,7 @@
 //! reveals values and learns secrets per account.
 
 use aidlp_e2e::client::{Client, Req, Resp};
-use aidlp_e2e::cmd::{compare_golden, normalize, CmdOut, ENGINE_LINES};
+use aidlp_e2e::cmd::{compare_golden, normalize, CmdOut, ENGINE_LINES, PLATFORM_LINES};
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::sse;
 use aidlp_e2e::system::{
@@ -358,6 +358,14 @@ fn system_commands() {
         "{}",
         status.stdout
     );
+    // The goldens mask the ai-dlp version: the python target must be 0.6.0.
+    if kind == TargetKind::Python {
+        assert!(
+            status.stdout.contains("\nversion:  0.6.0\n"),
+            "{}",
+            status.stdout
+        );
+    }
 
     // off: routing stops; the next request goes out unscanned, with the service's own certificate.
     ai_dlp(&sw, &mut t, None, "off", "");
@@ -555,12 +563,21 @@ fn system_commands() {
         doctor.stdout
     );
     assert_eq!(doctor.code, 0, "{}", doctor.stdout);
+    if kind == TargetKind::Python {
+        assert!(
+            doctor
+                .stdout
+                .starts_with("  PASS  ai-dlp 0.6.0 on linux, Python "),
+            "{}",
+            doctor.stdout
+        );
+    }
     let no_world = Path::new("/nonexistent-world");
     compare_golden(
         kind,
         "system-doctor",
         &normalize(&doctor.stdout, no_world),
-        ENGINE_LINES,
+        &[ENGINE_LINES, PLATFORM_LINES].concat(),
     );
 
     // No command made the proxy crash or restart.

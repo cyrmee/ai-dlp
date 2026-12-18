@@ -1,4 +1,4 @@
-  PASS  ai-dlp 0.6.0 on linux, Python <VER>
+  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>
   PASS  proxy service running
   PASS  routing on
   PASS  harvest timer active

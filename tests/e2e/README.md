@@ -103,9 +103,16 @@ Some tests wait on text that 0.6.0 writes to `proxy.log` (or the journal). The R
 Command output is compared with the goldens in `golden/` (`cmd::compare_golden`). Each test passes a list `ALLOWED_DIFFS` of line prefixes that may differ, or be missing, only on the Rust target. On python every line must match exactly. The design drops the engine and worker lines and the "left to Python" lines, so these are the only permitted differences. The lists live in:
 
 - `ENGINE_LINES` in src/cmd.rs: the scan engine and workers lines of `doctor` and `stats` (`  PASS  scans run in`, `  WARN  scans run in`, `  PASS  the Rust engine declined `, and the like). Used by `stats_counts_requests_and_redactions` and `doctor_reports_the_world_without_systemd` in tests/commands.rs and by the `system-doctor` golden in tests/system.rs.
-- `ALLOWED_DIFFS` in tests/commands.rs: `&[]` (no difference allowed) for `check-config`, `domains` and `team check-policy`; `ENGINE_LINES` for `stats` and `doctor`.
+- `PLATFORM_LINES` in src/cmd.rs: `  PASS  ai-dlp `, the doctor's first line. On 0.6.0 it reads `ai-dlp <AIDLP-VERSION> on linux, Python <VER>`, and the Rust version has no Python to name. It is used with `ENGINE_LINES` by both doctor goldens.
+- `ALLOWED_DIFFS` in tests/commands.rs:
+  - `&[]` (no difference allowed) for `check-config`, `domains` and `team check-policy`;
+  - `ENGINE_LINES` for `stats`;
+  - `ENGINE_LINES` plus `PLATFORM_LINES` for `doctor`.
 - `ALLOWED_DIFFS` in tests/system.rs `system_commands`: `scan-workers = `, `scan-engine = `, `scan-memory = ` (how `set-option` and `workers` print them).
 
+The normaliser (`cmd::normalize`) masks the ai-dlp version as `<AIDLP-VERSION>`, in the doctor's `ai-dlp 0.6.0` and in `status`'s `version:  0.6.0`, so the goldens hold on Rust too. On the python target the tests check 0.6.0 themselves:
+- `doctor_reports_the_world_without_systemd` in tests/commands.rs checks the doctor's first line;
+- `system_commands` in tests/system.rs checks `status` and `doctor`.
 
 ## Rust-only tests
 

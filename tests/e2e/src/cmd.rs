@@ -189,9 +189,15 @@ pub const ENGINE_LINES: &[&str] = &[
     "Scanned by the Python engine instead of the Rust engine:",
 ];
 
+/// Lines that name the platform the commands run on: the doctor's first line, which on 0.6.0
+/// is `  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>` (aidlp_tool.py doctor_checks). The
+/// Rust version has no Python to name, so the line may differ there; on python it must match.
+pub const PLATFORM_LINES: &[&str] = &["  PASS  ai-dlp "];
+
 /// Replaces what changes from run to run or machine to machine with fixed words: the world's
-/// folder (`<WORLD>`), dates, times, ports, process ids, durations, days left, the Python
-/// version and the gitleaks version and path.
+/// folder (`<WORLD>`), dates, times, ports, process ids, durations, days left, the ai-dlp
+/// version (`<AIDLP-VERSION>`: 0.6.0 today, the Rust version's own later), the Python version
+/// and the gitleaks version and path. Tests that pin 0.6.0 check its version themselves.
 pub fn normalize(text: &str, root: &Path) -> String {
     let mut text = text.to_string();
     // The temp folder may be named with or without symlinks resolved.
@@ -222,6 +228,11 @@ fn normalize_line(line: &str) -> String {
     line = mask_number_after(&line, "pid ", "<PID>");
     line = mask_number_after(&line, "valid for ", "<N>");
     line = mask_number_after(&line, "Python ", "<VER>");
+    // `ai-dlp 0.6.0 on linux` (doctor) and `version:  0.6.0` (status).
+    line = mask_number_after(&line, "ai-dlp ", "<AIDLP-VERSION>");
+    if line.starts_with("version:") {
+        line = mask_number_after(&line, " ", "<AIDLP-VERSION>");
+    }
     line = mask_duration(&line);
     // `gitleaks <version> (<path>)`: the version and where the program lives vary by machine.
     if let Some(at) = line.find("gitleaks ") {
@@ -389,6 +400,21 @@ mod tests {
         );
         assert_eq!(n("valid for 3649 more day(s)"), "valid for <N> more day(s)");
         assert_eq!(n("on linux, Python 3.14.2"), "on linux, Python <VER>");
+    }
+
+    #[test]
+    fn aidlp_version() {
+        assert_eq!(
+            n("  PASS  ai-dlp 0.6.0 on linux, Python 3.12.3"),
+            "  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>"
+        );
+        assert_eq!(n("version:  0.6.0"), "version:  <AIDLP-VERSION>");
+        // Only a number right after "ai-dlp ", and "version:" only at the start of a line.
+        assert_eq!(
+            n("ai-dlp secret list now holds 1 value(s)."),
+            "ai-dlp secret list now holds 1 value(s)."
+        );
+        assert_eq!(n("the version: 0.6.0"), "the version: 0.6.0");
     }
 
     #[test]

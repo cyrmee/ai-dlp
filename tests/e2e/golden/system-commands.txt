@@ -2,14 +2,14 @@ $ ai-dlp status  # as alice
 proxy:    active
 routing:  active
 CA:       trusted (/etc/ai-dlp/ca.pem)
-version:  0.6.0
+version:  <AIDLP-VERSION>
 reveal:   off
 NODE_EXTRA_CA_CERTS in this shell: <not set>
 $ ai-dlp off  # as root
 proxy:    active
 routing:  inactive
 CA:       trusted (/etc/ai-dlp/ca.pem)
-version:  0.6.0
+version:  <AIDLP-VERSION>
 reveal:   off
 NODE_EXTRA_CA_CERTS in this shell: <not set>
 ! Removed /etc/systemd/system/multi-user.target.wants/ai-dlp-firewall.service.
@@ -17,7 +17,7 @@ $ ai-dlp on  # as root
 proxy:    active
 routing:  active
 CA:       trusted (/etc/ai-dlp/ca.pem)
-version:  0.6.0
+version:  <AIDLP-VERSION>
 reveal:   off
 NODE_EXTRA_CA_CERTS in this shell: <not set>
 
@@ -62,7 +62,7 @@ $ ai-dlp status  # as alice
 proxy:    active
 routing:  active
 CA:       trusted (/etc/ai-dlp/ca.pem)
-version:  0.6.0
+version:  <AIDLP-VERSION>
 reveal:   on
 NODE_EXTRA_CA_CERTS in this shell: <not set>
 $ ai-dlp reveal off  # as root
@@ -71,6 +71,6 @@ $ ai-dlp status  # as alice
 proxy:    active
 routing:  active
 CA:       trusted (/etc/ai-dlp/ca.pem)
-version:  0.6.0
+version:  <AIDLP-VERSION>
 reveal:   off
 NODE_EXTRA_CA_CERTS in this shell: <not set>
