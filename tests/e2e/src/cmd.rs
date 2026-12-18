@@ -1,0 +1,404 @@
+//! The `ai-dlp` command-line subcommands that need no root, run against a world.
+//!
+//! `linux/ai-dlp` (0.6.0) maps each subcommand to `python3 -I <tool> ...` with fixed /etc and
+//! /var paths. [`Cli`] runs the same tool invocations from this checkout, with the world's
+//! paths and the same environment the world gives the proxy, so nothing is read from the
+//! host's own ai-dlp. It never runs the installed command.
+//!
+//! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
+//! `reveal`, `workers`, `engine`, `team policy/report/sync`, ...) and `test` (a live request
+//! through the system proxy) are not here; the full tier covers them.
+//!
+//! Goldens (see [`compare_golden`]) live in `tests/e2e/golden/<name>.txt`. To rewrite one after
+//! a deliberate change, run the test with `AIDLP_E2E_BLESS=1`.
+
+use crate::checkout;
+use crate::target::{TargetKind, PYTHON};
+use crate::world::World;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// What a command printed and how it ended.
+#[derive(Clone, Debug)]
+pub struct CmdOut {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs the `ai-dlp` subcommands against one world.
+pub struct Cli {
+    tool: PathBuf,
+    root: PathBuf,
+    etc: PathBuf,
+    events: PathBuf,
+    ca: PathBuf,
+    key: PathBuf,
+    harvest: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl Cli {
+    pub fn new(world: &World) -> Cli {
+        let paths = world.paths();
+        let root = paths
+            .etc
+            .parent()
+            .expect("world folder")
+            .canonicalize()
+            .expect("world folder");
+        // A PATH with nothing on it but gitleaks: the tool finds no systemctl, docker, podman or
+        // OCR program, so its output does not depend on this machine's installed programs and
+        // units (the unprivileged tier has no units).
+        let bin = root.join("cli-bin");
+        std::fs::create_dir_all(&bin).expect("cli-bin");
+        let gitleaks = world
+            .env()
+            .iter()
+            .find(|(k, _)| k == "AI_DLP_GITLEAKS")
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("AI_DLP_GITLEAKS");
+        let link = bin.join("gitleaks");
+        if !link.exists() {
+            std::os::unix::fs::symlink(&gitleaks, &link).expect("gitleaks link");
+        }
+        let home = root.join("home");
+        let mut env: Vec<(String, String)> = world.env().to_vec();
+        env.retain(|(k, _)| k != "HOME");
+        env.extend([
+            ("PATH".into(), bin.display().to_string()),
+            ("HOME".into(), home.display().to_string()),
+            ("TZ".into(), "UTC".into()),
+            ("LC_ALL".into(), "C.UTF-8".into()),
+        ]);
+        Cli {
+            tool: checkout().join("core/aidlp_tool.py"),
+            etc: paths.etc.clone(),
+            events: paths.log.join("events.jsonl"),
+            ca: paths.ca_pem.clone(),
+            key: paths.state.join("marker.key"),
+            harvest: home.join(".config/ai-dlp/harvest.conf"),
+            root,
+            env,
+        }
+    }
+
+    /// The world folder (`<temp>/aidlp-e2e-...`), which the output may name.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The harvest list the tool is told to read (`~/.config/ai-dlp/harvest.conf` of the
+    /// world's home). It does not exist until a test writes it.
+    pub fn harvest_conf(&self) -> &Path {
+        &self.harvest
+    }
+
+    /// Runs `ai-dlp <args>` with no input.
+    pub fn run(&self, args: &[&str]) -> CmdOut {
+        self.run_with_stdin(args, "")
+    }
+
+    /// Runs `ai-dlp <args>` with `stdin` as its input.
+    ///
+    /// Supported: `domains`, `doctor`, `stats [--days N]`, `check-config`,
+    /// `team check-policy FILE`, `team` (status), `pii`, and `allow` in the tool's own form
+    /// (values on stdin, `--fp HEX` arguments), written to the world's allow.txt.
+    /// `doctor` is run with `--no-live`: the live test needs the system proxy and routing.
+    pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> CmdOut {
+        let s = |p: &Path| p.display().to_string();
+        let mut tool: Vec<String> = Vec::new();
+        match args {
+            ["domains"] => tool.extend([
+                "domains".into(),
+                s(&self.etc.join("domains.txt")),
+                s(&self.ca),
+            ]),
+            ["doctor", rest @ ..] => {
+                tool.extend(["doctor".into(), s(&self.etc), s(&self.events)]);
+                tool.extend(["--harvest".into(), s(&self.harvest), "--no-live".into()]);
+                tool.extend(rest.iter().map(|a| a.to_string()));
+            }
+            ["stats", rest @ ..] => {
+                tool.extend(["stats".into(), s(&self.events)]);
+                tool.extend(rest.iter().map(|a| a.to_string()));
+            }
+            ["check-config"] => {
+                tool.extend(["check-config".into(), s(&self.etc)]);
+                tool.extend(["--harvest".into(), s(&self.harvest)]);
+            }
+            ["team", "check-policy", file] => {
+                tool.extend(["check-policy".into(), file.to_string(), s(&self.etc)])
+            }
+            ["team"] => tool.extend(["team-status".into(), s(&self.etc)]),
+            ["pii"] => tool.extend(["pii".into(), s(&self.etc.join("options.conf"))]),
+            ["allow", rest @ ..] => {
+                tool.extend(["allow".into(), s(&self.etc.join("allow.txt")), s(&self.key)]);
+                tool.extend(rest.iter().map(|a| a.to_string()));
+            }
+            _ => panic!(
+                "Cli: `ai-dlp {}` is not an unprivileged command",
+                args.join(" ")
+            ),
+        }
+        // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
+        let mut child = Command::new(PYTHON)
+            .args(["-I", "-B"])
+            .arg(&self.tool)
+            .args(&tool)
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("run {PYTHON} core/aidlp_tool.py: {e}"));
+        let mut input = child.stdin.take().expect("stdin");
+        let data = stdin.as_bytes().to_vec();
+        let writer = std::thread::spawn(move || {
+            let _ = input.write_all(&data);
+        });
+        let out = child.wait_with_output().expect("tool output");
+        let _ = writer.join();
+        CmdOut {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+}
+
+// ---- normalising and goldens ----
+
+/// Replaces what changes from run to run or machine to machine with fixed words: the world's
+/// folder (`<WORLD>`), dates, times, ports, process ids, durations, days left, the Python
+/// version and the gitleaks version and path.
+pub fn normalize(text: &str, root: &Path) -> String {
+    let mut text = text.to_string();
+    // The temp folder may be named with or without symlinks resolved.
+    let mut roots = vec![root.display().to_string()];
+    if let Ok(c) = root.canonicalize() {
+        roots.push(c.display().to_string());
+    }
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    for r in roots {
+        text = text.replace(&r, "<WORLD>");
+    }
+    text.lines()
+        .map(normalize_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
+
+fn normalize_line(line: &str) -> String {
+    let mut line = line.to_string();
+    line = mask(&line, "<DATE>", |b, i| {
+        // YYYY-MM-DD
+        let pat = b"dddd-dd-dd";
+        shape(b, i, pat)
+    });
+    line = mask(&line, "<TIME>", |b, i| shape(b, i, b"dd:dd"));
+    line = mask_number_after(&line, "127.0.0.1:", "<PORT>");
+    line = mask_number_after(&line, "pid ", "<PID>");
+    line = mask_number_after(&line, "valid for ", "<N>");
+    line = mask_number_after(&line, "Python ", "<VER>");
+    line = mask_duration(&line);
+    // `gitleaks <version> (<path>)`: the version and where the program lives vary by machine.
+    if let Some(at) = line.find("gitleaks ") {
+        if line.ends_with(')') && line[at..].contains(" (") {
+            line = format!(
+                "{}gitleaks <GITLEAKS-VERSION> (<GITLEAKS-PATH>)",
+                &line[..at]
+            );
+        }
+    }
+    line
+}
+
+/// Whether `b[i..]` starts with the shape `pat` (`d` stands for a digit, anything else
+/// for itself).
+fn shape(b: &[u8], i: usize, pat: &[u8]) -> Option<usize> {
+    if i + pat.len() > b.len() {
+        return None;
+    }
+    for (k, p) in pat.iter().enumerate() {
+        let c = b[i + k];
+        if (*p == b'd' && !c.is_ascii_digit()) || (*p != b'd' && c != *p) {
+            return None;
+        }
+    }
+    Some(pat.len())
+}
+
+fn mask(line: &str, with: &str, find: impl Fn(&[u8], usize) -> Option<usize>) -> String {
+    let b = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        match find(b, i) {
+            Some(n) => {
+                out.push_str(with);
+                i += n;
+            }
+            None => {
+                let ch = line[i..].chars().next().expect("char");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// Replaces the run of digits and dots right after `prefix` with `with`.
+fn mask_number_after(line: &str, prefix: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(prefix) {
+        let (head, tail) = rest.split_at(at + prefix.len());
+        let n = tail
+            .bytes()
+            .take_while(|c| c.is_ascii_digit() || *c == b'.')
+            .count();
+        out.push_str(head);
+        if n > 0 && tail.as_bytes()[0].is_ascii_digit() {
+            out.push_str(with);
+            rest = &tail[n..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `12ms`, `1.5s`, `2m`: a number then a unit of time, at word end.
+fn mask_duration(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit()
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'.'))
+        {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.') {
+                j += 1;
+            }
+            let unit = ["ms", "s", "m", "h"].into_iter().find(|u| {
+                line[j..].starts_with(u)
+                    && !b
+                        .get(j + u.len())
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+            });
+            if let Some(u) = unit {
+                out.push_str("<DURATION>");
+                i = j + u.len();
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().expect("char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Compares `got` (already normalised) with `tests/e2e/golden/<name>.txt`.
+///
+/// On the Python target every line must match exactly. On the Rust target a golden line that
+/// starts with one of `allowed_diffs` may differ or be missing (and a got line that starts with
+/// one may be extra); all other lines must match. With `AIDLP_E2E_BLESS=1` the golden is
+/// rewritten from `got` (only on the Python target: the golden pins 0.6.0).
+pub fn compare_golden(kind: TargetKind, name: &str, got: &str, allowed_diffs: &[&str]) {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("golden")
+        .join(format!("{name}.txt"));
+    if std::env::var_os("AIDLP_E2E_BLESS").is_some_and(|v| v == "1") && kind == TargetKind::Python {
+        std::fs::create_dir_all(file.parent().unwrap()).expect("golden folder");
+        std::fs::write(&file, got).unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
+        eprintln!("blessed {}", file.display());
+        return;
+    }
+    let want = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("read {}: {e} (AIDLP_E2E_BLESS=1 writes it)", file.display()));
+    if let Err(why) = diff_lines(kind, &want, got, allowed_diffs) {
+        panic!("golden {name} differs ({why})\n--- golden\n{want}--- got\n{got}");
+    }
+}
+
+fn diff_lines(kind: TargetKind, want: &str, got: &str, allowed: &[&str]) -> Result<(), String> {
+    if kind != TargetKind::Rust {
+        return if want == got {
+            Ok(())
+        } else {
+            Err("every line must match exactly on this target".into())
+        };
+    }
+    let is_allowed = |l: &str| allowed.iter().any(|p| l.starts_with(p));
+    let want: Vec<&str> = want.lines().filter(|l| !is_allowed(l)).collect();
+    let got: Vec<&str> = got.lines().filter(|l| !is_allowed(l)).collect();
+    if want == got {
+        Ok(())
+    } else {
+        Err("the lines that are not allowed to differ do not match".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(s: &str) -> String {
+        normalize(s, Path::new("/tmp/aidlp-e2e-AbC123"))
+    }
+
+    #[test]
+    fn world_path_dates_times() {
+        assert_eq!(
+            n("  CA /tmp/aidlp-e2e-AbC123/etc/ca.pem, since 2026-12-18 09:41\n"),
+            "  CA <WORLD>/etc/ca.pem, since <DATE> <TIME>\n"
+        );
+    }
+
+    #[test]
+    fn ports_pids_days_python() {
+        assert_eq!(
+            n("on 127.0.0.1:41234 pid 99"),
+            "on 127.0.0.1:<PORT> pid <PID>"
+        );
+        assert_eq!(n("valid for 3649 more day(s)"), "valid for <N> more day(s)");
+        assert_eq!(n("on linux, Python 3.14.2"), "on linux, Python <VER>");
+    }
+
+    #[test]
+    fn durations_only_with_units() {
+        assert_eq!(n("took 12ms and 1.5s"), "took <DURATION> and <DURATION>");
+        assert_eq!(n("3 requests, 100 more"), "3 requests, 100 more");
+        assert_eq!(n("v0.6.0 rule x2s"), "v0.6.0 rule x2s");
+    }
+
+    #[test]
+    fn gitleaks_line() {
+        assert_eq!(
+            n("  PASS  gitleaks 8.30.1 (/usr/bin/gitleaks)"),
+            "  PASS  gitleaks <GITLEAKS-VERSION> (<GITLEAKS-PATH>)"
+        );
+        assert_eq!(
+            n("  PASS  gitleaks (this build does not report its version) (/tmp/aidlp-e2e-AbC123/cli-bin/gitleaks)"),
+            "  PASS  gitleaks <GITLEAKS-VERSION> (<GITLEAKS-PATH>)"
+        );
+    }
+
+    #[test]
+    fn allowed_diffs_apply_only_on_rust() {
+        let want = "a\nscans run in 2 workers\nb\n";
+        let got = "a\nb\n";
+        assert!(diff_lines(TargetKind::Python, want, got, &["scans run"]).is_err());
+        assert!(diff_lines(TargetKind::Rust, want, got, &["scans run"]).is_ok());
+        assert!(diff_lines(TargetKind::Rust, want, "a\nc\n", &["scans run"]).is_err());
+    }
+}

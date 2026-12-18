@@ -111,6 +111,7 @@ pub struct World {
     paths: WorldPaths,
     ca_pem: String,
     upstream_ca: TestCa,
+    env: Vec<(String, String)>,
     _dir: TempDir,
 }
 
@@ -283,6 +284,7 @@ impl World {
             paths,
             ca_pem,
             upstream_ca,
+            env,
             _dir: dir,
         }
     }
@@ -333,6 +335,12 @@ impl World {
     /// Where the proxy listens (127.0.0.1).
     pub fn proxy_addr(&self) -> SocketAddr {
         self.proxy.addr
+    }
+
+    /// The environment the proxy runs with (every ai-dlp path inside the world). The
+    /// command-line tools get the same, so they read nothing from the host's ai-dlp.
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
     }
 
     pub fn paths(&self) -> &WorldPaths {

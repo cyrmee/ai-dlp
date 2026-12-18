@@ -1,0 +1,11 @@
+  PASS  ai-dlp 0.6.0 on linux, Python <VER>
+  PASS  CA <WORLD>/etc/ca.pem valid for <N> more day(s)
+  FAIL  CA NOT trusted system-wide: run the installer again
+  WARN  NODE_EXTRA_CA_CERTS not set in /etc/environment (Node apps)
+  PASS  gitleaks <GITLEAKS-VERSION> (<GITLEAKS-PATH>)
+  WARN  OCR tools missing (tesseract, pdftotext, pdftoppm): images and PDFs get the readable-text scan only
+  PASS  settings are valid
+  PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
+  PASS  scans run in 2 Python worker process(es) (scan-engine = auto)
+  SKIP  no team policy or reports configured (optional: ai-dlp team)
+Problems found (FAIL lines above).

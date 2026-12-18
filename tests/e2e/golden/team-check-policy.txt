@@ -1,0 +1,2 @@
+  PASS  serial 3: 1 domain(s), 2 option(s), 1 allowed value(s), extra rules
+        sign it with: ssh-keygen -Y sign -f KEY -n ai-dlp-policy <WORLD>/policies/valid.json
