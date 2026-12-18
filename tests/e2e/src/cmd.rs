@@ -49,8 +49,11 @@ impl Cli {
             .canonicalize()
             .expect("world folder");
         // A PATH with nothing on it but gitleaks: the tool finds no systemctl, docker, podman or
-        // OCR program, so its output does not depend on this machine's installed programs and
-        // units (the unprivileged tier has no units).
+        // OCR program, so those lines do not depend on this machine's programs and units (the
+        // unprivileged tier has no units). Not host-independent: the tool still reads
+        // /etc/environment, the system CA bundles and (for gitleaks) the host's systemd
+        // drop-in, which win over this PATH and the world's AI_DLP_GITLEAKS. The doctor test
+        // leaves those lines out of its golden.
         let bin = root.join("cli-bin");
         std::fs::create_dir_all(&bin).expect("cli-bin");
         let gitleaks = world

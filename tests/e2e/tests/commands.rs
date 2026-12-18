@@ -21,18 +21,23 @@ use std::time::{Duration, Instant};
 const HOST: &str = "api.anthropic.com";
 
 /// Lines about the scan engine and workers: the design drops them in the Rust version
-/// (including any "left to Python" lines).
+/// (including any "left to Python" lines). Each prefix is copied from the 0.6.0 text
+/// (aidlp_tool.py: scan_engine_line, doctor_checks, cmd_stats). The per-kind count lines of
+/// stats ("  <n>  failed    an engine error" and the like) start with a varying count and
+/// appear only after Rust-engine fallbacks, which no test here causes; the golden has none.
 const ENGINE_LINES: &[&str] = &[
     "  PASS  scans run in",
     "  WARN  scans run in",
-    "  PASS  the Rust engine",
-    "  WARN  the Rust engine",
+    "  PASS  the Rust engine declined ",
+    "  WARN  the Rust engine left requests to Python",
+    "  WARN  the Rust engine stopped answering",
     "Scanned by the Python engine instead of the Rust engine:",
-    "  failed ",
-    "  busy ",
-    "  declined ",
-    "  hung ",
 ];
+
+/// The marker key of a default world (the HMAC key of its allow.txt fingerprints).
+fn marker_key() -> [u8; 32] {
+    WorldConfig::default().marker_key
+}
 
 fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + within;
@@ -213,16 +218,64 @@ fn domains_lists_the_inspected_names() {
 
 // ---- doctor ----
 
+/// Doctor lines whose content depends on the host the test runs on, not on the world: the tool
+/// reads /etc/environment, the system CA bundles and the host's systemd drop-in
+/// (aidlp_tool.py: doctor_checks, _ca_in_bundles, _linux_gitleaks), none with an override, and
+/// the summary follows from those verdicts. They are left out of the golden on every target.
+/// When present each must still have a known shape (level and subject; the verdict is not
+/// checked). The full tier (Task 10), where the host is a container, checks the verdicts.
+const HOST_LINES: &[(&str, &[&str])] = &[
+    (
+        "NODE_EXTRA_CA_CERTS",
+        &[
+            "  PASS  NODE_EXTRA_CA_CERTS set in /etc/environment",
+            "  WARN  NODE_EXTRA_CA_CERTS not set in /etc/environment",
+        ],
+    ),
+    (
+        "system-wide",
+        &[
+            "  PASS  CA trusted system-wide",
+            "  FAIL  CA NOT trusted system-wide",
+        ],
+    ),
+    ("gitleaks", &["  PASS  gitleaks ", "  FAIL  gitleaks "]),
+    (
+        "problems found",
+        &["Problems found (FAIL lines above).", "No problems found."],
+    ),
+];
+
+/// `text` without the host-dependent lines, after checking each of them has a known shape.
+fn without_host_lines(text: &str) -> String {
+    let mut kept = String::new();
+    for line in text.lines() {
+        let subject = HOST_LINES
+            .iter()
+            .find(|(word, _)| line.to_lowercase().contains(word.to_lowercase().as_str()));
+        match subject {
+            Some((word, shapes)) => assert!(
+                shapes.iter().any(|s| line.starts_with(s)),
+                "a {word} line with an unknown shape: {line:?}"
+            ),
+            None => {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+    }
+    kept
+}
+
 /// The doctor, run with `--no-live` and with no systemctl, docker or OCR program on PATH.
-/// The golden's lines, and which tier checks which:
 ///
-/// - Checked here and by the full tier: the version line, CA validity, gitleaks, settings,
-///   personal data, the engine line (until Rust drops it), the team lines, the summary.
-/// - Full tier only (Task 10, needs the installed units and trust store): `proxy service
-///   running`, `routing on`, `harvest timer active`, `CA trusted system-wide`,
-///   `NODE_EXTRA_CA_CERTS set in /etc/environment`, `OCR tools present`, and the live
-///   redaction test. Here those are absent or FAIL/WARN by construction: this world has no
-///   units, its CA is not in the host's trust store, and the PATH has no OCR program.
+/// Host-independent (golden, checked here): the version line, the world's CA and its validity,
+/// the settings, personal data, the engine line (until Rust drops it), the OCR line (the PATH
+/// is ours), the team line. Host-dependent (`HOST_LINES`, shape only here; the full tier,
+/// Task 10, checks the verdicts): the /etc/environment line, the system-trust line, the
+/// gitleaks line and the summary. Also the full tier only: `proxy service running`, `routing
+/// on`, `harvest timer active`, `OCR tools present` and the live redaction test; here there are
+/// no units and no OCR program.
 #[test]
 fn doctor_reports_the_world_without_systemd() {
     let kind = target_or_skip!();
@@ -259,13 +312,14 @@ fn doctor_reports_the_world_without_systemd() {
         "{}",
         out.stdout
     );
-    assert!(out.stdout.contains("gitleaks "), "{}", out.stdout);
     assert!(
         !out.stdout.contains("proxy service"),
         "no units in this tier: {}",
         out.stdout
     );
-    // The summary line and exit code agree.
+    // The exit code follows a host line (whether the host trusts the world's CA is the
+    // host's affair), so it is not pinned: non-zero exactly when a FAIL line is present, and
+    // the summary line says the same.
     let failed = out.stdout.lines().any(|l| l.starts_with("  FAIL"));
     assert_eq!(out.code, i32::from(failed), "{}", out.stdout);
     assert!(out.stdout.trim_end().ends_with(if failed {
@@ -277,7 +331,7 @@ fn doctor_reports_the_world_without_systemd() {
     compare_golden(
         kind,
         "doctor",
-        &normalize(&out.stdout, cli.root()),
+        &without_host_lines(&normalize(&out.stdout, cli.root())),
         ALLOWED_DIFFS,
     );
 }
@@ -424,19 +478,25 @@ fn allow_writes_the_fingerprints_the_proxy_uses() {
         .lines()
         .map(|l| l.split_whitespace().next().unwrap())
         .collect();
-    // The world's marker key is [7; 32] (WorldConfig::default).
-    assert_eq!(fps, [fingerprint(&[7; 32], &a), fingerprint(&[7; 32], &b)]);
+    // The world's marker key is WorldConfig::default()'s.
+    assert_eq!(
+        fps,
+        [
+            fingerprint(&marker_key(), &a),
+            fingerprint(&marker_key(), &b)
+        ]
+    );
     assert!(file.lines().all(|l| l.contains("  # ")), "{file}");
     assert!(!file.contains(&a), "the value itself is never stored");
 
     // Again: nothing new. A new value is added; `--fp` takes a ready fingerprint.
     let c = gen.aws_key();
-    let known = fingerprint(&[7; 32], &a);
+    let known = fingerprint(&marker_key(), &a);
     let again = cli.run_with_stdin(&["allow", "--fp", &known], &format!("{a}\n{c}\n"));
     assert_eq!(again.stdout, "Marked 1 value(s) as not secret.\n");
     let file = std::fs::read_to_string(world.paths().etc.join("allow.txt")).unwrap();
     assert_eq!(file.lines().count(), 3);
-    assert!(file.contains(&fingerprint(&[7; 32], &c)));
+    assert!(file.contains(&fingerprint(&marker_key(), &c)));
 
     // Not a fingerprint: refused.
     let bad = cli.run_with_stdin(&["allow", "--fp", "abc"], "");
