@@ -12,7 +12,7 @@ CA:       trusted (/etc/ai-dlp/ca.pem)
 version:  0.6.0
 reveal:   off
 NODE_EXTRA_CA_CERTS in this shell: <not set>
-! Removed "/etc/systemd/system/multi-user.target.wants/ai-dlp-firewall.service".
+! Removed /etc/systemd/system/multi-user.target.wants/ai-dlp-firewall.service.
 $ ai-dlp on  # as root
 proxy:    active
 routing:  active

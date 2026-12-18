@@ -42,11 +42,12 @@ case $PKG in
          if [[ -n ${AIDLP_E2E_DEBIAN_MIRROR:-} ]]; then   # e.g. http://ftp.de.debian.org/debian
            setup="sed -i 's|http://deb.debian.org/debian|$AIDLP_E2E_DEBIAN_MIRROR|' /etc/apt/sources.list.d/debian.sources && $setup"
          fi
-         install='DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /pkg/'
+         install='DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /pkg/$file'
          trust='cp /etc/aidlp-e2e/upstream-ca.pem /usr/local/share/ca-certificates/aidlp-e2e-upstream.crt && update-ca-certificates >/dev/null' ;;
   *.rpm) deps='systemd dbus iproute nftables ca-certificates p11-kit-trust acl util-linux curl tesseract tesseract-langpack-eng poppler-utils polkit openssh-clients'
          setup="dnf -y -q install $deps && dnf clean all"
-         install='dnf -y -q install /pkg/'
+         # The image has every dependency: no repository metadata to download (else fall back).
+         install='dnf -y -q --disablerepo="*" install /pkg/$file || dnf -y -q install /pkg/$file'
          trust='cp /etc/aidlp-e2e/upstream-ca.pem /etc/pki/ca-trust/source/anchors/aidlp-e2e-upstream.pem && update-ca-trust' ;;
   *) echo "Not a .deb or .rpm: $PKG" >&2; exit 2 ;;
 esac
@@ -84,7 +85,7 @@ for _ in $(seq 30); do run_in 'systemctl is-system-running 2>/dev/null | grep -q
 file=$(basename "$PKG")
 step "accounts alice and bob; $file installed by alice (SUDO_USER=alice); routing on"
 run_in 'set -e; useradd -m alice; useradd -m bob'
-run_in "SUDO_USER=alice $install$file >/dev/null"
+run_in "export SUDO_USER=alice file=$file; { $install; } >/dev/null"
 run_in 'set -e
 systemctl enable --now ai-dlp-firewall
 grep -qx "Environment=AI_DLP_REQUESTS_UID=$(id -u alice)" /etc/systemd/system/ai-dlp-proxy.service.d/requests.conf \

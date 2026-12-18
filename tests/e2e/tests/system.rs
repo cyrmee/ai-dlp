@@ -251,6 +251,12 @@ impl Transcript {
             self.0 += &format!("{line}\n");
         }
         for line in out.stderr.lines() {
+            // systemctl's own messages quote paths differently from one systemd to the next.
+            let line = if line.starts_with("Removed ") || line.starts_with("Created symlink ") {
+                line.replace(['\'', '"'], "")
+            } else {
+                line.to_string()
+            };
             self.0 += &format!("! {line}\n");
         }
         if out.code != 0 {
