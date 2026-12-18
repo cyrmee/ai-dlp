@@ -92,6 +92,25 @@ macro_rules! system_or_skip {
     }};
 }
 
+/// Whether this process runs inside a container: podman's /run/.containerenv, docker's
+/// /.dockerenv, or the `container` variable systemd-style runtimes set.
+pub fn in_container() -> bool {
+    Path::new("/run/.containerenv").exists()
+        || Path::new("/.dockerenv").exists()
+        || std::env::var_os("container").is_some_and(|v| !v.is_empty())
+}
+
+/// Panics unless this process runs inside a container: the full tier restarts services,
+/// rewrites /etc/ai-dlp and runs commands as root, which must never happen on a real machine.
+fn require_container(what: &str) {
+    assert!(
+        in_container(),
+        "refusing to {what}: not inside a container (no /run/.containerenv, no /.dockerenv, \
+         no $container). The full tier changes the installed ai-dlp and runs commands as root; \
+         run it only with tests/e2e/container/run.sh"
+    );
+}
+
 /// Why a full-tier test does not run here, if it does not.
 pub fn skip_reason(kind: TargetKind) -> Option<&'static str> {
     if !enabled() {
@@ -320,6 +339,7 @@ impl SystemWorld {
             enabled(),
             "SystemWorld runs only in the full tier's container"
         );
+        require_container("set up the full tier");
         let dir = Path::new(E2E_DIR);
         let read = |name: &str| {
             std::fs::read_to_string(dir.join(name))
@@ -346,8 +366,10 @@ impl SystemWorld {
         root(&format!(
             "rm -f {LEARNED} {REQUESTS_DIR}/*.json && : > {EVENTS} && chown ai-dlp:ai-dlp {EVENTS}"
         ));
+        // reset-failed clears systemd's start rate limit (5 starts in 10 s by default): tests
+        // that fail fast restart the proxy more often than that.
         root(&format!(
-            "systemctl start {PROXY_UNIT} && systemctl start {FIREWALL_UNIT}"
+            "systemctl reset-failed {PROXY_UNIT}; systemctl start {PROXY_UNIT} && systemctl start {FIREWALL_UNIT}"
         ));
         let sw = SystemWorld {
             kind,
@@ -590,6 +612,7 @@ fn base(path: &str) -> &str {
 /// Runs a shell command as root (this process) and returns what it printed. Panics if it
 /// cannot be started; the exit code is the caller's affair.
 pub fn root(script: &str) -> CmdOut {
+    require_container("run a root command");
     let mut cmd = Command::new("bash");
     cmd.args(["-c", script]).env("PATH", PATH);
     run(cmd, "")
@@ -691,6 +714,19 @@ mod tests {
         );
         assert_eq!(resp.headers["content-type"], "text/plain");
         assert_eq!(parse_answer(r#"{"err":"refused"}"#).unwrap_err(), "refused");
+    }
+
+    #[test]
+    fn root_commands_refuse_to_run_outside_a_container() {
+        if in_container() {
+            return; // (the unit tests run inside one: nothing to check here)
+        }
+        let refused = std::panic::catch_unwind(|| root("true")).expect_err("root() ran");
+        let message = refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.contains("not inside a container"), "{message}");
     }
 
     #[test]

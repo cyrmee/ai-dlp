@@ -20,7 +20,12 @@ ROOT=$(cd "$E2E/../.." && pwd)
 OUT=$(mkdir -p "${1:-$E2E/target/system}" && cd "${1:-$E2E/target/system}" && pwd)
 # shellcheck source=../../../packaging/runtime.env
 source "$ROOT/packaging/runtime.env"
-ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is needed" >&2; exit 1; }
+# AIDLP_E2E_ENGINE=podman|docker picks the container engine (default: podman if present).
+if [[ -n ${AIDLP_E2E_ENGINE:-} ]]; then
+  ENGINE=$(command -v "$AIDLP_E2E_ENGINE") || { echo "AIDLP_E2E_ENGINE=$AIDLP_E2E_ENGINE: not found" >&2; exit 1; }
+else
+  ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is needed" >&2; exit 1; }
+fi
 IMAGE=quay.io/pypa/manylinux_2_28_x86_64@$MANYLINUX_X86_64_DIGEST   # tag $MANYLINUX_TAG
 TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' "$E2E/rust-toolchain.toml")
 name="aidlp-e2e-build-$$"
@@ -30,10 +35,12 @@ trap '"$ENGINE" rm -f "$name" >/dev/null 2>&1 || true' EXIT
 
 local_rust=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$TOOLCHAIN-x86_64-unknown-linux-gnu
 registry=${CARGO_HOME:-$HOME/.cargo}/registry
-mounts=(-v "$ROOT:/src:ro,z" -v "$OUT:/out:z")
+# Plain mounts with SELinux labelling off for this container: :z would relabel the
+# checkout, ~/.rustup and ~/.cargo/registry on an SELinux host.
+mounts=(--security-opt label=disable -v "$ROOT:/src:ro" -v "$OUT:/out")
 if [[ -x $local_rust/bin/cargo && -d $registry ]]; then
   # This machine's toolchain and crate cache, read-only: built offline.
-  mounts+=(-v "$local_rust:/toolchain:ro,z" -v "$registry:/cargo/registry:ro,z")
+  mounts+=(-v "$local_rust:/toolchain:ro" -v "$registry:/cargo/registry:ro")
   setup='export PATH=/toolchain/bin:$PATH CARGO_HOME=/cargo OFFLINE=--offline'
 else
   setup='set -e

@@ -4,7 +4,9 @@
 #   tests/e2e/container/run.sh IMAGE PACKAGE [TEST-FILTER...]
 #   e.g. tests/e2e/container/run.sh ubuntu:24.04 scan/target/pkg-060/ai-dlp_0.6.0-1_amd64.deb
 # Modelled on packaging/linux/test-package.sh: podman if present (rootless is enough), else
-# docker (CI). The test programs come from tests/e2e/container/build.sh (run first, here).
+# docker; AIDLP_E2E_ENGINE=docker (or podman) chooses. GitHub's ubuntu-24.04 runners have
+# podman, so CI runs rootless podman, as packaging's linux-test job does with test-package.sh.
+# The test programs come from tests/e2e/container/build.sh (run first, here).
 #
 # Inside the container: alice and bob are created, then the package is installed the way alice
 # would install it (`sudo apt install`: SUDO_USER=alice), so the proxy keeps request details and
@@ -16,7 +18,9 @@
 # and by mitmproxy for its upstream connections (config.yaml in its confdir).
 #
 # AIDLP_E2E_BLESS=1 rewrites the goldens (tests/e2e/golden is mounted writable then).
-# AIDLP_E2E_DEBIAN_MIRROR=URL replaces deb.debian.org in a Debian image (where it is unreachable).
+# AIDLP_E2E_DEBIAN_MIRROR=URL replaces deb.debian.org in a Debian image (where it is unreachable);
+# refused for other images.
+# AIDLP_E2E_ENGINE=podman|docker chooses the container engine.
 # AIDLP_E2E_NO_BUILD=1 skips build.sh (the programs in tests/e2e/target/system are used).
 # AIDLP_E2E_NO_SCAN=1 proves the tests can fail: the installed addon then scans nothing, and
 # every test must fail (the full tier's counterpart of the `*_fails_without_addon` twins).
@@ -30,7 +34,14 @@ shift 2
 HERE=$(cd "$(dirname "$0")" && pwd)
 E2E=$(cd "$HERE/.." && pwd)
 ROOT=$(cd "$E2E/../.." && pwd)
-ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is needed" >&2; exit 1; }
+if [[ -n ${AIDLP_E2E_ENGINE:-} ]]; then
+  ENGINE=$(command -v "$AIDLP_E2E_ENGINE") || { echo "AIDLP_E2E_ENGINE=$AIDLP_E2E_ENGINE: not found" >&2; exit 1; }
+else
+  ENGINE=$(command -v podman || command -v docker) || { echo "podman or docker is needed" >&2; exit 1; }
+fi
+if [[ -n ${AIDLP_E2E_DEBIAN_MIRROR:-} && ${IMAGE##*/} != debian* ]]; then
+  echo "AIDLP_E2E_DEBIAN_MIRROR is for Debian images only, not $IMAGE" >&2; exit 2
+fi
 name="aidlp-e2e-system-$$"
 work=$(mktemp -d)
 cleanup() { "$ENGINE" rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$work"; }
@@ -71,7 +82,9 @@ fi
 
 golden=ro
 [[ ${AIDLP_E2E_BLESS:-0} == 1 ]] && golden=rw
-mounts=(-v "$(dirname "$PKG"):/pkg:ro,z" -v "$BIN:/e2e:ro,z" -v "$ROOT:/src:ro,z" -v "$E2E/golden:/src/tests/e2e/golden:$golden,z")
+# Plain mounts with SELinux labelling off for this container (:z would relabel the checkout).
+mounts=(--security-opt label=disable -v "$(dirname "$PKG"):/pkg:ro" -v "$BIN:/e2e:ro" -v "$ROOT:/src:ro"
+        -v "$E2E/golden:/src/tests/e2e/golden:$golden")
 hosts=(--add-host api.anthropic.com:203.0.113.10 --add-host example.org:203.0.113.10)
 if [[ $ENGINE == *podman ]]; then
   "$ENGINE" run -d --name "$name" --privileged --systemd=always "${hosts[@]}" "${mounts[@]}" "$img" >/dev/null

@@ -14,10 +14,11 @@ use aidlp_e2e::cmd::{compare_golden, normalize, CmdOut, ENGINE_LINES};
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::sse;
 use aidlp_e2e::system::{
-    root_ok, wait_for, SystemWorld, FIREWALL_UNIT, INSTALLER, LISTED, OTHER, PROXY_UNIT,
+    root_ok, wait_for, SystemWorld, FIREWALL_UNIT, INSTALLER, LISTED, OPTIONS, OTHER, PROXY_UNIT,
     REQUESTS_DIR, UNLISTED, UPSTREAM, UPSTREAM_CA_CN,
 };
 use aidlp_e2e::system_or_skip;
+use aidlp_e2e::target::TargetKind;
 use aidlp_e2e::upstream::{FakeUpstream, Recorded, Reply};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -286,10 +287,53 @@ fn ai_dlp(
     out
 }
 
-/// Sends a request and returns what the proxy logged since `cursor`.
-fn logged_after_request(sw: &SystemWorld, up: &FakeUpstream, cursor: &str, text: &str) -> String {
-    post(sw, up, INSTALLER, LISTED, text);
-    sw.journal_since(cursor)
+/// Runs a scan setting command (`command`, which sets `key` to `value`) and checks it took:
+/// options.conf holds the value and the next request is redacted; on python, the proxy
+/// also logged `logged` for that request.
+fn apply_setting(
+    sw: &SystemWorld,
+    t: &mut Transcript,
+    gen: &mut Gen,
+    up: &FakeUpstream,
+    python: bool,
+    &(command, key, value, logged): &(&str, &str, &str, &str),
+) {
+    let cursor = sw.journal_cursor();
+    ai_dlp(sw, t, None, command, "");
+    assert_eq!(
+        option_value(key).as_deref(),
+        Some(value),
+        "{command}: options.conf"
+    );
+    let secret_key = gen.aws_key();
+    let (_, got) = post(
+        sw,
+        up,
+        INSTALLER,
+        LISTED,
+        &format!("{command} {secret_key}"),
+    );
+    assert!(
+        !contains(&got.body, secret_key.as_bytes()),
+        "{command}: the upstream got the key"
+    );
+    if python {
+        let log = sw.journal_since(&cursor);
+        assert!(
+            log.lines().any(|l| l.contains(logged)),
+            "{command}: no {logged:?} in what the proxy logged:\n{log}"
+        );
+    }
+}
+
+/// The last value options.conf gives `key`, if any.
+fn option_value(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(OPTIONS).expect("options.conf");
+    text.lines()
+        .rev()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
 }
 
 /// Each command, then its effect on the next request (or on what the proxy logs for it).
@@ -363,56 +407,54 @@ fn system_commands() {
         "pii email on: redacted again"
     );
 
-    // workers: the proxy resizes its worker pool at the next request.
-    for n in ["1", "2"] {
-        let cursor = sw.journal_cursor();
-        ai_dlp(&sw, &mut t, None, &format!("workers {n}"), "");
-        let log =
-            logged_after_request(&sw, &up, &cursor, &format!("workers {n} {}", gen.aws_key()));
-        let want = format!("ai-dlp: scanning with {n} worker process(es)");
-        assert!(
-            log.lines().any(|l| l.ends_with(&want)),
-            "workers {n}: no {want:?} in\n{log}"
-        );
+    // workers, engine, scan-memory: on every target each command succeeds, options.conf holds
+    // the new value and the next request is still redacted. The design keeps all three
+    // subcommands (one engine in the Rust version, which `ai-dlp engine` reports; scan-workers
+    // is the most scan threads). What the proxy logs at the next request is 0.6.0's own
+    // wording (its worker processes and its Rust engine), so it is checked on python only.
+    let python = kind == TargetKind::Python;
+    let settings = [
+        // workers 1 first, so that workers 2 is a change the proxy acts on.
+        (
+            "workers 1",
+            "scan-workers",
+            "1",
+            "ai-dlp: scanning with 1 worker process(es)",
+        ),
+        (
+            "workers 2",
+            "scan-workers",
+            "2",
+            "ai-dlp: scanning with 2 worker process(es)",
+        ),
+        // 2 threads: workers 2.
+        (
+            "engine rust",
+            "scan-engine",
+            "rust",
+            "ai-dlp: scanning with the Rust engine (up to 2 threads, ",
+        ),
+        (
+            "scan-memory 512M",
+            "scan-memory",
+            "512M",
+            "ai-dlp: Rust engine limits: up to 2 threads, 512 MB for scans in progress",
+        ),
+        // The Python engine again, with its 2 worker processes.
+        (
+            "engine auto",
+            "scan-engine",
+            "auto",
+            "ai-dlp: scanning with 2 worker process(es)",
+        ),
+    ];
+    for setting in &settings[..2] {
+        apply_setting(&sw, &mut t, &mut gen, &up, python, setting);
     }
     ai_dlp(&sw, &mut t, Some(INSTALLER), "workers", "");
-
-    // engine rust: the next request is scanned by the Rust engine (2 threads: workers 2).
-    let cursor = sw.journal_cursor();
-    ai_dlp(&sw, &mut t, None, "engine rust", "");
-    let key = gen.aws_key();
-    post(&sw, &up, INSTALLER, LISTED, &format!("rust {key}"));
-    assert!(
-        !contains(&up.requests().last().unwrap().body, key.as_bytes()),
-        "engine rust: the upstream got the key"
-    );
-    let log = sw.journal_since(&cursor);
-    assert!(
-        log.lines()
-            .any(|l| l.contains("ai-dlp: scanning with the Rust engine (up to 2 threads, ")),
-        "engine rust: the Rust engine did not start:\n{log}"
-    );
-
-    // scan-memory: the Rust engine's new budget applies at the next request.
-    let cursor = sw.journal_cursor();
-    ai_dlp(&sw, &mut t, None, "scan-memory 512M", "");
-    let log = logged_after_request(&sw, &up, &cursor, &format!("memory {}", gen.aws_key()));
-    assert!(
-        log.lines().any(|l| l.ends_with(
-            "ai-dlp: Rust engine limits: up to 2 threads, 512 MB for scans in progress"
-        )),
-        "scan-memory 512M: no new limits logged:\n{log}"
-    );
-
-    // engine auto: the Python engine again, with its 2 worker processes.
-    let cursor = sw.journal_cursor();
-    ai_dlp(&sw, &mut t, None, "engine auto", "");
-    let log = logged_after_request(&sw, &up, &cursor, &format!("auto {}", gen.aws_key()));
-    assert!(
-        log.lines()
-            .any(|l| l.ends_with("ai-dlp: scanning with 2 worker process(es)")),
-        "engine auto: the Python workers did not start again:\n{log}"
-    );
+    for setting in &settings[2..] {
+        apply_setting(&sw, &mut t, &mut gen, &up, python, setting);
+    }
 
     // add-secrets from a pipe: a value no rule finds is redacted from the next request on.
     let secret = format!("zx{}", gen.random_word(14));
@@ -528,15 +570,10 @@ fn system_commands() {
         "the proxy restarted"
     );
 
-    // The commands about the engine and its workers are dropped in the Rust version.
-    const ALLOWED_DIFFS: &[&str] = &[
-        "$ ai-dlp workers",
-        "$ ai-dlp engine",
-        "$ ai-dlp scan-memory",
-        "scan-workers = ",
-        "scan-engine = ",
-        "scan-memory = ",
-    ];
+    // The design keeps workers, engine and scan-memory, but their report lines may differ in
+    // the Rust version (one engine; scan-workers is the most scan threads): the lines that
+    // name a scan setting, as set-option and `ai-dlp workers` print them.
+    const ALLOWED_DIFFS: &[&str] = &["scan-workers = ", "scan-engine = ", "scan-memory = "];
     compare_golden(
         kind,
         "system-commands",
@@ -573,21 +610,29 @@ fn system_proxy_restart_keeps_traffic_safe() {
     std::thread::sleep(Duration::from_secs(1));
     root_ok(&format!("systemctl kill -s KILL {PROXY_UNIT}"));
     let killed = Instant::now();
-    let outcome = pending.wait();
 
-    // systemd starts it again (Restart=always, RestartSec=1).
+    // systemd starts it again (Restart=always, RestartSec=1), within 5 s of the kill. Polled
+    // from the moment of the kill, while the killed request's client is still waiting.
     let restarted = wait_for(
         "systemd to restart the proxy",
-        Duration::from_secs(5),
+        Duration::from_secs(10),
         || {
             let pid = sw.proxy_pid();
             (pid != 0 && pid != old && sw.unit_active(PROXY_UNIT)).then(|| killed.elapsed())
         },
     );
-    eprintln!(
-        "restarted {restarted:?} after the kill; the client got {:?}",
-        outcome.as_ref().map(|r| r.status)
+    assert!(
+        restarted <= Duration::from_secs(5),
+        "systemd restarted the proxy {restarted:?} after the kill (more than 5 s)"
     );
+    // The killed request fails: an answer would mean the kill missed it.
+    let outcome = pending.wait();
+    assert!(
+        outcome.is_err(),
+        "the killed request got an answer: the kill did not hit it mid-request ({:?})",
+        outcome.map(|r| r.status)
+    );
+    eprintln!("restarted {restarted:?} after the kill; the client got {outcome:?}");
 
     // The next request is redacted (retried while the proxy is not listening yet).
     let next = Gen::new(1302).aws_key();
@@ -626,10 +671,6 @@ fn system_proxy_restart_keeps_traffic_safe() {
         all.iter().any(|r| contains(&r.body, b"next [REDACTED:")),
         "the next request did not arrive redacted"
     );
-    // The killed request did not complete with the key: it failed, or it arrived redacted.
-    if let Ok(r) = &outcome {
-        assert_eq!(r.status, 200, "the killed request: {r:?}");
-    }
 }
 
 // ---- reveal (moved here from tests/ws_reveal.rs: it needs a known account) ----

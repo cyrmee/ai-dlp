@@ -175,9 +175,12 @@ jobs:
   # The full tier (tests/e2e/tests/system.rs): the .deb built from this branch, installed in
   # a systemd container with the real nftables redirect, requests sent as ordinary accounts
   # (tests/e2e/container/run.sh; it builds the test programs in the manylinux_2_28 image, with
-  # Rust from rustup-init pinned in packaging/runtime.env).
+  # Rust from rustup-init pinned in packaging/runtime.env). The runner's podman runs the
+  # containers, rootless, as in the packages workflow's linux-test job.
   e2e-system:
     runs-on: ubuntu-24.04
+    # Building the .deb takes most of it; the tests take about a minute.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: build the .deb (in a manylinux_2_28 container)

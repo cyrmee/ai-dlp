@@ -4,20 +4,31 @@ Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs i
 
 ## Full tier (tests/system.rs)
 
-`container/run.sh IMAGE PACKAGE` installs a package in a systemd container (podman, rootless is
-enough; docker in CI) with the real nftables redirect, and runs `tests/system.rs` there as root,
-sending requests as the ordinary accounts alice (who installed the package) and bob. It covers
-what the explicit-proxy tier cannot: requests attributed to an account (event `port`, the request
-store, reveal, learning per account), the commands that need root or systemd, and a proxy killed
-mid-request. From the checkout:
+`container/run.sh IMAGE PACKAGE` installs a package in a systemd container with the real nftables
+redirect, and runs `tests/system.rs` there as root, sending requests as the ordinary accounts alice
+(who installed the package) and bob. It covers what the explicit-proxy tier cannot: requests
+attributed to an account (event `port`, the request store, reveal, learning per account), the
+commands that need root or systemd, and a proxy killed mid-request. From the checkout:
 
 - `tests/e2e/container/run.sh ubuntu:24.04 scan/target/pkg-060/ai-dlp_0.6.0-1_amd64.deb`
   (also `debian:12` with the .deb, `fedora:43` with the .rpm). It first runs `container/build.sh`,
   which builds the test programs in the pinned manylinux_2_28 image so they run on all three.
+- Container engine: podman when it is installed (rootless is enough), else docker;
+  `AIDLP_E2E_ENGINE=docker` (or `podman`) chooses. CI (job `e2e-system`) runs on GitHub's
+  ubuntu-24.04 image, which has podman, so it runs rootless podman, as packaging's `linux-test`
+  job does with packaging/linux/test-package.sh; that is the engine this tier is run with locally
+  too, so CI does not force docker.
+- The fake AI service listens on 203.0.113.10:443, on a dummy interface when the host has the
+  dummy module loaded, else on lo: creating a dummy link from a container would make the host
+  kernel load the module. The tests cannot tell the two apart.
+- `AIDLP_E2E_NO_BUILD=1` skips build.sh and uses the programs already in `target/system/bin`.
+- `AIDLP_E2E_DEBIAN_MIRROR=URL` (e.g. `http://ftp.de.debian.org/debian`) replaces deb.debian.org
+  in a Debian image, for machines that cannot reach it; run.sh refuses it for other images.
 - `AIDLP_E2E_BLESS=1` rewrites the goldens `golden/system-*.txt`; `AIDLP_E2E_NO_SCAN=1` patches
   the installed addon to scan nothing, and then every test must fail (the full tier's no-addon
   proof).
-- Elsewhere the tests are `#[ignore]`d, and skip when run with `--ignored` outside the container
+- The tests refuse to run outside a container (`/run/.containerenv`, `/.dockerenv` or
+  `$container`). Elsewhere they are `#[ignore]`d, and skip when run with `--ignored`
   (`AIDLP_E2E_SYSTEM` is unset).
 
 ## KNOWN_0_6_0_BUGS
