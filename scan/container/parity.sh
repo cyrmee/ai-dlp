@@ -10,10 +10,12 @@
 # Both test files always run; the exit code is non-zero when either fails. Each prints its
 # unittest summary ("Ran N tests", "OK" or "FAILED (...)") and a closing "==> " line.
 #
-# The image is ubuntu:24.04 with its Python 3.12 (Unicode 15.0.0), a venv on PATH with the
-# latest `cryptography` from pip (as the CI job installs it; no mitmproxy, as there), gcc for
-# cargo's linking and ssh-keygen for the tests that use it. It is kept as
-# localhost/aidlp-scan-parity-ubuntu-24.04:<hash of its recipe>.
+# The image is ubuntu:24.04 with the Python the packages ship: CPython PYTHON_VERSION (3.12,
+# Unicode 15.0.0) as packaging/linux/build.sh installs it, by uv UV_VERSION (checked against
+# its release checksum), uv's managed build (3.12.15 with uv 0.13.0), not Ubuntu's 3.12.3. A
+# venv made with it is on PATH, with the latest `cryptography` (as the CI job installs it; no
+# mitmproxy, as there); also gcc for cargo's linking and ssh-keygen for the tests that use
+# it. It is kept as localhost/aidlp-scan-parity-ubuntu-24.04:<hash of its recipe>.
 #
 # The checkout is mounted read-only at /src and never written: the files git sees (tracked,
 # and untracked but not ignored, as they are in the working tree now) are copied to
@@ -23,10 +25,6 @@
 #                 cache (tests/scan_cases.py) is kept between runs too
 #   /out/dist     the module (aidlp_scan.abi3.so); scan/dist is left alone
 #   /out/cargo-home  CARGO_HOME
-# Ubuntu 24.04's Python is 3.12.3, older than the latest 3.12 that CI's setup-python gives:
-# 4 parity tests already fail on it at 135bbb3 (ExtractParity: test_all_cases,
-# test_multipart_cases_one_by_one, test_multipart_damage_fuzz; MimeDecodeParity:
-# test_a2b_base64_matches_binascii). A change is judged by those staying the only failures.
 # Rust: the toolchain in scan/rust-toolchain.toml (RUST_VERSION in packaging/runtime.env)
 # comes from this machine's rustup, read-only, with its crate cache (offline, no download),
 # as tests/e2e/container/build.sh does; else rustup-init at RUSTUP_VERSION, checked against
@@ -63,19 +61,32 @@ trap cleanup EXIT
 git -C "$ROOT" ls-files -z -c -o --exclude-standard --deduplicate |
   while IFS= read -r -d '' f; do [[ -f $ROOT/$f ]] && printf '%s\0' "$f"; done > "$work/files"
 
+# The Python the packages ship (see above): uv's managed CPython, the newest PYTHON_VERSION
+# that this uv release knows.
+uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
+uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
 cat > "$work/Containerfile" <<EOF
 FROM docker.io/library/ubuntu:24.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \\
-      python3-venv ca-certificates curl gcc libc6-dev openssh-client >/dev/null \\
+      ca-certificates curl gcc libc6-dev openssh-client >/dev/null \\
     && apt-get clean && rm -rf /var/lib/apt/lists/*
-RUN /usr/bin/python3.12 -m venv /opt/py \\
-    && /opt/py/bin/pip install -q --disable-pip-version-check cryptography
+RUN cd /tmp && curl -fsSL -o $uv_tar $uv_url/$uv_tar \\
+    && want=\$(curl -fsSL $uv_url/$uv_tar.sha256 | awk '{print \$1}') && [ -n "\$want" ] \\
+    && echo "\$want  $uv_tar" | sha256sum -c - >/dev/null \\
+    && tar -xzf $uv_tar && install -m 755 uv-x86_64-unknown-linux-gnu/uv /usr/local/bin/uv \\
+    && rm -rf $uv_tar uv-x86_64-unknown-linux-gnu
+ENV UV_NO_CONFIG=1 UV_CACHE_DIR=/tmp/uv-cache
+RUN uv python install --quiet --managed-python --install-dir /opt/python $PYTHON_VERSION \\
+    && real=\$(find /opt/python -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1) \\
+    && uv venv --quiet --python "\$real/bin/python3" /opt/py \\
+    && uv pip install --quiet --python /opt/py/bin/python cryptography \\
+    && rm -rf /tmp/uv-cache && /opt/py/bin/python$PYTHON_VERSION -c "import sys, cryptography; print(sys.version)"
 ENV PATH=/opt/py/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
 EOF
 tag=$(sha256sum "$work/Containerfile" | cut -c1-12)
 img="localhost/aidlp-scan-parity-ubuntu-24.04:$tag"
 if ! "$ENGINE" image inspect "$img" >/dev/null 2>&1; then
-  echo "==> build $img (ubuntu:24.04, Python 3.12, cryptography)"
+  echo "==> build $img (ubuntu:24.04, uv $UV_VERSION's CPython $PYTHON_VERSION, cryptography)"
   "$ENGINE" build -q -t "$img" -f "$work/Containerfile" "$work" >/dev/null
 fi
 
@@ -107,7 +118,7 @@ mkdir -p "$HOME" /tmp/work
 tar -C /src --null -T /files -cf - | tar -C /tmp/work -xf -
 ln -s /out/target /tmp/work/scan/target
 cd /tmp/work
-echo "python $(python3.12 -c "import sys; print(sys.version.split()[0])"), $(cargo --version)"
+echo "python $(python3.12 -c "import sys; print(sys.version)"), $(cargo --version)"
 python3.12 scan/build.py --out /out/dist ${FEATURES:+--features "$FEATURES"} >/dev/null
 export AI_DLP_LIB_DIR=/out/dist AI_DLP_REQUIRE_SCAN=1 AI_DLP_PERF=1
 status=0

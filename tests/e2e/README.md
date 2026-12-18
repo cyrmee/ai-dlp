@@ -16,7 +16,7 @@ Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs i
 Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
 
 - Unprivileged tier, from tests/e2e: `cargo test --locked`. It starts a real mitmdump with this checkout's `core/ai_dlp.py` in a temp folder, as an explicit proxy on 127.0.0.1, with fake HTTPS upstreams on 127.0.0.0/8. Nothing from the host's ai-dlp is read. `tests/engine_cases.rs` alone takes about 3 minutes on a machine whose gitleaks starts fast, and about 9 minutes with the pinned release binary (it takes about 0.35 s to start, once per case).
-- Reference stack: `container/run-unprivileged.sh [CARGO-ARGS...]` runs the unprivileged tier in an ubuntu:24.04 container on the stack that CI's `e2e` job installs. That stack is Ubuntu's Python 3.12, mitmproxy 12.2.3 from pip in a venv, gitleaks 8.30.1 (the release binary, checksum checked against ci.yml), tesseract and ImageMagick.
+- Reference stack: `container/run-unprivileged.sh [CARGO-ARGS...]` runs the unprivileged tier in an ubuntu:24.04 container on the stack that CI's `e2e` job installs. That stack is ubuntu:24.04 with the Python the packages ship (packaging/linux/build.sh: CPython 3.12 installed by uv at UV_VERSION, checksum checked), mitmproxy 12.2.3 in a venv made with it, gitleaks 8.30.1 (the release binary, checksum checked against ci.yml), tesseract and ImageMagick.
   - The arguments go to cargo; the default is `test --locked`. For example, `AIDLP_E2E_TARGET=python-no-addon container/run-unprivileged.sh test --locked -- --ignored`.
   - `--exec COMMAND...` runs a command instead.
   - It runs as your uid, with the checkout read-only and the build in target/reference.
@@ -296,7 +296,7 @@ The OCR tests (`image_with_secret_is_removed_when_tesseract_present` and its twi
 
 Recording environment (src/fixtures.rs, `RECORDED_ON` and `REPLAYED_ON_REFERENCE_STACK`):
 - The answers were recorded on Python 3.14.10, mitmproxy 12.3.1 and gitleaks 8.30.1 (Arch Linux packages).
-- On 2026-12-18 they were replayed with `container/run-unprivileged.sh` on the reference stack: Python 3.12.3, mitmproxy 12.2.3 and gitleaks 8.30.1 (the release binary) on ubuntu:24.04. All 1,008 cases gave the recorded answers, so the fixture was not recorded again.
+- On 2026-12-18 they were replayed with `container/run-unprivileged.sh` on the reference stack: Python 3.12.3, mitmproxy 12.2.3 and gitleaks 8.30.1 (the release binary) on ubuntu:24.04. All 1,008 cases gave the recorded answers, so the fixture was not recorded again. On 2026-12-19 the reference stack moved to the Python the packages ship (uv 0.13.0's CPython 3.12.15, mitmproxy 12.2.3 in a venv made with it), and the replay passed again on it.
 
 The answers depend on the Python the addon runs on (`unicodedata` through `str.isalnum`, `re`, `email`, `binascii`), on mitmproxy and on gitleaks. Record again on the reference stack, and update both constants. The fixture's fake keys are XORed with a keystream so that secret scanners do not match them. To repeat the checks on the committed file (from tests/e2e):
 

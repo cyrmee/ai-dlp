@@ -130,9 +130,10 @@ jobs:
   # The outside-in suite (tests/e2e): a real ai-dlp 0.6.0 (mitmdump with core/ai_dlp.py)
   # in a temp folder, real TLS requests through it to fake upstreams on 127.0.0.0/8. The
   # second pass runs the #[ignore]d twins, which prove each test fails against mitmdump
-  # without the addon. It runs on the reference stack, pinned: Ubuntu 24.04's Python 3.12
-  # with mitmproxy and gitleaks at the packaging pins (the engine fixture was checked there;
-  # tests/e2e/container/run-unprivileged.sh runs the same stack locally).
+  # without the addon. It runs on the reference stack, pinned: Ubuntu 24.04 with the Python
+  # the packages ship (uv's CPython 3.12), mitmproxy and gitleaks at the packaging pins (the
+  # engine fixture was checked there; tests/e2e/container/run-unprivileged.sh runs the same
+  # stack locally).
   e2e:
     runs-on: ubuntu-24.04
     # engine_cases alone takes about 9 minutes on this stack (the pinned gitleaks release
@@ -152,16 +153,30 @@ jobs:
             echo "MITMPROXY_VERSION=$MITMPROXY_VERSION"
             echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
             echo "RUST_VERSION=$RUST_VERSION"
+            echo "UV_VERSION=$UV_VERSION"
+            echo "PYTHON_VERSION=$PYTHON_VERSION"
           } >> "$GITHUB_ENV"
-      # mitmdump from a venv on PATH. The suite runs core/make_ca.py and core/aidlp_tool.py
-      # with mitmdump's own Python (the venv's, with mitmproxy's cryptography), as an installed
-      # ai-dlp does. tesseract and ImageMagick: the OCR test runs instead of skipping.
-      - name: mitmproxy (pinned), OCR tools
+      # mitmdump from a venv on PATH, made with the Python the packages ship (packaging/linux/
+      # build.sh: uv, checked against its release checksum, installs CPython PYTHON_VERSION).
+      # The suite runs core/make_ca.py and core/aidlp_tool.py with mitmdump's own Python (the
+      # venv's, with mitmproxy's cryptography), as an installed ai-dlp does. tesseract and
+      # ImageMagick: the OCR test runs instead of skipping.
+      - name: Python (as packaged), mitmproxy (pinned), OCR tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv tesseract-ocr imagemagick
-          /usr/bin/python3 -m venv "$RUNNER_TEMP/mitmproxy"
-          "$RUNNER_TEMP/mitmproxy/bin/pip" install --disable-pip-version-check "mitmproxy==$MITMPROXY_VERSION"
+          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick
+          uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
+          uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
+          curl -fsSL -o "$RUNNER_TEMP/$uv_tar" "$uv_url/$uv_tar"
+          want=$(curl -fsSL "$uv_url/$uv_tar.sha256" | awk '{print $1}')
+          [[ -n $want ]] && echo "$want  $RUNNER_TEMP/$uv_tar" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$uv_tar" -C "$RUNNER_TEMP"
+          uv="$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv"
+          export UV_NO_CONFIG=1
+          "$uv" python install --quiet --managed-python --install-dir "$RUNNER_TEMP/python" "$PYTHON_VERSION"
+          real=$(find "$RUNNER_TEMP/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1)
+          "$uv" venv --quiet --python "$real/bin/python3" "$RUNNER_TEMP/mitmproxy"
+          "$uv" pip install --quiet --python "$RUNNER_TEMP/mitmproxy/bin/python" "mitmproxy==$MITMPROXY_VERSION"
           "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version
           echo "$RUNNER_TEMP/mitmproxy/bin" >> "$GITHUB_PATH"
       - name: gitleaks (pinned, checksum verified)

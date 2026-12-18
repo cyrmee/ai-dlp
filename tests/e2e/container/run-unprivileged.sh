@@ -1,9 +1,10 @@
 #!/bin/bash
-# The unprivileged tier on the reference stack, in a container: ubuntu:24.04 with its Python
-# 3.12, mitmproxy MITMPROXY_VERSION from pip in a venv made with it (whose Python then runs
-# core/make_ca.py and core/aidlp_tool.py too, see target::python), gitleaks GITLEAKS_VERSION
-# (checksum verified), tesseract and ImageMagick: installed the way ci.yml's `e2e` job installs
-# them, plus gcc for cargo's linking:
+# The unprivileged tier on the reference stack, in a container: ubuntu:24.04 with the Python
+# the packages ship (packaging/linux/build.sh: uv UV_VERSION, checked against its release
+# checksum, installs CPython PYTHON_VERSION, uv's managed build), mitmproxy MITMPROXY_VERSION
+# in a venv made with it (whose Python then runs core/make_ca.py and core/aidlp_tool.py too,
+# see target::python), gitleaks GITLEAKS_VERSION (checksum verified), tesseract and
+# ImageMagick: installed the way ci.yml's `e2e` job installs them, plus gcc for cargo's linking:
 #   tests/e2e/container/run-unprivileged.sh [CARGO-ARGS...]     (default: test --locked)
 #   tests/e2e/container/run-unprivileged.sh --exec COMMAND [ARGS...]
 # e.g.
@@ -52,14 +53,24 @@ cleanup() { "$ENGINE" rm -f "$name" >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
+uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
+uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
 cat > "$work/Containerfile" <<EOF
 FROM docker.io/library/ubuntu:24.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \\
-      python3-venv tesseract-ocr imagemagick ca-certificates curl gcc libc6-dev >/dev/null \\
+      tesseract-ocr imagemagick ca-certificates curl gcc libc6-dev >/dev/null \\
     && apt-get clean && rm -rf /var/lib/apt/lists/*
-RUN /usr/bin/python3 -m venv /opt/mitmproxy \\
-    && /opt/mitmproxy/bin/pip install -q --disable-pip-version-check "mitmproxy==$MITMPROXY_VERSION" \\
-    && /opt/mitmproxy/bin/mitmdump --version
+RUN cd /tmp && curl -fsSL -o $uv_tar $uv_url/$uv_tar \\
+    && want=\$(curl -fsSL $uv_url/$uv_tar.sha256 | awk '{print \$1}') && [ -n "\$want" ] \\
+    && echo "\$want  $uv_tar" | sha256sum -c - >/dev/null \\
+    && tar -xzf $uv_tar && install -m 755 uv-x86_64-unknown-linux-gnu/uv /usr/local/bin/uv \\
+    && rm -rf $uv_tar uv-x86_64-unknown-linux-gnu
+ENV UV_NO_CONFIG=1 UV_CACHE_DIR=/tmp/uv-cache
+RUN uv python install --quiet --managed-python --install-dir /opt/python $PYTHON_VERSION \\
+    && real=\$(find /opt/python -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1) \\
+    && uv venv --quiet --python "\$real/bin/python3" /opt/mitmproxy \\
+    && uv pip install --quiet --python /opt/mitmproxy/bin/python "mitmproxy==$MITMPROXY_VERSION" \\
+    && rm -rf /tmp/uv-cache && /opt/mitmproxy/bin/mitmdump --version
 RUN cd /tmp && curl -fsSL -o $tarball "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/$tarball" \\
     && echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c - \\
     && tar -xzf $tarball -C /usr/local/bin gitleaks && rm $tarball && gitleaks version
@@ -68,7 +79,7 @@ EOF
 tag=$(sha256sum "$work/Containerfile" | cut -c1-12)
 img="localhost/aidlp-e2e-reference-ubuntu-24.04:$tag"
 if ! "$ENGINE" image inspect "$img" >/dev/null 2>&1; then
-  echo "==> build $img (ubuntu:24.04, Python 3.12, mitmproxy $MITMPROXY_VERSION, gitleaks $GITLEAKS_VERSION)"
+  echo "==> build $img (ubuntu:24.04, uv $UV_VERSION's CPython $PYTHON_VERSION, mitmproxy $MITMPROXY_VERSION, gitleaks $GITLEAKS_VERSION)"
   "$ENGINE" build -q -t "$img" -f "$work/Containerfile" "$work" >/dev/null
 fi
 
@@ -120,5 +131,5 @@ echo "==> on $img: ${cmd[*]}"
   -e HOME=/tmp/home -e CARGO_TARGET_DIR=/out/target -w /src/tests/e2e "$img" \
   bash -c "$setup"'
 mkdir -p "$HOME"
-echo "python $(/usr/bin/python3 -c "import sys; print(sys.version.split()[0])"), $(mitmdump --version | sed -n "s/^Mitmproxy: */mitmproxy /p"), gitleaks $(gitleaks version)"
+echo "python $(python3 -c "import sys; print(sys.version.split()[0])"), $(mitmdump --version | sed -n "s/^Mitmproxy: */mitmproxy /p"), gitleaks $(gitleaks version)"
 exec "$@"' bash "${cmd[@]}"

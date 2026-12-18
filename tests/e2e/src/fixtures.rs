@@ -35,10 +35,11 @@ pub const RECORDED_ON: &str = "Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1
 
 /// The reference stack (CI's `e2e` job; packaging/runtime.env's PYTHON_VERSION,
 /// MITMPROXY_VERSION and GITLEAKS_VERSION), where the fixture was replayed unchanged
-/// (container/run-unprivileged.sh, 2026-12-18): every one of the 1,008 cases gave the
-/// recorded answer, so it was not recorded again.
+/// (container/run-unprivileged.sh, 2026-12-18 with Ubuntu's Python 3.12.3, 2026-12-19 with the
+/// packaged Python, uv's 3.12.15): every one of the 1,008 cases gave the recorded answer, so
+/// it was not recorded again.
 pub const REPLAYED_ON_REFERENCE_STACK: &str =
-    "Python 3.12.3, mitmproxy 12.2.3, gitleaks 8.30.1 (release binary), ubuntu:24.04";
+    "Python 3.12.15 (uv 0.13.0), mitmproxy 12.2.3, gitleaks 8.30.1 (release binary), ubuntu:24.04";
 
 /// What a case's keystream blocks are made from (followed by the block number).
 pub const KEYSTREAM_LABEL: &[u8] = b"ai-dlp e2e fixture";
