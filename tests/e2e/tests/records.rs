@@ -88,7 +88,10 @@ fn refused_certificate_is_recorded_and_nothing_sent_run(kind: TargetKind) {
         let e = world.events();
         e.iter().any(|e| e["action"] == "rejected").then_some(e)
     });
-    let rejected: Vec<_> = events.iter().filter(|e| e["action"] == "rejected").collect();
+    let rejected: Vec<_> = events
+        .iter()
+        .filter(|e| e["action"] == "rejected")
+        .collect();
     assert_eq!(rejected.len(), 1, "one rejected event expected: {events:?}");
     let e = rejected[0];
     assert_eq!(e["host"], HOST);
@@ -156,10 +159,12 @@ fn hang_up_after_client_hello(proxy: SocketAddr, to: SocketAddr, sni: &str) {
     // Let the proxy answer with its first flight (the certificate the app now "dislikes").
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut flight = [0u8; 1];
-    tcp.read_exact(&mut flight).expect("the proxy's ServerHello");
+    tcp.read_exact(&mut flight)
+        .expect("the proxy's ServerHello");
     // Drain the rest of the flight (unread data would make the close an RST), then send a
     // FIN: a clean close with no TLS alert, before the handshake finishes.
-    tcp.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
     let mut sink = [0u8; 4096];
     while matches!(tcp.read(&mut sink), Ok(n) if n > 0) {}
     tcp.shutdown(std::net::Shutdown::Write).unwrap();
@@ -190,9 +195,11 @@ fn three_hangups_in_two_minutes_count_as_refusal_run(kind: TargetKind) {
     // hang-up, as it fails the handshake; ai-dlp's counter runs right after, in the same
     // callback chain. Wait for both lines (then a short settle) before checking: two are
     // never a refusal. 0.6.0 itself logs nothing for an uncounted hang-up.
-    wait_for("both hang-ups to be handled", Duration::from_secs(10), || {
-        (handled() >= 2).then_some(())
-    });
+    wait_for(
+        "both hang-ups to be handled",
+        Duration::from_secs(10),
+        || (handled() >= 2).then_some(()),
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(rejected().len(), 0, "two hang-ups must not be recorded");
 
@@ -205,7 +212,10 @@ fn three_hangups_in_two_minutes_count_as_refusal_run(kind: TargetKind) {
     let e = &events[0];
     assert_eq!(e["host"], HOST);
     assert_eq!(e["method"], "TLS");
-    assert_eq!(e["reason"], "the app hung up during the handshake 3 times in a row");
+    assert_eq!(
+        e["reason"],
+        "the app hung up during the handshake 3 times in a row"
+    );
     assert_eq!(up.requests().len(), 0);
 }
 
@@ -300,7 +310,11 @@ fn request_store_skips_unidentified_account() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => panic!("read {}: {e}", requests.display()),
     };
-    assert_eq!(stored, Vec::<std::ffi::OsString>::new(), "something was stored");
+    assert_eq!(
+        stored,
+        Vec::<std::ffi::OsString>::new(),
+        "something was stored"
+    );
 }
 
 // ---- learning and the allow list ----
@@ -312,7 +326,12 @@ fn learned_value_is_redacted_later_without_a_rule_run(kind: TargetKind) {
     let line = Gen::new(41).password_line();
     let value = line.split_once(" = ").unwrap().1.to_string();
     // Control: the same shape with a value that was never learned (and no PGPASSWORD line).
-    let control_value = Gen::new(42).password_line().split_once(" = ").unwrap().1.to_string();
+    let control_value = Gen::new(42)
+        .password_line()
+        .split_once(" = ")
+        .unwrap()
+        .1
+        .to_string();
     assert_ne!(control_value, value);
     let control = format!("the value is {control_value} ok");
     let first = format!("run PGPASSWORD='{value}' psql");

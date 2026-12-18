@@ -158,16 +158,24 @@ fn removed_domain_is_no_longer_inspected_run(kind: TargetKind) {
     // The first request after the change decides by the new list; bound the wait at 10 s.
     let end = Instant::now() + Duration::from_secs(10);
     loop {
-        let resp = world.client().send_trusting(
+        // An error (the proxy still presents its own certificate, which this client
+        // refuses) or the wrong issuer both mean: not yet. Retry up to the bound.
+        let seen = world.client().try_send_trusting(
             &[world.upstream_ca().pem().to_string()],
             Some(HOST),
             up.addr(),
             Req::post_json(HOST, "/v1/messages", body.clone()),
         );
-        if resp.peer_cert_issuer_cn == world.upstream_ca().cn() {
-            break;
+        if let Ok(resp) = &seen {
+            if resp.peer_cert_issuer_cn == world.upstream_ca().cn() {
+                break;
+            }
         }
-        assert!(Instant::now() < end, "the removal never took effect");
+        assert!(
+            Instant::now() < end,
+            "the removal never took effect (last result: {:?})",
+            seen.map(|r| r.peer_cert_issuer_cn)
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     let got = up.requests();
@@ -186,15 +194,28 @@ fn options_edit_takes_effect_run(kind: TargetKind) {
     let up = upstream(&world, HOST);
     let email = Gen::new(23).email();
     let body = json_body(&format!("write to {email} please"));
+    let mut g = Gen::new(99);
+    // The emails sent after the change come from the same generator as this control,
+    // which is sent before the change and must be redacted by default.
+    let control = g.email();
 
     // Before: personal data categories are on by default.
     assert_eq!(send(&world, &up, body.clone()).status, 200);
+    send(
+        &world,
+        &up,
+        json_body(&format!("write to {control} please")),
+    );
     let got = up.requests();
     assert!(
         !contains(&got[0].body, email.as_bytes()),
         "the upstream got the email: nothing redacted it"
     );
     assert!(contains(&got[0].body, b"[REDACTED:"));
+    assert!(
+        !contains(&got[1].body, control.as_bytes()) && contains(&got[1].body, b"[REDACTED:"),
+        "the upstream got the email: nothing redacted a fresh email of the same shape"
+    );
 
     rewrite(&world.paths().etc.join("options.conf"), "pii-email = off\n");
 
@@ -203,7 +224,6 @@ fn options_edit_takes_effect_run(kind: TargetKind) {
     // already redacted (a per-text result cache that ignores the options), so the same
     // body would stay redacted after the change (the safe direction: more is redacted).
     let end = Instant::now() + Duration::from_secs(10);
-    let mut g = Gen::new(99);
     loop {
         let email = g.email();
         let body = json_body(&format!("write to {email} please"));
@@ -309,7 +329,7 @@ fn have(tool: &str) -> Option<String> {
 }
 
 /// Black monospace text on white, large, made with ImageMagick at run time.
-fn render_png(magick: &str, text: &str, out: &Path) -> bool {
+fn render_png(magick: &str, text: &str, out: &Path) -> Result<(), String> {
     // A monospace font file from fontconfig, if there is one (else ImageMagick's default).
     let font = Command::new("fc-match")
         .args(["-f", "%{file}", "monospace"])
@@ -325,30 +345,38 @@ fn render_png(magick: &str, text: &str, out: &Path) -> bool {
     cmd.args(["-pointsize", "80"])
         .args(["-gravity", "center", "-annotate", "0", text])
         .arg(out)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.status().is_ok_and(|s| s.success())
+        .stdin(Stdio::null());
+    let o = cmd.output().map_err(|e| format!("run {magick}: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{magick} failed ({}): {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        ))
+    }
+}
+
+/// Why the OCR test cannot run here, if it cannot: it then passes without checking
+/// anything (see the README).
+fn ocr_tools() -> Result<String, &'static str> {
+    let magick = have("magick")
+        .or_else(|| have("convert"))
+        .ok_or("skipped (checks nothing): neither ImageMagick magick nor convert is installed")?;
+    have("tesseract")
+        .ok_or("skipped (checks nothing): tesseract is not installed, so there is no OCR")?;
+    Ok(magick)
 }
 
 fn image_with_secret_is_removed_run(kind: TargetKind) {
-    let Some(magick) = have("magick").or_else(|| have("convert")) else {
-        eprintln!("skipped: neither ImageMagick magick nor convert is installed");
-        return;
-    };
-    if have("tesseract").is_none() {
-        eprintln!("skipped: tesseract is not installed, so 0.6.0 does no OCR");
-        return;
-    }
+    let magick = ocr_tools().expect("checked by the caller");
     let world = World::start(kind, WorldConfig::default());
     let up = upstream(&world, HOST);
     let line = Gen::new(25).password_line();
-    let value = line.split_once(" = ").unwrap().1.to_string();
     let dir = world.paths().log.parent().unwrap().to_path_buf();
     let png = dir.join("ocr-secret.png");
-    assert!(
-        render_png(&magick, &line, &png),
-        "ImageMagick could not render the image"
-    );
+    render_png(&magick, &line, &png).unwrap_or_else(|e| panic!("could not render the image: {e}"));
     let data = base64(&fs::read(&png).unwrap());
     let body = serde_json::to_vec(&serde_json::json!({"messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is in this picture?"},
@@ -367,26 +395,77 @@ fn image_with_secret_is_removed_run(kind: TargetKind) {
         !blocks.iter().any(|b| b["type"] == "image") && !contains(&got[0].body, data.as_bytes()),
         "the upstream got the image: nothing removed it"
     );
-    assert!(!contains(&got[0].body, value.as_bytes()));
+    assert_eq!(
+        blocks.len(),
+        2,
+        "the content should be the text and the note: {blocks:?}"
+    );
     assert_eq!(blocks[0]["text"], "what is in this picture?");
     assert_eq!(blocks[1]["type"], "text");
-    let note = blocks[1]["text"].as_str().unwrap();
-    assert!(
-        note.starts_with("[REDACTED: image removed by ai-dlp, it contained "),
-        "unexpected removal note: {note}"
+    // `password = <value>` is found by the password rule; the note lists the rule ids.
+    assert_eq!(
+        blocks[1]["text"],
+        "[REDACTED: image removed by ai-dlp, it contained password-assignment]"
     );
-    assert!(note.ends_with(']'));
 }
 
 #[test]
 fn image_with_secret_is_removed_when_tesseract_present() {
-    image_with_secret_is_removed_run(target_or_skip!());
+    let kind = target_or_skip!();
+    if let Err(why) = ocr_tools() {
+        eprintln!("{why}");
+        return;
+    }
+    image_with_secret_is_removed_run(kind);
 }
 #[test]
 #[ignore = "no-addon proof: run with --ignored"]
 fn image_with_secret_is_removed_when_tesseract_present_fails_without_addon() {
+    if let Err(why) = ocr_tools() {
+        eprintln!("{why}");
+        return;
+    }
     World::expect_fails_without_addon(
         "the upstream got the image",
         image_with_secret_is_removed_run,
     );
+}
+
+// ---- 0.6.0 bug: options change does not reach a body already scanned ----
+
+/// An options change must apply to every body, a repeated one included. 0.6.0 keeps its
+/// earlier result for a text it already scanned, so the same body stays redacted.
+#[test]
+fn options_change_applies_to_a_repeated_body() {
+    let kind = target_or_skip!();
+    if kind != TargetKind::Rust {
+        eprintln!("skipped: 0.6.0 bug: options change does not reach a body already scanned (result cache)");
+        return;
+    }
+    let world = World::start(kind, WorldConfig::default());
+    let up = upstream(&world, HOST);
+    let email = Gen::new(23).email();
+    let body = json_body(&format!("write to {email} please"));
+
+    send(&world, &up, body.clone());
+    assert!(
+        !contains(&up.requests()[0].body, email.as_bytes()),
+        "the upstream got the email: nothing redacted it"
+    );
+
+    rewrite(&world.paths().etc.join("options.conf"), "pii-email = off\n");
+
+    // Bound: 10 s for the new options to be read.
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        send(&world, &up, body.clone());
+        if up.requests().last().unwrap().body == body {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "the repeated body stayed redacted after pii-email = off"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
