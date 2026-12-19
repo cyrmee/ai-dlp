@@ -42,6 +42,10 @@ libc = "0.2"
 flate2 = "1.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 zstd = { version = "0.14", default-features = false }
+# WebSocket frames on inspected hosts (src/websocket.rs): tungstenite's frame codec, the
+# layer under tokio-tungstenite, without its handshake or message stream (the proxy relays
+# frame by frame and must neither answer pings itself nor gather server messages).
+tungstenite = { version = "0.30", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["test-util"] }

@@ -483,9 +483,46 @@ fn nothing_reaches_a_learned_ai_address_unscanned() {
     assert!(String::from_utf8_lossy(&got).contains(&key));
 }
 
-/// An Upgrade request over plain HTTP never opens a tunnel, on an inspected request and
-/// on one to a learned AI address (R-2.18): the header is dropped, and bytes sent after it
-/// never reach the upstream, even when the upstream says "101 Switching Protocols".
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The frames in what an upstream received after the HTTP head, unmasked (the proxy
+/// masks each with a fresh key): each frame's opcode byte and payload.
+fn frames_after_head(got: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    use tungstenite::protocol::frame::FrameHeader;
+    let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Vec::new();
+    };
+    let mut cursor = std::io::Cursor::new(&got[at + 4..]);
+    let mut frames = Vec::new();
+    loop {
+        let first = cursor.position() as usize;
+        let Ok(Some((header, len))) = FrameHeader::parse(&mut cursor) else {
+            break;
+        };
+        let start = cursor.position() as usize;
+        let Some(payload) = cursor.get_ref().get(start..start + len as usize) else {
+            break;
+        };
+        let mut payload = payload.to_vec();
+        if let Some(mask) = header.mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        frames.push((cursor.get_ref()[first], payload));
+        cursor.set_position((start + len as usize) as u64);
+    }
+    frames
+}
+
+/// Over plain HTTP, on an inspected request and on one to a learned AI address (R-2.18):
+/// - a WebSocket handshake keeps its Upgrade header and the upstream's 101 is accepted;
+///   the client's messages are scanned (a key never reaches the upstream), and bytes that
+///   are no WebSocket frame close both sides, never relayed (phase 3 Task 5);
+/// - any other upgrade (h2c) loses its Upgrade header, the upstream's 101 to it is refused,
+///   and bytes sent after it never reach the upstream.
 #[test]
 fn plain_http_upgrade_never_opens_a_tunnel() {
     const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
@@ -507,6 +544,39 @@ fn plain_http_upgrade_never_opens_a_tunnel() {
         (&listed, "api.anthropic.com"),
         (&learned, "unlisted.example"),
     ] {
+        // h2c: refused, header dropped, nothing relayed.
+        let mut c = tunnel(proxy, &up.addr.to_string());
+        c.write_all(
+            format!(
+                "GET /h2c HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade, HTTP2-Settings\r\n\
+                 Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let (_, back) = read_until_closed(&mut c, Duration::from_secs(2));
+        assert!(
+            back.starts_with(b"HTTP/1.1 502"),
+            "{}",
+            String::from_utf8_lossy(&back)
+        );
+        c.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
+            .unwrap();
+        read_until_closed(&mut c, Duration::from_secs(1));
+        drop(c);
+        let got = String::from_utf8_lossy(&up.received(0, Duration::from_secs(1))).to_lowercase();
+        assert!(got.starts_with("get /h2c http/1.1"), "{got:?}");
+        assert!(
+            !got.contains("upgrade"),
+            "the Upgrade header reached {host}: {got:?}"
+        );
+        assert!(
+            !got.contains("rawtunnelbytes"),
+            "raw bytes reached the upstream: {got:?}"
+        );
+        up.got.lock().unwrap().clear();
+
+        // WebSocket: switched and scanned.
         let mut c = tunnel(proxy, &up.addr.to_string());
         c.write_all(
             format!(
@@ -518,23 +588,47 @@ fn plain_http_upgrade_never_opens_a_tunnel() {
         .unwrap();
         let (_, back) = read_until_closed(&mut c, Duration::from_secs(2));
         assert!(
-            !back.starts_with(b"HTTP/1.1 101"),
+            back.starts_with(b"HTTP/1.1 101"),
             "{}",
             String::from_utf8_lossy(&back)
         );
+        let key = aws_key();
+        let message = format!("key {key} here");
+        let mask = [7u8, 1, 9, 3];
+        let mut frame = vec![0x81, 0x80 | message.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(message.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        c.write_all(&frame).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while frames_after_head(&up.received(0, Duration::ZERO)).is_empty() && Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         c.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
             .unwrap();
         read_until_closed(&mut c, Duration::from_secs(1));
         drop(c);
-        let got = String::from_utf8_lossy(&up.received(0, Duration::from_secs(1))).to_lowercase();
+        // The message, then the close the proxy sends for the bytes that are no frame.
+        let end = Instant::now() + Duration::from_secs(10);
+        while frames_after_head(&up.received(0, Duration::ZERO)).len() < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let raw = up.received(0, Duration::from_millis(500));
+        let got = String::from_utf8_lossy(&raw).to_lowercase();
         assert!(got.starts_with("get /ws http/1.1"), "{got:?}");
-        assert!(
-            !got.contains("upgrade"),
-            "the Upgrade header reached {host}: {got:?}"
-        );
+        assert!(got.contains("upgrade: websocket"), "{got:?}");
         assert!(
             !got.contains("rawtunnelbytes"),
-            "raw bytes reached the upstream: {got:?}"
+            "raw bytes reached the upstream"
         );
+        let frames = frames_after_head(&raw);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0].0, 0x81);
+        assert!(!contains(&frames[0].1, key.as_bytes()), "the key left");
+        assert!(contains(&frames[0].1, b"[REDACTED:"), "{:?}", frames[0].1);
+        // The close the proxy sent for the bytes that are no frame (1002).
+        assert_eq!(frames[1].0, 0x88);
+        assert_eq!(frames[1].1[..2], 1002u16.to_be_bytes());
+        up.got.lock().unwrap().clear();
     }
 }

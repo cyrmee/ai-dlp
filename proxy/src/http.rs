@@ -9,6 +9,10 @@
 //! leaves; one that cannot be scanned is answered by the proxy and
 //! never forwarded. Every other request, and every response, streams through, but the
 //! answers [`crate::reveal`] fills when reveal is on.
+//!
+//! A WebSocket handshake (and no other upgrade) keeps its `Upgrade` header, and the
+//! upstream's 101 hands both connections to [`crate::websocket`]: scanned on an inspected
+//! request, a tunnel otherwise. Any other 101 is refused.
 
 use crate::Shared;
 use crate::buffers::Reservation;
@@ -21,6 +25,7 @@ use crate::reveal;
 use crate::scan::Fault;
 use crate::scan::{self, Outcome};
 use crate::upstream::{Body, Route};
+use crate::websocket;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -78,30 +83,44 @@ pub(crate) async fn serve<I>(io: I, conn: Arc<Conn>, shared: Arc<Shared>)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut builder = auto::Builder::new(TokioExecutor::new());
-    // A client that sends its request and then shuts its write side is answered, as with
-    // mitmproxy (hyper's default closes the connection at that EOF).
-    builder.http1().timer(TokioTimer::new()).half_close(true);
-    // As mitmproxy (python-h2's default): at most 100 streams at once on a connection
-    // (hyper's own default is 200).
-    builder
-        .http2()
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(MAX_STREAMS)
-        .initial_stream_window_size(STREAM_WINDOW)
-        .initial_connection_window_size(CONNECTION_WINDOW);
-    // h2 only when negotiated: a client without ALPN speaks HTTP/1, as with mitmproxy
-    // (no h2 prior knowledge).
-    let builder = match conn.alpn.as_deref() {
-        Some(b"h2") => builder.http2_only(),
-        _ => builder.http1_only(),
-    };
+    // Where a WebSocket's relay waits: it runs once hyper has handed the connection over
+    // (after the 101), here, so it stays within the connection's task, its place under the
+    // connection cap and its idle bound.
+    let slot = Arc::new(websocket::Slot::default());
+    let relay = slot.clone();
+    let h2 = conn.alpn.as_deref() == Some(b"h2");
     let service = hyper::service::service_fn(move |req| {
         let conn = conn.clone();
         let shared = shared.clone();
-        async move { Ok::<_, Infallible>(forward(req, &conn, &shared).await) }
+        let slot = slot.clone();
+        async move { Ok::<_, Infallible>(forward(req, &conn, &shared, &slot).await) }
     });
-    let _ = builder.serve_connection(TokioIo::new(io), service).await;
+    let io = TokioIo::new(io);
+    // h2 only when negotiated: a client without ALPN speaks HTTP/1, as with mitmproxy
+    // (no h2 prior knowledge).
+    if h2 {
+        let mut builder = auto::Builder::new(TokioExecutor::new());
+        // As mitmproxy (python-h2's default): at most 100 streams at once on a connection
+        // (hyper's own default is 200).
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(MAX_STREAMS)
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW);
+        let _ = builder.http2_only().serve_connection(io, service).await;
+        return;
+    }
+    // HTTP/1 with upgrades (a WebSocket's 101). hyper's own builder: hyper-util's
+    // `serve_connection_with_upgrades` would detect h2 prior knowledge whatever it is told.
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    // A client that sends its request and then shuts its write side is answered, as with
+    // mitmproxy (hyper's default closes the connection at that EOF).
+    builder.timer(TokioTimer::new()).half_close(true);
+    let _ = builder.serve_connection(io, service).with_upgrades().await;
+    if let Some(relay) = relay.take() {
+        relay.await;
+    }
 }
 
 /// 0.6.0's `_inspected`: the connection's server name or a host the request names is a
@@ -120,7 +139,14 @@ pub(crate) fn inspected(
         || hosts.iter().any(|h| lists.inspected(Some(h)))
 }
 
-async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> Response<Body> {
+async fn forward(
+    mut req: Request<Incoming>,
+    conn: &Conn,
+    shared: &Arc<Shared>,
+    slot: &Arc<websocket::Slot>,
+) -> Response<Body> {
+    // A WebSocket handshake, under the same host gate as any request.
+    let ws = websocket::asked(&mut req, slot);
     let hosts = match request_hosts(&req) {
         Ok(hosts) => hosts,
         Err(why) => {
@@ -134,20 +160,32 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     let lists = shared.domains.current().await;
     let address_known = conn.forced || (conn.no_sni && shared.addresses.contains(&conn.dest.host));
     if inspected(&lists, &conn.server_name, &hosts, address_known) {
-        return inspect(req, conn, shared).await;
+        return inspect(req, conn, shared, ws).await;
     }
     // The exchange's idle bound (crate::idle): the wait for the response head ends after
     // IDLE_TIMEOUT with neither a request-body frame nor an answer, and the response body
     // fails after IDLE_TIMEOUT without a frame.
     let activity = Arc::new(Activity::new());
-    let req = to_upstream(req, conn, activity.clone());
-    send(req, conn, shared, activity, None).await
+    let mut req = to_upstream(req, conn, activity.clone());
+    // Not inspected (a relay host's, say): its WebSocket is a tunnel, as 0.6.0 scans no
+    // message of a request it does not inspect.
+    let ws = ws.map(websocket::Asked::tunnelled);
+    if let Some(ws) = &ws {
+        websocket::prepare(req.headers_mut(), ws);
+    }
+    send(req, conn, shared, activity, None, ws).await
 }
 
 /// An inspected request: its whole body is read, then decoded, scanned and re-encoded
 /// ([`scan::Scanner::inspect`]). The upstream sees nothing of it before the scan has
-/// answered, and nothing at all when the scan does not answer.
-async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> Response<Body> {
+/// answered, and nothing at all when the scan does not answer. A WebSocket handshake is
+/// such a request too (0.6.0's `request()` sees it), and its messages are scanned after.
+async fn inspect(
+    req: Request<Incoming>,
+    conn: &Conn,
+    shared: &Arc<Shared>,
+    ws: Option<websocket::Asked>,
+) -> Response<Body> {
     let (parts, body) = req.into_parts();
     // 0.6.0's `where`: mitmproxy's `pretty_host` (the Host header, else the URI's host)
     // and the path without the query.
@@ -202,6 +240,17 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         host: host.clone(),
         path: parts.uri.path().to_string(),
     });
+    // Its messages are scanned for the same account, and their events name the same host
+    // and path.
+    let ws = ws.map(|asked| {
+        asked.scanned(websocket::Context {
+            host: host.clone(),
+            path: parts.uri.path().to_string(),
+            uid,
+            #[cfg(feature = "test-harness")]
+            fault: fault_of(&parts.headers),
+        })
+    });
     let outcome = shared
         .scanner
         .inspect(scan_input(&parts, raw, place, host, port, uid, store))
@@ -243,7 +292,10 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     }
     #[cfg(feature = "test-harness")]
     up.headers_mut().remove(scan::FAULT_HEADER);
-    send(up, conn, shared, activity, reveal).await
+    if let Some(ws) = &ws {
+        websocket::prepare(up.headers_mut(), ws);
+    }
+    send(up, conn, shared, activity, reveal, ws).await
 }
 
 /// An inspected request's body, whole: each frame's bytes are taken from the budget
@@ -340,6 +392,7 @@ fn scan_input(
             Vec::new()
         },
         chunked: parts.headers.contains_key(header::TRANSFER_ENCODING),
+        websocket: false,
     }
 }
 
@@ -366,7 +419,7 @@ fn header_fields(parts: &Parts) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// The fault a request asks for (test harness builds only; see [`scan::FAULT_HEADER`]).
 #[cfg(feature = "test-harness")]
-fn fault_of(headers: &HeaderMap) -> Option<Fault> {
+pub(crate) fn fault_of(headers: &HeaderMap) -> Option<Fault> {
     Fault::parse(headers.get(scan::FAULT_HEADER)?.as_bytes())
 }
 
@@ -385,13 +438,15 @@ fn echo_answer(body: Bytes) -> Response<Body> {
 /// Sends `req` upstream along the connection's route and streams the answer back; a 502
 /// from the proxy when there is none. The answer to an inspected request of the installer's
 /// account (`reveal`) goes through [`reveal::respond`], which fills markers in the model's
-/// tool calls when reveal is on; every other answer streams as it came.
+/// tool calls when reveal is on; every other answer streams as it came. A 101 is accepted
+/// only for a WebSocket handshake (`ws`), whose relay [`websocket::accept`] sets up.
 async fn send(
     req: Request<Body>,
     conn: &Conn,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     activity: Arc<Activity>,
     reveal: Option<reveal::Ask>,
+    ws: Option<websocket::Upgrade>,
 ) -> Response<Body> {
     let route = Route {
         host: conn.dest.host.clone(),
@@ -402,8 +457,19 @@ async fn send(
     };
     let sent = idle::until_idle(shared.upstream.send(&route, req), &activity, IDLE_TIMEOUT);
     match sent.await {
-        // The request's Upgrade header was dropped, so a 101 is the upstream's own doing. It
-        // is refused: no tunnel is ever opened, so a client must not believe it has one.
+        // A WebSocket handshake the upstream accepted: the relay takes both connections.
+        Some(Ok(resp)) if resp.status() == StatusCode::SWITCHING_PROTOCOLS && ws.is_some() => {
+            let ws = ws.expect("a WebSocket handshake");
+            websocket::accept(resp, ws, shared).unwrap_or_else(|why| {
+                log::line(format_args!(
+                    "ai-dlp: {} ({}): {why}; refused",
+                    conn.server_name, conn.dest
+                ));
+                text(StatusCode::BAD_GATEWAY, &format!("ai-dlp: {why}; refused"))
+            })
+        }
+        // Any other request's Upgrade header was dropped, so a 101 is the upstream's own
+        // doing. It is refused: no tunnel is opened, so a client must not believe it has one.
         Some(Ok(resp)) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
             log::line(format_args!(
                 "ai-dlp: {} ({}): the upstream tried to switch protocols; refused",
@@ -593,7 +659,7 @@ fn set_upstream_uri(parts: &mut Parts, conn: &Conn) {
 /// Drops the headers that describe one connection, not the message (RFC 9110 7.6.1): those
 /// named in Connection, and Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding
 /// (hyper frames bodies itself), Upgrade, and TE other than "trailers".
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()

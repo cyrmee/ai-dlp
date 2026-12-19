@@ -136,7 +136,9 @@ where
 }
 
 /// One direction of [`copy_until_idle`]: copies until `from` ends, then shuts `to`'s write
-/// side. Every read and write is noted in `last` (milliseconds since `start`).
+/// side. Every read and write is noted in `last` (milliseconds since `start`). Each write is
+/// flushed: a no-op on a socket, but a TLS stream (a relayed WebSocket's, crate::websocket)
+/// may otherwise keep what was written.
 async fn half<R, W>(
     from: &mut R,
     to: &mut W,
@@ -158,13 +160,14 @@ where
         }
         note();
         to.write_all(&buf[..n]).await?;
+        to.flush().await?;
         note();
     }
 }
 
 /// Copies both ways until each side has closed its half (a read of 0 shuts the other
 /// side's write), or until neither has sent anything for `idle` (a `TimedOut` error).
-async fn copy_until_idle<A, B>(a: &mut A, b: &mut B, idle: Duration) -> io::Result<()>
+pub(crate) async fn copy_until_idle<A, B>(a: &mut A, b: &mut B, idle: Duration) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,

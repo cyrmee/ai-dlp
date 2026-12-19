@@ -1295,9 +1295,12 @@ async fn address_forced_connection_inspects_every_request() {
     }
 }
 
-/// An Upgrade request (WebSocket) never opens a tunnel: the header is dropped, the request
-/// is answered like any other, and bytes sent afterwards are parsed as HTTP, never relayed.
-/// On an inspected connection and on an address-forced one.
+/// An upgrade the upstream does not switch to never opens a tunnel, and only a WebSocket
+/// handshake keeps its Upgrade header. On an inspected connection and on an address-forced
+/// one: the WebSocket handshake reaches the upstream with `Upgrade: websocket` (it is
+/// scanned like any request, and its messages would be: tests/websocket.rs), an h2c upgrade
+/// without it; the upstream answers 200 to both, and bytes sent afterwards are parsed as
+/// HTTP, never relayed. (Phase 3 Task 5: before it, every Upgrade header was dropped.)
 #[tokio::test(flavor = "multi_thread")]
 async fn upgrade_requests_never_open_a_tunnel() {
     let w = world();
@@ -1313,44 +1316,61 @@ async fn upgrade_requests_never_open_a_tunnel() {
     .unwrap();
     let before = w.upstream.requests().len();
     let nonce = "x".repeat(22) + "==";
+    let upgrades = [
+        (
+            true,
+            format!(
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: {nonce}\r\n"
+            ),
+        ),
+        (
+            false,
+            "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+             HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n"
+                .to_string(),
+        ),
+    ];
+    let mut expected = Vec::new();
     for (sni, host) in [
         ("api.anthropic.com", "api.anthropic.com"),
         ("127.0.0.1", "unlisted.example"),
     ] {
-        let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, sni, &roots).await;
-        tls.write_all(
-            format!(
-                "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {nonce}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut reply = Vec::new();
-        let mut buf = [0u8; 1024];
-        while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
-            match tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => reply.extend_from_slice(&buf[..n]),
-                other => panic!("no answer to the upgrade request: {other:?}"),
+        for (websocket, headers) in &upgrades {
+            let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, sni, &roots).await;
+            tls.write_all(format!("GET /ws HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
+                match tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => reply.extend_from_slice(&buf[..n]),
+                    other => panic!("no answer to the upgrade request: {other:?}"),
+                }
             }
+            assert!(
+                reply.starts_with(b"HTTP/1.1 200"),
+                "{:?}",
+                String::from_utf8_lossy(&reply)
+            );
+            // What a client that thought it had a tunnel would send.
+            tls.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let mut rest = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(1), tls.read_to_end(&mut rest)).await;
+            expected.push(*websocket);
         }
-        assert!(
-            !reply.starts_with(b"HTTP/1.1 101"),
-            "switched protocols: {:?}",
-            String::from_utf8_lossy(&reply)
-        );
-        // What a client that thought it had a tunnel would send.
-        tls.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
-            .await
-            .unwrap();
-        let mut rest = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(1), tls.read_to_end(&mut rest)).await;
     }
     let seen = &w.upstream.requests()[before..];
-    assert_eq!(seen.len(), 2, "{seen:?}");
-    for r in seen {
-        assert!(!r.upgrade, "the Upgrade header reached the upstream");
+    assert_eq!(seen.len(), expected.len(), "{seen:?}");
+    for (r, websocket) in seen.iter().zip(expected) {
+        assert_eq!(
+            r.upgrade, websocket,
+            "only the WebSocket handshake keeps its Upgrade header"
+        );
         assert!(!contains(&r.body, b"RAWTUNNELBYTES"));
         assert_eq!(r.path, "/ws");
     }

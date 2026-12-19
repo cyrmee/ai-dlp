@@ -647,7 +647,11 @@ impl Scanner {
             host: &req.host,
             method: &req.method,
             path: &req.path,
-            size: 0,
+            // A WebSocket message's event names what is sent: the note.
+            size: match req.websocket {
+                true => UNSCANNABLE.len(),
+                false => 0,
+            },
             notes: &notes,
             counts: &counts,
             test: req.echo,
@@ -655,6 +659,27 @@ impl Scanner {
             id: None,
             port: req.port,
         });
+    }
+
+    /// The largest WebSocket message that is scanned: the decoding limit of the scan memory
+    /// budget as options.conf sets it now ([`decode_limit`]). Blocking: it may read
+    /// options.conf.
+    pub(crate) fn message_limit(&self) -> usize {
+        decode_limit(self.apply_limits(self.inputs.limits()).1)
+    }
+
+    /// A WebSocket message that is not scanned (`why`: over the limit, say): it becomes the
+    /// "could not be scanned" note, logged and recorded as such.
+    pub(crate) async fn message_removed(self: &Arc<Self>, req: Inspected, why: String) -> Bytes {
+        log::line(format_args!(
+            "ai-dlp: {}: {why}; message replaced by a note",
+            req.place
+        ));
+        let this = self.clone();
+        let note = format!("{why}: content removed").into_bytes();
+        let _ =
+            tokio::task::spawn_blocking(move || this.record_unscannable(&req, vec![note])).await;
+        Bytes::from_static(UNSCANNABLE)
     }
 
     /// A body whose last resort took the process down: the removal note, nothing decoded or
@@ -732,6 +757,15 @@ impl Scanner {
                 (unscannable_outcome(req.echo), Some(record))
             });
         let first = !claim.swap(true, Ordering::SeqCst);
+        // A WebSocket message has an event only when something was redacted, and it names
+        // the length of the message as it goes on (`len(msg.content)` after the scan).
+        let record = match record {
+            Some(mut r) if req.websocket => {
+                r.size = sent_len(&outcome);
+                (!r.counts.is_empty()).then_some(r)
+            }
+            record => record,
+        };
         if let Some(r) = record
             && first
         {
@@ -915,7 +949,11 @@ impl Scanner {
             counts,
             notes: reply.notes.clone(),
             test: req.echo,
-            attachments: self.attachments.find(content, &req.content_type),
+            // `websocket_message` passes none.
+            attachments: match req.websocket {
+                true => Vec::new(),
+                false => self.attachments.find(content, &req.content_type),
+            },
             named: true,
             kept: None,
         }
@@ -1482,6 +1520,10 @@ pub(crate) struct Inspected {
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// The client sent the body chunked (the framing the copy's headers follow).
     pub chunked: bool,
+    /// A client's WebSocket message (crate::websocket), not a request body: as 0.6.0's
+    /// `websocket_message`, its event is written only when something was redacted, names
+    /// the length of what is sent and no attachments, and nothing of it is stored.
+    pub websocket: bool,
 }
 
 /// What becomes of an inspected request.
@@ -1575,6 +1617,14 @@ fn unscannable_outcome(echo: bool) -> Outcome {
         body,
         changed: true,
         drop_encoding: true,
+    }
+}
+
+/// The length of the body an outcome sends (or answers with); 0 for a refusal.
+fn sent_len(outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Forward { body, .. } | Outcome::Echo(body) => body.len(),
+        Outcome::Answer(..) => 0,
     }
 }
 
@@ -1733,6 +1783,7 @@ mod tests {
             store: false,
             headers: Vec::new(),
             chunked: false,
+            websocket: false,
         }
     }
 
@@ -1746,6 +1797,57 @@ mod tests {
     fn marker(body: &str) -> &str {
         let at = body.find("[REDACTED:").expect("a marker");
         &body[at..at + body[at..].find(']').unwrap() + 1]
+    }
+
+    /// A WebSocket message (crate::websocket) through the body's scan, as 0.6.0's
+    /// `websocket_message`: what it holds is learned for its account (`_remember`), and its
+    /// event is written only when something was redacted, with method `WS`, `bytes` the
+    /// length of what is sent, and no attachments or port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_messages_learn_and_record_as_0_6_0() {
+        let (scanner, dir) = scanner_in("ws");
+        let message = |text: String, uid: Option<u32>| Inspected {
+            raw: Bytes::from(text),
+            content_type: b"text/plain".to_vec(),
+            place: "websocket api.anthropic.com".into(),
+            method: "WS".into(),
+            path: "/v1/realtime".into(),
+            websocket: true,
+            ..request("", uid, b"")
+        };
+        let value = password(3);
+        let first = sent(
+            &scanner,
+            message(format!("run PGPASSWORD='{value}' psql"), Some(7)),
+        )
+        .await;
+        assert!(!first.contains(&value));
+        let bare = format!("the value is {value} ok");
+        let later = sent(&scanner, message(bare.clone(), Some(7))).await;
+        assert!(!later.contains(&value), "learned from a WebSocket message");
+        assert_eq!(marker(&first), marker(&later));
+        // Another account has not learned it; nothing redacted, so no event.
+        assert_eq!(sent(&scanner, message(bare.clone(), Some(8))).await, bare);
+        assert_eq!(
+            sent(&scanner, message("nothing here".into(), Some(7))).await,
+            "nothing here"
+        );
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let lines: Vec<&str> = events.lines().collect();
+        assert_eq!(lines.len(), 2, "{events}");
+        for (line, body) in lines.iter().zip([&first, &later]) {
+            assert!(line.contains("\"action\": \"redacted\""), "{line}");
+            assert!(line.contains("\"method\": \"WS\""), "{line}");
+            assert!(line.contains("\"path\": \"/v1/realtime\""), "{line}");
+            assert!(
+                line.contains(&format!("\"bytes\": {}", body.len())),
+                "{line}"
+            );
+            assert!(!line.contains("\"attachments\""), "{line}");
+            assert!(!line.contains("\"port\""), "{line}");
+            assert!(!line.contains(&value), "an event holds the value");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 0.6.0's `_remember`: a value a rule found in one request of an account is redacted

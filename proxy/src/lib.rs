@@ -41,6 +41,7 @@ mod store;
 pub mod upstream;
 mod vault;
 mod watchdog;
+mod websocket;
 
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;

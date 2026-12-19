@@ -88,10 +88,14 @@ base64_after_padding_is_refused
 learned_value_is_redacted_later_without_a_rule
 engine_cases_match_saved_results
 
+# Phase 3, Task 5: WebSockets. Client messages to an inspected host are scanned and
+# redacted (binary ones as audio, as 0.6.0), server frames pass as they came.
+ws_client_text_frame_is_redacted
+ws_binary_frame_is_passed_and_flagged
+ws_binary_frame_with_key_is_redacted
+ws_server_frame_is_not_scanned
+
 # Still skipped on rust (every test not listed here), each with the phase that brings it:
-# - phase 3: ws_client_text_frame_is_redacted, ws_binary_frame_is_passed_and_flagged,
-#   ws_binary_frame_with_key_is_redacted, ws_server_frame_is_not_scanned (WebSockets; the
-#   Rust proxy answers an Upgrade with 400 for now).
 # - phase 3: refused_certificate_is_recorded_and_nothing_sent,
 #   three_hangups_in_two_minutes_count_as_refusal (refusal events).
 # - phase 3: image_with_secret_is_removed_when_tesseract_present (image OCR in the scan
