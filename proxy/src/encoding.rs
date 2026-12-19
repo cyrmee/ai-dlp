@@ -9,8 +9,9 @@
 //!   re-encoded. Stacked codings (`gzip, br`) are decoded last-applied first, where
 //!   mitmproxy cannot decode them (it reads the header as one name).
 //! - [`Codec`]: the Python codecs are decoded for scanning only: a body with a finding is
-//!   replaced by the removal note, one without is forwarded as sent. bz2 is not decoded
-//!   (no bzip2 crate): it takes the raw-scan path.
+//!   replaced by the removal note, one without is forwarded as sent.
+//! - [`Encoding::Bz2`]: bz2 is not decoded here (no bzip2 crate). A body that names it,
+//!   alone or in a list, is refused (415, ruling R-2.14), rather than sent unscanned.
 //! - Every byte must be decoded ([`DecodeError::Unconsumed`]): data after the end of a
 //!   stream, a zstd skippable frame, lines around a uu block. 0.6.0's decoders skip such
 //!   data and forward it unscanned (KNOWN_0_6_0_BUGS); the proxy refuses the request.
@@ -48,6 +49,8 @@ pub enum Codec {
 pub enum Encoding {
     Codings(Codings),
     Codec(Codec),
+    /// bz2 (any name Python maps to it, alone or in a list): refused.
+    Bz2,
     /// Not decodable here: 0.6.0's raw-scan path.
     Unknown,
 }
@@ -64,6 +67,14 @@ pub enum DecodeError {
 /// The encoding a `content-encoding` value names: every value of the header joined with
 /// ", " as mitmproxy joins them.
 pub fn classify(value: &[u8]) -> Encoding {
+    // Python decodes header bytes with surrogateescape; a byte that is not UTF-8 is never
+    // alphanumeric there, as U+FFFD is not here.
+    let lossy = String::from_utf8_lossy(value);
+    if python_module(&lossy) == "bz2_codec"
+        || lossy.split(',').any(|t| python_module(t) == "bz2_codec")
+    {
+        return Encoding::Bz2;
+    }
     let Ok(text) = std::str::from_utf8(value) else {
         return Encoding::Unknown;
     };
@@ -163,8 +174,21 @@ impl Codec {
 /// as `encodings.normalize_encoding` does, then the aliases, then the module of that name.
 /// Only the bytes codecs decoded here are named; anything else is None.
 pub fn python_codec(name: &str) -> Option<Codec> {
+    match python_module(name).as_str() {
+        "base64_codec" => Some(Codec::Base64),
+        "hex_codec" => Some(Codec::Hex),
+        "quopri_codec" => Some(Codec::Quopri),
+        "uu_codec" => Some(Codec::Uu),
+        "zlib_codec" => Some(Codec::Zlib),
+        // bz2_codec: refused (Encoding::Bz2); and every other module gives text.
+        _ => None,
+    }
+}
+
+/// The `encodings` module Python's lookup tries for `name` (empty: none).
+fn python_module(name: &str) -> String {
     if name.contains('\0') {
-        return None; // codecs.lookup refuses it
+        return String::new(); // codecs.lookup refuses it
     }
     let lower = name.to_lowercase();
     let mut norm = String::new();
@@ -194,15 +218,7 @@ pub fn python_codec(name: &str) -> Option<Codec> {
     let module = alias(&norm)
         .or_else(|| alias(&norm.replace('.', "_")))
         .unwrap_or(norm.as_str());
-    match module {
-        "base64_codec" => Some(Codec::Base64),
-        "hex_codec" => Some(Codec::Hex),
-        "quopri_codec" => Some(Codec::Quopri),
-        "uu_codec" => Some(Codec::Uu),
-        "zlib_codec" => Some(Codec::Zlib),
-        // bz2_codec: not decoded here (raw scan); and every other module gives text.
-        _ => None,
-    }
+    module.to_string()
 }
 
 /// `uu_codec.uu_decode`, refusing what it would skip: lines before `begin`, data after the
@@ -447,7 +463,19 @@ mod tests {
         assert_eq!(classify(b"base64"), Encoding::Codec(Codec::Base64));
         assert_eq!(classify(b"base64, gzip"), Encoding::Unknown);
         assert_eq!(classify(b"x-unknown"), Encoding::Unknown);
-        assert_eq!(classify(b"bz2"), Encoding::Unknown);
+        for bz2 in [
+            &b"bz2"[..],
+            b"BZ2",
+            b"bz2_codec",
+            b" bz2 ",
+            b"Bz2_Codec",
+            b"gzip, bz2",
+            b"bz2,identity",
+            b"bz2\xff",
+        ] {
+            assert_eq!(classify(bz2), Encoding::Bz2, "{bz2:?}");
+        }
+        assert_eq!(classify(b"bz2.codec"), Encoding::Unknown);
         assert_eq!(classify(b"\xffgzip"), Encoding::Unknown);
     }
 
@@ -494,7 +522,7 @@ mod tests {
             ("ZIP", Some(Zlib)),
             ("zlib", Some(Zlib)),
             ("zlib_codec", Some(Zlib)),
-            // bz2 is a bytes codec too, left to the raw scan; the rest give text.
+            // bz2 is a bytes codec too, refused (classify); the rest give text.
             ("bz2", None),
             ("rot13", None),
             ("utf-8", None),

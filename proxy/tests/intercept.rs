@@ -1111,3 +1111,32 @@ async fn other_transfer_codings_are_refused_on_inspected_requests() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(w.upstream.requests().is_empty());
 }
+
+/// bz2 as a content-encoding (any name Python's codecs map to it, alone or in a list):
+/// 0.6.0 decodes and scans it, the Rust proxy cannot decode it, so it refuses it (415)
+/// rather than send it unscanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn bz2_bodies_are_refused_on_inspected_requests() {
+    let w = world();
+    let secret = message_with(&format!("key {} here", aws_key()));
+    for h2 in [false, true] {
+        for encoding in ["bz2", "BZ2", "bz2_codec", "gzip, bz2", "bz2,identity"] {
+            let got = send_with(
+                w.proxy,
+                w.upstream.addr,
+                "api.anthropic.com",
+                &[w.ca.der()],
+                h2,
+                "api.anthropic.com",
+                "/json",
+                &secret,
+                &[("content-encoding", encoding)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.status, 415, "h2={h2} {encoding}");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(w.upstream.requests().is_empty());
+}

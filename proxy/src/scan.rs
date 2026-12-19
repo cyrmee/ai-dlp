@@ -103,8 +103,20 @@ impl Scanner {
         let decoded = match &encoding {
             Encoding::Codings(c) => c.decode(&req.raw),
             Encoding::Codec(c) => c.decode(&req.raw).map(Bytes::from),
-            Encoding::Unknown => Err(DecodeError::Undecodable(String::new())),
+            Encoding::Unknown | Encoding::Bz2 => Err(DecodeError::Undecodable(String::new())),
         };
+        if encoding == Encoding::Bz2 {
+            // 0.6.0 decodes bz2; nothing here can, so it is not sent unscanned (R-2.14).
+            log::line(format_args!(
+                "ai-dlp: {}: a bz2 content-encoding cannot be inspected; not sent",
+                req.place
+            ));
+            return Outcome::Answer(
+                415,
+                "ai-dlp: a bz2 content-encoding cannot be inspected; the request was not sent"
+                    .into(),
+            );
+        }
         match (encoding, decoded) {
             (Encoding::Codings(codings), Ok(content)) => self.decoded(&req, &codings, content),
             (Encoding::Codec(codec), Ok(content)) => self.codec(&req, codec, content),
@@ -121,7 +133,7 @@ impl Scanner {
                         .into(),
                 )
             }
-            (_, Err(DecodeError::Undecodable(_))) | (Encoding::Unknown, Ok(_)) => {
+            (_, Err(DecodeError::Undecodable(_))) | (Encoding::Unknown | Encoding::Bz2, Ok(_)) => {
                 self.undecodable(&req)
             }
         }
