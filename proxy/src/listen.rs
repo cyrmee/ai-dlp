@@ -1,5 +1,5 @@
 //! Listeners, and what happens on each accepted connection: the ClientHello peek, the
-//! decision, then passthrough (or, from Task 3, interception).
+//! decision, then passthrough or interception.
 //!
 //! The only listener in this task is the explicit-proxy CONNECT front-end, which exists only
 //! with the `test-harness` feature (the e2e harness's way in). A CONNECT tunnel is handled
@@ -9,12 +9,14 @@
 use crate::Shared;
 use crate::clienthello::{self, Peek};
 use crate::decision::{self, Decision};
+use crate::intercept;
 use crate::log;
 use crate::passthrough::{self, SpliceError};
 use std::fmt;
 use std::net::IpAddr;
 #[cfg(feature = "test-harness")]
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Where a connection was headed: the CONNECT target, or (Task 8) the original destination.
@@ -101,9 +103,9 @@ pub(crate) async fn handle<C>(
     mut conn: C,
     mut already_read: Vec<u8>,
     dest: Destination,
-    shared: &Shared,
+    shared: &Arc<Shared>,
 ) where
-    C: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hello = match clienthello::peek(&mut conn, &mut already_read).await {
         Ok(Peek::Hello(hello)) => hello,
@@ -120,10 +122,13 @@ pub(crate) async fn handle<C>(
     };
     match decision::decide(&hello, &shared.domains.current()) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
-        // Interception arrives in Task 3; until then a listed connection is closed, never
-        // passed through unscanned.
-        Decision::Inspect | Decision::Relay => log::line(format_args!(
-            "ai-dlp: closing a connection to {} ({dest}): interception is not implemented yet",
+        Decision::Relay => {
+            intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
+        }
+        // The scan hook arrives in Task 4; until then a listed connection is closed, never
+        // forwarded unscanned.
+        Decision::Inspect => log::line(format_args!(
+            "ai-dlp: closing a connection to {} ({dest}): inspection is not implemented yet",
             hello.sni.as_deref().unwrap_or("")
         )),
     }
@@ -287,7 +292,7 @@ pub(crate) mod connect {
             .flatten()
     }
 
-    async fn serve(mut conn: TcpStream, shared: &Shared) {
+    async fn serve(mut conn: TcpStream, shared: &Arc<Shared>) {
         let Some((head, rest)) = read_head(&mut conn).await else {
             return;
         };

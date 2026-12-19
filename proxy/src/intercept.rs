@@ -1,0 +1,194 @@
+//! Interception: TLS with the client, served with a leaf certificate from the CA
+//! ([`crate::ca`]), then HTTP ([`crate::http`]).
+//!
+//! The bytes the ClientHello peek read are replayed to the TLS server first. ALPN follows
+//! mitmproxy's `alpn_select_callback` before any upstream exists: the client's first offer
+//! that is h2 or http/1.1, in the client's order; a client offering ALPN but neither of
+//! those is refused, as mitmproxy refuses it (no overlapping protocols).
+
+use crate::Shared;
+use crate::http::{self, Conn};
+use crate::listen::Destination;
+use crate::log;
+use rustls::ServerConfig;
+use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_rustls::LazyConfigAcceptor;
+
+/// How long the client may take to finish its TLS handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The HTTP protocols offered to the client (mitmproxy's HTTP_ALPNS, http2 on).
+const HTTP_ALPNS: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// Intercepts a connection headed for `dest` whose client asked for `sni`, and serves its
+/// requests. `already_read` holds the bytes of it read so far (the ClientHello).
+pub(crate) async fn intercept<C>(
+    conn: C,
+    already_read: Vec<u8>,
+    dest: Destination,
+    sni: Option<String>,
+    shared: Arc<Shared>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let name = sni.unwrap_or_else(|| dest.host.clone());
+    let Some(ca) = shared.ca.clone() else {
+        log::line(format_args!(
+            "ai-dlp: closing a connection to {name} ({dest}): there is no CA to intercept it with"
+        ));
+        return;
+    };
+    let address = dest.ip();
+    let leaf = {
+        let for_leaf = name.clone();
+        match tokio::task::spawn_blocking(move || ca.leaf(&for_leaf, address)).await {
+            Ok(Ok(leaf)) => leaf,
+            Ok(Err(e)) => {
+                log::line(format_args!("ai-dlp: {name} ({dest}): {e}"));
+                return;
+            }
+            Err(_) => return,
+        }
+    };
+    let io = Prefixed::new(already_read, conn);
+    let handshake = async {
+        let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
+        let config = server_config(&shared, leaf, start.client_hello())?;
+        start.into_stream(Arc::new(config)).await
+    };
+    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(tls)) => tls,
+        // A client that refuses the certificate or goes away: nothing was sent. Recording
+        // refusals comes later (spec, Proxy item 6).
+        Ok(Err(_)) | Err(_) => return,
+    };
+    let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    let conn = Arc::new(Conn {
+        dest,
+        server_name: name,
+        alpn,
+    });
+    http::serve(tls, conn, shared).await;
+}
+
+/// The TLS server settings for one client: its leaf, and the ALPN protocol mitmproxy picks.
+fn server_config(
+    shared: &Shared,
+    leaf: Arc<CertifiedKey>,
+    hello: ClientHello<'_>,
+) -> io::Result<ServerConfig> {
+    let offers: Vec<&[u8]> = hello.alpn().map(|a| a.collect()).unwrap_or_default();
+    let mut config = ServerConfig::builder_with_provider(shared.provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Leaf(leaf)));
+    config.alpn_protocols = match offers.iter().find(|p| HTTP_ALPNS.contains(p)) {
+        Some(chosen) => vec![chosen.to_vec()],
+        // None of ours: rustls then refuses the client (no_application_protocol).
+        None if !offers.is_empty() => HTTP_ALPNS.iter().map(|p| p.to_vec()).collect(),
+        None => Vec::new(),
+    };
+    Ok(config)
+}
+
+/// Serves every handshake on one connection with its leaf.
+#[derive(Debug)]
+struct Leaf(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Leaf {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// A connection with bytes already read from it put back in front.
+pub(crate) struct Prefixed<C> {
+    prefix: Vec<u8>,
+    at: usize,
+    inner: C,
+}
+
+impl<C> Prefixed<C> {
+    pub(crate) fn new(prefix: Vec<u8>, inner: C) -> Prefixed<C> {
+        Prefixed {
+            prefix,
+            at: 0,
+            inner,
+        }
+    }
+}
+
+impl<C: AsyncRead + Unpin> AsyncRead for Prefixed<C> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.at < this.prefix.len() {
+            let n = buf.remaining().min(this.prefix.len() - this.at);
+            buf.put_slice(&this.prefix[this.at..this.at + n]);
+            this.at += n;
+            if this.at == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.at = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for Prefixed<C> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn prefixed_replays_then_reads_on() {
+        let (mut a, b) = tokio::io::duplex(64);
+        a.write_all(b" world").await.unwrap();
+        drop(a);
+        let mut p = Prefixed::new(b"hello".to_vec(), b);
+        let mut got = String::new();
+        p.read_to_string(&mut got).await.unwrap();
+        assert_eq!(got, "hello world");
+    }
+}

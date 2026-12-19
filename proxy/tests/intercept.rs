@@ -1,0 +1,591 @@
+//! Interception through a running proxy (the CONNECT front-end, so test-harness only): the
+//! CA's leaf certificates, upstream TLS, the relay path, and the rule that a connection or
+//! request that must be inspected is never forwarded while there is no scan hook.
+//!
+//! Each test has its own proxy, CA (ECDSA: ring cannot make RSA keys; the e2e suite runs
+//! make_ca.py's RSA CA), upstream CA and TLS upstream, all on 127.0.0.1.
+#![cfg(feature = "test-harness")]
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Frame, Incoming};
+use hyper::{Request, Response, Version};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use proxy::{Config, Listeners};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::convert::Infallible;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const CA_CN: &str = "ai-dlp intercept test CA";
+const UPSTREAM_CN: &str = "intercept test upstream CA";
+/// What the proxy's CA may vouch for: `other.test` is relayed but not covered.
+const CA_DOMAINS: [&str; 2] = ["anthropic.com", "relay.test"];
+const DOMAINS_TXT: &str = "anthropic.com\nrelay relay.test\nrelay other.test\n";
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    proxy::ca::provider()
+}
+
+/// A CA certificate and its key: the proxy's (name constrained) or the upstream's.
+struct TestCa {
+    key: rcgen::KeyPair,
+    cert: rcgen::Certificate,
+    params: rcgen::CertificateParams,
+}
+
+impl TestCa {
+    fn new(cn: &str, constrained_to: &[&str]) -> TestCa {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        if !constrained_to.is_empty() {
+            params.name_constraints = Some(rcgen::NameConstraints {
+                permitted_subtrees: constrained_to
+                    .iter()
+                    .map(|d| rcgen::GeneralSubtree::DnsName(d.to_string()))
+                    .collect(),
+                excluded_subtrees: vec![],
+            });
+        }
+        let cert = params.self_signed(&key).unwrap();
+        TestCa { key, cert, params }
+    }
+
+    fn der(&self) -> CertificateDer<'static> {
+        self.cert.der().clone()
+    }
+
+    /// A server certificate for `names` (DNS names or addresses) and its key.
+    fn leaf(&self, names: &[&str]) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params =
+            rcgen::CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .unwrap();
+        let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        (vec![cert.der().clone()], key)
+    }
+}
+
+/// One request as the upstream got it.
+#[derive(Clone, Debug)]
+struct Recorded {
+    version: Version,
+    host: Option<String>,
+    path: String,
+    body: Vec<u8>,
+}
+
+/// What the upstream answers: the response body for /json, or 5 server-sent events 400 ms
+/// apart for /sse.
+const JSON_REPLY: &[u8] = br#"{"content":[{"type":"text","text":"answer kept as sent"}]}"#;
+const SSE_EVENTS: usize = 5;
+const SSE_GAP: Duration = Duration::from_millis(400);
+
+fn sse_event(i: usize) -> Vec<u8> {
+    format!("event: tick\ndata: {{\"n\":{i}}}\n\n").into_bytes()
+}
+
+/// A TLS upstream on 127.0.0.1 with a certificate from its own CA, speaking h2 or
+/// HTTP/1.1 as the client negotiates.
+struct Upstream {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    recorded: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl Upstream {
+    fn start(ca: &TestCa) -> Upstream {
+        let (chain, key) = ca.leaf(&["relay.test", "other.test", "api.anthropic.com", "127.0.0.1"]);
+        let mut config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (count, record) = (connections.clone(), recorded.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                while let Ok((tcp, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let (acceptor, record) = (acceptor.clone(), record.clone());
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let service = hyper::service::service_fn(move |req| {
+                            let record = record.clone();
+                            async move { Ok::<_, Infallible>(answer(req, record).await) }
+                        });
+                        let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), service)
+                            .await;
+                    });
+                }
+            });
+        });
+        Upstream {
+            addr,
+            connections,
+            recorded,
+        }
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+type TestBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+async fn answer(req: Request<Incoming>, record: Arc<Mutex<Vec<Recorded>>>) -> Response<TestBody> {
+    let version = req.version();
+    let host = if version == Version::HTTP_2 {
+        req.uri().authority().map(|a| a.to_string())
+    } else {
+        req.headers()
+            .get("host")
+            .map(|h| h.to_str().unwrap().to_string())
+    };
+    let path = req.uri().path().to_string();
+    let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+    record.lock().unwrap().push(Recorded {
+        version,
+        host,
+        path: path.clone(),
+        body,
+    });
+    if path == "/sse" {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            for i in 0..SSE_EVENTS {
+                if i > 0 {
+                    tokio::time::sleep(SSE_GAP).await;
+                }
+                if tx.send(Bytes::from(sse_event(i))).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut resp = Response::new(ChannelBody(rx).boxed());
+        resp.headers_mut()
+            .insert("content-type", "text/event-stream".parse().unwrap());
+        return resp;
+    }
+    let mut resp = Response::new(Full::new(Bytes::from_static(JSON_REPLY)).boxed());
+    resp.headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    resp
+}
+
+/// A response body fed by a channel, one frame per message.
+struct ChannelBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.get_mut()
+            .0
+            .poll_recv(cx)
+            .map(|b| b.map(|b| Ok(Frame::data(b))))
+    }
+}
+
+/// A proxy on a free loopback port, in this process, with its CA in a scratch confdir,
+/// DOMAINS_TXT as its domains, and the upstream CA trusted upstream.
+fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir: PathBuf = [
+        env!("CARGO_TARGET_TMPDIR"),
+        &format!(
+            "intercept-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ),
+    ]
+    .iter()
+    .collect();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("mitmproxy-ca.pem"),
+        format!("{}{}", ca.key.serialize_pem(), ca.cert.pem()),
+    )
+    .unwrap();
+    let upstream_ca_file = dir.join("upstream-ca.pem");
+    std::fs::write(&upstream_ca_file, upstream_ca.cert.pem()).unwrap();
+    let domains = dir.join("domains.txt");
+    std::fs::write(&domains, DOMAINS_TXT).unwrap();
+    let vars = {
+        let dir = dir.clone();
+        move |name: &str| match name {
+            "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
+            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
+            _ => None,
+        }
+    };
+    let mut config = Config::from_vars(dir, vars).unwrap();
+    config.extra_upstream_ca = Some(upstream_ca_file);
+    let addr = {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        free.local_addr().unwrap()
+    };
+    let listeners = Listeners {
+        connect: vec![addr],
+    };
+    std::thread::spawn(move || {
+        let _ = proxy::run_blocking(config, listeners);
+    });
+    // Ready: a probe gets the front-end's 405 answer.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(mut probe) = TcpStream::connect(addr) {
+            probe
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .ok();
+            let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
+            let mut sink = Vec::new();
+            if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
+                break;
+            }
+        }
+        assert!(Instant::now() < until, "the proxy did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    addr
+}
+
+/// What the client got.
+#[derive(Debug)]
+struct Got {
+    status: u16,
+    version: Version,
+    issuer_cn: String,
+    body: Vec<u8>,
+    /// When each body frame arrived.
+    frames: Vec<Instant>,
+}
+
+/// One request through the proxy: CONNECT to `to`, TLS with `sni` trusting `roots`, then
+/// `path` over h2 or HTTP/1.1 with `host` as the Host (or :authority).
+#[allow(clippy::too_many_arguments)]
+async fn send(
+    proxy: SocketAddr,
+    to: SocketAddr,
+    sni: &str,
+    roots: &[CertificateDer<'static>],
+    h2: bool,
+    host: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Got, String> {
+    let mut tcp = tokio::net::TcpStream::connect(proxy)
+        .await
+        .map_err(|e| e.to_string())?;
+    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        if tcp.read(&mut b).await.map_err(|e| e.to_string())? == 0 {
+            return Err("CONNECT: closed".into());
+        }
+        head.push(b[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+    let mut store = rustls::RootCertStore::empty();
+    for r in roots {
+        store.add(r.clone()).unwrap();
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![if h2 {
+        b"h2".to_vec()
+    } else {
+        b"http/1.1".to_vec()
+    }];
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(sni.to_string()).unwrap(), tcp)
+        .await
+        .map_err(|e| format!("TLS: {e}"))?;
+    let issuer_cn = {
+        let cert = &tls.get_ref().1.peer_certificates().unwrap()[0];
+        let (_, cert) = x509_parser::parse_x509_certificate(cert).unwrap();
+        cert.issuer()
+            .iter_common_name()
+            .next()
+            .map(|c| c.as_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+    let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+    assert_eq!(
+        negotiated_h2, h2,
+        "the client gets the protocol it asked for"
+    );
+    let io = TokioIo::new(tls);
+    let body = Full::new(Bytes::copy_from_slice(body));
+    let resp = if h2 {
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(conn);
+        let req = Request::post(format!("https://{host}{path}"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        sender.send_request(req).await
+    } else {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(conn);
+        let req = Request::post(path)
+            .header("host", host)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        sender.send_request(req).await
+    }
+    .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let version = resp.version();
+    let mut body = resp.into_body();
+    let (mut bytes, mut frames) = (Vec::new(), Vec::new());
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
+            frames.push(Instant::now());
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(Got {
+        status,
+        version,
+        issuer_cn,
+        body: bytes,
+        frames,
+    })
+}
+
+struct World {
+    ca: TestCa,
+    upstream_ca: TestCa,
+    upstream: Upstream,
+    proxy: SocketAddr,
+}
+
+fn world() -> World {
+    let ca = TestCa::new(CA_CN, &CA_DOMAINS);
+    let upstream_ca = TestCa::new(UPSTREAM_CN, &[]);
+    let upstream = Upstream::start(&upstream_ca);
+    let proxy = start_proxy(&ca, &upstream_ca);
+    World {
+        ca,
+        upstream_ca,
+        upstream,
+        proxy,
+    }
+}
+
+impl World {
+    /// A request trusting only the proxy's CA.
+    async fn send(
+        &self,
+        sni: &str,
+        h2: bool,
+        host: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Got, String> {
+        send(
+            self.proxy,
+            self.upstream.addr,
+            sni,
+            &[self.ca.der()],
+            h2,
+            host,
+            path,
+            body,
+        )
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_requests_are_intercepted_and_forwarded_unchanged() {
+    let w = world();
+    for (i, h2) in [false, true].into_iter().enumerate() {
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"request {i}"}}]}}"#);
+        let got = w
+            .send("relay.test", h2, "relay.test", "/json", body.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(
+            got.issuer_cn, CA_CN,
+            "intercepted: the client sees the CA's leaf"
+        );
+        assert_eq!(
+            got.version,
+            if h2 {
+                Version::HTTP_2
+            } else {
+                Version::HTTP_11
+            }
+        );
+        assert_eq!(
+            got.body, JSON_REPLY,
+            "the response arrives as the upstream sent it"
+        );
+        let rec = &w.upstream.requests()[i];
+        assert_eq!(rec.body, body.as_bytes(), "a relayed body is not changed");
+        assert_eq!(rec.path, "/json");
+        assert_eq!(rec.host.as_deref(), Some("relay.test"));
+        assert_eq!(
+            rec.version, got.version,
+            "the upstream connection uses the client's protocol"
+        );
+    }
+    // Pooled: the h1 and the h2 request each opened one upstream connection; a second h2
+    // request reuses its connection.
+    w.send("relay.test", true, "relay.test", "/json", b"{}")
+        .await
+        .unwrap();
+    assert_eq!(w.upstream.connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relayed_event_streams_are_streamed() {
+    let w = world();
+    for h2 in [false, true] {
+        let got = w
+            .send("relay.test", h2, "relay.test", "/sse", b"{}")
+            .await
+            .unwrap();
+        assert_eq!(got.status, 200);
+        let all: Vec<u8> = (0..SSE_EVENTS).flat_map(sse_event).collect();
+        assert_eq!(got.body, all, "the events arrive whole and in order");
+        let spread = *got.frames.last().unwrap() - got.frames[0];
+        assert!(
+            spread >= Duration::from_secs(1),
+            "h2={h2}: buffered: first and last bytes arrived {spread:?} apart"
+        );
+    }
+}
+
+/// The fail-closed rule of this task: what must be inspected is never forwarded, since
+/// there is no scan hook yet. A listed server name is closed before any upstream exists;
+/// on a relayed connection, a request naming a listed host is answered by the proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspected_names_are_never_forwarded() {
+    let w = world();
+    let secret = b"{\"messages\":[{\"role\":\"user\",\"content\":\"must not leave\"}]}";
+    for h2 in [false, true] {
+        let got = w
+            .send(
+                "api.anthropic.com",
+                h2,
+                "api.anthropic.com",
+                "/json",
+                secret,
+            )
+            .await;
+        assert!(got.is_err(), "a listed name was served: {got:?}");
+        let got = w
+            .send("relay.test", h2, "api.anthropic.com", "/json", secret)
+            .await
+            .unwrap();
+        assert_eq!(got.status, 502, "h2={h2}");
+        assert!(String::from_utf8_lossy(&got.body).contains("must be inspected"));
+    }
+    // Nothing reached the upstream: not a connection, not a request.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.upstream.connections.load(Ordering::SeqCst), 0);
+    assert!(w.upstream.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uncovered_relay_domain_is_passed_through() {
+    let w = world();
+    // other.test is relayed in domains.txt but outside the CA's name constraint: passed
+    // through, so the client sees the upstream's own certificate.
+    let got = send(
+        w.proxy,
+        w.upstream.addr,
+        "other.test",
+        &[w.upstream_ca.der()],
+        false,
+        "other.test",
+        "/json",
+        b"{}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_upstream_gets_502_and_the_proxy_survives() {
+    let w = world();
+    let dead = {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap()
+    };
+    let started = Instant::now();
+    let got = send(
+        w.proxy,
+        dead,
+        "relay.test",
+        &[w.ca.der()],
+        false,
+        "relay.test",
+        "/json",
+        b"{}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 502);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let got = w
+        .send("relay.test", true, "relay.test", "/json", b"{}")
+        .await
+        .unwrap();
+    assert_eq!(got.status, 200);
+}

@@ -3,8 +3,9 @@
 //! stripped of trailing dots, invalid entries (not `_DOMAIN_RX`) skipped with a warning, and
 //! a name matching a domain when it is that domain or ends in `.<domain>`.
 //!
-//! The CA's name constraints (`DomainList.current` keeps only covered domains) come with the
-//! CA, in Task 3.
+//! As in 0.6.0's `DomainList.current`, only domains the CA's name constraint covers are kept;
+//! the others are logged as `NOT inspecting ...` and passed through, so a client is never
+//! served a certificate it must refuse.
 
 use crate::log;
 use aidlp_scan::pyre::Rx;
@@ -20,6 +21,9 @@ pub struct Lists {
     pub inspect: Vec<String>,
     /// Relayed (`relay <domain>`): decrypted, passed on without scanning.
     pub relay: Vec<String>,
+    /// Listed or relayed, but outside the CA's name constraint: neither inspected nor
+    /// relayed (0.6.0's `uncovered`, in its order: listed, then relay).
+    pub uncovered: Vec<String>,
 }
 
 impl Lists {
@@ -28,6 +32,25 @@ impl Lists {
         Lists {
             inspect: DEFAULT_DOMAINS.iter().map(|d| d.to_string()).collect(),
             relay: Vec::new(),
+            uncovered: Vec::new(),
+        }
+    }
+
+    /// Keeps only the domains `permitted` covers (all of them when it is None), as 0.6.0's
+    /// `DomainList.current` does with `ca_permitted_names`; the rest go to `uncovered`.
+    pub fn restricted(self, permitted: Option<&[String]>) -> Lists {
+        let covered = |d: &String| crate::ca::covered(d, permitted);
+        let uncovered = self
+            .inspect
+            .iter()
+            .chain(&self.relay)
+            .filter(|d| !covered(d))
+            .cloned()
+            .collect();
+        Lists {
+            inspect: self.inspect.into_iter().filter(covered).collect(),
+            relay: self.relay.into_iter().filter(covered).collect(),
+            uncovered,
         }
     }
 
@@ -127,9 +150,12 @@ fn py_strip(s: &str) -> &str {
 }
 
 /// domains.txt, read again whenever its modification time changes (as 0.6.0's
-/// `DomainList.current` does). A missing file means [`Lists::defaults`].
+/// `DomainList.current` does). A missing file means [`Lists::defaults`]. Only the domains
+/// the CA covers are kept ([`Lists::restricted`]).
 pub struct DomainList {
     path: PathBuf,
+    /// The CA's permitted names (`Ca::permitted`); None: no constraint, or no CA.
+    permitted: Option<Vec<String>>,
     state: Mutex<Loaded>,
 }
 
@@ -141,9 +167,10 @@ struct Loaded {
 }
 
 impl DomainList {
-    pub fn new(path: PathBuf) -> DomainList {
+    pub fn new(path: PathBuf, permitted: Option<Vec<String>>) -> DomainList {
         DomainList {
             path,
+            permitted,
             state: Mutex::new(Loaded {
                 stamp: None,
                 lists: Arc::new(Lists::defaults()),
@@ -186,11 +213,20 @@ impl DomainList {
                 }
             },
         };
+        let lists = lists.restricted(self.permitted.as_deref());
         log::line(format_args!(
             "ai-dlp: inspecting {} domain(s): {}",
             lists.inspect.len(),
             lists.inspect.join(", ")
         ));
+        // Log contract (tests/e2e/README.md), 0.6.0's text: on every read that leaves any out.
+        if !lists.uncovered.is_empty() {
+            log::line(format_args!(
+                "ai-dlp: NOT inspecting {}: the CA does not cover them yet; \
+                 run the ai-dlp installer again to issue a matching CA",
+                lists.uncovered.join(", ")
+            ));
+        }
         state.stamp = Some(mtime);
         state.lists = Arc::new(lists);
         state.lists.clone()
@@ -299,7 +335,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domains.txt");
         let _ = std::fs::remove_file(&path);
-        let list = DomainList::new(path.clone());
+        let list = DomainList::new(path.clone(), None);
         assert_eq!(*list.current(), Lists::defaults());
 
         std::fs::write(&path, "example.org\nrelay relay.test\n").unwrap();
@@ -313,5 +349,27 @@ mod tests {
             .unwrap();
         assert_eq!(list.current().inspect, ["example.net"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_covered_domains_are_kept() {
+        let lists = Lists::parse(
+            "anthropic.com\nnewai.test\nrelay relay.test\nrelay other.test\n",
+            |_| {},
+        );
+        let permitted = list(&["anthropic.com", "relay.test"]);
+        let lists = lists.restricted(Some(&permitted));
+        assert_eq!(lists.inspect, ["anthropic.com"]);
+        assert_eq!(lists.relay, ["relay.test"]);
+        assert_eq!(lists.uncovered, ["newai.test", "other.test"]);
+        assert!(!lists.inspected(Some("newai.test")));
+        assert!(!lists.relayed(Some("other.test")));
+        // A permitted parent covers a listed subdomain.
+        let lists = Lists::parse("api.anthropic.com\n", |_| {}).restricted(Some(&permitted));
+        assert_eq!(lists.inspect, ["api.anthropic.com"]);
+        // No constraint: everything stays.
+        let all = Lists::parse("newai.test\n", |_| {}).restricted(None);
+        assert_eq!(all.inspect, ["newai.test"]);
+        assert!(all.uncovered.is_empty());
     }
 }

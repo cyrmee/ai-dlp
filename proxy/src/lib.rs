@@ -1,37 +1,50 @@
 //! ai-dlp's proxy daemon (`ai-dlp proxy`): listeners, the per-connection decision from the
-//! TLS ClientHello, and passthrough of everything that is not inspected. Interception, the
-//! scan hook and events come in later phase-2 tasks
-//! (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
+//! TLS ClientHello, passthrough of everything that is not inspected, and interception (the
+//! CA's leaf certificates, upstream TLS, HTTP) of relayed domains. The scan hook and events
+//! come in later phase-2 tasks (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
+pub mod ca;
 pub mod clienthello;
 pub mod config;
 pub mod decision;
 pub mod domains;
 pub mod host;
+mod http;
+mod intercept;
 pub mod listen;
 pub mod log;
+mod lru;
 pub mod passthrough;
 pub mod stats;
+pub mod upstream;
 
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
 
+use ca::Ca;
 use domains::DomainList;
+use rustls::crypto::CryptoProvider;
 use std::fmt;
 use std::io;
 #[cfg(feature = "test-harness")]
 use std::net::SocketAddr;
+#[cfg(feature = "test-harness")]
+use std::path::PathBuf;
 use std::sync::Arc;
+use upstream::Upstream;
 
 /// What every connection's task shares.
 pub(crate) struct Shared {
-    #[allow(dead_code)] // read from Task 3 on (the CA in the confdir, the upstream CA)
-    pub config: Config,
     pub domains: DomainList,
     /// The addresses the listeners are bound at: a destination among them is refused.
     pub own_listeners: Vec<std::net::SocketAddr>,
+    /// The CA leaves are made with; None when it cannot be read (listed and relayed
+    /// connections are then closed, never passed through).
+    pub ca: Option<Arc<Ca>>,
+    pub provider: Arc<CryptoProvider>,
+    pub upstream: Upstream,
 }
 
 /// Why the proxy stopped (or never started).
@@ -44,6 +57,11 @@ pub enum RunError {
     Bind(SocketAddr, io::Error),
     /// The runtime could not be made.
     Runtime(io::Error),
+    /// The upstream TLS settings could not be made.
+    UpstreamTls(String),
+    /// The extra upstream CA (`--trust-upstream-ca`) cannot be used.
+    #[cfg(feature = "test-harness")]
+    UpstreamCa(PathBuf, String),
 }
 
 impl fmt::Display for RunError {
@@ -53,6 +71,9 @@ impl fmt::Display for RunError {
             #[cfg(feature = "test-harness")]
             RunError::Bind(addr, e) => write!(f, "cannot listen at {addr}: {e}"),
             RunError::Runtime(e) => write!(f, "cannot start the runtime: {e}"),
+            RunError::UpstreamTls(e) => write!(f, "upstream TLS: {e}"),
+            #[cfg(feature = "test-harness")]
+            RunError::UpstreamCa(path, e) => write!(f, "{}: {e}", path.display()),
         }
     }
 }
@@ -90,10 +111,31 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     let mut own_listeners = Vec::new();
     #[cfg(feature = "test-harness")]
     own_listeners.extend(connect.iter().map(|(_, local)| *local));
+    let provider = ca::provider();
+    let ca = match Ca::load(&config.confdir, provider.clone()) {
+        Ok(ca) => Some(Arc::new(ca)),
+        Err(e) => {
+            log::line(format_args!(
+                "ai-dlp: no CA: {e}; listed and relayed domains are closed, not inspected"
+            ));
+            None
+        }
+    };
+    #[allow(unused_mut)]
+    let mut extra_roots = Vec::new();
+    #[cfg(feature = "test-harness")]
+    if let Some(path) = &config.extra_upstream_ca {
+        extra_roots = extra_upstream_roots(path)?;
+    }
+    let upstream = Upstream::new(provider.clone(), extra_roots, own_listeners.clone())
+        .map_err(|e| RunError::UpstreamTls(e.to_string()))?;
+    let permitted = ca.as_ref().and_then(|ca| ca.permitted()).map(<[_]>::to_vec);
     let shared = Arc::new(Shared {
-        domains: DomainList::new(config.domains_file.clone()),
-        config,
+        domains: DomainList::new(config.domains_file.clone(), permitted),
         own_listeners,
+        ca,
+        provider,
+        upstream,
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current();
@@ -110,4 +152,22 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     // The accept loops never end.
     while serving.join_next().await.is_some() {}
     Ok(())
+}
+
+/// The certificates of the `--trust-upstream-ca` PEM file (test harness only).
+#[cfg(feature = "test-harness")]
+fn extra_upstream_roots(
+    path: &std::path::Path,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, RunError> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let bad = |e: String| RunError::UpstreamCa(path.to_path_buf(), e);
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| bad(e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| bad(e.to_string()))?;
+    if certs.is_empty() {
+        return Err(bad("no certificate".into()));
+    }
+    Ok(certs)
 }

@@ -18,6 +18,23 @@ test-harness = []
 # Python-regex translation), and from Task 4 the scan engine. No Python.
 aidlp-scan = { path = "../scan", default-features = false }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }  # macros: select! in passthrough
+# TLS on both sides of an intercepted connection. Crypto provider: ring (it signs with the
+# CA's RSA or ECDSA key, which is all rcgen needs here: leaves reuse the CA's key, as
+# mitmproxy's do, so no key is generated), and it needs no cmake or Go to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Upstream trust: Mozilla's roots (the CCADB list certifi carries for mitmproxy), ruling R-P2c.
+webpki-roots = "1"
+# HTTP/1.1 and h2 to the client (server) and upstream (client).
+hyper = { version = "1.13", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
+http-body-util = "0.1.5"
+# The trait hyper-util's pooled client calls to open an upstream connection.
+tower-service = "0.3"
+# Leaf certificates signed by the CA; x509-parser reads the CA's name constraints and lets
+# rcgen take the issuer name and key identifier from the CA certificate as it is.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+x509-parser = "0.18"
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["test-util"] }
