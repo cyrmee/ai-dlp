@@ -3,6 +3,8 @@
 //! report, the connection cap, and the listeners binding to the configured addresses. The
 //! redirect itself (nftables) is the full tier's (phase 5).
 
+mod common;
+
 use proxy::{Config, Listeners};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -44,19 +46,10 @@ fn free_addr() -> SocketAddr {
 
 /// Settings that read nothing from the machine: a scratch confdir, `max` as the cap.
 fn config(dir: &Path, max: Option<usize>) -> Config {
-    let domains = dir.join("domains.txt");
-    std::fs::write(&domains, "anthropic.com\n").unwrap();
+    std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
     let dir = dir.to_path_buf();
-    let vars = {
-        let dir = dir.clone();
-        move |name: &str| match name {
-            "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
-            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-            "AI_DLP_MAX_CONNECTIONS" => max.map(|m| m.to_string().into()),
-            _ => None,
-        }
-    };
+    let max = max.map(|m| m.to_string());
+    let vars = common::vars(&dir, &[("AI_DLP_MAX_CONNECTIONS", max)]);
     Config::from_vars(dir, vars).unwrap()
 }
 
@@ -159,19 +152,15 @@ fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemo
     let bin = packaged_binary();
     let mut cmd = match wrap.split_first() {
         Some((first, rest)) => {
-            let mut c = Command::new(first);
+            let mut c = common::command(first, dir, extra_env);
             c.args(rest).arg(&bin);
             c
         }
-        None => Command::new(&bin),
+        None => common::command(&bin, dir, extra_env),
     };
     cmd.arg("proxy")
         .arg(format!("--confdir={}", dir.display()))
         .arg(format!("--listen={addr}"))
-        .env("AI_DLP_CONFIG_DIR", dir)
-        .env("AI_DLP_STATE_DIR", dir)
-        .env("AI_DLP_LOG_DIR", dir)
-        .envs(extra_env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);

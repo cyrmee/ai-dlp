@@ -14,6 +14,8 @@
 //! sees what is on the wire. Test secrets are made at run time.
 #![cfg(feature = "test-harness")]
 
+mod common;
+
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::io::{Cursor, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -356,17 +358,8 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa, options: &str) -> (SocketAddr,
     std::fs::write(dir.join("options.conf"), options).unwrap();
     let upstream_ca_file = dir.join("upstream-ca.pem");
     std::fs::write(&upstream_ca_file, upstream_ca.cert.pem()).unwrap();
-    let domains = dir.join("domains.txt");
-    std::fs::write(&domains, DOMAINS_TXT).unwrap();
-    let vars = {
-        let dir = dir.clone();
-        move |name: &str| match name {
-            "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
-            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-            _ => None,
-        }
-    };
+    std::fs::write(dir.join("domains.txt"), DOMAINS_TXT).unwrap();
+    let vars = common::vars(&dir, &[]);
     let mut config = proxy::Config::from_vars(dir.clone(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
     let addr = {

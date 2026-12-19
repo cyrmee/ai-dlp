@@ -2,6 +2,8 @@
 //! front-end, so test-harness only) and a plain TCP upstream that records what reaches it.
 #![cfg(feature = "test-harness")]
 
+mod common;
+
 use proxy::{Config, Listeners};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -32,19 +34,8 @@ fn start_proxy() -> SocketAddr {
     .iter()
     .collect();
     std::fs::create_dir_all(&dir).unwrap();
-    let domains = dir.join("domains.txt");
-    std::fs::write(&domains, "anthropic.com\n").unwrap();
-    let vars = {
-        let dir = dir.clone();
-        move |name: &str| match name {
-            "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
-            // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
-            "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
-            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-            _ => None,
-        }
-    };
+    std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
+    let vars = common::vars(&dir, &[]);
     let config = Config::from_vars(dir, vars).unwrap();
     let addr = {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

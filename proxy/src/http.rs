@@ -154,18 +154,23 @@ async fn forward(
                 "ai-dlp: refusing a request on a connection to {}: {why}",
                 conn.server_name
             ));
-            // The event names the connection's server name: the request's own host is what
-            // was refused.
-            let (method, path) = (req.method().to_string(), req.uri().path().to_string());
-            refused(
-                shared,
-                conn,
-                &conn.server_name,
-                &method,
-                &path,
-                scan::REFUSED_HOST,
-            )
-            .await;
+            // An event only for a connection 0.6.0 would inspect (by its server name or
+            // address, not by the request's own host: that is what was refused); relay
+            // traffic is never recorded. The event names the connection's server name.
+            let lists = shared.domains.current().await;
+            let known = conn.forced || (conn.no_sni && shared.addresses.contains(&conn.dest.host));
+            if inspected(&lists, &conn.server_name, &[], known) {
+                let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+                refused(
+                    shared,
+                    conn,
+                    &conn.server_name,
+                    &method,
+                    &path,
+                    scan::REFUSED_HOST,
+                )
+                .await;
+            }
             return text(StatusCode::BAD_REQUEST, &format!("ai-dlp: refused: {why}"));
         }
     };
@@ -210,6 +215,9 @@ async fn refused(
         _ => None,
     };
     let scanner = shared.scanner.clone();
+    if !scanner.refused_allowed(host, note) {
+        return;
+    }
     let (host, method, path) = (host.to_string(), method.to_string(), path.to_string());
     let _ = tokio::task::spawn_blocking(move || {
         scanner.record_refusal(&host, &method, &path, note, port);
@@ -800,14 +808,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let vars = {
-            let dir = dir.clone();
-            move |name: &str| match name {
-                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-                _ => None,
-            }
-        };
+        let vars = crate::test_support::vars(&dir, &[]);
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
         let scanner = Arc::new(scan::Scanner::new(&config, &crate::ca::provider()));
         // An access-key-shaped value with 16 different characters after its prefix (entropy

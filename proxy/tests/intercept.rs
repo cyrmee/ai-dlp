@@ -6,6 +6,8 @@
 //! suite cover make_ca.py's RSA-3072 CA), upstream CA and TLS upstream, all on 127.0.0.1.
 #![cfg(feature = "test-harness")]
 
+mod common;
+
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::{Request, Response, Version};
@@ -279,20 +281,8 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, PathBuf) {
     .unwrap();
     let upstream_ca_file = dir.join("upstream-ca.pem");
     std::fs::write(&upstream_ca_file, upstream_ca.cert.pem()).unwrap();
-    let domains = dir.join("domains.txt");
-    std::fs::write(&domains, DOMAINS_TXT).unwrap();
-    let vars = {
-        let dir = dir.clone();
-        move |name: &str| match name {
-            "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
-            // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
-            "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
-            // Its events: never the host's /var/log/ai-dlp.
-            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-            _ => None,
-        }
-    };
+    std::fs::write(dir.join("domains.txt"), DOMAINS_TXT).unwrap();
+    let vars = common::vars(&dir, &[]);
     let events_dir = dir.clone();
     let mut config = Config::from_vars(dir, vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
@@ -1718,5 +1708,69 @@ async fn requests_the_proxy_refuses_leave_a_refused_event() {
     assert_eq!(w.events().len(), 4);
     let text = std::fs::read_to_string(w.dir.join("events.jsonl")).unwrap();
     assert!(!text.contains(&key) && !text.contains("secret-query") && !text.contains("evil.test"));
+    assert!(w.upstream.requests().is_empty());
+}
+
+/// A loop of bad requests writes one `refused` event per host and reason, not one each
+/// (as `rejected` is limited by REJECTED_EVERY), so events.jsonl keeps its real history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_refused_requests_write_one_event() {
+    let w = world();
+    for i in 0..100 {
+        let got = send_with(
+            w.proxy,
+            w.upstream.addr,
+            "api.anthropic.com",
+            &[w.ca.der()],
+            false,
+            "api.anthropic.com",
+            &format!("/bz2/{i}"),
+            b"{}",
+            &[("content-encoding", "bz2")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, 415);
+    }
+    let events = w.events_of("refused", 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(w.events().len(), 1, "{:?}", w.events());
+    // Another host (a subdomain) is its own turn.
+    let got = send_with(
+        w.proxy,
+        w.upstream.addr,
+        "eu.api.anthropic.com",
+        &[w.ca.der()],
+        false,
+        "eu.api.anthropic.com",
+        "/bz2",
+        b"{}",
+        &[("content-encoding", "bz2")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 415);
+    assert_eq!(w.events_of("refused", 2).await.len(), 2);
+}
+
+/// 0.6.0 never records relay traffic: a bad host on a relay connection gets its 400 and
+/// leaves no event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_host_on_a_relay_connection_is_refused_without_an_event() {
+    let w = world();
+    let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, "relay.test", &[w.ca.der()]).await;
+    tls.write_all(
+        b"POST /host HTTP/1.1\r\nHost: relay.test\r\nHost: other.test\r\nContent-Length: 0\r\n\
+          Connection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut reply)).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.events().is_empty(), "{:?}", w.events());
     assert!(w.upstream.requests().is_empty());
 }

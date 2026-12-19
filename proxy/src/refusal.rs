@@ -377,6 +377,39 @@ impl Refusals {
     }
 }
 
+/// How often a `refused` event (a request the proxy itself refused, ruling R-2.17) may be
+/// written for one host and reason: as `rejected`, once per `REJECTED_EVERY`, so a loop of
+/// bad requests cannot push the real history out of events.jsonl. At most [`MAP_MAX`]
+/// (host, note) pairs are remembered, the oldest first out.
+#[derive(Default)]
+pub(crate) struct RefusedLimit {
+    last: Mutex<Ordered<(String, String), Instant>>,
+}
+
+impl RefusedLimit {
+    /// Whether an event for this host and note is due now (and counts it as written).
+    pub(crate) fn allow(&self, host: &str, note: &str, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (host.to_string(), note.to_string());
+        if last
+            .get(&key)
+            .is_some_and(|at| now.saturating_duration_since(*at) < REJECTED_EVERY)
+        {
+            return false;
+        }
+        last.set(key, now);
+        while last.len() > MAP_MAX {
+            last.pop_first();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +446,170 @@ mod tests {
             );
         }
     }
+
+    /// One test per alert, with its literal expectations (not read from [`ALERTS`]): the text
+    /// OpenSSL 3.5 gives for it (tests/tools/alert_check.py checks them against OpenSSL and
+    /// mitmproxy), the wording mitmproxy's rewrite gives it, and the kind 0.6.0 reads in it.
+    macro_rules! alert_row {
+        ($name:ident, $alert:expr, $text:expr, $wording:expr) => {
+            #[test]
+            fn $name() {
+                let f = failure(&alert($alert), Stage::Handshake, true, DEST);
+                assert!(f.error.contains($text), "{}", f.error);
+                assert!(
+                    f.error.starts_with($wording),
+                    "{} does not start with {}",
+                    f.error,
+                    $wording
+                );
+                assert_eq!(refusal_kind(&f.error), Some(Kind::Refused));
+                assert_eq!(
+                    f.log.as_deref(),
+                    Some(format!("Client TLS handshake failed. {}", f.error).as_str())
+                );
+            }
+        };
+    }
+    const TRUST: &str = "The client does not trust the proxy's certificate for api.example.test (";
+    const MAY: &str = "The client may not trust the proxy's certificate for api.example.test (";
+    alert_row!(
+        alert_unexpected_message,
+        AlertDescription::UnexpectedMessage,
+        "tls alert unexpected message",
+        MAY
+    );
+    alert_row!(
+        alert_bad_record_mac,
+        AlertDescription::BadRecordMac,
+        "tls alert bad record mac",
+        MAY
+    );
+    alert_row!(
+        alert_handshake_failure,
+        AlertDescription::HandshakeFailure,
+        "tls alert handshake failure",
+        MAY
+    );
+    alert_row!(
+        alert_bad_certificate,
+        AlertDescription::BadCertificate,
+        "tls alert bad certificate",
+        TRUST
+    );
+    alert_row!(
+        alert_unsupported_certificate,
+        AlertDescription::UnsupportedCertificate,
+        "tls alert unsupported certificate",
+        MAY
+    );
+    alert_row!(
+        alert_certificate_revoked,
+        AlertDescription::CertificateRevoked,
+        "tls alert certificate revoked",
+        MAY
+    );
+    alert_row!(
+        alert_certificate_expired,
+        AlertDescription::CertificateExpired,
+        "tls alert certificate expired",
+        MAY
+    );
+    alert_row!(
+        alert_certificate_unknown,
+        AlertDescription::CertificateUnknown,
+        "tls alert certificate unknown",
+        TRUST
+    );
+    alert_row!(
+        alert_illegal_parameter,
+        AlertDescription::IllegalParameter,
+        "tls alert illegal parameter",
+        MAY
+    );
+    alert_row!(
+        alert_unknown_ca,
+        AlertDescription::UnknownCA,
+        "tlsv1 alert unknown ca",
+        TRUST
+    );
+    alert_row!(
+        alert_access_denied,
+        AlertDescription::AccessDenied,
+        "tlsv1 alert access denied",
+        MAY
+    );
+    alert_row!(
+        alert_decode_error,
+        AlertDescription::DecodeError,
+        "tlsv1 alert decode error",
+        MAY
+    );
+    alert_row!(
+        alert_decrypt_error,
+        AlertDescription::DecryptError,
+        "tlsv1 alert decrypt error",
+        MAY
+    );
+    alert_row!(
+        alert_protocol_version,
+        AlertDescription::ProtocolVersion,
+        "tlsv1 alert protocol version",
+        MAY
+    );
+    alert_row!(
+        alert_insufficient_security,
+        AlertDescription::InsufficientSecurity,
+        "tlsv1 alert insufficient security",
+        MAY
+    );
+    alert_row!(
+        alert_internal_error,
+        AlertDescription::InternalError,
+        "tlsv1 alert internal error",
+        MAY
+    );
+    alert_row!(
+        alert_inappropriate_fallback,
+        AlertDescription::InappropriateFallback,
+        "tlsv1 alert inappropriate fallback",
+        MAY
+    );
+    alert_row!(
+        alert_user_canceled,
+        AlertDescription::UserCanceled,
+        "tlsv1 alert user cancelled",
+        MAY
+    );
+    alert_row!(
+        alert_missing_extension,
+        AlertDescription::MissingExtension,
+        "tlsv13 alert missing extension",
+        MAY
+    );
+    alert_row!(
+        alert_unsupported_extension,
+        AlertDescription::UnsupportedExtension,
+        "tlsv1 unsupported extension",
+        MAY
+    );
+    alert_row!(
+        alert_unrecognised_name,
+        AlertDescription::UnrecognisedName,
+        "tlsv1 unrecognized name",
+        MAY
+    );
+    alert_row!(
+        alert_certificate_required,
+        AlertDescription::CertificateRequired,
+        "tlsv13 alert certificate required",
+        MAY
+    );
+    alert_row!(
+        alert_no_application_protocol,
+        AlertDescription::NoApplicationProtocol,
+        "tlsv1 alert no application protocol",
+        MAY
+    );
 
     /// The alerts' kinds, as 0.6.0 gives them for what OpenSSL 3.5 reports (the pyOpenSSL
     /// experiment): every fatal alert, whatever its text, is a refusal.
@@ -756,6 +953,27 @@ mod tests {
         // ... and the first refusal may be recorded again, the last may not.
         assert!(r.failed("r0.test", Kind::Refused, "e", now).is_some());
         assert!(r.failed("r1199.test", Kind::Refused, "e", now).is_none());
+    }
+
+    #[test]
+    fn refused_events_are_limited_per_host_and_note() {
+        let l = RefusedLimit::default();
+        let now = t0();
+        assert!(l.allow("a.test", "n1", now));
+        for i in 1..100 {
+            assert!(
+                !l.allow("a.test", "n1", now + Duration::from_secs(i)),
+                "{i}"
+            );
+        }
+        // Another note, another host: their own turn.
+        assert!(l.allow("a.test", "n2", now));
+        assert!(l.allow("b.test", "n1", now));
+        assert!(l.allow("a.test", "n1", now + REJECTED_EVERY));
+        for i in 0..1_200 {
+            l.allow(&format!("h{i}.test"), "n", now);
+        }
+        assert_eq!(l.len(), MAP_MAX);
     }
 
     #[test]

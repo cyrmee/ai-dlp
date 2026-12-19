@@ -18,8 +18,11 @@
 // (`fault_header_is_ignored_without_test_harness`, through the request path from the head
 // to the scan and its event), with its test-harness twin.
 
+mod common;
+
 #[cfg(feature = "test-harness")]
 mod harness {
+    use super::common;
     use http_body_util::{BodyExt, Full};
     use hyper::body::{Bytes, Incoming};
     use hyper::{Request, Response, Version};
@@ -31,7 +34,7 @@ mod harness {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
@@ -512,7 +515,7 @@ mod harness {
             };
             static N: AtomicUsize = AtomicUsize::new(0);
             let log = dir.join(format!("proxy-{}.log", N.fetch_add(1, Ordering::SeqCst)));
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            let mut cmd = common::command(std::env::current_exe().unwrap(), dir, env);
             cmd.args([
                 "harness::child_proxy",
                 "--exact",
@@ -522,19 +525,12 @@ mod harness {
             ])
             .env("AIDLP_CHILD_LISTEN", addr.to_string())
             .env("AIDLP_CHILD_UPSTREAM_CA", dir.join("upstream-ca.pem"))
-            .env("AI_DLP_CONFIG_DIR", dir)
-            .env("AI_DLP_STATE_DIR", dir)
-            .env("AI_DLP_DOMAINS", dir.join("domains.txt"))
-            .env("AI_DLP_EVENTS", dir.join("events.jsonl"))
-            // Copies (and the loose log) never go to the host's folder.
-            .env("AI_DLP_REQUESTS_DIR", dir.join("requests"))
+            // Not inherited; what the test asks for comes after.
             .env_remove("AIDLP_TEST_WORKER_TIMEOUT")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
             let mut proc = cmd.spawn().unwrap();
             // Ready: a probe gets the front-end's answer.
             let until = Instant::now() + Duration::from_secs(30);

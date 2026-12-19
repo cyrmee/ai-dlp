@@ -1,6 +1,16 @@
 //! A packaged build (no `test-harness` feature) has no test-only flags: the CONNECT
 //! front-end and the extra upstream CA cannot be turned on, not merely default to off.
 
+mod common;
+
+/// A scratch folder of this test's own (under the target folder, never /tmp).
+fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("flags-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -86,11 +96,11 @@ fn packaged_build_takes_transparent_listeners() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--listen=localhost:1"));
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
-    let out = Command::new(&bin)
+    let scratch = scratch_dir("bind-failure");
+    let out = common::command(&bin, &scratch, &[])
         .arg("proxy")
-        .arg(format!("--confdir={}", std::env::temp_dir().display()))
+        .arg(format!("--confdir={}", scratch.display()))
         .arg(format!("--listen={addr}"))
-        .env("AI_DLP_CONFIG_DIR", std::env::temp_dir())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -106,10 +116,10 @@ fn packaged_build_takes_transparent_listeners() {
 #[test]
 fn harness_build_requires_an_explicit_listener() {
     let bin = build("ai-dlp-harness", &["--features", "test-harness"]);
-    let out = Command::new(&bin)
+    let scratch = scratch_dir("no-listener");
+    let out = common::command(&bin, &scratch, &[])
         .arg("proxy")
-        .arg(format!("--confdir={}", std::env::temp_dir().display()))
-        .env("AI_DLP_CONFIG_DIR", std::env::temp_dir())
+        .arg(format!("--confdir={}", scratch.display()))
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);

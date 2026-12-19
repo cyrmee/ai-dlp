@@ -827,14 +827,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("options.conf"), options).unwrap();
-        let vars = {
-            let dir = dir.clone();
-            move |name: &str| match name {
-                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-                _ => None,
-            }
-        };
+        let vars = crate::test_support::vars(&dir, &[]);
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
         let provider = crate::ca::provider();
         let shared = Arc::new(Shared {

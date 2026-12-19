@@ -273,6 +273,35 @@ fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// Every `AI_DLP_*` variable config.rs reads as a path is one the test helper points at
+    /// the test's scratch folder (tests/common/mod.rs, ruling R-3.10); a new one fails here
+    /// until the helper sets it, so no test can reach a folder of the host.
+    #[test]
+    fn path_vars_match_config_rs() {
+        let source = include_str!("config.rs");
+        let mut read: Vec<&str> = source
+            .split("path(")
+            .skip(1)
+            .filter_map(|rest| {
+                let rest = rest.trim_start().strip_prefix('"')?;
+                rest.split('"').next().filter(|n| n.starts_with("AI_DLP_"))
+            })
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        let mut set: Vec<&str> = crate::test_support::PATH_VARS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        set.sort_unstable();
+        assert_eq!(
+            read, set,
+            "config.rs reads a path variable the test helper does not set (or the reverse)"
+        );
+        // The state folder is also read straight from the environment (`default_confdir`).
+        assert!(set.contains(&"AI_DLP_STATE_DIR"));
+    }
+
     use super::*;
     use std::collections::HashMap;
 

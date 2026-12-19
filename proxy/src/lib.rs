@@ -44,6 +44,11 @@ mod vault;
 mod watchdog;
 mod websocket;
 
+/// The helper every test starts a proxy with (ruling R-3.10), shared with tests/.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
 

@@ -126,6 +126,8 @@ pub(crate) struct Scanner {
     limits: Mutex<(usize, usize)>,
     /// events.jsonl.
     events: Events,
+    /// How often a `refused` event is written per host and reason (crate::refusal).
+    refused: crate::refusal::RefusedLimit,
     /// The stored copies of the installer's account's requests, and the loose-hits log in
     /// the same folder.
     requests: Requests,
@@ -385,6 +387,7 @@ impl Scanner {
             engine,
             limits: Mutex::new(limits),
             events: Events::new(config.events_file.clone()),
+            refused: crate::refusal::RefusedLimit::default(),
             requests: Requests::new(
                 config.requests_dir.clone(),
                 config.keep_requests,
@@ -694,6 +697,11 @@ impl Scanner {
         });
     }
 
+    /// Whether a `refused` event for this host and note is due (one per `REJECTED_EVERY`).
+    pub(crate) fn refused_allowed(&self, host: &str, note: &str) -> bool {
+        self.refused.allow(host, note, std::time::Instant::now())
+    }
+
     /// The `refused` event of a request the proxy refused before the scan could see it (a
     /// malformed host, a transfer-encoding, a body that did not arrive): `note` is one of the
     /// `REFUSED_*` texts. Blocking.
@@ -850,6 +858,13 @@ impl Scanner {
             }
             record => record,
         };
+        // A request the proxy refused is recorded at most once per host and reason.
+        let record = record.filter(|r| {
+            r.action != "refused"
+                || r.notes.first().is_none_or(|note| {
+                    self.refused_allowed(&req.host, &String::from_utf8_lossy(note))
+                })
+        });
         if let Some(r) = record
             && first
         {
@@ -1812,14 +1827,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let vars = {
-            let dir = dir.clone();
-            move |name: &str| match name {
-                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
-                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
-                _ => None,
-            }
-        };
+        let vars = crate::test_support::vars(&dir, &[]);
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
         let scanner = Arc::new(Scanner::new(&config, &crate::ca::provider()));
         (scanner, dir)
