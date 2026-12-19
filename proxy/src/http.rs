@@ -4,11 +4,13 @@
 //!
 //! A request is inspected when the connection's server name or any host the request names
 //! is a listed domain (0.6.0's `_inspected`; [`inspected`]). An inspected request's body is
-//! buffered whole, decoded ([`crate::encoding`]), scanned ([`crate::scan`]) and re-encoded
-//! before anything of it leaves; one that cannot be scanned is answered by the proxy and
+//! buffered whole, under the scan memory budget ([`crate::buffers`]), decoded
+//! ([`crate::encoding`]), scanned ([`crate::scan`]) and re-encoded before anything of it
+//! leaves; one that cannot be scanned is answered by the proxy and
 //! never forwarded. Every other request, and every response, streams through.
 
 use crate::Shared;
+use crate::buffers::Reservation;
 use crate::domains::Lists;
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
@@ -31,6 +33,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// The header that asks the proxy to answer with the redacted body itself, instead of
 /// forwarding the request (0.6.0's ECHO_HEADER, value `1`).
 const ECHO_HEADER: &str = aidlp_scan::pypatterns::ECHO_HEADER;
+
+/// The most h2 streams a client connection has open at once (mitmproxy's, python-h2's
+/// MAX_CONCURRENT_STREAMS default).
+const MAX_STREAMS: u32 = 100;
 
 /// One intercepted (or plain-HTTP) connection, as its requests need it.
 #[derive(Debug)]
@@ -58,7 +64,12 @@ where
 {
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
-    builder.http2().timer(TokioTimer::new());
+    // As mitmproxy (python-h2's default): at most 100 streams at once on a connection
+    // (hyper's own default is 200).
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(MAX_STREAMS);
     // h2 only when negotiated: a client without ALPN speaks HTTP/1, as with mitmproxy
     // (no h2 prior knowledge).
     let builder = match conn.alpn.as_deref() {
@@ -139,11 +150,11 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
              was not sent",
         );
     }
-    // On h2 a silent stream must not wait forever while others keep the connection busy:
-    // the body fails after IDLE_TIMEOUT without a frame, as a response body does.
-    let body = Watch::bounded(body, Arc::new(Activity::new()), IDLE_TIMEOUT);
-    let raw = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
+    // Read under the scan memory budget (crate::buffers): a reader that has no room stops
+    // reading, and the client is held back by flow control.
+    let mut held = shared.scanner.buffers().reader();
+    let raw = match read_body(body, &mut held).await {
+        Ok(raw) => raw,
         Err(e) => {
             log::line(format_args!(
                 "ai-dlp: {place}: the request body did not arrive whole ({e}); not sent"
@@ -154,10 +165,13 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
             );
         }
     };
+    held.read_whole();
     let outcome = shared
         .scanner
         .inspect(scan_input(&parts, raw, place, host))
         .await;
+    // The scan has ended: its body's bytes go back to the budget.
+    drop(held);
     let (body, changed, drop_encoding) = match outcome {
         Outcome::Forward {
             body,
@@ -194,6 +208,33 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     #[cfg(feature = "test-harness")]
     up.headers_mut().remove(scan::FAULT_HEADER);
     send(up, conn, shared, activity).await
+}
+
+/// An inspected request's body, whole: each frame's bytes are taken from the budget
+/// before the next is read (waiting for room as long as it takes), and a body that sends no
+/// frame for IDLE_TIMEOUT fails, so on h2 a silent stream does not wait forever while
+/// others keep the connection busy (as a response body). Trailers are dropped.
+async fn read_body(mut body: Incoming, held: &mut Reservation) -> Result<Bytes, String> {
+    let mut parts: Vec<Bytes> = Vec::new();
+    loop {
+        let frame = match tokio::time::timeout(IDLE_TIMEOUT, body.frame()).await {
+            Err(_) => return Err(format!("no data for {} s", IDLE_TIMEOUT.as_secs())),
+            Ok(None) => break,
+            Ok(Some(Err(e))) => return Err(e.to_string()),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            held.take(data.len()).await;
+            parts.push(data);
+        }
+    }
+    Ok(match parts.len() {
+        0 => Bytes::new(),
+        1 => parts.pop().unwrap_or_default(),
+        _ => Bytes::from(parts.concat()),
+    })
 }
 
 /// mitmproxy's `pretty_host`: the host of `host_header` (HTTP/1: the Host header; h2: the

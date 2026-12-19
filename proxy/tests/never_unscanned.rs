@@ -301,6 +301,17 @@ mod harness {
             body: &[u8],
             headers: &[(&str, &str)],
         ) -> Result<(u16, Vec<u8>), String> {
+            self.send_bytes(path, Bytes::copy_from_slice(body), headers)
+                .await
+        }
+
+        /// As `send`, with the body shared rather than copied.
+        pub async fn send_bytes(
+            &self,
+            path: &str,
+            body: Bytes,
+            headers: &[(&str, &str)],
+        ) -> Result<(u16, Vec<u8>), String> {
             let h2 = matches!(self, Sender::H2(_));
             let mut req = match h2 {
                 true => Request::post(format!("https://{HOST}{path}")).version(Version::HTTP_2),
@@ -315,7 +326,7 @@ mod harness {
             for (k, v) in headers {
                 req = req.header(*k, *v);
             }
-            let req = req.body(Full::new(Bytes::copy_from_slice(body))).unwrap();
+            let req = req.body(Full::new(body)).unwrap();
             let resp = match self {
                 Sender::H2(s) => s.clone().send_request(req).await,
                 Sender::H1(s) => s.lock().await.send_request(req).await,
@@ -427,6 +438,22 @@ mod harness {
                 .trim()
                 .parse()
                 .unwrap()
+        }
+
+        /// The process's resident memory in bytes (/proc: VmRSS).
+        pub fn rss(&self) -> usize {
+            let status =
+                std::fs::read_to_string(format!("/proc/{}/status", self.proc.id())).unwrap();
+            let kb: usize = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .unwrap()
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap();
+            kb << 10
         }
 
         /// Waits up to `limit` for the process to exit.
@@ -860,6 +887,73 @@ mod paths {
         );
     }
 
+    /// 24 uploads of 16 MB at once, on 24 connections (h1 and h2), under the smallest
+    /// `scan-memory` (64M), while one scan holds the only engine thread for 15 s: the
+    /// waiting bodies are read under the budget (each frame's bytes are taken from it before
+    /// the next is read), so the proxy holds far less than the 384 MB they add up to while
+    /// they wait. Then every one is scanned and arrives redacted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_uploads_are_read_within_the_budget() {
+        const N: usize = 24;
+        const MB: usize = 16;
+        let w = World::new("uploads", "scan-memory = 64M\nscan-workers = 1\n");
+        let child = w.proxy(&[]);
+        let first = w.connect(&child, true).await.unwrap();
+        let sleeping = tokio::spawn(async move {
+            first
+                .send(
+                    "/sleep",
+                    &message_with("hold on"),
+                    &[("x-ai-dlp-test-fault", "sleep")],
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = child.rss();
+        let key = aws_key();
+        let body = hyper::body::Bytes::from(big_body(&key, MB));
+        let mut sends = Vec::new();
+        for i in 0..N {
+            let sender = w.connect(&child, i % 2 == 0).await.unwrap();
+            let body = body.clone();
+            sends.push(tokio::spawn(async move {
+                sender.send_bytes(&format!("/up-{i}"), body, &[]).await
+            }));
+        }
+        let mut most = before;
+        while !sleeping.is_finished() {
+            most = most.max(child.rss());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (status, _) = sleeping.await.unwrap().unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        for s in sends {
+            let (status, _) = s.await.unwrap().unwrap();
+            assert_eq!(status, 200, "{}", child.log());
+        }
+        let grew = most.saturating_sub(before);
+        eprintln!(
+            "RSS grew by {} MB while {N} uploads of {MB} MB waited",
+            grew >> 20
+        );
+        let got = w.upstream.requests();
+        for i in 0..N {
+            let path = format!("/up-{i}");
+            let mine: Vec<_> = got.iter().filter(|r| r.path == path).collect();
+            assert_eq!(mine.len(), 1, "{path}");
+            assert!(
+                !contains(&mine[0].body, key.as_bytes()),
+                "{path}: the key left"
+            );
+            assert!(contains(&mine[0].body, &marker()), "{path}: no marker");
+        }
+        assert!(
+            grew < ((N * MB) << 20) / 2,
+            "RSS grew by {} MB while the uploads waited: they were read all at once",
+            grew >> 20
+        );
+    }
+
     /// A small gzip body that decodes past the decoding limit (scan-memory 64M: 12 MiB) is
     /// replaced by the removal note, not decoded whole and not refused.
     #[tokio::test(flavor = "multi_thread")]
@@ -1005,6 +1099,7 @@ mod paths {
             "decline",
             "fail",
             "panic",
+            "sleep",
             "hang",
             "abort",
             "abort-last-resort",

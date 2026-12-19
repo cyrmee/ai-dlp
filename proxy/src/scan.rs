@@ -26,6 +26,7 @@
 
 use crate::admission::{Gate, Hung};
 use crate::attachments::{Attachment, Tracker};
+use crate::buffers::Buffers;
 use crate::config::Config;
 use crate::encoding::{self, Codec, Codings, DecodeError, Encoding};
 use crate::events::{Event, Events};
@@ -45,14 +46,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-/// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `hang`,
-/// `abort` or `abort-last-resort`. Test harness builds only.
+/// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `sleep`,
+/// `hang`, `abort` or `abort-last-resort`. Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
 /// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only),
 /// acted out where the engine is called: the engine declines or fails, the call panics,
-/// never ends, or takes the process down (`std::process::abort`, without a core dump).
+/// takes `SLEEP` and then scans, never ends, or takes the process down (`std::process::abort`, without a core dump).
 /// `AbortLastResort` aborts in the engine call and in the last resort too.
 #[cfg(feature = "test-harness")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,7 @@ pub(crate) enum Fault {
     Decline,
     Fail,
     Panic,
+    Sleep,
     Hang,
     Abort,
     AbortLastResort,
@@ -73,6 +75,7 @@ impl Fault {
             b"decline" => Some(Fault::Decline),
             b"fail" => Some(Fault::Fail),
             b"panic" => Some(Fault::Panic),
+            b"sleep" => Some(Fault::Sleep),
             b"hang" => Some(Fault::Hang),
             b"abort" => Some(Fault::Abort),
             b"abort-last-resort" => Some(Fault::AbortLastResort),
@@ -85,6 +88,7 @@ impl Fault {
             Fault::Decline => "decline",
             Fault::Fail => "fail",
             Fault::Panic => "panic",
+            Fault::Sleep => "sleep",
             Fault::Hang => "hang",
             Fault::Abort => "abort",
             Fault::AbortLastResort => "abort-last-resort",
@@ -107,6 +111,8 @@ pub(crate) struct Scanner {
     /// The attachments reported so far.
     attachments: Tracker,
     gate: Arc<Gate>,
+    /// The bodies being read, and those waiting for or in their scan, under the budget.
+    buffers: Arc<Buffers>,
     guard: CrashGuard,
     /// gitleaks for the declined path (the engine's own runner is its own).
     gitleaks: aidlp_scan::gitleaks::Runner,
@@ -266,6 +272,7 @@ impl Scanner {
             events: Events::new(config.events_file.clone()),
             attachments: Tracker::new(),
             gate: Gate::new(limits.0, limits.1),
+            buffers: Buffers::new(limits.1),
             guard,
             gitleaks: aidlp_scan::gitleaks::Runner::new(
                 vec![config.gitleaks_cmd.clone()],
@@ -281,6 +288,10 @@ impl Scanner {
 
     pub(crate) fn gate(&self) -> &Arc<Gate> {
         &self.gate
+    }
+
+    pub(crate) fn buffers(&self) -> &Arc<Buffers> {
+        &self.buffers
     }
 
     pub(crate) fn worker_timeout(&self) -> Duration {
@@ -982,6 +993,7 @@ impl Scanner {
         if *current != limits && engine.configure(limits.0, limits.1).is_ok() {
             *current = limits;
             self.gate.configure(limits.0, limits.1);
+            self.buffers.configure(limits.1);
             log::line(format_args!(
                 "ai-dlp: Rust engine limits: up to {} threads, {} MB for scans in progress",
                 limits.0,
@@ -1043,6 +1055,10 @@ pub(crate) enum Outcome {
     Answer(u16, String),
 }
 
+/// How long the `sleep` fault holds the scan before it goes on.
+#[cfg(feature = "test-harness")]
+const SLEEP: Duration = Duration::from_secs(15);
+
 /// The fault a test-harness request asked for, where the engine would be called.
 #[cfg(feature = "test-harness")]
 fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
@@ -1050,6 +1066,10 @@ fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
         Some(Fault::Decline) => Err(ScanError::Declined("test fault".into())),
         Some(Fault::Fail) => Err(ScanError::Failed("test fault".into())),
         Some(Fault::Panic) => panic!("test fault"),
+        Some(Fault::Sleep) => {
+            std::thread::sleep(SLEEP);
+            Ok(())
+        }
         Some(Fault::Hang) => loop {
             std::thread::sleep(Duration::from_secs(3600));
         },
