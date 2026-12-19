@@ -7,6 +7,8 @@
 unlisted_sni_is_passed_through_untouched
 lookalike_domain_is_not_inspected
 no_sni_to_unknown_address_is_passed_through
+# Task 6: learned AI addresses and forced inspection.
+no_sni_to_known_ai_address_is_inspected
 
 # Task 2: non-TLS and malformed first bytes (tests/nontls.rs). The two plain-HTTP tests
 # follow in Task 4, with plain-HTTP inspection.

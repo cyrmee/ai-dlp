@@ -39,6 +39,7 @@ pub(crate) async fn intercept<C>(
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let no_sni = sni.is_none();
     let name = sni.unwrap_or_else(|| dest.host.clone());
     let Some(ca) = shared.ca.clone() else {
         log::line(format_args!(
@@ -78,6 +79,7 @@ pub(crate) async fn intercept<C>(
         server_name: name,
         alpn,
         tls: true,
+        no_sni,
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
@@ -101,6 +103,7 @@ pub(crate) async fn serve_plain<C>(
         dest,
         alpn: None,
         tls: false,
+        no_sni: true,
     });
     let served = idle::until_idle(http::serve(io, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;

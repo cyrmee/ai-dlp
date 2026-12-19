@@ -41,6 +41,7 @@ fn start_proxy() -> SocketAddr {
             // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
             "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
             "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
+            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
             _ => None,
         }
     };
@@ -99,7 +100,11 @@ struct Upstream {
 
 impl Upstream {
     fn start(reply: &'static [u8]) -> Upstream {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        Upstream::start_on(Ipv4Addr::LOCALHOST, reply)
+    }
+
+    fn start_on(ip: Ipv4Addr, reply: &'static [u8]) -> Upstream {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let got = Arc::new(Mutex::new(Vec::new()));
         let record = got.clone();
@@ -177,16 +182,28 @@ fn read_until_closed(tcp: &mut TcpStream, wait: Duration) -> (bool, Vec<u8>) {
 
 /// A ClientHello message with `sni`, in the records `per_record` bytes apart.
 fn hello_records(sni: &str, per_record: usize) -> Vec<u8> {
-    let name = sni.as_bytes();
-    let mut entry = vec![0u8];
-    entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    entry.extend_from_slice(name);
-    let mut list = (entry.len() as u16).to_be_bytes().to_vec();
-    list.extend_from_slice(&entry);
-    let mut exts = vec![0x00, 0x00];
-    exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
-    exts.extend_from_slice(&list);
+    hello_records_for(Some(sni), false, per_record)
+}
+
+/// The same, with no server name when `sni` is None, and an Encrypted Client Hello
+/// extension (0xfe0d) when `ech`.
+fn hello_records_for(sni: Option<&str>, ech: bool, per_record: usize) -> Vec<u8> {
+    let mut exts = Vec::new();
+    if let Some(sni) = sni {
+        let name = sni.as_bytes();
+        let mut entry = vec![0u8];
+        entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        entry.extend_from_slice(name);
+        let mut list = (entry.len() as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&entry);
+        exts.extend_from_slice(&[0x00, 0x00]);
+        exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&list);
+    }
     exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    if ech {
+        exts.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x00]);
+    }
     let mut body = vec![0x03, 0x03];
     body.extend_from_slice(&[0x11; 32]);
     body.push(0);
@@ -390,4 +407,77 @@ fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
     assert!(closed && back.is_empty());
 
     assert_eq!(up.received(0, Duration::ZERO).len(), before);
+}
+
+#[test]
+fn nothing_reaches_a_learned_ai_address_unscanned() {
+    let _one = serial();
+    let proxy = start_proxy();
+    // Two upstreams on different loopback addresses: only the first is taught to the proxy.
+    let known = Upstream::start(b"\x00pong");
+
+    // The proxy learns 127.0.0.1 from a connection whose ClientHello names a listed domain
+    // (it is intercepted; with no CA here it is closed, and nothing reaches the upstream).
+    let mut c = tunnel(proxy, &known.addr.to_string());
+    c.write_all(&hello_records_for(Some("api.anthropic.com"), false, 4096))
+        .unwrap();
+    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+    assert!(closed && back.is_empty());
+    drop(c);
+
+    // Raw bytes to the learned address are closed, never spliced (R-2.5).
+    let raw = b"\x00\x01binary\xff\r\nhello".to_vec();
+    let mut c = tunnel(proxy, &known.addr.to_string());
+    c.write_all(&raw).unwrap();
+    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+    assert!(closed && back.is_empty());
+    drop(c);
+
+    // A ClientHello with no name, and one with ECH, to the learned address: intercepted
+    // (here closed, no CA), never passed through.
+    for hello in [
+        hello_records_for(None, false, 4096),
+        hello_records_for(None, true, 4096),
+        hello_records_for(Some("cover.example"), true, 4096),
+    ] {
+        let mut c = tunnel(proxy, &known.addr.to_string());
+        c.write_all(&hello).unwrap();
+        let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+        assert!(closed && back.is_empty());
+    }
+
+    // Plain HTTP to it is inspected whatever its Host: the secret never arrives.
+    let key = aws_key();
+    let body = format!(r#"{{"text":"key {key} here"}}"#);
+    let mut c = tunnel(proxy, &known.addr.to_string());
+    c.write_all(
+        format!(
+            "POST /x HTTP/1.1\r\nHost: unlisted.example\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let got = known.received(1, Duration::from_secs(10));
+    let got = String::from_utf8_lossy(&got).into_owned();
+    assert!(got.starts_with("POST /x HTTP/1.1\r\n"), "{got:?}");
+    assert!(!got.contains(&key), "the body left with the key");
+    assert!(got.contains("[REDACTED:"), "{got:?}");
+    drop(c);
+
+    // The same plain HTTP to an address the proxy has not learned arrives as sent.
+    let other = Upstream::start_on(Ipv4Addr::new(127, 0, 0, 2), b"\x00pong");
+    let mut c = tunnel(proxy, &other.addr.to_string());
+    c.write_all(
+        format!(
+            "POST /x HTTP/1.1\r\nHost: unlisted.example\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let got = other.received(1, Duration::from_secs(10));
+    assert!(String::from_utf8_lossy(&got).contains(&key));
 }

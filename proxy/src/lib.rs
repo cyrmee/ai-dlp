@@ -6,6 +6,7 @@
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
+mod addresses;
 mod attachments;
 pub mod ca;
 pub mod clienthello;
@@ -45,6 +46,8 @@ use upstream::Upstream;
 /// What every connection's task shares.
 pub(crate) struct Shared {
     pub domains: DomainList,
+    /// The addresses known to serve a listed domain.
+    pub addresses: addresses::Addresses,
     /// The addresses the listeners are bound at: a destination among them is refused.
     pub own_listeners: Vec<std::net::SocketAddr>,
     /// The CA leaves are made with; None when it cannot be read (listed and relayed
@@ -142,6 +145,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     let scanner = Arc::new(scan::Scanner::new(&config, &provider));
     let shared = Arc::new(Shared {
         domains: DomainList::new(config.domains_file.clone(), permitted),
+        addresses: addresses::Addresses::new(),
         own_listeners,
         ca,
         provider,
@@ -150,6 +154,8 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current();
+    // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
+    tokio::spawn(addresses::resolve_loop(shared.clone()));
     #[allow(unused_mut)]
     let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     #[cfg(feature = "test-harness")]

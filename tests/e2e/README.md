@@ -130,6 +130,8 @@ tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshak
 
 0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy does the same (both plain-HTTP tests are in rust-ready.txt): a stream that looks like HTTP, on any listener, is served as plain HTTP/1.1 by the same HTTP code as intercepted TLS, without TLS. Each request is inspected when the destination's name or any host it names (Host, an absolute-form URI) is listed, under the same strict host grammar and per-request gate as on TLS; an unlisted one is forwarded as plain HTTP to the destination. One deliberate difference remains: a non-TLS stream that is not HTTP and whose CONNECT destination is a listed or relay name is closed, where 0.6.0 passes it raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
 
+Learned AI addresses (ruling R-2.5; proxy/src/addresses.rs). 0.6.0 learns the resolved addresses of listed domains (and `api.` and `www.` of each, every 600 s) and the destination of every connection whose ClientHello names a listed domain; the set only grows (cap 20,000). Rust matches that. Plain HTTP to a learned address is inspected whatever its Host (0.6.0's `_inspected`: no SNI and a known address), and raw non-HTTP bytes to one are closed, where 0.6.0 passes them raw (nothing to a learned address may go unscanned). Pinned by proxy/tests/clienthello.rs `nothing_reaches_a_learned_ai_address_unscanned`.
+
 The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when any of these holds, and HTTP otherwise:
 - it has fewer than 3 bytes;
 - it has no space, or the first space comes after the first newline (a missing newline counts as -1, so a chunk without one is raw);
@@ -330,7 +332,7 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - 400: a request whose host is ambiguous or malformed (more than one Host, an h2 `host` unlike `:authority`, an authority outside `host[:port]`); 0.6.0 joins or forwards some of these.
 - **Events.** An inspected request that is scanned writes the event 0.6.0 writes (`time`, `action`, `host`, `method`, `path`, `bytes`, then `notes`, `rules`, `test`, `attachments` when there are any), as `json.dumps` prints it. Not written yet: `id` and `port` (per-account, phase 3) and the `rejected` TLS events. A request the proxy refuses (400, 415, 501, 502 above) writes no event: 0.6.0 has no event for it, and `rejected` would be counted by `stats` as a refused certificate. The refusal is in proxy.log. `rules` are in alphabetical order (0.6.0's are in the order the engine counted them). An undecodable content-encoding writes 0.6.0's event (`bytes` 0, the `undecodable content-encoding: ...` note, no `test`); a Python-codec body that is replaced by the removal note is `redacted` even when no rule counted a value.
 - **Plain HTTP.** Served by the same HTTP code as intercepted TLS and inspected by every host it names under the same strict gate; see "Non-TLS input".
-- **Non-TLS input.** Non-HTTP bytes to a listed or relay destination are closed, where 0.6.0 passes them raw; a request line cut by TCP is still seen as HTTP; see "Non-TLS input".
+- **Non-TLS input.** Non-HTTP bytes to a listed or relay destination, or to a learned AI address, are closed, where 0.6.0 passes them raw; a request line cut by TCP is still seen as HTTP; see "Non-TLS input".
 
 ## Tests that can check nothing
 

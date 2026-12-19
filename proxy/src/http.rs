@@ -41,6 +41,9 @@ pub(crate) struct Conn {
     pub alpn: Option<Vec<u8>>,
     /// TLS on both sides; false for plain HTTP.
     pub tls: bool,
+    /// The client sent no server name (always so for plain HTTP): the connection is
+    /// inspected when its destination is a known AI address.
+    pub no_sni: bool,
 }
 
 /// Serves the client's requests on `io` until the connection ends.
@@ -65,12 +68,20 @@ where
     let _ = builder.serve_connection(TokioIo::new(io), service).await;
 }
 
-/// 0.6.0's `_inspected` (without the AI-address rule, Task 6): the connection's server name
-/// or a host the request names is a listed domain, so a mismatched Host cannot skip the
-/// scan. Every candidate counts ([`request_hosts`]), not only the one mitmproxy's
-/// `pretty_host` would pick, so a parser difference cannot let a listed host through.
-pub(crate) fn inspected(lists: &Lists, server_name: &str, hosts: &[String]) -> bool {
-    lists.inspected(Some(server_name)) || hosts.iter().any(|h| lists.inspected(Some(h)))
+/// 0.6.0's `_inspected`: the connection's server name or a host the request names is a
+/// listed domain, so a mismatched Host cannot skip the scan; or the client sent no server
+/// name and the destination is a known AI address (`address_known`). Every candidate counts
+/// ([`request_hosts`]), not only the one mitmproxy's `pretty_host` would pick, so a parser
+/// difference cannot let a listed host through.
+pub(crate) fn inspected(
+    lists: &Lists,
+    server_name: &str,
+    hosts: &[String],
+    address_known: bool,
+) -> bool {
+    address_known
+        || lists.inspected(Some(server_name))
+        || hosts.iter().any(|h| lists.inspected(Some(h)))
 }
 
 async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> Response<Body> {
@@ -85,7 +96,8 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         }
     };
     let lists = shared.domains.current();
-    if inspected(&lists, &conn.server_name, &hosts) {
+    let address_known = conn.no_sni && shared.addresses.contains(&conn.dest.host);
+    if inspected(&lists, &conn.server_name, &hosts, address_known) {
         return inspect(req, conn, shared).await;
     }
     // The exchange's idle bound (crate::idle): the wait for the response head ends after
@@ -594,22 +606,32 @@ mod tests {
     fn listed_server_name_or_host_is_inspected() {
         let lists = Lists::parse("anthropic.com\nrelay relay.test\n", |_| {});
         let hosts = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(!inspected(&lists, "relay.test", &hosts(&["relay.test"])));
-        assert!(!inspected(&lists, "relay.test", &[]));
+        assert!(!inspected(
+            &lists,
+            "relay.test",
+            &hosts(&["relay.test"]),
+            false
+        ));
+        assert!(!inspected(&lists, "relay.test", &[], false));
+        // No server name to a known AI address: inspected, whatever the Host.
+        assert!(inspected(&lists, "relay.test", &[], true));
         assert!(inspected(
             &lists,
             "relay.test",
-            &hosts(&["api.anthropic.com"])
+            &hosts(&["api.anthropic.com"]),
+            false
         ));
         assert!(inspected(
             &lists,
             "relay.test",
-            &hosts(&["relay.test", "api.anthropic.com"])
+            &hosts(&["relay.test", "api.anthropic.com"]),
+            false
         ));
         assert!(inspected(
             &lists,
             "api.anthropic.com",
-            &hosts(&["relay.test"])
+            &hosts(&["relay.test"]),
+            false
         ));
     }
 

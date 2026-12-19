@@ -121,12 +121,30 @@ pub(crate) async fn handle<C>(
         }
         Ok(Peek::Closed | Peek::TimedOut) | Err(_) => return,
     };
-    match decision::decide(&hello, &shared.domains.current()) {
+    let known = shared.addresses.contains(&dest.host);
+    match decision::decide(&hello, &shared.domains.current(), known) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
-        // Both are intercepted; each request is then inspected or relayed by its own hosts
-        // and the server name (http::inspected).
-        Decision::Relay | Decision::Inspect => {
+        Decision::Relay => {
             intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
+        }
+        Decision::Inspect => {
+            // 0.6.0 learns the destination of every connection to a listed name.
+            shared.addresses.learn(&dest.host);
+            intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
+        }
+        Decision::Forced { ech } => {
+            // 0.6.0's journal line (core/ai_dlp.py `tls_clienthello`).
+            let why = if ech {
+                "Encrypted Client Hello"
+            } else {
+                "no server name"
+            };
+            log::line(format_args!(
+                "ai-dlp: forcing inspection of a connection to AI address {} ({why})",
+                dest.host
+            ));
+            let sni = hello.sni.filter(|s| !s.is_empty());
+            intercept::intercept(conn, already_read, dest, sni, shared.clone()).await
         }
     }
 }
@@ -141,8 +159,8 @@ const CLASSIFY_BYTES: usize = 1024;
 /// to a raw TCP relay when it does not look like an HTTP request line. Here:
 /// - HTTP is served as plain HTTP: each request is inspected when its host or the
 ///   destination is listed, as on TLS (ruling R-2.4), and forwarded to the destination;
-/// - other bytes to a destination named in the lists are closed: nothing for it passes
-///   uninspected;
+/// - other bytes to a destination named in the lists, or to a known AI address, are
+///   closed: nothing for it passes uninspected;
 /// - anything else is passed through as raw bytes, as 0.6.0 does.
 async fn not_tls<C>(mut conn: C, mut seen: Vec<u8>, dest: Destination, shared: &Arc<Shared>)
 where
@@ -171,6 +189,15 @@ where
         log::line(format_args!(
             "ai-dlp: closing a connection to {dest}: it does not start with TLS, and the \
              destination is listed"
+        ));
+        return;
+    }
+    // R-2.5: raw bytes to a known AI address are closed, never spliced unscanned. (0.6.0
+    // passes them; plain HTTP to one is inspected whatever its Host, above.)
+    if shared.addresses.contains(&dest.host) {
+        log::line(format_args!(
+            "ai-dlp: closing a connection to {dest}: it does not start with TLS, and the \
+             destination is a known AI address"
         ));
         return;
     }
