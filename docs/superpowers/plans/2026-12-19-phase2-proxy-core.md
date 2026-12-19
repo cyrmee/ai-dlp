@@ -82,6 +82,7 @@
   - no_sni_to_unknown_address_is_passed_through
 
   Run `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=<path> cargo test --test decisions` from tests/e2e. Expected: FAIL, because the binary does not exist yet.
+- [ ] **Step 2a:** Give `proxy/` and `ai-dlp/` each a `.cargo/config.toml` whose `[env]` is a byte copy of `scan/.cargo/config.toml`'s `[env]` (PCRE2_SYS_STATIC and the C flags). Copy it with `cp` or a script, never by retyping: the values may show redacted. scan/build.rs refuses to build without them. Set `[profile.release] panic = "unwind"` and `[profile.dev] panic = "unwind"` in both crates: the engine pool's panic handling and Task 7's `catch_unwind` depend on unwinding.
 - [ ] **Step 2:** Implement the crates.
   - The CONNECT listener answers `HTTP/1.1 200 Connection established`, then treats the tunnel like a transparent connection to the CONNECT target.
   - The ClientHello peek reads until one complete TLS record holding a ClientHello has arrived, capped at 16 KiB plus the header, with a 10 s timeout. It then parses SNI and the presence of ECH, and hands the buffered bytes on unconsumed.
@@ -218,7 +219,7 @@
 
 **Interfaces:**
 - **Declined** (`ScanError::Declined`): scan every readable view of the raw body with all rules, as the spec's "Declined" bullet says. Redact every finding wherever it appears and add a note naming the case. If in-place redaction can't be guaranteed, replace the body with today's removal note.
-- **Failed, or a panic** (caught with `catch_unwind` around the engine call): the last resort is `aidlp_scan::rules::fallback::fallback_scan` over the raw readable text, plus the listed values. If even that fails, use the removal note.
+- **Failed, or a panic** (caught with `catch_unwind` around the engine call, and around the last resort too, since it shares code with the engine): the last resort is `aidlp_scan::rules::fallback::fallback_scan` over the raw readable text, plus the listed values. If even that fails, use the removal note.
 - **Crash guard.** Before a scan, append the body's keyed fingerprint to `<state>/scan-in-progress`: one hex line each, bounded at 64 entries, the oldest dropped. Remove it when the scan ends. At start, the listed fingerprints are loaded. A body with a listed fingerprint gets the last resort, with a note, and its line is removed once that scan ends.
 - **Deadline.** A scan running past 360 s (`WORKER_TIMEOUT`) gets the last resort, on a separate small pool.
   - Watchdog: if no scan finishes for the whole window while scans wait, log the hung note, write it as 0.6.0's event note, and exit non-zero.
