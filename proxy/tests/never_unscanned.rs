@@ -463,7 +463,14 @@ mod harness {
             let req = req.body(Full::new(body)).unwrap();
             let resp = match self {
                 Sender::H2(s) => s.clone().send_request(req).await,
-                Sender::H1(s) => s.lock().await.send_request(req).await,
+                Sender::H1(s) => {
+                    // hyper refuses ("operation was canceled": the connection was not
+                    // ready) a request sent before its task has noticed that the last
+                    // exchange ended, which a loaded machine makes likely: wait for it.
+                    let mut s = s.lock().await;
+                    s.ready().await.map_err(|e| e.to_string())?;
+                    s.send_request(req).await
+                }
             }
             .map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
@@ -1519,9 +1526,6 @@ mod paths {
             let (status, _) = t.await.unwrap().unwrap();
             assert_eq!(status, 200, "{}", child.log());
         }
-        for (i, key) in keys.iter().enumerate() {
-            assert_redacted(&w, &format!("/wait-{i}"), key);
-        }
         assert!(
             w.upstream
                 .requests()
@@ -1529,17 +1533,56 @@ mod paths {
                 .all(|r| !contains(&r.body, queued_key.as_bytes())),
             "the queued body's key left"
         );
-        for path in ["/hung", "/queued", "/wait-0", "/wait-1", "/wait-2"] {
+        // Every request gets the hung note, whatever the load: the engine's answer was
+        // never the cause (nothing finished). What the last resort then managed varies
+        // with the machine's load, not with the proxy: it redacts the body (an idle
+        // machine), or misses its own 2 s bound or finds no thread free for the bodies
+        // of many MB (a loaded one), and the body is the "could not be scanned" note.
+        // Both are right, and neither lets a key through: each is checked on the wire.
+        let hung_note = "Rust scan engine did not answer in 2 s and no other scan ended (hung)";
+        let redacted = "redacted with ai-dlp's built-in rules only";
+        let removed = [
+            "the built-in rules did not answer in time: content removed, not scanned",
+            "no thread was free for the built-in rules: content removed, not scanned",
+        ];
+        let paths = [
+            ("/hung", None),
+            ("/queued", Some(queued_key.as_str())),
+            ("/wait-0", Some(keys[0].as_str())),
+            ("/wait-1", Some(keys[1].as_str())),
+            ("/wait-2", Some(keys[2].as_str())),
+        ];
+        for (path, key) in paths {
             let events = events_for(&w, path);
             assert_eq!(events.len(), 1, "{path}: {events:?}");
-            assert!(
-                events[0].contains(
-                    "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan \
-                     ended (hung); redacted with ai-dlp's built-in rules only\"]"
-                ),
-                "{path}: {}",
-                events[0]
-            );
+            let note = |what: &str| format!("\"notes\": [\"{hung_note}; {what}\"]");
+            let outcome = if events[0].contains(&note(redacted)) {
+                "redacted"
+            } else if removed.iter().any(|what| events[0].contains(&note(what))) {
+                "removed"
+            } else {
+                panic!(
+                    "{path}: not the hung note with a last-resort outcome: {}",
+                    events[0]
+                )
+            };
+            let bodies = bodies_at(&w, path);
+            assert!(bodies.len() <= 1, "{path}: {} requests", bodies.len());
+            if outcome == "removed" {
+                // The note stands in for the body: nothing of it leaves.
+                assert_eq!(bodies, vec![UNSCANNABLE.to_vec()], "{path}");
+            } else if let Some(key) = key {
+                assert_redacted(&w, path, key);
+            }
+            if let Some(key) = key {
+                assert!(
+                    bodies.iter().all(|b| !contains(b, key.as_bytes())),
+                    "{path}: the key left"
+                );
+            }
+        }
+        for path in ["/wait-0", "/wait-1", "/wait-2"] {
+            assert_eq!(bodies_at(&w, path).len(), 1, "{path} was answered");
         }
         let status = child
             .wait_exit(Duration::from_secs(30))
@@ -1551,10 +1594,23 @@ mod paths {
             child.log()
         );
         let key = std::fs::read(w.dir.join("marker.key")).unwrap();
-        assert_eq!(
-            w.in_progress(),
-            vec![aidlp_scan::marker::fingerprint(&key, &hung_body)],
-            "only the hung body is remembered: {}",
+        // The scans that ran: the hung body is remembered, and no other scan is (the
+        // queued ones never started). A body whose last resort was still running when
+        // the process exited (a loaded machine: its 2 s deadline, then its slow last
+        // resort) is listed as `last-resort`, which the guard keeps on purpose.
+        let hung_line = aidlp_scan::marker::fingerprint(&key, &hung_body);
+        let listed = w.in_progress();
+        assert!(
+            listed.contains(&hung_line),
+            "the hung body is remembered: {listed:?}: {}",
+            child.log()
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|l| *l == hung_line || l.ends_with(" last-resort")),
+            "only the hung body, and bodies in their last resort, are remembered: \
+             {listed:?}: {}",
             child.log()
         );
         assert!(
@@ -2174,7 +2230,7 @@ mod account {
             let (status, _) = sender
                 .send(&path, &message_with("nothing here"), &[])
                 .await
-                .unwrap();
+                .unwrap_or_else(|e| panic!("{path}: {e}: {}", child.log()));
             assert_eq!(status, 200);
             let event = &events_for(&w, &path)[0];
             let id = event

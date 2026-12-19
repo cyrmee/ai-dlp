@@ -255,6 +255,16 @@ mod tests {
             .is_err()
     }
 
+    /// Returns once reader `id` waits for room (looked at, not slept for, so the load does
+    /// not matter); fails the test if it has not within 30 s.
+    async fn waits(b: &Arc<Buffers>, id: u64) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !b.lock().reading.get(&id).is_some_and(|r| r.waiting) {
+            assert!(Instant::now() < until, "reader {id} never waited");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test]
     async fn readers_wait_for_room_and_get_it_back_when_a_scan_ends() {
         let b = Buffers::new(10 * MB);
@@ -321,11 +331,12 @@ mod tests {
         assert!(blocked(&mut old, 4 * MB).await);
         let mut young = b.reader();
         // The old one waits (its own task): the young one, with room, waits behind it.
+        let old_id = old.id;
         let old_task = tokio::spawn(async move {
             old.take(4 * MB).await;
             old
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        waits(&b, old_id).await;
         assert!(
             blocked(&mut young, MB).await,
             "room for it, but an older one waits"
@@ -347,17 +358,29 @@ mod tests {
         holder.read_whole();
         let mut old = b.reader();
         let mut young = b.reader();
+        let (old_id, young_id) = (old.id, young.id);
+        let waiter = b.clone();
         let young_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Only once the older one waits, whatever the load: the young one then waits
+            // behind it though there is room for it.
+            waits(&waiter, old_id).await;
             young.take(MB).await;
             young
         });
-        // The old one waits 200 ms for room it does not get, then stops waiting (its
-        // reservation stays).
-        let waited = tokio::time::timeout(Duration::from_millis(200), old.take(4 * MB)).await;
-        assert!(waited.is_err());
-        assert!(!young_task.is_finished(), "an older one waited");
-        let young = tokio::time::timeout(Duration::from_millis(300), young_task)
+        // The old one waits for room it does not get, until the young one waits behind it,
+        // then stops waiting (its reservation stays).
+        {
+            let take = old.take(4 * MB);
+            tokio::pin!(take);
+            tokio::select! {
+                () = &mut take => panic!("the old one got room it cannot have"),
+                () = waits(&b, young_id) => {}
+            }
+            // Still waiting (its future is alive): the young one is held back.
+            assert!(!young_task.is_finished(), "an older one waited");
+        }
+        // The turn lasts 10 s: only the old one's stopping can wake it sooner.
+        let young = tokio::time::timeout(Duration::from_secs(5), young_task)
             .await
             .expect("woken when the older one stopped waiting")
             .unwrap();
