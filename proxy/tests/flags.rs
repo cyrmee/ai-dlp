@@ -120,3 +120,22 @@ fn harness_build_requires_an_explicit_listener() {
     );
     assert!(stderr.contains("usage: ai-dlp proxy"), "{stderr}");
 }
+
+/// The socket-table override of the account tests is compiled into test harness builds
+/// only: its name is in that binary, and nowhere in a packaged one.
+#[test]
+fn packaged_build_has_no_proc_net_override() {
+    let name = b"AIDLP_TEST_PROC_NET";
+    let has = |bin: &Path| {
+        let bytes = std::fs::read(bin).unwrap();
+        bytes.windows(name.len()).any(|w| w == name)
+    };
+    assert!(
+        has(&build("ai-dlp-harness", &["--features", "test-harness"])),
+        "the harness build lost the override (this test would prove nothing)"
+    );
+    assert!(
+        !has(&packaged_binary()),
+        "a packaged build reads AIDLP_TEST_PROC_NET"
+    );
+}

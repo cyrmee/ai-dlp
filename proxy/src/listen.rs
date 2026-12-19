@@ -320,9 +320,8 @@ pub(crate) mod transparent {
     /// proxy's own listeners, or that nothing redirected, is closed: serving it would
     /// connect the proxy to itself, over and over.
     async fn serve(conn: TcpStream, shared: &Arc<Shared>) {
-        let peer = conn
-            .peer_addr()
-            .map_or_else(|_| "?".into(), |a| a.to_string());
+        let client = conn.peer_addr().ok();
+        let peer = client.map_or_else(|| "?".into(), |a| a.to_string());
         let (dest, redirected) = match destination_or_local(&conn) {
             Ok(found) => found,
             Err(e) => {
@@ -348,7 +347,7 @@ pub(crate) mod transparent {
             host: dest.ip().to_string(),
             port: dest.port(),
         };
-        handle(conn, Vec::new(), dest, shared).await
+        handle(conn, Vec::new(), dest, client, shared).await
     }
 }
 
@@ -358,13 +357,14 @@ pub(crate) async fn handle<C>(
     mut conn: C,
     mut already_read: Vec<u8>,
     dest: Destination,
+    peer: Option<SocketAddr>,
     shared: &Arc<Shared>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hello = match clienthello::peek(&mut conn, &mut already_read).await {
         Ok(Peek::Hello(hello)) => hello,
-        Ok(Peek::NotTls) => return not_tls(conn, already_read, dest, shared).await,
+        Ok(Peek::NotTls) => return not_tls(conn, already_read, dest, peer, shared).await,
         // mitmproxy's TLS layer refuses a hello it cannot parse ("Cannot parse
         // ClientHello") before the addon is asked: closed, whatever the destination.
         Ok(Peek::Malformed(why)) => {
@@ -380,12 +380,30 @@ pub(crate) async fn handle<C>(
     match decision::decide(&hello, &lists, known) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
         Decision::Relay => {
-            intercept::intercept(conn, already_read, dest, hello.sni, false, shared.clone()).await
+            intercept::intercept(
+                conn,
+                already_read,
+                dest,
+                peer,
+                hello.sni,
+                false,
+                shared.clone(),
+            )
+            .await
         }
         Decision::Inspect => {
             // 0.6.0 learns the destination of every connection to a listed name.
             shared.addresses.learn(&dest.host);
-            intercept::intercept(conn, already_read, dest, hello.sni, false, shared.clone()).await
+            intercept::intercept(
+                conn,
+                already_read,
+                dest,
+                peer,
+                hello.sni,
+                false,
+                shared.clone(),
+            )
+            .await
         }
         Decision::Forced { ech } => {
             // 0.6.0's journal line (core/ai_dlp.py `tls_clienthello`).
@@ -399,7 +417,7 @@ pub(crate) async fn handle<C>(
                 dest.host
             ));
             let sni = hello.sni.filter(|s| !s.is_empty());
-            intercept::intercept(conn, already_read, dest, sni, true, shared.clone()).await
+            intercept::intercept(conn, already_read, dest, peer, sni, true, shared.clone()).await
         }
     }
 }
@@ -417,8 +435,13 @@ const CLASSIFY_BYTES: usize = 1024;
 /// - other bytes to a destination named in the lists, or to a known AI address, are
 ///   closed: nothing for it passes uninspected;
 /// - anything else is passed through as raw bytes, as 0.6.0 does.
-async fn not_tls<C>(mut conn: C, mut seen: Vec<u8>, dest: Destination, shared: &Arc<Shared>)
-where
+async fn not_tls<C>(
+    mut conn: C,
+    mut seen: Vec<u8>,
+    dest: Destination,
+    peer: Option<SocketAddr>,
+    shared: &Arc<Shared>,
+) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use tokio::io::AsyncReadExt;
@@ -437,7 +460,7 @@ where
         return;
     }
     if !clienthello::is_raw_tcp(&seen) {
-        return intercept::serve_plain(conn, seen, dest, shared.clone()).await;
+        return intercept::serve_plain(conn, seen, dest, peer, shared.clone()).await;
     }
     let lists = shared.domains.current().await;
     if lists.inspected(Some(&dest.host)) || lists.relayed(Some(&dest.host)) {
@@ -565,6 +588,7 @@ pub(crate) mod connect {
         let Some((head, rest)) = read_head(&mut conn).await else {
             return;
         };
+        let conn_peer = conn.peer_addr().ok();
         let answer: &[u8] = match parse_connect(&head) {
             Ok(dest) => {
                 if conn
@@ -574,7 +598,7 @@ pub(crate) mod connect {
                 {
                     return;
                 }
-                return handle(conn, rest, dest, shared).await;
+                return handle(conn, rest, dest, conn_peer, shared).await;
             }
             Err(Refused::Method) => {
                 b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

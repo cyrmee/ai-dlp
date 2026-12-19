@@ -64,6 +64,11 @@ pub(crate) struct Conn {
     /// Intercepted only because the destination is a known AI address (no name, or ECH):
     /// every request on it is inspected, whatever its Host (R-2.18).
     pub forced: bool,
+    /// The client's address, as the listener accepted it (None when the socket could not
+    /// say).
+    pub peer: Option<std::net::SocketAddr>,
+    /// The account that opened the connection, once looked up (crate::account).
+    pub uid: tokio::sync::OnceCell<Option<u32>>,
 }
 
 /// Serves the client's requests on `io` until the connection ends.
@@ -179,9 +184,14 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         }
     };
     held.read_whole();
+    // 0.6.0's `_may_store`: the event names the sending port for the installer's account.
+    let port = match conn.peer {
+        Some(peer) if shared.accounts.may_store(conn).await => Some(peer.port()),
+        _ => None,
+    };
     let outcome = shared
         .scanner
-        .inspect(scan_input(&parts, raw, place, host))
+        .inspect(scan_input(&parts, raw, place, host, port))
         .await;
     // The scan has ended: its body's bytes go back to the budget.
     drop(held);
@@ -283,7 +293,13 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<u8>> {
 /// What the scan of an inspected request is given: its body and, from its head, the
 /// content-encoding, content-type, the echo header (and in a test harness build the fault
 /// header), and what the log and the event name.
-fn scan_input(parts: &Parts, raw: Bytes, place: String, host: String) -> scan::Inspected {
+fn scan_input(
+    parts: &Parts,
+    raw: Bytes,
+    place: String,
+    host: String,
+    port: Option<u16>,
+) -> scan::Inspected {
     scan::Inspected {
         raw,
         content_encoding: joined(&parts.headers, &header::CONTENT_ENCODING),
@@ -300,6 +316,7 @@ fn scan_input(parts: &Parts, raw: Bytes, place: String, host: String) -> scan::I
         host,
         method: parts.method.as_str().to_string(),
         path: parts.uri.path().to_string(),
+        port,
     }
 }
 
@@ -641,6 +658,7 @@ mod tests {
                 Bytes::from(body.clone()),
                 "api.anthropic.com /v1/messages".into(),
                 "api.anthropic.com".into(),
+                None,
             );
             let outcome =
                 tokio::time::timeout(std::time::Duration::from_secs(60), scanner.inspect(input))

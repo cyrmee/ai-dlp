@@ -65,6 +65,17 @@ pub struct Config {
     /// `AI_DLP_MAX_CONNECTIONS` (new in the Rust proxy; mitmproxy has no cap), default 4096:
     /// the most client connections open at once, over all listeners.
     pub max_connections: usize,
+    /// `AI_DLP_REQUESTS_UID` (REQUESTS_UID), set by the installer: the one account whose
+    /// requests are stored and named in events (by the sending port). None: unset, empty or
+    /// negative (0.6.0's -1), so no account is.
+    pub requests_uid: Option<u32>,
+    /// `AI_DLP_KEEP_REQUESTS` (KEEP_REQUESTS), default 0: how many stored copies to keep;
+    /// 0 (or less) stores none.
+    pub keep_requests: u64,
+    /// The folder holding `tcp` and `tcp6`, the socket tables the sending account is read
+    /// from: `/proc/net`. A test harness build reads `AIDLP_TEST_PROC_NET` instead, when
+    /// set, so a test can map its socket to a chosen uid.
+    pub proc_net: PathBuf,
     /// An extra CA the upstream connections trust (`--trust-upstream-ca`): the e2e fake
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
@@ -78,6 +89,9 @@ pub enum ConfigError {
     Confdir { path: PathBuf, why: String },
     /// `AI_DLP_MAX_CONNECTIONS` is not a whole number from 1 on.
     MaxConnections(String),
+    /// `AI_DLP_REQUESTS_UID` or `AI_DLP_KEEP_REQUESTS` is not a whole number (0.6.0 fails
+    /// to start on it, too).
+    Number { name: &'static str, value: String },
 }
 
 impl fmt::Display for ConfigError {
@@ -90,6 +104,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "AI_DLP_MAX_CONNECTIONS={v}: expected a whole number from 1 on"
             ),
+            ConfigError::Number { name, value } => {
+                write!(f, "{name}={value}: expected a whole number")
+            }
         }
     }
 }
@@ -156,8 +173,13 @@ impl Config {
                 .filter(|&n| n >= 1)
                 .ok_or_else(|| ConfigError::MaxConnections(v.to_string_lossy().into_owned()))?,
         };
+        let requests_uid = whole("AI_DLP_REQUESTS_UID", -1, &var)?;
+        let keep_requests = whole("AI_DLP_KEEP_REQUESTS", 0, &var)?;
         Ok(Config {
             max_connections,
+            requests_uid: u32::try_from(requests_uid).ok(),
+            keep_requests: u64::try_from(keep_requests).unwrap_or(0),
+            proc_net: proc_net(&var),
             confdir,
             allow_file: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
@@ -176,6 +198,37 @@ impl Config {
             extra_upstream_ca: None,
         })
     }
+}
+
+/// `int(os.environ.get(name, default) or default)`: unset or empty is the default.
+fn whole(
+    name: &'static str,
+    default: i64,
+    var: &impl Fn(&str) -> Option<OsString>,
+) -> Result<i64, ConfigError> {
+    match var(name) {
+        None => Ok(default),
+        Some(v) if v.is_empty() => Ok(default),
+        Some(v) => v
+            .to_str()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .ok_or_else(|| ConfigError::Number {
+                name,
+                value: v.to_string_lossy().into_owned(),
+            }),
+    }
+}
+
+/// `/proc/net`; in a test harness build, `AIDLP_TEST_PROC_NET` when set.
+fn proc_net(var: &impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    // Compiled only into test harness builds: a packaged build has no such variable.
+    #[cfg(feature = "test-harness")]
+    if let Some(dir) = var("AIDLP_TEST_PROC_NET").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    #[cfg(not(feature = "test-harness"))]
+    let _ = var;
+    PathBuf::from("/proc/net")
 }
 
 /// `WORKER_TIMEOUT`; in a test harness build, `AIDLP_TEST_WORKER_TIMEOUT` seconds when it
@@ -341,5 +394,52 @@ mod tests {
         let missing = std::env::temp_dir().join("aidlp-proxy-no-such-confdir");
         let err = Config::from_vars(missing.clone(), vars(&[])).unwrap_err();
         assert!(err.to_string().contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn requests_uid_and_keep_requests_follow_0_6_0() {
+        let c = Config::from_vars(confdir(), vars(&[])).unwrap();
+        assert_eq!((c.requests_uid, c.keep_requests), (None, 0));
+        let c = Config::from_vars(
+            confdir(),
+            vars(&[
+                ("AI_DLP_REQUESTS_UID", "1000"),
+                ("AI_DLP_KEEP_REQUESTS", "50"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((c.requests_uid, c.keep_requests), (Some(1000), 50));
+        // empty is the default; a negative uid is "no account"; so is a negative count
+        let c = Config::from_vars(
+            confdir(),
+            vars(&[("AI_DLP_REQUESTS_UID", ""), ("AI_DLP_KEEP_REQUESTS", "-3")]),
+        )
+        .unwrap();
+        assert_eq!((c.requests_uid, c.keep_requests), (None, 0));
+        let c = Config::from_vars(confdir(), vars(&[("AI_DLP_REQUESTS_UID", "-1")])).unwrap();
+        assert_eq!(c.requests_uid, None);
+        let c = Config::from_vars(confdir(), vars(&[("AI_DLP_REQUESTS_UID", "0")])).unwrap();
+        assert_eq!(c.requests_uid, Some(0));
+        for name in ["AI_DLP_REQUESTS_UID", "AI_DLP_KEEP_REQUESTS"] {
+            let err = Config::from_vars(confdir(), vars(&[(name, "me")])).unwrap_err();
+            assert!(err.to_string().contains(name));
+        }
+    }
+
+    /// A packaged build ignores `AIDLP_TEST_PROC_NET`: the tables are /proc/net's.
+    #[cfg(not(feature = "test-harness"))]
+    #[test]
+    fn packaged_build_ignores_the_proc_net_override() {
+        let c = Config::from_vars(confdir(), vars(&[("AIDLP_TEST_PROC_NET", "/fake")])).unwrap();
+        assert_eq!(c.proc_net, PathBuf::from("/proc/net"));
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[test]
+    fn harness_build_reads_the_proc_net_override() {
+        let c = Config::from_vars(confdir(), vars(&[])).unwrap();
+        assert_eq!(c.proc_net, PathBuf::from("/proc/net"));
+        let c = Config::from_vars(confdir(), vars(&[("AIDLP_TEST_PROC_NET", "/fake")])).unwrap();
+        assert_eq!(c.proc_net, PathBuf::from("/fake"));
     }
 }

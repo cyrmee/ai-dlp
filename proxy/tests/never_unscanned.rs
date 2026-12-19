@@ -236,7 +236,25 @@ mod harness {
 
         /// A connection through `child` to the upstream, as `api.anthropic.com`.
         pub async fn connect(&self, child: &Child, h2: bool) -> Result<Sender, String> {
+            Ok(self.connect_local(child, h2).await?.0)
+        }
+
+        /// As `connect`, with the client socket's own address (the proxy's `peer`).
+        pub async fn connect_local(
+            &self,
+            child: &Child,
+            h2: bool,
+        ) -> Result<(Sender, SocketAddr), String> {
             let tls = self.tls(child, h2).await?;
+            let local = tls.get_ref().0.local_addr().map_err(|e| e.to_string())?;
+            self.sender(tls, h2).await.map(|s| (s, local))
+        }
+
+        async fn sender(
+            &self,
+            tls: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+            h2: bool,
+        ) -> Result<Sender, String> {
             let io = TokioIo::new(tls);
             Ok(if h2 {
                 let (sender, conn) =
@@ -1533,5 +1551,153 @@ mod paths {
         for other in [&b""[..], b"x", b"Decline", b"panic "] {
             assert_eq!(proxy::test_fault(other), None);
         }
+    }
+}
+
+/// Account attribution (phase 3, Task 1): the event names the sending port exactly when the
+/// request is the installer's (`AI_DLP_REQUESTS_UID`, with copies kept). Through the CONNECT
+/// front-end the client's socket points at the proxy, so the real socket tables cannot give
+/// a uid; the proxy reads synthetic ones (`AIDLP_TEST_PROC_NET`, test harness builds only)
+/// that map the test's socket to a chosen uid.
+#[cfg(feature = "test-harness")]
+mod account {
+    use super::harness::*;
+    use std::net::SocketAddr;
+
+    /// `/proc/net/tcp` text with one established row for `local` -> `remote` owned by `uid`.
+    fn table(local: SocketAddr, remote: SocketAddr, uid: u32) -> String {
+        let hex = |a: SocketAddr| {
+            let std::net::IpAddr::V4(ip) = a.ip() else {
+                panic!("IPv4 only")
+            };
+            format!("{:08X}:{:04X}", u32::from_le_bytes(ip.octets()), a.port())
+        };
+        format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  \
+             timeout inode\n   0: {} {} 01 00000000:00000000 00:00000000 00000000  {uid}        \
+             0 4242 1 0000000000000000 100 0 0 10 0\n",
+            hex(local),
+            hex(remote)
+        )
+    }
+
+    /// The folder `AIDLP_TEST_PROC_NET` names.
+    fn proc_net(w: &World) -> std::path::PathBuf {
+        let dir = w.dir.join("proc-net");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_row(w: &World, local: SocketAddr, uid: Option<u32>) {
+        let text = match uid {
+            Some(uid) => table(local, w.upstream.addr, uid),
+            None => table("127.0.0.1:1".parse().unwrap(), w.upstream.addr, 1),
+        };
+        std::fs::write(proc_net(w).join("tcp"), text).unwrap();
+    }
+
+    /// Sends one request on a connection whose socket the table gives to `uid`, and returns
+    /// the client's port and the event line.
+    async fn event_for(
+        env: &[(&str, &str)],
+        name: &str,
+        uid: Option<u32>,
+    ) -> (u16, String, World, Child) {
+        let w = World::new(name, "");
+        let procdir = proc_net(&w);
+        let mut vars = vec![("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap())];
+        vars.extend_from_slice(env);
+        let child = w.proxy(&vars);
+        let (sender, local) = w.connect_local(&child, false).await.unwrap();
+        set_row(&w, local, uid);
+        let key = aws_key();
+        let (status, _) = sender
+            .send("/own", &message_with(&format!("use {key} now")), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/own", &key);
+        let events = events_for(&w, "/own");
+        assert_eq!(events.len(), 1, "{events:?}");
+        (local.port(), events[0].clone(), w, child)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_installers_request_names_its_port_last() {
+        let env = [
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", "50"),
+        ];
+        let (port, event, _w, _c) = event_for(&env, "acct-own", Some(4242)).await;
+        assert!(event.ends_with(&format!(", \"port\": {port}}}")), "{event}");
+        // No store yet in this task: no id.
+        assert!(!event.contains("\"id\""), "{event}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_account_an_unknown_one_or_no_installer_has_no_port() {
+        let env = [
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", "50"),
+        ];
+        // Another account's.
+        let (_, event, _w, _c) = event_for(&env, "acct-other", Some(1000)).await;
+        assert!(
+            !event.contains("\"port\"") && !event.contains("\"id\""),
+            "{event}"
+        );
+        // No entry for the socket: unknown, never another socket's uid.
+        let (_, event, _w, _c) = event_for(&env, "acct-gone", None).await;
+        assert!(!event.contains("\"port\""), "{event}");
+        // Copies are not kept: not even the installer's request is named.
+        let env = [("AI_DLP_REQUESTS_UID", "4242")];
+        let (_, event, _w, _c) = event_for(&env, "acct-nokeep", Some(4242)).await;
+        assert!(!event.contains("\"port\""), "{event}");
+        // No installer's account set (phase 2's case): nothing changes.
+        let env = [("AI_DLP_KEEP_REQUESTS", "50")];
+        let (_, event, _w, _c) = event_for(&env, "acct-noinstaller", Some(4242)).await;
+        assert!(!event.contains("\"port\""), "{event}");
+        // uid 0 is a valid installer account, and unset is not 0.
+        let env = [("AI_DLP_REQUESTS_UID", "0"), ("AI_DLP_KEEP_REQUESTS", "50")];
+        let (port, event, _w, _c) = event_for(&env, "acct-root", Some(0)).await;
+        assert!(event.ends_with(&format!(", \"port\": {port}}}")), "{event}");
+    }
+
+    /// The table is read once per connection: the second request is attributed as the
+    /// first was even after the row is gone, and a new connection finds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_account_is_looked_up_once_per_connection() {
+        let w = World::new("acct-once", "");
+        let procdir = proc_net(&w);
+        let child = w.proxy(&[
+            ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", "50"),
+        ]);
+        let (sender, local) = w.connect_local(&child, false).await.unwrap();
+        set_row(&w, local, Some(4242));
+        for path in ["/one", "/two"] {
+            let (status, _) = sender
+                .send(path, &message_with("no secret here"), &[])
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+            if path == "/one" {
+                set_row(&w, local, None);
+            }
+        }
+        for path in ["/one", "/two"] {
+            let events = events_for(&w, path);
+            assert!(
+                events[0].ends_with(&format!(", \"port\": {}}}", local.port())),
+                "{path}: {events:?}"
+            );
+        }
+        let (other, _) = w.connect_local(&child, false).await.unwrap();
+        other
+            .send("/three", &message_with("no secret here"), &[])
+            .await
+            .unwrap();
+        assert!(!events_for(&w, "/three")[0].contains("\"port\""));
     }
 }

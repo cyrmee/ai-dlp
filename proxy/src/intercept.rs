@@ -16,6 +16,7 @@ use rustls::ServerConfig;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -35,6 +36,7 @@ pub(crate) async fn intercept<C>(
     conn: C,
     already_read: Vec<u8>,
     dest: Destination,
+    peer: Option<SocketAddr>,
     sni: Option<String>,
     forced: bool,
     shared: Arc<Shared>,
@@ -83,6 +85,8 @@ pub(crate) async fn intercept<C>(
         tls: true,
         no_sni,
         forced,
+        peer,
+        uid: tokio::sync::OnceCell::new(),
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
@@ -95,6 +99,7 @@ pub(crate) async fn serve_plain<C>(
     conn: C,
     already_read: Vec<u8>,
     dest: Destination,
+    peer: Option<SocketAddr>,
     shared: Arc<Shared>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -108,6 +113,8 @@ pub(crate) async fn serve_plain<C>(
         tls: false,
         no_sni: true,
         forced: false,
+        peer,
+        uid: tokio::sync::OnceCell::new(),
     });
     let served = idle::until_idle(http::serve(io, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;

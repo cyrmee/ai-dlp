@@ -7,6 +7,7 @@
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
+mod account;
 mod addresses;
 mod admission;
 mod attachments;
@@ -67,6 +68,8 @@ pub(crate) struct Shared {
     /// Places under the connection cap (`AI_DLP_MAX_CONNECTIONS`): an accept loop takes
     /// one before it accepts, and the connection holds it until its task ends.
     pub places: Arc<tokio::sync::Semaphore>,
+    /// Which account sent a request, and whose are stored.
+    pub accounts: account::Accounts,
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
@@ -180,6 +183,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         upstream,
         scanner,
         places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+        accounts: account::Accounts::new(&config),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;

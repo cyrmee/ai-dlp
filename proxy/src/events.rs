@@ -7,8 +7,8 @@
 //! `path` (without its query, 200), `bytes` (the decoded body's length), then, only when
 //! there is something to say: `notes` (at most 20, 200 characters each), `rules` (rule name
 //! to count, never a value), `test` (`true` on an echo request) and `attachments` (at most
-//! 50). Not written here: `id` (stored requests) and `port` (the sending account), which
-//! belong to the per-account tier (phase 3), and `reason` (certificate refusals).
+//! 50), and last `port` (the sending port, for the installer's account only). `id` (the
+//! stored copy) comes after `bytes`. Not written here: `reason` (certificate refusals).
 //!
 //! A line never holds a value from the request: the notes are the engine's, which name
 //! rules and counts, and the rules are rule names.
@@ -38,6 +38,12 @@ pub(crate) struct Event<'a> {
     /// The request asked for the echo answer.
     pub test: bool,
     pub attachments: &'a [Attachment],
+    /// The stored copy's id (`id`): the installer's account's requests only, once they are
+    /// stored.
+    pub id: Option<&'a str>,
+    /// The sending port (`port`): the installer's account's requests only, so the widget
+    /// can name the app. Never for another account's, or an unknown one.
+    pub port: Option<u16>,
 }
 
 /// The events file.
@@ -100,6 +106,10 @@ fn line(e: &Event, time: u128) -> Vec<u8> {
     out.extend_from_slice(b", \"path\": ");
     string(&mut out, e.path.as_bytes(), 200);
     out.extend_from_slice(format!(", \"bytes\": {}", e.size).as_bytes());
+    if let Some(id) = e.id.filter(|id| !id.is_empty()) {
+        out.extend_from_slice(b", \"id\": ");
+        string(&mut out, id.as_bytes(), usize::MAX);
+    }
     if !e.notes.is_empty() {
         out.extend_from_slice(b", \"notes\": [");
         for (i, note) in e.notes.iter().take(20).enumerate() {
@@ -145,6 +155,10 @@ fn line(e: &Event, time: u128) -> Vec<u8> {
             out.push(b'}');
         }
         out.push(b']');
+    }
+    // `if client_port:` (0 is no port).
+    if let Some(port) = e.port.filter(|&p| p != 0) {
+        out.extend_from_slice(format!(", \"port\": {port}").as_bytes());
     }
     out.extend_from_slice(b"}\n");
     out
@@ -223,6 +237,8 @@ mod tests {
             counts,
             test: false,
             attachments: &[],
+            id: None,
+            port: None,
         }
     }
 
@@ -259,6 +275,38 @@ mod tests {
              \"method\": \"POST\", \"path\": \"/v1/messages\", \"bytes\": 42, \
              \"notes\": [\"a \\\"note\\\"\"], \"test\": true, \
              \"attachments\": [{\"kind\": \"image\", \"bytes\": 6}]}\n"
+        );
+    }
+
+    /// `id` follows `bytes`, `port` is last; neither is written when absent (or 0).
+    #[test]
+    fn id_and_port_are_where_0_6_0_puts_them() {
+        let mut counts = Counts::new();
+        counts.insert("email".into(), 1);
+        let mut e = event(&counts, &[]);
+        e.id = Some("1700000000123-ab12cd");
+        e.port = Some(40000);
+        e.test = true;
+        assert_eq!(
+            String::from_utf8(line(&e, 5)).unwrap(),
+            "{\"time\": 5, \"action\": \"redacted\", \"host\": \"api.anthropic.com\", \
+             \"method\": \"POST\", \"path\": \"/v1/messages\", \"bytes\": 42, \
+             \"id\": \"1700000000123-ab12cd\", \"rules\": {\"email\": 1}, \"test\": true, \
+             \"port\": 40000}\n"
+        );
+        e.id = Some("");
+        e.port = Some(0);
+        let got = String::from_utf8(line(&e, 5)).unwrap();
+        assert!(
+            !got.contains("\"id\"") && !got.contains("\"port\""),
+            "{got}"
+        );
+        e.id = None;
+        e.port = None;
+        let got = String::from_utf8(line(&e, 5)).unwrap();
+        assert!(
+            !got.contains("\"id\"") && !got.contains("\"port\""),
+            "{got}"
         );
     }
 

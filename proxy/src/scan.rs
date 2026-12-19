@@ -147,6 +147,9 @@ struct Record {
     notes: Vec<Vec<u8>>,
     test: bool,
     attachments: Vec<Attachment>,
+    /// The event names the sending port when the request is the installer's. False for the
+    /// undecodable path, whose 0.6.0 event never does.
+    named: bool,
 }
 
 /// An outcome and the event that records it, if the request is one 0.6.0 records. A
@@ -518,6 +521,8 @@ impl Scanner {
             counts: &counts,
             test: req.echo,
             attachments: &[],
+            id: None,
+            port: req.port,
         });
     }
 
@@ -590,6 +595,7 @@ impl Scanner {
                     },
                     test: req.echo,
                     attachments: Vec::new(),
+                    named: true,
                 };
                 (unscannable_outcome(req.echo), Some(record))
             });
@@ -607,6 +613,8 @@ impl Scanner {
                 counts: &r.counts,
                 test: r.test,
                 attachments: &r.attachments,
+                id: None,
+                port: if r.named { req.port } else { None },
             });
         }
         outcome
@@ -665,6 +673,7 @@ impl Scanner {
                     notes: vec![note.into_bytes()],
                     test: req.echo,
                     attachments: Vec::new(),
+                    named: true,
                 };
                 return (unscannable_outcome(req.echo), Some(record));
             }
@@ -732,6 +741,7 @@ impl Scanner {
             notes: reply.notes.clone(),
             test: req.echo,
             attachments: self.attachments.find(content, &req.content_type),
+            named: true,
         }
     }
 
@@ -858,6 +868,7 @@ impl Scanner {
             ],
             test: req.echo,
             attachments: Vec::new(),
+            named: true,
         };
         (unscannable_outcome(req.echo), Some(record))
     }
@@ -908,6 +919,7 @@ impl Scanner {
             notes: vec![note],
             test: false,
             attachments: Vec::new(),
+            named: false,
         };
         (removed_or_raw(req, !found.is_empty()), Some(record))
     }
@@ -1193,6 +1205,9 @@ pub(crate) struct Inspected {
     pub host: String,
     pub method: String,
     pub path: String,
+    /// The sending port, when the request is the installer's (0.6.0's `client_port`): the
+    /// event names it so the widget can name the app.
+    pub port: Option<u16>,
 }
 
 /// What becomes of an inspected request.
