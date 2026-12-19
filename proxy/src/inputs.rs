@@ -131,6 +131,12 @@ impl Inputs {
         }
     }
 
+    /// `MARKER_LABELS` as it is now, sorted.
+    pub fn labels(&self) -> Vec<String> {
+        let all = self.labels.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().cloned().collect()
+    }
+
     /// `MARKER_LABELS.update(reply["labels"])`.
     pub fn add_labels(&self, labels: &[String]) {
         let mut all = self.labels.lock().unwrap_or_else(|e| e.into_inner());

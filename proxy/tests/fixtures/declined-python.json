@@ -1,0 +1,1281 @@
+{
+ "about": "0.6.0's Python engine on the declined cases of proxy/tests/never_unscanned/declined.rs (CASES there: class, seed, parameter); written by scan/tests/declined_cases.py",
+ "python": "3.12.15",
+ "gitleaks": "version is set by build process",
+ "cases": [
+  {
+   "name": "deep-json-1",
+   "input_digest": "cc173fd2ace1afb7e329b7c99220503d4d4083aeb6584a2bb0f176143caf00fc",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 2,
+    "et-phone": 3,
+    "github-pat": 1,
+    "password-assignment": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "bb17af85ed33b5ab59416dc0b7d0fdb47d4f87001c6bd09bf6100da0e763bc26",
+     "at": 98,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "8b40ccc97819d4eeed4c4556c177241ab43a93866d6a5eeb794f4f76cd5814d4",
+     "at": 2603,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "adf6bb131d74e09651a763021d3fa3376c343a1d193ccdcdc84ca1e120421fdc",
+     "at": 10021,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "803c31891cdc37c45b4b9609f2b1461c0d4424bba054d77d098f3a4e240851f1",
+     "at": 4439,
+     "len": 23
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "a3889161f10fed98bbe336b7b720a9af7cb85fbcfe3f0fa28ec0f74dd3a7f79d",
+     "at": 13245,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "65d1282df65991e8e0e5f5b854e4f7327df08fa3cf79092cd1bdfd86973588e1",
+     "at": 6665,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "91177ba4852a696e591943be19980c730bc1ccbd9a039010cb3e1591d54d5400",
+     "at": 4426,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "b04265a9cf1879e99e59aa618ebd4968b3783af925813d6dfe8439b42bd53803",
+     "at": 56,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "f304f97441f0b2ac00b582a0b5b43dce7b906a4713e8ab38bddf2913b8214263",
+     "at": 5121,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "45ff1cddf0cadb0f58ba155b528cc9eec53ab46a7b69dea0f52b04237a7b74ab",
+     "at": 12470,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "deep-json-2",
+   "input_digest": "81232e3b8479ce0540b178273c74bcd7c42595ac0e9b4da0f5c28400618a214a",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 2,
+    "et-phone": 3,
+    "github-pat": 1,
+    "password-assignment": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "2e366a5056a1e44349e4778543fd19e8096ea07b61efcb94eefd0470ad0927d3",
+     "at": 98,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "c32da556035417548ee36c402271a1b68b32c3e2259e4c3f799dc190366a2356",
+     "at": 2603,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "a946980f682b9978717b366351397684a7c46bb0c7bc7b71610c8b3373d23da0",
+     "at": 10021,
+     "len": 28
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "e3987adf8b2a5825ce37f72cdad052292844e3eab5fe7a4cd8d53fb2cc385906",
+     "at": 16265,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "4442a34e1134f5375be92eefa04efc3569817290db244ac07c0754baa181c730",
+     "at": 8185,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "f15558d436f2501aae6526997dd63d919e879c37109cf3326861b85b31881eaa",
+     "at": 5439,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "bf4c0b83af1bf599c63667883c35dea0b16b4d385bb4cd87e87a3d47dda80d16",
+     "at": 56,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "0f9da7d1941a456bb6146ef4017cbea98907c934f066314795eef119e3244bee",
+     "at": 12470,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "c193e29ff9446e8d24e3a2d15c6c6345fc1113d1058a4cb34f277dfebba6a7dd",
+     "at": 5052,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "deep-json-3",
+   "input_digest": "9cc196b21ea0ebffbba966949a9339e7e984358842619fbff17423c6c01cdc04",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 3,
+    "et-phone": 4,
+    "generic-api-key": 1,
+    "github-pat": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "c39a97a773102eb5ef08a578b9ed20b229d2f8cb8ea439d2971efd4cc4fcfc16",
+     "at": 98,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "484810ad5b5529ef70a501f48489c69b9907e99088d9fb4acee31786aced6998",
+     "at": 10008,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "633e058de4188d27cc977f819061f14e7c2101b46356b9dfc5f22e90ec3bccb9",
+     "at": 17357,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "4cf3b36d191b67a74d7bb4850e10abf48d21f1e8cffa75426c9b5403cfe0c4ca",
+     "at": 2603,
+     "len": 28
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "65d20dacebef411ec360eb5b1888800bb060bf120166b84559ece512254ffe81",
+     "at": 22826,
+     "len": 20
+    },
+    {
+     "rule": "generic-api-key",
+     "fp": "9b91f83385e45330159266c90952e462f11aa8fa3992f3cd47a9243ac5d4b457",
+     "at": 11463,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "1163361c1734e00f4f3b1752c3a6f12f24a97d5d60a42c8549f01c1d405a6323",
+     "at": 7634,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "78ca402a78552d7a09617af2d95a9e58caa3274b81c8cc1bea5396acde5dfb8d",
+     "at": 5052,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "85c6332a4a0c118a160415e1688457add1a3e242f9c89977b4377c5e47437276",
+     "at": 19806,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "c002fa7a462a4a0266e0053497f21503cf7484f9d469aada4f515286fa70b406",
+     "at": 56,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "b42de22f47e688093dfda0e2b13b3be33f13e857b544012abed7909675fbc03a",
+     "at": 12470,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "deep-multipart-1",
+   "input_digest": "d647368843fccaf58da9dca34dc5ab4d1a072e22d9340f0047b4e9da9aff7ef2",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 8,
+    "email-address": 8,
+    "et-phone": 8,
+    "github-pat": 8,
+    "password-assignment": 8,
+    "url-password": 8
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "27da0a4cf6da40f9b164c50e12ebd9a30238919e54ad68b1a9a59e2950143b82",
+     "at": 11449,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "855642277bf19a46aeaf46439853012956e8dc277270ad8567dd014fbd913190",
+     "at": 17265,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "c1b978c8d7be310786324f182cfe28155ff4e41b83292a75b8326f0a73ec9e0f",
+     "at": 8590,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "6203f23853961bf845bb785b4a0992e5c86af549b4dd985408c99e25e7523317",
+     "at": 20201,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "2b3c405193bf12937d6e4de488736f1fef20be5ebf971be41f640e76c9373db6",
+     "at": 14329,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "65efe9a552c3a513691d0c81adb39a25d7408a03069e6acfed5ee14cef3a64fe",
+     "at": 5731,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "72386521fbcef55bd1ddc73763f78aa2af6083d36a7c9aa4f685532a5c8fbeec",
+     "at": 2872,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "b82dc12534a934b922c8be53fc899c53e6dfbcf2bd78ba7e81b9c33e2bdf2221",
+     "at": 47,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "5d81cae8f6a1894d8f3dffbc6ae7def1f260cd938bb0bac12ba3ed3ce72c1d2f",
+     "at": 21491,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "296f30c763de781dc38523f8fb433445b8f7ad85162cece9b17680fb5ac830e1",
+     "at": 4129,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "1bdcbc2900bfd001e1ed402be17d5e59789b3b46a639e08193de6ec7e68d9544",
+     "at": 15619,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "ff520eab428e17f5ddc952c0f58dbfd3d75ac9b260edd754d3b81e6a87bb581c",
+     "at": 6988,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "42aeb2c0e549e3d80a6d5d15d9402e9abac7c4d2b7e371a4381b051b7c2b7a99",
+     "at": 1271,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "4465af2de033869c874b238906c59697dce4d2f04c4f883e363ec0bac4eb1e69",
+     "at": 12706,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "b001156ce5a3cc9574542dcb0ce67da662db854f97c4b39d3bd4c7f3e25c6f00",
+     "at": 9847,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "ac35061bd980a9f8e1019491ba60162f416b1d54d40681c604cdba15f03ff110",
+     "at": 18555,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "935ab1a9605231d0fee64b2195b6f22bf599d21887ee50885e27c1738e28aca5",
+     "at": 868,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "de9ecbcaba158c54c4116a2d7cf9a6be1fbc225516e453c0101647d16822059b",
+     "at": 15194,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "562d358aef3f6bf3ad569704019a7735ec3e1d435d80afa09c674e467e8ff821",
+     "at": 12292,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "0befd50ff82c5d1cde51e50bf6ec0b576196e771dd2d3ca5c1a829a5478d3b1c",
+     "at": 21066,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "42f02898142293e28359fa84fa652141d49835a1c3995865a0082317fc9d824d",
+     "at": 3715,
+     "len": 23
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "8fbe52fee712f2fcbeae46ead0db88e9ec210f1c454f7f2390863efdfeeb5c7a",
+     "at": 2474,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "cef5469d64ad92f35476ad177e146891751251d5f20d9d9e07d12f03b5606b24",
+     "at": 11051,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "50e1cd19a6e9f74a3ab31d9073d98221a674ef3d552a408811cb646c826a2a0c",
+     "at": 16856,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "051b13ea7b027c8c75c0dde958b049d0d0e667f2ca4b1e21c40490c457733b13",
+     "at": 22059,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "5efe124b8bba185049f06c6c5346a541e3f60cbed7d1b881dbe67efc80108e3b",
+     "at": 19792,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "ee2c280fe3c2dcca7a9d73b71282aa0d2a418fa79811e9945cae2652401f0dfe",
+     "at": 13920,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "ed16422910fb858a4eb75f4089ca1705fff1a617acd0258e0a6a84bf180bcc0b",
+     "at": 8192,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "f626d96d9608028b92fd1791ae123bd1fe61ee43c8c0cd887cd0e29a215de145",
+     "at": 5333,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "492b41034a1a43ed39bf8beee598f752daae893a7dda18d83c6edf17d2a9f126",
+     "at": 457,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "c8f2ecbbd3c8468e2e6ec09e2666e7fbdca171899f3e34486736ac6157e919e0",
+     "at": 11870,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "64e021f6ee4eac94d5ccac9c5dad381c876e6a45f6d1c4ea1273d075a2a23ad7",
+     "at": 20633,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "be7718ba68fceb0f4c6914e227ee95dad049153b7a8157984f980d7a111b5047",
+     "at": 6152,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "3290f101fd0f35b2aeafcb7708068c5186fd0ce294b8d927d2dbccb25dabd7ff",
+     "at": 9011,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "03d9d605f5834d596b424922f0abf57d133fdd1ac204e68777552e71be5c50d4",
+     "at": 14761,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "eefd267c86d8b7d33d6ee20b68381dc283a9d6bb5ec297cf038a346b95761147",
+     "at": 17697,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "1234c6fc82cf44c285cf081872f4d5362f9b38b6675be815ac82ea71059a06d2",
+     "at": 3293,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "082e024f56f3738b379d09ca9693b4ad2d44936d0dc404a3c83a830196921437",
+     "at": 3702,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "5024c122b124fb31162d682dce57fa8de508bb2c86056c27aae01182a18f5b9c",
+     "at": 855,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "346b8fd1139f2f3722a77f7cfd59945643de99b8ccc510629b1877d21d390b1d",
+     "at": 6561,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "d97765ab57304a2904e956cbcb0162f4a385e233ce7c5c37a738b55d846ecf84",
+     "at": 12279,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "75cbcf89ba19d41e35ba2753b6c2c3ba9a22f4939dfa6aef6b1de5957859fd4b",
+     "at": 15181,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "58bdb608c6a5176a7efa7b0952464cb90edec62644f40e4f7a860dc8121a1582",
+     "at": 18117,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "384604825d65f53d68bd04d5fcdf02da3439f8bc40ae1052b8c037c4e3d7afc8",
+     "at": 9420,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "5bd74a8dcc1f8c514efc2547574ee5c98476da49fcd9988a2c452a208be4eb9b",
+     "at": 21053,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "278b663c6f3fdcfbe7326211cc09f2b8da23e9dbe4bfa3d4df84efeb220d270d",
+     "at": 13108,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "4fdd55afa631b7e0513d9c0666df2cefc26207c15ec1659f62d38f6a2db56463",
+     "at": 16032,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "346c5b05e5ddb70eb5e610043fd6b4b59c2f84fea612b66d9bf10b99818bc40f",
+     "at": 7390,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "82b80e3bece244f4bc2b86ba651966457960d276df85050eed9ba0ed0d476c56",
+     "at": 4531,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "f7dfd1227aa0d6b3cab7348912e5b7acc159d549f3d364c478f326b5ad8fcfdd",
+     "at": 18968,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "697aefb7778514261ca3a117c35e14639ed31ef01ed846597412a23435f44805",
+     "at": 21904,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "8ef4e71ce96557b27646b72bc776f95207ecdc126e94a3e241c18bf70900c974",
+     "at": 1672,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "91a81d867ae2e06a559301d1f26e9d5b8a2541303d2ebbbf426ed000f2260281",
+     "at": 10249,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "deep-multipart-2",
+   "input_digest": "e15607ef3f26e40179b392b9d3641ef437dd4251242875c3d513352d7a8ce16b",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 1,
+    "et-phone": 1,
+    "github-pat": 2,
+    "password-assignment": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "470f04111574e7f38a96237361d28acbfd67a6cdb7567927bce1b4a67066f84e",
+     "at": 8590,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "0124539fa902db752b1708a30282c4c5b8bcc65a359a7257e0148f255f0bfc16",
+     "at": 11449,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "92ec99e6d95d1a69419428161da8415f74b7039a1faa28e78d6b8f6bcb53806e",
+     "at": 17265,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "428fcb9dd65251d88d3eb8c9cd7e218085a8301892a7a3e20d066f0db331d132",
+     "at": 26073,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "b51f490d17cf9ac99e263bc7a5f6421d1364aa75ed295212683159235ad1545a",
+     "at": 2872,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "98c6d0c90e55d0cf87ccf33cf0d808bd52549c22a5e950af97b39ccd66a18da0",
+     "at": 20201,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "89a3188e74645fdce8112d248c03882c151bce489b0244fdf897c6f8ddc99633",
+     "at": 23137,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "324c96f779c308e750fc987a4e2924c9a28d3dd52df4e802c84fbd7c4a1a89f9",
+     "at": 5731,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "877d9b731ccab9af2a622b6ed35b4ea845dba8b7062f84f55b5a3bdb04e83aad",
+     "at": 14329,
+     "len": 40
+    },
+    {
+     "rule": "github-pat",
+     "fp": "6f045e528212fd4a1178a50f9be95a5c570edcc7bca4af2eec64d963c6f943ec",
+     "at": 47,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "be4ae1ea7b2126a2ce7871d26ff2a3c6b7d4e9f151c313e5a6c2e14675fa6006",
+     "at": 6988,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "78425e3372fec2eddaed2c1c1f3b7edce585952e44072d50cd21b61bd97e0d54",
+     "at": 15619,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "50d90f5195bb72ae9536fca42d3a2a7644ab74360d6005a63cb8d9b3fcd409f4",
+     "at": 4129,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "30a29891ee61bdb94054de97655ea7db2a37125d823b9872a7f13cfddda73ce1",
+     "at": 9847,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "ba806584e697ddce68d5c264616f3129f570982739d6b907e6035498c71c5988",
+     "at": 1271,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "8296cb97a59d8dbf0aa4a301bfd0fb0d344eb83bcef604521fb8df7f82275223",
+     "at": 21491,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "c70babc75b64b8094ff6232bce7f011bbf0263b1da5a8415037b4145355ec87c",
+     "at": 27363,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "06a935efdb995b24faaeadfa50ce3af7197abf24c50dc307847c865d4048cab2",
+     "at": 24427,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "c2151893bca1b289e2bba0aefce69d84a882d78af2755a39d347fd3c1fa79185",
+     "at": 18555,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "a4a8d73a838ea5bdb2fc8a778a759763e8572679f1640018906c0e802926db3b",
+     "at": 12706,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "727e2f24ae021fad1bf15a99fe41203535c630ecfcda0ac3944e58dd2fbb76d9",
+     "at": 15194,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "c564400fa9936565c5e9b098d4fd95bacc8da09b588b386862d3c3e27b6fe7d4",
+     "at": 868,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "b92814e12df04d0b9ddbee474193edd3735d714608ee015e91c51a5a631a2ac0",
+     "at": 12292,
+     "len": 23
+    },
+    {
+     "rule": "email-address",
+     "fp": "f181947bc9bcbfb25c0e6b04dc1298a2d4fbf85be61ee4d71548c8c5e72d48bc",
+     "at": 6574,
+     "len": 23
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "b7f0e9b24c3dfea410bb74daeec651ee33c9008b36855cf53d86382268841e16",
+     "at": 5333,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "78cb237432d4aa681b29c3b67139102756920eaef433e03afdc1d5edd90b37e6",
+     "at": 27659,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "7921340ccdf1caa8ee6a20e55d28e3dde0bde53fd5c5bad092ef2c818e308b3b",
+     "at": 13920,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "2381f9e7ddbdb9d680b3ac008ed6e6ad2e380eb76155e72545fb8f8bbbac3181",
+     "at": 25664,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "d0a78b79ac938696f99e4355a59fd092a4ea1fe36fc88955805f94b10fb69555",
+     "at": 16856,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "6f1d42d059a01fcd688285e6cd7c504c0d3348996139817ccc806b84f0d29713",
+     "at": 19792,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "b85e3d73a2d9d356d8b91ddbcc25613eaa92c7e8e1c3eb73edac90fe81134a48",
+     "at": 11051,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "2857cc3eaee77c0164fbb9cc4f4939050b514ef93465241c09d88a83c4b0e7a1",
+     "at": 22728,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "fc31e764092621c86829cfbbf232f3be37e2fa29bf0c79b4df6ff6770f35431a",
+     "at": 2474,
+     "len": 20
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "c7e518765f0571efeafcad8e9cdc0c2c7fc291dad4d9bf750ef0155b172dbba1",
+     "at": 8192,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "fe0a87255681d555c67dcb9c70f0d7bfd1ac02cbcd817c30910be732dbfddbd3",
+     "at": 9011,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "71992b5f5c3dd1f71a743efe8eac38da0dad437ca88b5a7e9e50684a809def02",
+     "at": 11870,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "a9a90a742a6905a02346c7e93ce6353a2faf7c0905afe2ea7c491126de42777f",
+     "at": 14761,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "f2203ac0424eae348f1868e12e0a136cd22700f0bfe1c0fb00848d18058832b7",
+     "at": -1,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "a27c3192e01c27a04b5f7f6d77c5a24e7d449d5e05084445a13aede52dce7ae6",
+     "at": 6152,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "bcf78fba8cec3c72fd2243cf8b826a20a87e8bf8b4fe7d18abc21c6e0aed0067",
+     "at": 23569,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "cd6d3c8eeff75f783d69e85e68a28699735b29a60bade60a783926ffbeaca54c",
+     "at": 20633,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "947e5bf6d6cb574559a857da9ed29a3bd0fb94fea77dd002fc8c5249b0cd48d9",
+     "at": 3293,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "6d8f4067192da7e01e1299d39cf37e70a86341c9e84265550705da5fe7abf2bb",
+     "at": 457,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "e8812717ad6d3e17e9376904191f35e1012fd8815bc7086163ad17d8f0af1217",
+     "at": 26505,
+     "len": 16
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "484998b89f68a1262989ca2eb50fd9b508967f071c8ce7c69efc5ea34fac5abe",
+     "at": 17697,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "ecbc91180fea2687b0f2a5f591656eb0ce4dbd69767169a34f431dfdb46a3d76",
+     "at": 23989,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "ba0931a26ef645bc9cf9e64a269516e7d5165ffa2ca9d3ddc3f74b4ae52f79f8",
+     "at": 21053,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "8dd1a0c531694e554ccc5bc149faaa3d63ae8e7bafc37c131056bebbbc959ef7",
+     "at": 15181,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "6d30847ea4bdd821db8e5a7a7d8df4ab8f332983f91c0855f2394ac82dfcecae",
+     "at": 18117,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "ac16d461a1fd8b77f2a654d74de534338ddf590916cac0dfa33b09363b372168",
+     "at": 855,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "46e2c215139edf195ee26c1f2e1e28eabe8f786eb4b72608c0eb87051c490907",
+     "at": 12279,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "3b1c03720478a6ddeea85d66736c279ab6922341a054cfec15d2157886fbfe50",
+     "at": 26925,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "ab808dbedd443aa862a55aac75b674a5ff3f5b15183aec9ea7ab0f32a654493a",
+     "at": 3702,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "50bd8efff11a98450f311d2909a9413f1bb3d81be1155dcb6832bc3e20aa945a",
+     "at": 9420,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "213b9b92fb76ea7fbb71e6d105c71a5d7e1430545c69a414f1570f6f209e12b1",
+     "at": 6561,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "7e14d45f184c44b94af0b50d6e82e04215505012a2a2f17ed2f5dce825cb0c54",
+     "at": 1672,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "b6b153b6756079890130fb311df39e9e0d32ce95f1925a7b4531f7112e4ac92d",
+     "at": 18968,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "1d71bf47aaa662a56a25c61e93c3f8b4939e9ee4b1708363f5e1967a3d216d11",
+     "at": 21904,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "3d2d48a362bf1097177586773b2c7a4ed9c93d95415b59170fb8193f5bc0ae8d",
+     "at": 10249,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "c746c56f579325bcfcfbc42824294909136bcacebc7ed4032b60c393f806c1c7",
+     "at": 24840,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "728d02813100b91eb055734554200b203852fe169ac7ba21421a68ab7c367c50",
+     "at": 4531,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "41d3e882f791be7e3c6d8986568cdef5288ff312e7fc6e18465ad298c4963759",
+     "at": 16032,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "9244ad213c984a0aa670b7e07114836541e569c709f83f6a95f98e8c972bfa8d",
+     "at": 7390,
+     "len": 13
+    },
+    {
+     "rule": "et-phone",
+     "fp": "98d928a135561e4acc6089fa757165aa4870627382200cdb8be0c17ee533cc6a",
+     "at": 13108,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "content-type-1",
+   "input_digest": "7be6893da274ee7af4a0481ac5940d96bcb08066ce1b405c18413296fdd10bd5",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "et-phone": 1,
+    "generic-api-key": 1,
+    "github-pat": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "4f3e57feff7a5dcf70235ce588a8900dcd187071f10b3bda887ebd917bec67c8",
+     "at": 68,
+     "len": 40
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "45704d4e743e5196e19ef845c0cb30137d5b5b191ae3d9a514f55f815243a82e",
+     "at": 525,
+     "len": 20
+    },
+    {
+     "rule": "generic-api-key",
+     "fp": "1f12bad1d59e6a4e1695b105b0fa7c1f1c5a9767cc106ae0ae27a36b18f7e1b5",
+     "at": 189,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "85dffa855d333d76199f472ed230174f2e67f5d6431f590fe5f132ffc2bff9fe",
+     "at": 298,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "4774ef073825816d22c763687cb16ffe6da6c5f54e74cc24925bbad92f53e5e2",
+     "at": 421,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "content-type-2",
+   "input_digest": "95d294b550773d7fc19d6a3caa5a1e2bbef7d229adf928f150a706d5cf611fe6",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "email-address": 1,
+    "github-pat": 1,
+    "password-assignment": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "b50121791d38cd83c2a437b3f5f57e1018f42079027bdb0cddd870c57af9afc0",
+     "at": 500,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "145704a7ecb398a4dc93aea1351ca71fb8154570bb02c853dc3de75c3f36c4c2",
+     "at": 303,
+     "len": 28
+    },
+    {
+     "rule": "email-address",
+     "fp": "642d3705562d1cb01179363d6ad85ea885c445079b06d62c4900024e3fb426f2",
+     "at": 191,
+     "len": 23
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "ce5b563f8ee6fecdb23da2e74646c420ad224ce4f9fbab56fd868f31b2372a1f",
+     "at": 71,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "c4b320b5c65e36fe0af5bf3bb2cdd9a186dee9d672bad7a2d4ca14217499da5b",
+     "at": 178,
+     "len": 16
+    }
+   ]
+  },
+  {
+   "name": "content-type-3",
+   "input_digest": "1fb78c62fd49a56a10834f588bf69f4e404bfcbd2bbfe8d262d2f7869b722cb9",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 1,
+    "et-phone": 1,
+    "password-assignment": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "email-address",
+     "fp": "e6cc9e0008b59c0f3ce4ba7af0eaab44b3daaf45dace5ece39d6051e6f0a4800",
+     "at": 214,
+     "len": 28
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "1daa022ef3725b589a79626011356fda3471b35a736594d4dfa06a42a0e201f0",
+     "at": 416,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "afd6c71ee38ed19e01df1c2818357bde8a06228ab29f6397792772bb31d9c62d",
+     "at": 517,
+     "len": 16
+    },
+    {
+     "rule": "url-password",
+     "fp": "9edc009faf0d4d082b05bcc11afb7b9eb008318296ef96a465edf251ee06829b",
+     "at": 89,
+     "len": 16
+    },
+    {
+     "rule": "et-phone",
+     "fp": "48f017d2c243e1cffa7c55799fb8584650047c7f575aaec8feb76f8d07981ed0",
+     "at": 314,
+     "len": 13
+    }
+   ]
+  },
+  {
+   "name": "surrogate-1",
+   "input_digest": "fb3c1255f488248c6d17ca30ab2542dc7282950b294f7b10646aba2911564e1d",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "github-pat": 1,
+    "password-assignment": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "d86b9e1a85c75ffb0988ba71a18904fe77740a09c2140765cad671dc0d77a90e",
+     "at": 160,
+     "len": 40
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "a3889161f10fed98bbe336b7b720a9af7cb85fbcfe3f0fa28ec0f74dd3a7f79d",
+     "at": 57,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "8a6ed498de120c49cdbb20db521e16730ff5cc38ce21a95c31ae0e374314f43d",
+     "at": 109,
+     "len": 16
+    }
+   ]
+  },
+  {
+   "name": "surrogate-2",
+   "input_digest": "d98fd8f8286341b0055924798fa120efcea908b30d6b51e1c6f58c35a6fc2ea4",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "github-pat": 1,
+    "url-password": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "3c73dede8d3e01a76d2e3342ba35df01919d7d50a3c8ebbfd7af5b7a70fdac7d",
+     "at": 216,
+     "len": 40
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "e3987adf8b2a5825ce37f72cdad052292844e3eab5fe7a4cd8d53fb2cc385906",
+     "at": 57,
+     "len": 20
+    },
+    {
+     "rule": "url-password",
+     "fp": "7cd7ca9416c7fad5c08858c107cec8a49ed616890f48d6a078b6c1290d0f15cc",
+     "at": 127,
+     "len": 16
+    }
+   ]
+  },
+  {
+   "name": "surrogate-3",
+   "input_digest": "10ae8d400078729a9a7de77b7b0b2449cd5b08f1aa3f9bee316333f090bef5b6",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "email-address": 1,
+    "github-pat": 1
+   },
+   "redacted": [
+    {
+     "rule": "github-pat",
+     "fp": "19c8561fbfd9dda9db4fbdc1e637ae5419644969961b05c40cff200d328c6819",
+     "at": 175,
+     "len": 40
+    },
+    {
+     "rule": "email-address",
+     "fp": "a34faeaa77c8fb80205491a3c9fd0902209bbcc2d03f643193cdb263e9bce536",
+     "at": 107,
+     "len": 28
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "65d20dacebef411ec360eb5b1888800bb060bf120166b84559ece512254ffe81",
+     "at": 57,
+     "len": 20
+    }
+   ]
+  },
+  {
+   "name": "matcher-cap-1",
+   "input_digest": "d3ee3da1a4db924119d8f6fd89abb1c2a1c6cf4cd8d427ce5822e41b8bfbbd84",
+   "path": "redact",
+   "notes": [],
+   "counts": {
+    "aws-access-token": 1,
+    "known-secret": 10,
+    "password-assignment": 1
+   },
+   "redacted": [
+    {
+     "rule": "known-secret",
+     "fp": "e70fafa3bf1e6642becb94c97347bfcfc75851af23042488d2aabf483ac1591f",
+     "at": 474,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "1d578640c57cc31db32a2012aa620371a854814ebd020ce208b4507a5e431ff1",
+     "at": 527,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "aafe260102e85315e2dc562a3b75f889fdf1e1fac394faa6368564420234a336",
+     "at": 209,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "bd7b24d70262b56066a3c9361a0a31315b6acd97107c9c1df5076ba7f35b73c2",
+     "at": 315,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "1bebeb7457383c54d039d5edf8ad871fd96675a24ab2a920c9d4f469615796a1",
+     "at": 262,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "df3ad22817826161b04c894288a4d6c2c2da9f592913a8121d5657cb55cf57d9",
+     "at": 421,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "319883c0e1c6fbc0a38ce4048001dadf1d0cae0f5c5e5d3dea28b836df38adfe",
+     "at": 50,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "c50934b673c005a200fc2330e32ba33c7dac7b31593f29550a0d22d93d68eac1",
+     "at": 103,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "2a462daed824194eceff1141de0fe52d2a87716cfe9a3f75e9d31a13bbbe187a",
+     "at": 156,
+     "len": 40
+    },
+    {
+     "rule": "known-secret",
+     "fp": "55de991196df35cb7dd75a5d8b653383696e9e526ee2570ff92dda001e53aaa1",
+     "at": 368,
+     "len": 40
+    },
+    {
+     "rule": "aws-access-token",
+     "fp": "57fd154cc337e3d6778565ab3179178e66c22e3cfc4244bd8e9e696c5a8891ad",
+     "at": 587,
+     "len": 20
+    },
+    {
+     "rule": "password-assignment",
+     "fp": "7a72b5e8489984050d7451e68c978601af5af63a02645ba568455fa8e83b858d",
+     "at": 631,
+     "len": 16
+    }
+   ]
+  }
+ ]
+}

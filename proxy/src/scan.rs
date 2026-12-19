@@ -2,38 +2,101 @@
 //! (`Engine::redact_job`), with the inputs 0.6.0 gives it ([`crate::inputs`]), on a
 //! blocking thread (the engine's calls block until done; ruling R-2.1).
 //!
-//! 0.6.0 hands a body the Rust engine declines or fails on to its Python engine. There is
-//! no Python here: until the declined, failed and last-resort paths exist (phase 2, Task 7),
-//! the caller answers such a request itself and never forwards it ([`crate::http`]).
+//! Never unscanned, never blocked. 0.6.0 handed a body its Rust engine declined or failed
+//! on to its Python engine; there is no Python here, and these paths stand in:
+//!
+//! - **Admission.** A request waits for its turn under `scan-memory` holding no thread
+//!   ([`crate::admission`]); only then does its scan take a blocking thread.
+//! - **Declined** (`ScanError::Declined`): every readable view of the body is scanned with
+//!   all the rules, and the findings are replaced wherever they appear; when that cannot be
+//!   guaranteed, the body becomes the removal note ([`crate::lastresort::every_view`]).
+//! - **Failed, or a panic** (caught around the engine call, and around the last resort
+//!   too): 0.6.0's last resort, the built-in rules and the listed values over the body read
+//!   as text ([`crate::lastresort::last_resort`]); if even that fails, the removal note.
+//! - **A crash the process cannot catch**: the crash guard ([`crate::guard`]) remembers the
+//!   body, and the same body sent again after the restart gets the last resort.
+//! - **Deadline.** A scan running past `WORKER_TIMEOUT` (360 s) is left to finish on its
+//!   own and the request gets the last resort, on a separate pool of `LAST_RESORT_THREADS`
+//!   threads, with 0.6.0's busy note (other scans ended meanwhile) or hung note (none did).
+//!   The watchdog ([`crate::watchdog`]) restarts a proxy whose scans no longer end.
+//! - **Decoding limit.** A content-encoded body is decoded to at most
+//!   [`decode_limit`] bytes; past that it is replaced by the removal note.
+//!
+//! Every path records the request's event with a note saying what was done.
 
+use crate::admission::{Gate, Hung};
 use crate::attachments::{Attachment, Tracker};
 use crate::config::Config;
 use crate::encoding::{self, Codec, Codings, DecodeError, Encoding};
 use crate::events::{Event, Events};
+use crate::guard::CrashGuard;
 use crate::inputs::Inputs;
+use crate::lastresort::{self, UNSCANNABLE};
 use crate::log;
 use aidlp_scan::engine::Job;
+use aidlp_scan::marker::{Labels, MarkerKey};
 use aidlp_scan::replace::Counts;
 use aidlp_scan::{Engine, EngineConfig, Redacted, ScanError};
 use hyper::body::Bytes;
 use rustls::crypto::CryptoProvider;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
-/// A request header that makes the scan fail as asked, without the engine: `decline` or
-/// `fail`. Test harness builds only; Task 7 adds the other faults.
+/// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `hang`
+/// or `abort`. Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
-/// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only).
+/// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only),
+/// acted out where the engine is called: the engine declines or fails, the call panics,
+/// never ends, or takes the process down (`std::process::abort`, without a core dump).
 #[cfg_attr(not(feature = "test-harness"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     Decline,
     Fail,
+    Panic,
+    Hang,
+    Abort,
 }
 
+impl Fault {
+    /// The fault a header value names; None for any other value, and always None without
+    /// the test harness.
+    pub(crate) fn parse(value: &[u8]) -> Option<Fault> {
+        if !cfg!(feature = "test-harness") {
+            return None;
+        }
+        match value {
+            b"decline" => Some(Fault::Decline),
+            b"fail" => Some(Fault::Fail),
+            b"panic" => Some(Fault::Panic),
+            b"hang" => Some(Fault::Hang),
+            b"abort" => Some(Fault::Abort),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Fault::Decline => "decline",
+            Fault::Fail => "fail",
+            Fault::Panic => "panic",
+            Fault::Hang => "hang",
+            Fault::Abort => "abort",
+        }
+    }
+}
+
+/// Threads for scans past the deadline (and requests a hung engine leaves): the last
+/// resort only, apart from the engine's scans.
+const LAST_RESORT_THREADS: usize = 2;
+
 pub(crate) struct Scanner {
-    /// None when it could not be made (logged): inspected requests are then not sent.
+    /// None when it could not be made (logged): every request then gets the last resort.
     engine: Option<Engine>,
     inputs: Inputs,
     /// The limits the engine was last given.
@@ -42,6 +105,15 @@ pub(crate) struct Scanner {
     events: Events,
     /// The attachments reported so far.
     attachments: Tracker,
+    gate: Arc<Gate>,
+    guard: CrashGuard,
+    /// gitleaks for the declined path (the engine's own runner is its own).
+    gitleaks: aidlp_scan::gitleaks::Runner,
+    worker_timeout: Duration,
+    last_resort_pool: Arc<Semaphore>,
+    /// Requests between their arrival here and their outcome.
+    inspecting: AtomicUsize,
+    marker_ids: bool,
 }
 
 /// What an inspected request's event says that the scan knows (the head's part is
@@ -57,16 +129,81 @@ struct Record {
 }
 
 /// An outcome and the event that records it, if the request is one 0.6.0 records. A
-/// request the proxy refuses (400, 415, 501, 502) has no 0.6.0 counterpart and no event.
+/// request the proxy refuses (400, 415, 501) has no 0.6.0 counterpart and no event.
 type Scanned = (Outcome, Option<Record>);
+
+/// How a request's content is scanned.
+#[derive(Clone, Debug)]
+enum Route {
+    /// By the engine (and the declined and last-resort paths when it does not).
+    Engine,
+    /// By the last resort only, with this note.
+    LastResort(Vec<u8>),
+}
 
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
 pub(crate) const REMOVED_NOTE: &[u8] =
     b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
 
+/// The note of a request the engine did not scan, 0.6.0's shape ("Rust scan engine failed
+/// (<kind>); ...") with what was done instead.
+fn failed_note(kind: &str) -> Vec<u8> {
+    format!("Rust scan engine failed ({kind}); redacted with ai-dlp's built-in rules only")
+        .into_bytes()
+}
+
+/// RUST_HUNG_NOTE's counterpart: the deadline passed and no other scan ended meanwhile, or
+/// the watchdog found the engine hung.
+fn hung_note() -> Vec<u8> {
+    failed_note("timeout")
+}
+
+/// RUST_BUSY_NOTE's counterpart: the deadline passed while other scans ended.
+fn busy_note() -> Vec<u8> {
+    b"Rust scan engine too busy (timeout); redacted with ai-dlp's built-in rules only".to_vec()
+}
+
+/// The note of a body the crash guard remembers.
+fn crash_note() -> Vec<u8> {
+    failed_note("crash on an earlier try")
+}
+
+/// The most a content-encoded body is decoded to: the largest body whose estimated scan
+/// cost (`COST_FACTOR` times its size plus `COST_BASE`) fits in the scan memory budget, and
+/// never less than `SMALL_BODY`. (12 MiB at the smallest `scan-memory`, 64M; 51 MiB at the
+/// smallest automatic budget, 256 MiB.)
+pub(crate) fn decode_limit(budget: usize) -> usize {
+    (budget.saturating_sub(aidlp_scan::COST_BASE) / aidlp_scan::COST_FACTOR)
+        .max(aidlp_scan::SMALL_BODY)
+}
+
+/// A reason as 0.6.0 notes it: white space collapsed, at most 80 characters.
+fn short(reason: &str) -> String {
+    let text: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    match text.is_empty() {
+        true => "no reason given".into(),
+        false => text,
+    }
+}
+
+/// Counts the requests being inspected while it lives.
+struct Inspecting<'a>(&'a AtomicUsize);
+
+impl Drop for Inspecting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Scanner {
     /// The engine, with the marker key from the state folder and the limits options.conf
-    /// sets (as 0.6.0's `RustEngine`).
+    /// sets (as 0.6.0's `RustEngine`), and the crash guard's file in the state folder.
     pub(crate) fn new(config: &Config, provider: &CryptoProvider) -> Scanner {
         let inputs = Inputs::new(config, provider);
         let limits = inputs.snapshot().limits;
@@ -91,40 +228,165 @@ impl Scanner {
             Err(e) => {
                 log::line(format_args!(
                     "ai-dlp: the scan engine could not be made ({e}); inspected requests are \
-                     not sent"
+                     redacted with the built-in rules only"
                 ));
                 None
             }
         };
+        let guard = CrashGuard::new(&config.state_dir, inputs.marker_key());
         Scanner {
             engine,
-            inputs,
             limits: Mutex::new(limits),
             events: Events::new(config.events_file.clone()),
             attachments: Tracker::new(),
+            gate: Gate::new(limits.0, limits.1),
+            guard,
+            gitleaks: aidlp_scan::gitleaks::Runner::new(
+                vec![config.gitleaks_cmd.clone()],
+                Duration::from_secs_f64(aidlp_scan::GITLEAKS_TIMEOUT),
+            ),
+            worker_timeout: config.worker_timeout,
+            last_resort_pool: Arc::new(Semaphore::new(LAST_RESORT_THREADS)),
+            inspecting: AtomicUsize::new(0),
+            marker_ids: config.marker_ids,
+            inputs,
         }
     }
 
-    /// An inspected request's body, decoded, scanned and re-encoded: all of it on one
-    /// blocking thread (the decoders, the engine and the encoders all block; R-2.1).
+    pub(crate) fn gate(&self) -> &Arc<Gate> {
+        &self.gate
+    }
+
+    pub(crate) fn worker_timeout(&self) -> Duration {
+        self.worker_timeout
+    }
+
+    /// Requests being inspected now.
+    pub(crate) fn inspecting(&self) -> usize {
+        self.inspecting.load(Ordering::SeqCst)
+    }
+
+    /// Scans admitted here that wait inside the engine's own pool.
+    pub(crate) fn engine_queued(&self) -> usize {
+        self.engine.as_ref().map_or(0, |e| {
+            e.stats()
+                .into_iter()
+                .find(|(name, _)| name == "queued")
+                .map_or(0, |(_, n)| n)
+        })
+    }
+
+    /// An inspected request's body, decoded, scanned and re-encoded: admitted under the
+    /// memory budget (waiting holds no thread), then all of it on one blocking thread (the
+    /// decoders, the engine and the encoders all block; R-2.1), within the deadline.
     pub(crate) async fn inspect(self: &Arc<Self>, req: Inspected) -> Outcome {
-        let this = self.clone();
-        let place = req.place.clone();
-        tokio::task::spawn_blocking(move || this.inspect_blocking(req))
+        self.inspecting.fetch_add(1, Ordering::SeqCst);
+        let _inspecting = Inspecting(&self.inspecting);
+        let permit = match self.gate.acquire(req.raw.len()).await {
+            Ok(permit) => permit,
+            Err(Hung) => return self.last_resort(req, hung_note()).await,
+        };
+        let finished_before = self.gate.finished();
+        // Whoever takes it first records the event: the scan, or the deadline's last resort.
+        let claim = Arc::new(AtomicBool::new(false));
+        let (this, task_req, task_claim) = (self.clone(), req.clone(), claim.clone());
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            this.inspect_blocking(&task_req, &task_claim)
+        });
+        match tokio::time::timeout(self.worker_timeout, &mut task).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => {
+                log::line(format_args!(
+                    "ai-dlp: {}: the scan task ended ({e}); redacting with the built-in rules",
+                    req.place
+                ));
+                self.last_resort(req, failed_note("panic")).await
+            }
+            Err(_) if claim.swap(true, Ordering::SeqCst) => {
+                // The scan ended just now and recorded its event: its outcome stands.
+                task.await.unwrap_or_else(|_| unscannable_outcome(req.echo))
+            }
+            Err(_) => {
+                let secs = self.worker_timeout.as_secs();
+                let busy = self.gate.finished() > finished_before;
+                log::line(format_args!(
+                    "ai-dlp: {}: the Rust scan engine did not answer in {secs} s{}; this \
+                     request is redacted with the built-in rules",
+                    req.place,
+                    match busy {
+                        true => " while busy",
+                        false => "",
+                    }
+                ));
+                let note = match busy {
+                    true => busy_note(),
+                    false => hung_note(),
+                };
+                self.last_resort(req, note).await
+            }
+        }
+    }
+
+    /// The last resort for a request, on its own small pool (the waiting holds no thread).
+    async fn last_resort(self: &Arc<Self>, req: Inspected, note: Vec<u8>) -> Outcome {
+        let pool = self.last_resort_pool.clone();
+        let permit = pool
+            .acquire_owned()
             .await
-            .unwrap_or_else(|e| {
-                not_scanned(
-                    &place,
-                    &ScanError::Failed(format!("the scan task ended: {e}")),
-                )
-            })
+            .expect("the pool is never closed");
+        let echo = req.echo;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            this.scan_blocking(&req, &Route::LastResort(note), &AtomicBool::new(false))
+        })
+        .await
+        .unwrap_or_else(|_| unscannable_outcome(echo))
+    }
+
+    /// The crash guard, then the scan: a body a scan died on before gets the last resort.
+    fn inspect_blocking(&self, req: &Inspected, claim: &AtomicBool) -> Outcome {
+        let fingerprint = self.guard.fingerprint(&req.raw);
+        if self.guard.is_suspect(&fingerprint) {
+            let _entry = self.guard.enter(fingerprint);
+            log::line(format_args!(
+                "ai-dlp: {}: a scan of this body was in progress when the proxy last \
+                 stopped; redacting with the built-in rules",
+                req.place
+            ));
+            return self.scan_blocking(req, &Route::LastResort(crash_note()), claim);
+        }
+        let _entry = self.guard.enter(fingerprint);
+        self.scan_blocking(req, &Route::Engine, claim)
     }
 
     /// The scan, then the event, before anything is answered or sent (so an echo answer is
-    /// never seen before its event).
-    fn inspect_blocking(&self, req: Inspected) -> Outcome {
-        let (outcome, record) = self.scan_request(&req);
-        if let Some(r) = record {
+    /// never seen before its event). A panic anywhere in it gives the removal note.
+    fn scan_blocking(&self, req: &Inspected, route: &Route, claim: &AtomicBool) -> Outcome {
+        let (outcome, record) = catch_unwind(AssertUnwindSafe(|| self.scan_request(req, route)))
+            .unwrap_or_else(|panic| {
+                log::line(format_args!(
+                    "ai-dlp: {}: the scan failed ({}); request body replaced by a note",
+                    req.place,
+                    aidlp_scan::pool::panic_message(&*panic)
+                ));
+                let mut counts = Counts::new();
+                counts.insert("unscannable".into(), 1);
+                let record = Record {
+                    action: "redacted",
+                    size: 0,
+                    counts,
+                    notes: vec![failed_note("panic")],
+                    test: req.echo,
+                    attachments: Vec::new(),
+                };
+                (unscannable_outcome(req.echo), Some(record))
+            });
+        let first = !claim.swap(true, Ordering::SeqCst);
+        if let Some(r) = record
+            && first
+        {
             self.events.record(&Event {
                 action: r.action,
                 host: &req.host,
@@ -140,15 +402,16 @@ impl Scanner {
         outcome
     }
 
-    fn scan_request(&self, req: &Inspected) -> Scanned {
+    fn scan_request(&self, req: &Inspected, route: &Route) -> Scanned {
         let encoding = match &req.content_encoding {
             None => Encoding::Codings(Codings::default()),
             Some(value) => encoding::classify(value),
         };
+        let limit = decode_limit(self.current_limits().1);
         let decoded = match &encoding {
-            Encoding::Codings(c) => c.decode(&req.raw),
-            Encoding::Codec(c) => c.decode(&req.raw).map(Bytes::from),
-            Encoding::Unknown => return self.undecodable(req),
+            Encoding::Codings(c) => c.decode(&req.raw, limit),
+            Encoding::Codec(c) => c.decode(&req.raw, limit).map(Bytes::from),
+            Encoding::Unknown => return self.undecodable(req, route),
             Encoding::Unsupported(name) => {
                 // 0.6.0 decodes bz2 (and refuses compress like any unknown name); nothing
                 // here can decode either, so neither is sent unscanned (R-2.14, R-2.15).
@@ -170,6 +433,30 @@ impl Scanner {
         };
         let content = match decoded {
             Ok(content) => content,
+            // Too large to decode whole: neither sent unscanned nor refused.
+            Err(DecodeError::TooLarge(limit)) => {
+                log::line(format_args!(
+                    "ai-dlp: {}: the body decodes to more than {} MiB; content removed",
+                    req.place,
+                    limit >> 20
+                ));
+                let mut counts = Counts::new();
+                counts.insert("unscannable".into(), 1);
+                let note = format!(
+                    "content-encoding decodes to more than {} MiB (the decoding limit): \
+                     content removed",
+                    limit >> 20
+                );
+                let record = Record {
+                    action: "redacted",
+                    size: 0,
+                    counts,
+                    notes: vec![note.into_bytes()],
+                    test: req.echo,
+                    attachments: Vec::new(),
+                };
+                return (unscannable_outcome(req.echo), Some(record));
+            }
             // A coding that is decoded here but does not decode whole and cleanly: nothing
             // of it is sent (R-2.15).
             Err(DecodeError::Unconsumed(why) | DecodeError::Undecodable(why)) => {
@@ -190,8 +477,8 @@ impl Scanner {
             }
         };
         match encoding {
-            Encoding::Codings(codings) => self.decoded(req, &codings, content),
-            Encoding::Codec(codec) => self.codec(req, codec, content),
+            Encoding::Codings(codings) => self.decoded(req, route, &codings, content),
+            Encoding::Codec(codec) => self.codec(req, route, codec, content),
             Encoding::Unknown | Encoding::Unsupported(_) => unreachable!("answered above"),
         }
     }
@@ -201,7 +488,7 @@ impl Scanner {
     /// (a gzip header field, brotli metadata, ...). A value that is in the content was
     /// scanned there, and what leaves is re-encoded from the scanned content.
     fn raw_finding(&self, req: &Inspected, content: &[u8]) -> Result<Vec<String>, ScanError> {
-        let found = self.raw_scan_blocking(&req.raw, req.fault)?;
+        let found = self.raw_scan_blocking(&req.raw, None)?;
         Ok(found
             .into_iter()
             .filter(|(_, value)| !content.windows(value.len().max(1)).any(|w| w == &value[..]))
@@ -240,11 +527,14 @@ impl Scanner {
     /// A decoded body: redacted. Without a content-encoding it goes as it came when the
     /// scan changed nothing; with one, it is always re-encoded from what was scanned
     /// (R-2.15), or replaced by the removal note when its raw bytes hold a finding.
-    fn decoded(&self, req: &Inspected, codings: &Codings, content: Bytes) -> Scanned {
-        let reply = match self.redact_blocking(content.clone(), req) {
-            Ok(reply) => reply,
-            Err(e) => return (not_scanned(&req.place, &e), None),
-        };
+    fn decoded(
+        &self,
+        req: &Inspected,
+        route: &Route,
+        codings: &Codings,
+        content: Bytes,
+    ) -> Scanned {
+        let reply = self.redact(content.clone(), req, route);
         log_reply(&req.place, &reply);
         if codings.is_identity() {
             let record = self.record(req, &content, &reply, &[]);
@@ -264,7 +554,7 @@ impl Scanner {
         }
         let raw_rules = match self.raw_finding(req, &content) {
             Ok(rules) => rules,
-            Err(e) => return (not_scanned(&req.place, &e), None),
+            Err(e) => return self.raw_scan_failed(req, &e),
         };
         let record = self.record(req, &content, &reply, &raw_rules);
         if !raw_rules.is_empty() {
@@ -298,15 +588,12 @@ impl Scanner {
     /// readable bytes scanned as they came. With a finding it is replaced by the removal
     /// note; without, the content is re-encoded with the codec. (0.6.0 re-encodes the
     /// redacted content.)
-    fn codec(&self, req: &Inspected, codec: Codec, content: Bytes) -> Scanned {
-        let reply = match self.redact_blocking(content.clone(), req) {
-            Ok(reply) => reply,
-            Err(e) => return (not_scanned(&req.place, &e), None),
-        };
+    fn codec(&self, req: &Inspected, route: &Route, codec: Codec, content: Bytes) -> Scanned {
+        let reply = self.redact(content.clone(), req, route);
         log_reply(&req.place, &reply);
         let raw_rules = match self.raw_finding(req, &content) {
             Ok(rules) => rules,
-            Err(e) => return (not_scanned(&req.place, &e), None),
+            Err(e) => return self.raw_scan_failed(req, &e),
         };
         let found = reply.cleaned != content || !raw_rules.is_empty();
         log::line(format_args!(
@@ -336,14 +623,46 @@ impl Scanner {
         (outcome, Some(record))
     }
 
+    /// The readable bytes of an encoded body could not be scanned: the body is replaced
+    /// by the removal note.
+    fn raw_scan_failed(&self, req: &Inspected, e: &ScanError) -> Scanned {
+        log::line(format_args!(
+            "ai-dlp: {}: the raw bytes could not be scanned ({}); request body replaced by a \
+             note",
+            req.place,
+            short(e.message())
+        ));
+        let mut counts = Counts::new();
+        counts.insert("unscannable".into(), 1);
+        let record = Record {
+            action: "redacted",
+            size: 0,
+            counts,
+            notes: vec![
+                format!(
+                    "scanner error ({}): request content removed",
+                    short(e.message())
+                )
+                .into_bytes(),
+            ],
+            test: req.echo,
+            attachments: Vec::new(),
+        };
+        (unscannable_outcome(req.echo), Some(record))
+    }
+
     /// 0.6.0's path for a content-encoding it cannot decode: the readable bytes are scanned;
     /// when they hold a secret the body is replaced by the removal note. Its event has the
     /// rules of the findings, `bytes` 0 and the note, as 0.6.0's (no echo flag, no
     /// attachments).
-    fn undecodable(&self, req: &Inspected) -> Scanned {
-        let found = match self.raw_scan_blocking(&req.raw, req.fault) {
+    fn undecodable(&self, req: &Inspected, route: &Route) -> Scanned {
+        let fault = match route {
+            Route::Engine => req.fault,
+            Route::LastResort(_) => None,
+        };
+        let found = match self.raw_scan_blocking(&req.raw, fault) {
             Ok(found) => found,
-            Err(e) => return (not_scanned(&req.place, &e), None),
+            Err(e) => return self.raw_scan_failed(req, &e),
         };
         log::line(format_args!(
             "ai-dlp: {}: undecodable content-encoding; {}",
@@ -378,11 +697,166 @@ impl Scanner {
         (removed_or_raw(req, !found.is_empty()), Some(record))
     }
 
+    /// The content, redacted: by the engine, and when it does not, by the declined path or
+    /// the last resort (the module's doc). Never fails.
+    fn redact(&self, content: Bytes, req: &Inspected, route: &Route) -> Redacted {
+        if let Route::LastResort(note) = route {
+            return self.last_resort_reply(&content, note.clone());
+        }
+        let tried = catch_unwind(AssertUnwindSafe(|| {
+            self.redact_blocking(content.clone(), req)
+        }));
+        match tried {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(ScanError::Declined(reason))) => self.declined(&content, &reason),
+            Ok(Err(ScanError::Failed(message))) => {
+                let kind = match message.starts_with("engine panic") {
+                    true => "panic",
+                    false => "error",
+                };
+                log::line(format_args!(
+                    "ai-dlp: Rust scan engine failed ({kind}: {}); redacting with the \
+                     built-in rules",
+                    message.chars().take(200).collect::<String>()
+                ));
+                self.last_resort_reply(&content, failed_note(kind))
+            }
+            Err(panic) => {
+                log::line(format_args!(
+                    "ai-dlp: Rust scan engine failed (panic: {}); redacting with the built-in \
+                     rules",
+                    aidlp_scan::pool::panic_message(&*panic)
+                ));
+                self.last_resort_reply(&content, failed_note("panic"))
+            }
+        }
+    }
+
+    /// The marker key and setting the engine writes markers with.
+    fn marker_key(&self) -> MarkerKey {
+        MarkerKey {
+            key: self.inputs.marker_key().to_vec(),
+            ids: self.marker_ids,
+        }
+    }
+
+    /// `_fallback_redact`: the last resort, with `note`; if even that fails, the removal
+    /// note (and the count `unscannable`), as 0.6.0.
+    fn last_resort_reply(&self, content: &[u8], note: Vec<u8>) -> Redacted {
+        let known = self.inputs.known();
+        let labels = Labels::new(self.inputs.labels());
+        let key = self.marker_key();
+        let done = catch_unwind(AssertUnwindSafe(|| {
+            lastresort::last_resort(content, &known, &key, &labels)
+        }));
+        let (cleaned, counts) = match done {
+            Ok(Ok(done)) => done,
+            failed => {
+                let why = match failed {
+                    Ok(Err(e)) => e.message,
+                    Err(panic) => aidlp_scan::pool::panic_message(&*panic),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                log::line(format_args!(
+                    "ai-dlp: built-in rules failed too ({}); request body replaced by a note",
+                    short(&why)
+                ));
+                let mut counts = Counts::new();
+                counts.insert("unscannable".into(), 1);
+                (UNSCANNABLE.to_vec(), counts)
+            }
+        };
+        let labels: Vec<String> = labels.snapshot().into_iter().collect();
+        self.inputs.add_labels(&labels);
+        Redacted {
+            cleaned,
+            counts,
+            notes: vec![note],
+            labels,
+            ..Redacted::default()
+        }
+    }
+
+    /// A body the engine declines: every readable view scanned with all the rules
+    /// ([`lastresort::every_view`]), with a note naming the case.
+    fn declined(&self, content: &[u8], reason: &str) -> Redacted {
+        let reason = short(reason);
+        log::line(format_args!(
+            "ai-dlp: the Rust scan engine declined a request ({reason}); scanning every \
+             readable form with all rules"
+        ));
+        let input = self.inputs.snapshot();
+        let labels = Labels::new(input.labels.iter().cloned());
+        let key = self.marker_key();
+        let settings = lastresort::Settings {
+            known: &input.known,
+            learned: &[],
+            allow: &input.allow,
+            pii_enabled: &input.pii_enabled,
+            email_allow: &input.email_allow,
+            gitleaks: &self.gitleaks,
+            gitleaks_config: input.gitleaks_config.as_deref(),
+            config_stamp: &input.config_stamp,
+            key: &key,
+            labels: &labels,
+        };
+        let swept = catch_unwind(AssertUnwindSafe(|| {
+            lastresort::every_view(content, &settings)
+        }));
+        let reply = match swept {
+            Ok(Ok(swept)) => {
+                let what = match swept.removed {
+                    true => "content removed (it could not be redacted in place)",
+                    false => "scanned in every readable form with all rules",
+                };
+                let mut notes =
+                    vec![format!("Rust scan engine declined ({reason}); {what}").into_bytes()];
+                notes.extend(swept.notes);
+                Redacted {
+                    cleaned: swept.cleaned,
+                    counts: swept.counts,
+                    notes,
+                    log: swept.log,
+                    ..Redacted::default()
+                }
+            }
+            failed => {
+                let why = match failed {
+                    Ok(Err(e)) => e.message,
+                    Err(panic) => aidlp_scan::pool::panic_message(&*panic),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                log::line(format_args!(
+                    "ai-dlp: the declined body could not be scanned ({}); request body \
+                     replaced by a note",
+                    short(&why)
+                ));
+                let mut counts = Counts::new();
+                counts.insert("unscannable".into(), 1);
+                Redacted {
+                    cleaned: UNSCANNABLE.to_vec(),
+                    counts,
+                    notes: vec![
+                        format!(
+                            "Rust scan engine declined ({reason}); content removed (it could \
+                             not be scanned)"
+                        )
+                        .into_bytes(),
+                    ],
+                    ..Redacted::default()
+                }
+            }
+        };
+        let labels: Vec<String> = labels.snapshot().into_iter().collect();
+        self.inputs.add_labels(&labels);
+        Redacted { labels, ..reply }
+    }
+
     /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, no learned
     /// values (phase 3), the allow list, the personal-data settings, no OCR text (phase 3),
     /// the gitleaks rules and the marker labels. The labels in the reply are kept.
     fn redact_blocking(&self, body: Bytes, req: &Inspected) -> Result<Redacted, ScanError> {
-        fault_error(req.fault)?;
+        act_out(req.fault)?;
         let engine = self
             .engine
             .as_ref()
@@ -408,11 +882,17 @@ impl Scanner {
         Ok(reply)
     }
 
-    /// New limits from options.conf, from the next scan on (only when they changed).
+    fn current_limits(&self) -> (usize, usize) {
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// New limits from options.conf, from the next scan on (only when they changed): the
+    /// engine's and the admission's.
     fn configure(&self, engine: &Engine, limits: (usize, usize)) {
         let mut current = self.limits.lock().unwrap_or_else(|e| e.into_inner());
         if *current != limits && engine.configure(limits.0, limits.1).is_ok() {
             *current = limits;
+            self.gate.configure(limits.0, limits.1);
             log::line(format_args!(
                 "ai-dlp: Rust engine limits: up to {} threads, {} MB for scans in progress",
                 limits.0,
@@ -429,7 +909,11 @@ impl Scanner {
         raw: &[u8],
         fault: Option<Fault>,
     ) -> Result<Vec<(String, Vec<u8>)>, ScanError> {
-        fault_error(fault)?;
+        match fault {
+            Some(Fault::Decline) => return Err(ScanError::Declined("test fault".into())),
+            Some(Fault::Fail) => return Err(ScanError::Failed("test fault".into())),
+            _ => {}
+        }
         let failed = |e: aidlp_scan::extract::ScanError| ScanError::Failed(e.message);
         let runs = aidlp_scan::extract::readable_runs(raw).map_err(failed)?;
         let mut found =
@@ -444,6 +928,7 @@ impl Scanner {
 }
 
 /// An inspected request's body and what its scan needs from the head.
+#[derive(Clone)]
 pub(crate) struct Inspected {
     pub raw: Bytes,
     /// Every content-encoding value, joined with ", "; None: no header.
@@ -477,11 +962,40 @@ pub(crate) enum Outcome {
     Answer(u16, String),
 }
 
-fn fault_error(fault: Option<Fault>) -> Result<(), ScanError> {
+/// The fault a test-harness request asked for, where the engine would be called.
+fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
     match fault {
         Some(Fault::Decline) => Err(ScanError::Declined("test fault".into())),
         Some(Fault::Fail) => Err(ScanError::Failed("test fault".into())),
+        Some(Fault::Panic) => panic!("test fault"),
+        Some(Fault::Hang) => loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        },
+        Some(Fault::Abort) => {
+            // No core dump for a crash on purpose (the machine's crash reporter stays
+            // quiet): a process that is not dumpable is not dumped.
+            // SAFETY: prctl(PR_SET_DUMPABLE, 0) takes no pointer and only changes this
+            // process's dumpable flag.
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+            }
+            std::process::abort()
+        }
         None => Ok(()),
+    }
+}
+
+/// The removal note for a body nothing could scan (content-encoding dropped); for an echo
+/// request, the note as the answer.
+fn unscannable_outcome(echo: bool) -> Outcome {
+    let body = Bytes::from_static(UNSCANNABLE);
+    if echo {
+        return Outcome::Echo(body);
+    }
+    Outcome::Forward {
+        body,
+        changed: true,
+        drop_encoding: true,
     }
 }
 
@@ -527,31 +1041,6 @@ fn log_reply(place: &str, reply: &Redacted) {
     }
 }
 
-/// A request the engine declined or failed on. 0.6.0 scans it with its Python engine; here
-/// (until Task 7's declined and last-resort paths) it is answered by the proxy (502) and
-/// never forwarded.
-fn not_scanned(place: &str, e: &ScanError) -> Outcome {
-    let reason: String = e
-        .message()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(80)
-        .collect();
-    let kind = match e {
-        ScanError::Declined(_) => "declined",
-        ScanError::Failed(_) => "failed",
-    };
-    log::line(format_args!(
-        "ai-dlp: {place}: the scan engine {kind} this request ({reason}); it was not sent"
-    ));
-    Outcome::Answer(
-        502,
-        format!("ai-dlp: this request could not be scanned (engine {kind}); it was not sent"),
-    )
-}
-
 /// `_summary(counts)`: "rule xN, ..." in rule order.
 pub(crate) fn summary<'a>(counts: impl IntoIterator<Item = (&'a String, &'a u64)>) -> String {
     counts
@@ -559,4 +1048,28 @@ pub(crate) fn summary<'a>(counts: impl IntoIterator<Item = (&'a String, &'a u64)
         .map(|(rule, n)| format!("{rule} x{n}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_limit_follows_the_budget() {
+        assert_eq!(decode_limit(64 << 20) >> 20, 12);
+        assert_eq!(decode_limit(256 << 20) >> 20, 51);
+        assert_eq!(decode_limit(0), aidlp_scan::SMALL_BODY);
+    }
+
+    #[test]
+    fn notes_keep_0_6_0_shapes() {
+        // `ai-dlp stats` (0.6.0's aidlp_tool) counts "Rust scan engine failed (" notes as
+        // failures and "declined (" as declined.
+        assert!(failed_note("error").starts_with(b"Rust scan engine failed ("));
+        assert!(hung_note().starts_with(b"Rust scan engine failed (timeout)"));
+        assert!(busy_note().starts_with(b"Rust scan engine too busy ("));
+        assert_eq!(short("  a \n b  "), "a b");
+        assert_eq!(short(""), "no reason given");
+        assert_eq!(short(&"x".repeat(100)).len(), 80);
+    }
 }

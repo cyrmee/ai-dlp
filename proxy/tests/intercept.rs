@@ -780,12 +780,14 @@ async fn inspected_requests_leave_only_redacted() {
     }
 }
 
-/// A request the engine declines or fails on is answered by the proxy (502) and never
-/// forwarded, on h1 and h2, decoded or not (an unknown content-encoding takes the raw scan).
+/// A request the engine declines or fails on is neither refused nor sent unscanned (Task
+/// 7): the declined path or the last resort redacts it, on h1 and h2; with an unknown
+/// content-encoding whose raw scan fails, the body is replaced by the removal note.
 #[tokio::test(flavor = "multi_thread")]
-async fn unscannable_requests_are_never_forwarded() {
+async fn unscannable_requests_leave_only_redacted() {
     let w = world();
-    let secret = message_with(&format!("key {} here", aws_key()));
+    let key = aws_key();
+    let secret = message_with(&format!("key {key} here"));
     for h2 in [false, true] {
         for fault in ["decline", "fail"] {
             for encoding in ["identity", "x-unknown"] {
@@ -806,18 +808,22 @@ async fn unscannable_requests_are_never_forwarded() {
                 )
                 .await
                 .unwrap();
-                assert_eq!(got.status, 502, "h2={h2} {fault} {encoding}");
-                assert!(
-                    String::from_utf8_lossy(&got.body).contains("could not be scanned"),
-                    "{:?}",
-                    String::from_utf8_lossy(&got.body)
-                );
+                assert_eq!(got.status, 200, "h2={h2} {fault} {encoding}");
             }
         }
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(w.upstream.connections.load(Ordering::SeqCst), 0);
-    assert!(w.upstream.requests().is_empty());
+    let got = w.upstream.requests();
+    assert_eq!(got.len(), 8);
+    for r in got {
+        assert!(!contains(&r.body, key.as_bytes()), "the key left");
+        assert!(
+            contains(&r.body, b"[REDACTED:")
+                || r.body
+                    == b"[REDACTED: request content removed by ai-dlp, it could not be scanned]",
+            "{:?}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
 }
 
 /// `x-ai-dlp-echo: 1`: the proxy answers with the body as it would have left, and forwards

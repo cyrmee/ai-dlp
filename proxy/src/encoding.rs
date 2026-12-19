@@ -22,7 +22,7 @@
 
 use aidlp_scan::text::PyChar;
 use hyper::body::Bytes;
-use std::io::Write;
+use std::io::{Read, Write};
 
 /// One content coding that is decoded and re-encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub enum DecodeError {
     Undecodable(String),
     /// It decodes, but not every byte of it is part of what was decoded.
     Unconsumed(String),
+    /// It decodes to more than this many bytes (the decoding limit): decoding stopped there.
+    TooLarge(usize),
 }
 
 /// The encoding a `content-encoding` value names: every value of the header joined with
@@ -120,11 +122,12 @@ impl Codings {
         self.0.is_empty()
     }
 
-    /// The body before these codings were applied; every byte must be decoded.
-    pub fn decode(&self, raw: &Bytes) -> Result<Bytes, DecodeError> {
+    /// The body before these codings were applied; every byte must be decoded, and no
+    /// layer may decode to more than `limit` bytes.
+    pub fn decode(&self, raw: &Bytes, limit: usize) -> Result<Bytes, DecodeError> {
         let mut data = raw.clone();
         for coding in self.0.iter().rev() {
-            data = Bytes::from(decode_one(*coding, &data)?);
+            data = Bytes::from(decode_one(*coding, &data, limit)?);
         }
         Ok(data)
     }
@@ -140,8 +143,9 @@ impl Codings {
 }
 
 impl Codec {
-    /// The body as Python's codec decodes it; every byte must be decoded.
-    pub fn decode(&self, raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    /// The body as Python's codec decodes it; every byte must be decoded. Only zlib can
+    /// decode to more than it was; it may not decode to more than `limit` bytes.
+    pub fn decode(&self, raw: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
         let bad = |why: &str| DecodeError::Undecodable(why.to_string());
         match self {
             // base64.decodebytes: binascii.a2b_base64, not strict. It skips any byte outside
@@ -176,7 +180,7 @@ impl Codec {
             Codec::Quopri => Ok(aidlp_scan::pybin::a2b_qp(raw)),
             Codec::Uu => uu_decode(raw),
             // zlib.decompress.
-            Codec::Zlib => inflate_exact(raw, true, "zlib"),
+            Codec::Zlib => inflate_exact(raw, true, "zlib", limit),
         }
     }
 
@@ -346,32 +350,44 @@ fn uu_decode(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
 
 /// One deflate stream (zlib-wrapped, with its Adler-32 checked, or raw) at the start of
 /// `data`: what it decodes to, and how many bytes it took. A stream that stops before its
-/// end, or a checksum that does not match, is an error.
-fn inflate(data: &[u8], zlib: bool) -> Result<(Vec<u8>, usize), String> {
+/// end, or a checksum that does not match, is Undecodable; one that decodes to more than
+/// `limit` bytes is TooLarge (and never holds much more than that in memory).
+fn inflate(data: &[u8], zlib: bool, limit: usize) -> Result<(Vec<u8>, usize), DecodeError> {
     use flate2::{FlushDecompress, Status};
     let mut d = flate2::Decompress::new(zlib);
-    let mut out = Vec::with_capacity(data.len().saturating_mul(4).max(1024));
+    let room = |len: usize| limit.saturating_add(1).saturating_sub(len).max(1);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).max(1024).min(room(0)));
     loop {
         let (taken, given) = (d.total_in() as usize, d.total_out());
         if out.len() == out.capacity() {
-            out.reserve(out.len().max(64 * 1024));
+            out.reserve(out.len().max(64 * 1024).min(room(out.len())));
         }
         let status = d
             .decompress_vec(&data[taken..], &mut out, FlushDecompress::None)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DecodeError::Undecodable(e.to_string()))?;
+        if out.len() > limit {
+            return Err(DecodeError::TooLarge(limit));
+        }
         if status == Status::StreamEnd {
             return Ok((out, d.total_in() as usize));
         }
         let moved = d.total_in() as usize != taken || d.total_out() != given;
         if !moved && out.len() < out.capacity() {
-            return Err("the stream ends before its end".into());
+            return Err(DecodeError::Undecodable(
+                "the stream ends before its end".into(),
+            ));
         }
     }
 }
 
 /// One deflate stream that must take every byte of `data`.
-fn inflate_exact(data: &[u8], zlib: bool, what: &str) -> Result<Vec<u8>, DecodeError> {
-    let (out, used) = inflate(data, zlib).map_err(DecodeError::Undecodable)?;
+fn inflate_exact(
+    data: &[u8],
+    zlib: bool,
+    what: &str,
+    limit: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let (out, used) = inflate(data, zlib, limit)?;
     after(&data[used..], out, what)
 }
 
@@ -396,11 +412,11 @@ fn zlib_header(data: &[u8]) -> bool {
         && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
 }
 
-/// One gzip member (RFC 1952) at the start of `data`: its content and length. The header's
-/// fields are skipped (they are not content and never forwarded); the CRC-32 and size in
-/// the trailer must match.
-fn gunzip_member(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
-    let bad = |why: &str| Err(why.to_string());
+/// One gzip member (RFC 1952) at the start of `data`: its content (at most `limit` bytes)
+/// and length. The header's fields are skipped (they are not content and never
+/// forwarded); the CRC-32 and size in the trailer must match.
+fn gunzip_member(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), DecodeError> {
+    let bad = |why: &str| Err(DecodeError::Undecodable(why.to_string()));
     if data.len() < 10 || data[..2] != GZIP_MAGIC || data[2] != 8 {
         return bad("not a gzip member");
     }
@@ -429,7 +445,7 @@ fn gunzip_member(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
     if at > data.len() {
         return bad("a truncated gzip header");
     }
-    let (out, used) = inflate(&data[at..], false)?;
+    let (out, used) = inflate(&data[at..], false, limit)?;
     at += used;
     let Some(trailer) = data.get(at..at + 8) else {
         return bad("a gzip member without its trailer");
@@ -445,7 +461,7 @@ fn gunzip_member(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
     Ok((out, at + 8))
 }
 
-fn decode_one(coding: Coding, data: &[u8]) -> Result<Vec<u8>, DecodeError> {
+fn decode_one(coding: Coding, data: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
     // mitmproxy: an empty body decodes to an empty body, whatever the coding.
     if data.is_empty() {
         return Ok(Vec::new());
@@ -459,31 +475,39 @@ fn decode_one(coding: Coding, data: &[u8]) -> Result<Vec<u8>, DecodeError> {
                 if !data[at..].starts_with(&GZIP_MAGIC) {
                     return after(&data[at..], out, "gzip");
                 }
-                let (member, used) = gunzip_member(&data[at..]).map_err(|why| match at {
-                    0 => DecodeError::Undecodable(why),
-                    _ => DecodeError::Unconsumed(format!("a gzip member: {why}")),
+                let left = limit - out.len();
+                let (member, used) = gunzip_member(&data[at..], left).map_err(|e| match e {
+                    DecodeError::TooLarge(_) => DecodeError::TooLarge(limit),
+                    DecodeError::Undecodable(why) | DecodeError::Unconsumed(why) if at > 0 => {
+                        DecodeError::Unconsumed(format!("a gzip member: {why}"))
+                    }
+                    e => e,
                 })?;
                 out.extend(member);
                 at += used;
             }
             Ok(out)
         }
-        Coding::Gzip => inflate_exact(data, true, "zlib"),
+        Coding::Gzip => inflate_exact(data, true, "zlib", limit),
         // zlib, else raw deflate (servers that leave out the header and checksum).
         Coding::Deflate if zlib_header(data) => {
-            inflate_exact(data, true, "zlib").or_else(|e| match e {
-                DecodeError::Undecodable(_) => inflate_exact(data, false, "deflate").map_err(|_| e),
+            inflate_exact(data, true, "zlib", limit).or_else(|e| match e {
+                DecodeError::Undecodable(_) => inflate_exact(data, false, "deflate", limit)
+                    .map_err(|other| match other {
+                        DecodeError::TooLarge(_) => other,
+                        _ => e,
+                    }),
                 e => Err(e),
             })
         }
-        Coding::Deflate => inflate_exact(data, false, "deflate"),
-        Coding::Br => brotli_exact(data),
-        Coding::Zstd => zstd_exact(data),
+        Coding::Deflate => inflate_exact(data, false, "deflate", limit),
+        Coding::Br => brotli_exact(data, limit),
+        Coding::Zstd => zstd_exact(data, limit),
     }
 }
 
-/// One brotli stream that must take every byte.
-fn brotli_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
+/// One brotli stream that must take every byte, and decode to at most `limit` bytes.
+fn brotli_exact(data: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
     use brotli::enc::StandardAlloc;
     use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
     let mut state = BrotliState::new(
@@ -507,6 +531,9 @@ fn brotli_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
             &mut state,
         );
         out.extend_from_slice(&buf[..output_offset]);
+        if out.len() > limit {
+            return Err(DecodeError::TooLarge(limit));
+        }
         match result {
             BrotliResult::ResultSuccess => break,
             BrotliResult::NeedsMoreOutput => continue,
@@ -521,9 +548,9 @@ fn brotli_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
     after(&data[input_offset..], out, "brotli")
 }
 
-/// zstd frames that must take every byte; a skippable frame is refused (its content would
-/// go unscanned).
-fn zstd_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
+/// zstd frames that must take every byte, and decode to at most `limit` bytes in all; a
+/// skippable frame is refused (its content would go unscanned).
+fn zstd_exact(data: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < data.len() {
@@ -540,8 +567,17 @@ fn zstd_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
         };
         let size = zstd::zstd_safe::find_frame_compressed_size(rest)
             .map_err(|code| fail(zstd::zstd_safe::get_error_name(code).to_string()))?;
-        let frame = zstd::stream::decode_all(&rest[..size]).map_err(|e| fail(e.to_string()))?;
-        out.extend(frame);
+        // Read up to one byte past the limit: a frame that decodes further is not decoded
+        // whole.
+        let mut frame = zstd::stream::read::Decoder::with_buffer(&rest[..size])
+            .map_err(|e| fail(e.to_string()))?
+            .take(((limit - out.len()) as u64).saturating_add(1));
+        frame
+            .read_to_end(&mut out)
+            .map_err(|e| fail(e.to_string()))?;
+        if out.len() > limit {
+            return Err(DecodeError::TooLarge(limit));
+        }
         at += size;
     }
     Ok(out)
@@ -586,7 +622,7 @@ mod tests {
 
     fn dec(c: Coding, data: &[u8]) -> Result<Vec<u8>, DecodeError> {
         Codings(vec![c])
-            .decode(&Bytes::copy_from_slice(data))
+            .decode(&Bytes::copy_from_slice(data), usize::MAX)
             .map(|b| b.to_vec())
     }
 
@@ -697,6 +733,47 @@ mod tests {
         }
     }
 
+    /// The decoding limit (Task 7): a body that decodes past it is TooLarge in every codec,
+    /// stacked or not, and one that decodes to exactly it is decoded.
+    #[test]
+    fn decoding_stops_at_the_limit() {
+        let body = vec![b'a'; 1 << 20];
+        for c in [Coding::Gzip, Coding::Deflate, Coding::Br, Coding::Zstd] {
+            let coded = Bytes::from(enc(c, &body));
+            assert!(coded.len() < 64 << 10, "{c:?}");
+            let one = Codings(vec![c]);
+            assert_eq!(
+                one.decode(&coded, body.len()).unwrap().len(),
+                body.len(),
+                "{c:?}"
+            );
+            assert_eq!(
+                one.decode(&coded, body.len() - 1),
+                Err(DecodeError::TooLarge(body.len() - 1)),
+                "{c:?}"
+            );
+        }
+        // two gzip members, each within the limit, past it together
+        let two = [enc(Coding::Gzip, &body), enc(Coding::Gzip, &body)].concat();
+        assert_eq!(
+            Codings(vec![Coding::Gzip]).decode(&Bytes::from(two), body.len() + 1),
+            Err(DecodeError::TooLarge(body.len() + 1))
+        );
+        // stacked: each layer is bounded
+        let stacked = Codings(vec![Coding::Gzip, Coding::Br]);
+        let coded = Bytes::from(stacked.encode(&body).unwrap());
+        assert!(matches!(
+            stacked.decode(&coded, 1000),
+            Err(DecodeError::TooLarge(1000))
+        ));
+        // the zlib codec
+        let z = Codec::Zlib.encode(&body);
+        assert_eq!(
+            Codec::Zlib.decode(&z, 1000),
+            Err(DecodeError::TooLarge(1000))
+        );
+    }
+
     #[test]
     fn every_coding_round_trips() {
         let body = br#"{"messages":[{"role":"user","content":"hello hello hello"}]}"#.repeat(50);
@@ -711,12 +788,17 @@ mod tests {
             let c = Codings::parse(value).unwrap();
             let encoded = c.encode(&body).unwrap();
             assert_ne!(encoded, body, "{value}");
-            assert_eq!(c.decode(&Bytes::from(encoded)).unwrap(), body, "{value}");
+            assert_eq!(
+                c.decode(&Bytes::from(encoded), usize::MAX).unwrap(),
+                body,
+                "{value}"
+            );
         }
         let none = Codings::parse("identity").unwrap();
         assert_eq!(none.encode(b"abc").unwrap(), b"abc");
         assert_eq!(
-            none.decode(&Bytes::from_static(b"abc")).unwrap(),
+            none.decode(&Bytes::from_static(b"abc"), usize::MAX)
+                .unwrap(),
             &b"abc"[..]
         );
     }
@@ -726,11 +808,15 @@ mod tests {
         let body = b"stacked body".to_vec();
         let gz_then_br = enc(Coding::Br, &enc(Coding::Gzip, &body));
         let c = Codings::parse("gzip, br").unwrap();
-        assert_eq!(c.decode(&Bytes::from(gz_then_br.clone())).unwrap(), body);
+        assert_eq!(
+            c.decode(&Bytes::from(gz_then_br.clone()), usize::MAX)
+                .unwrap(),
+            body
+        );
         assert_eq!(c.encode(&body).unwrap(), gz_then_br);
         // An inner layer that does not decode is an error too.
         let br_of_text = enc(Coding::Br, b"plain text, not gzip");
-        assert!(c.decode(&Bytes::from(br_of_text)).is_err());
+        assert!(c.decode(&Bytes::from(br_of_text), usize::MAX).is_err());
     }
 
     #[test]
@@ -913,7 +999,7 @@ mod tests {
                 Codec::Zlib,
             ] {
                 assert_eq!(
-                    codec.decode(&codec.encode(data)).unwrap(),
+                    codec.decode(&codec.encode(data), usize::MAX).unwrap(),
                     data,
                     "{codec:?} {data:?}"
                 );
@@ -923,7 +1009,7 @@ mod tests {
 
     #[test]
     fn base64_must_be_consumed_whole() {
-        let d = |data: &[u8]| Codec::Base64.decode(data);
+        let d = |data: &[u8]| Codec::Base64.decode(data, usize::MAX);
         assert_eq!(d(b"aGk=\n\n").unwrap(), b"hi");
         assert_eq!(d(b"aGk=").unwrap(), b"hi");
         assert!(unconsumed(d(b"aGk=aGVsbG8=")));
@@ -936,7 +1022,7 @@ mod tests {
 
     #[test]
     fn python_codecs_decode() {
-        let d = |c: Codec, data: &[u8]| c.decode(data);
+        let d = |c: Codec, data: &[u8]| c.decode(data, usize::MAX);
         assert_eq!(
             d(Codec::Base64, b"aGVsbG8gd29ybGQ=\n").unwrap(),
             b"hello world"

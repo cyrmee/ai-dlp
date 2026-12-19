@@ -242,11 +242,7 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<u8>> {
 /// The fault a request asks for (test harness builds only; see [`scan::FAULT_HEADER`]).
 #[cfg(feature = "test-harness")]
 fn fault_of(headers: &HeaderMap) -> Option<Fault> {
-    match headers.get(scan::FAULT_HEADER)?.as_bytes() {
-        b"decline" => Some(Fault::Decline),
-        b"fail" => Some(Fault::Fail),
-        _ => None,
-    }
+    Fault::parse(headers.get(scan::FAULT_HEADER)?.as_bytes())
 }
 
 #[cfg(not(feature = "test-harness"))]

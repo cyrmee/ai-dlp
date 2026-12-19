@@ -90,6 +90,12 @@ if ! "$ENGINE" image inspect "$img" >/dev/null 2>&1; then
   echo "==> build $img (ubuntu:24.04, uv $UV_VERSION's CPython $PYTHON_VERSION, cryptography)"
   "$ENGINE" build -q -t "$img" -f "$work/Containerfile" "$work" >/dev/null
 fi
+# AIDLP_PARITY_IMAGE_ONLY=1: make sure the image exists, print its name, and stop (for
+# scan/tests/declined_cases.sh, which runs its own script in it).
+if [[ ${AIDLP_PARITY_IMAGE_ONLY:-} == 1 ]]; then
+  echo "$img"
+  exit 0
+fi
 
 mounts=(--security-opt label=disable -v "$ROOT:/src:ro" -v "$OUT:/out" -v "$work/files:/files:ro")
 local_rust=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$TOOLCHAIN-x86_64-unknown-linux-gnu

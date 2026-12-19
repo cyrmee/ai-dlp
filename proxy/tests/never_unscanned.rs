@@ -1,0 +1,910 @@
+//! Never unscanned, never blocked (Task 7): what the proxy does when the scan engine
+//! declines a body, fails on it, panics, hangs or takes the process down, and when more
+//! scans wait than the memory budget admits. Whatever happens, an inspected request leaves
+//! only scanned (or replaced by a removal note), and is never refused for it.
+//!
+//! Each test runs the proxy (test harness build) as a child process: this test binary run
+//! again with `child_proxy` (below) and the settings in its environment, so a test can abort
+//! it, restart it on the same state folder, count its threads or see it exit. The upstream
+//! is a TLS server in this process that records what reaches it. Test secrets are made at
+//! run time; nothing secret-shaped is written here.
+//!
+//! `declined_redacts_at_least_what_python_did` compares with 0.6.0's Python engine, recorded
+//! once by scan/tests/declined_cases.py into tests/fixtures/declined-python.json (see
+//! [`declined`] for the inputs and how they are made).
+
+/// Without the test harness, `x-ai-dlp-test-fault` means nothing: no value of it is a
+/// fault. (Such a build has no listener a test could reach, so this checks the function the
+/// request path reads the header with.)
+#[cfg(not(feature = "test-harness"))]
+#[test]
+fn fault_header_is_ignored_without_test_harness() {
+    for value in [
+        &b"decline"[..],
+        b"fail",
+        b"panic",
+        b"hang",
+        b"abort",
+        b"",
+        b"x",
+    ] {
+        assert_eq!(proxy::test_fault(value), None, "{value:?}");
+    }
+}
+
+#[cfg(feature = "test-harness")]
+mod harness {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::{Request, Response, Version};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use std::convert::Infallible;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub const HOST: &str = "api.anthropic.com";
+
+    pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        proxy::ca::provider()
+    }
+
+    /// A CA certificate and its key.
+    pub struct TestCa {
+        key: rcgen::KeyPair,
+        cert: rcgen::Certificate,
+        params: rcgen::CertificateParams,
+    }
+
+    impl TestCa {
+        pub fn new(cn: &str) -> TestCa {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::default();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::CrlSign,
+            ];
+            let cert = params.self_signed(&key).unwrap();
+            TestCa { key, cert, params }
+        }
+
+        pub fn der(&self) -> CertificateDer<'static> {
+            self.cert.der().clone()
+        }
+
+        fn leaf(&self, names: &[&str]) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let params = rcgen::CertificateParams::new(
+                names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            (
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+        }
+    }
+
+    /// A TLS upstream on 127.0.0.1 that records each request's path, headers of note and
+    /// body, and answers 200.
+    pub struct Upstream {
+        pub addr: SocketAddr,
+        recorded: Arc<Mutex<Vec<Recorded>>>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Recorded {
+        pub path: String,
+        pub content_encoding: Option<String>,
+        pub body: Vec<u8>,
+    }
+
+    impl Upstream {
+        pub fn start(ca: &TestCa) -> Upstream {
+            let (chain, key) = ca.leaf(&[HOST, "127.0.0.1"]);
+            let mut config = rustls::ServerConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap();
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let record = recorded.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    while let Ok((tcp, _)) = listener.accept().await {
+                        let (acceptor, record) = (acceptor.clone(), record.clone());
+                        tokio::spawn(async move {
+                            let Ok(tls) = acceptor.accept(tcp).await else {
+                                return;
+                            };
+                            let service = hyper::service::service_fn(move |req| {
+                                let record = record.clone();
+                                async move { Ok::<_, Infallible>(answer(req, record).await) }
+                            });
+                            let _ =
+                                hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                                    .serve_connection(TokioIo::new(tls), service)
+                                    .await;
+                        });
+                    }
+                });
+            });
+            Upstream { addr, recorded }
+        }
+
+        pub fn requests(&self) -> Vec<Recorded> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    async fn answer(
+        req: Request<Incoming>,
+        record: Arc<Mutex<Vec<Recorded>>>,
+    ) -> Response<Full<Bytes>> {
+        let path = req.uri().path().to_string();
+        let content_encoding = req
+            .headers()
+            .get("content-encoding")
+            .map(|v| v.to_str().unwrap_or("?").to_string());
+        let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+        record.lock().unwrap().push(Recorded {
+            path,
+            content_encoding,
+            body,
+        });
+        Response::new(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+    }
+
+    /// The scratch folder of one test: the proxy's CA, settings and state.
+    pub struct World {
+        pub dir: PathBuf,
+        pub ca: TestCa,
+        pub upstream: Upstream,
+    }
+
+    impl World {
+        /// A new folder with the CA, `anthropic.com` listed, and `options` as options.conf.
+        pub fn new(name: &str, options: &str) -> World {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir: PathBuf = [
+                env!("CARGO_TARGET_TMPDIR"),
+                &format!(
+                    "never-{name}-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::SeqCst)
+                ),
+            ]
+            .iter()
+            .collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ca = TestCa::new("ai-dlp never-unscanned test CA");
+            std::fs::write(
+                dir.join("mitmproxy-ca.pem"),
+                format!("{}{}", ca.key.serialize_pem(), ca.cert.pem()),
+            )
+            .unwrap();
+            let upstream_ca = TestCa::new("never-unscanned upstream CA");
+            std::fs::write(dir.join("upstream-ca.pem"), upstream_ca.cert.pem()).unwrap();
+            std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
+            std::fs::write(dir.join("options.conf"), options).unwrap();
+            let upstream = Upstream::start(&upstream_ca);
+            World { dir, ca, upstream }
+        }
+
+        /// Starts the proxy on this folder, with `env` added to its environment.
+        pub fn proxy(&self, env: &[(&str, &str)]) -> Child {
+            Child::spawn(&self.dir, env)
+        }
+
+        /// events.jsonl, one line per event.
+        pub fn events(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("events.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// What `scan-in-progress` lists.
+        pub fn in_progress(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("scan-in-progress"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// One request through `child`, over h2 or HTTP/1.1, with `headers`.
+        pub async fn send(
+            &self,
+            child: &Child,
+            h2: bool,
+            path: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<(u16, Vec<u8>), String> {
+            let sender = self.connect(child, h2).await?;
+            sender.send(path, body, headers).await
+        }
+
+        /// A connection through `child` to the upstream, as `api.anthropic.com`.
+        pub async fn connect(&self, child: &Child, h2: bool) -> Result<Sender, String> {
+            let mut tcp = tokio::net::TcpStream::connect(child.addr)
+                .await
+                .map_err(|e| e.to_string())?;
+            tcp.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\n", self.upstream.addr).as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0u8; 1];
+                if tcp.read(&mut b).await.map_err(|e| e.to_string())? == 0 {
+                    return Err("CONNECT: closed".into());
+                }
+                head.push(b[0]);
+            }
+            if !head.starts_with(b"HTTP/1.1 200") {
+                return Err(format!("CONNECT: {}", String::from_utf8_lossy(&head)));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(self.ca.der()).unwrap();
+            let mut config = rustls::ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![match h2 {
+                true => b"h2".to_vec(),
+                false => b"http/1.1".to_vec(),
+            }];
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(ServerName::try_from(HOST).unwrap(), tcp)
+                .await
+                .map_err(|e| format!("TLS: {e}"))?;
+            let io = TokioIo::new(tls);
+            Ok(if h2 {
+                let (sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                tokio::spawn(conn);
+                Sender::H2(sender)
+            } else {
+                let (sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(conn);
+                Sender::H1(tokio::sync::Mutex::new(sender))
+            })
+        }
+    }
+
+    /// A client connection through the proxy.
+    pub enum Sender {
+        H1(tokio::sync::Mutex<hyper::client::conn::http1::SendRequest<Full<Bytes>>>),
+        H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+    }
+
+    impl Sender {
+        /// POSTs `body` to `path` with `headers` (JSON unless they say otherwise); the
+        /// status and the answer's body.
+        pub async fn send(
+            &self,
+            path: &str,
+            body: &[u8],
+            headers: &[(&str, &str)],
+        ) -> Result<(u16, Vec<u8>), String> {
+            let h2 = matches!(self, Sender::H2(_));
+            let mut req = match h2 {
+                true => Request::post(format!("https://{HOST}{path}")).version(Version::HTTP_2),
+                false => Request::post(path).header("host", HOST),
+            };
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                req = req.header("content-type", "application/json");
+            }
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let req = req.body(Full::new(Bytes::copy_from_slice(body))).unwrap();
+            let resp = match self {
+                Sender::H2(s) => s.clone().send_request(req).await,
+                Sender::H1(s) => s.lock().await.send_request(req).await,
+            }
+            .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| e.to_string())?
+                .to_bytes()
+                .to_vec();
+            Ok((status, bytes))
+        }
+    }
+
+    /// The proxy as a child process: this test binary running `child_proxy`.
+    pub struct Child {
+        pub proc: std::process::Child,
+        pub addr: SocketAddr,
+        pub log: PathBuf,
+    }
+
+    impl Child {
+        fn spawn(dir: &Path, env: &[(&str, &str)]) -> Child {
+            let addr = {
+                let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                free.local_addr().unwrap()
+            };
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let log = dir.join(format!("proxy-{}.log", N.fetch_add(1, Ordering::SeqCst)));
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "harness::child_proxy",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AIDLP_CHILD_LISTEN", addr.to_string())
+            .env("AIDLP_CHILD_UPSTREAM_CA", dir.join("upstream-ca.pem"))
+            .env("AI_DLP_CONFIG_DIR", dir)
+            .env("AI_DLP_STATE_DIR", dir)
+            .env("AI_DLP_DOMAINS", dir.join("domains.txt"))
+            .env("AI_DLP_EVENTS", dir.join("events.jsonl"))
+            .env_remove("AIDLP_TEST_WORKER_TIMEOUT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap());
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            let mut proc = cmd.spawn().unwrap();
+            // Ready: a probe gets the front-end's answer.
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(status) = proc.try_wait().unwrap() {
+                    panic!(
+                        "the proxy exited at start ({status}): {}",
+                        std::fs::read_to_string(&log).unwrap_or_default()
+                    );
+                }
+                if let Ok(mut probe) = TcpStream::connect(addr) {
+                    probe
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .ok();
+                    let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
+                    let mut sink = Vec::new();
+                    if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < until, "the proxy did not start");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Child { proc, addr, log }
+        }
+
+        pub fn log(&self) -> String {
+            std::fs::read_to_string(&self.log).unwrap_or_default()
+        }
+
+        /// The process's thread count (/proc).
+        pub fn threads(&self) -> usize {
+            let status =
+                std::fs::read_to_string(format!("/proc/{}/status", self.proc.id())).unwrap();
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+
+        /// Waits up to `limit` for the process to exit.
+        pub fn wait_exit(&mut self, limit: Duration) -> Option<std::process::ExitStatus> {
+            let until = Instant::now() + limit;
+            loop {
+                if let Some(status) = self.proc.try_wait().unwrap() {
+                    return Some(status);
+                }
+                if Instant::now() > until {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.proc.kill();
+            let _ = self.proc.wait();
+        }
+    }
+
+    /// The proxy itself, when this binary is run as a test's child (`Child::spawn`): the
+    /// settings come from the environment. Run on its own (no AIDLP_CHILD_LISTEN), it does
+    /// nothing.
+    #[test]
+    #[ignore = "the proxy process of the other tests"]
+    fn child_proxy() {
+        let Some(listen) = std::env::var_os("AIDLP_CHILD_LISTEN") else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var_os("AI_DLP_STATE_DIR").unwrap());
+        let mut config = proxy::Config::from_env(dir).unwrap();
+        config.extra_upstream_ca = std::env::var_os("AIDLP_CHILD_UPSTREAM_CA").map(PathBuf::from);
+        let listeners = proxy::Listeners {
+            connect: vec![listen.to_str().unwrap().parse().unwrap()],
+        };
+        let e = proxy::run_blocking(config, listeners);
+        panic!("the proxy stopped: {e:?}");
+    }
+
+    /// A fresh AWS-style access key id (the access-key prefix and 16 base32 characters),
+    /// different on every call.
+    pub fn aws_key() -> String {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
+            ^ u64::from(std::process::id());
+        let mut key = ["AK", "IA"].concat();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            key.push(BASE32[(x % 32) as usize] as char);
+        }
+        key
+    }
+
+    pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    pub fn message_with(text: &str) -> Vec<u8> {
+        format!(r#"{{"messages":[{{"role":"user","content":"{text}"}}]}}"#).into_bytes()
+    }
+
+    /// The marker prefix of ai-dlp's redactions.
+    pub fn marker() -> Vec<u8> {
+        ["[", "REDACTED", ":"].concat().into_bytes()
+    }
+
+    /// Asserts the upstream got one request at `path` and that it holds a marker and not
+    /// `key`.
+    pub fn assert_redacted(w: &World, path: &str, key: &str) {
+        let got: Vec<Recorded> = w
+            .upstream
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .collect();
+        assert_eq!(got.len(), 1, "{path}: requests at the upstream");
+        assert!(
+            !contains(&got[0].body, key.as_bytes()),
+            "{path}: the key left"
+        );
+        assert!(contains(&got[0].body, &marker()), "{path}: no marker");
+    }
+
+    /// The event lines for `path`.
+    pub fn events_for(w: &World, path: &str) -> Vec<String> {
+        let want = format!("\"path\": \"{path}\"");
+        w.events()
+            .into_iter()
+            .filter(|e| e.contains(&want))
+            .collect()
+    }
+}
+
+#[cfg(feature = "test-harness")]
+#[path = "never_unscanned/declined.rs"]
+mod declined;
+
+#[cfg(feature = "test-harness")]
+mod paths {
+    use super::harness::*;
+    use std::time::{Duration, Instant};
+
+    /// A request carrying `fault` (and a key, and a password line): forwarded redacted on
+    /// h1 and h2. The event of each carries a note starting with `note`.
+    async fn faulted_requests_are_redacted(w: &World, child: &Child, fault: &str, note: &str) {
+        for h2 in [false, true] {
+            let key = aws_key();
+            let path = format!("/{fault}-{h2}");
+            let body = message_with(&format!("deploy with {key} today"));
+            let (status, _) = w
+                .send(child, h2, &path, &body, &[("x-ai-dlp-test-fault", fault)])
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "{fault} h2={h2}: {}", child.log());
+            assert_redacted(w, &path, &key);
+            let events = events_for(w, &path);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(events[0].contains(note), "{fault}: {}", events[0]);
+            assert!(
+                events[0].contains("\"action\": \"redacted\""),
+                "{}",
+                events[0]
+            );
+        }
+    }
+
+    /// A body the engine declines is scanned another way and forwarded redacted, with a
+    /// note naming the case.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declined_body_is_still_redacted() {
+        let w = World::new("declined", "");
+        let child = w.proxy(&[]);
+        faulted_requests_are_redacted(
+            &w,
+            &child,
+            "decline",
+            "Rust scan engine declined (test fault); scanned in every readable form",
+        )
+        .await;
+    }
+
+    /// An engine error: the last resort (built-in rules and listed values), noted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engine_failure_uses_last_resort() {
+        let w = World::new("failure", "");
+        let child = w.proxy(&[]);
+        faulted_requests_are_redacted(
+            &w,
+            &child,
+            "fail",
+            "Rust scan engine failed (error); redacted with ai-dlp's built-in rules only",
+        )
+        .await;
+    }
+
+    /// A panic in the engine call is caught: the last resort, and the proxy goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engine_panic_uses_last_resort_and_proxy_survives() {
+        let w = World::new("panic", "");
+        let mut child = w.proxy(&[]);
+        faulted_requests_are_redacted(
+            &w,
+            &child,
+            "panic",
+            "Rust scan engine failed (panic); redacted with ai-dlp's built-in rules only",
+        )
+        .await;
+        // Still serving, with the engine.
+        let key = aws_key();
+        let (status, _) = w
+            .send(&child, true, "/after", &message_with(&key), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_redacted(&w, "/after", &key);
+        assert!(!events_for(&w, "/after")[0].contains("Rust scan engine"));
+        assert!(
+            child.wait_exit(Duration::ZERO).is_none(),
+            "the proxy exited"
+        );
+    }
+
+    /// A crash the process cannot catch (abort) mid-scan: the body's fingerprint is left in
+    /// `scan-in-progress`; restarted on the same state folder, the proxy gives that body,
+    /// sent again, the last resort, with a note, and then forgets it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_mid_scan_restarts_and_resend_gets_last_resort() {
+        let w = World::new("abort", "");
+        let key = aws_key();
+        let body = message_with(&format!("deploy with {key} today"));
+        let abort = [("x-ai-dlp-test-fault", "abort")];
+        {
+            let mut child = w.proxy(&[]);
+            let sent = w.send(&child, false, "/first", &body, &abort).await;
+            assert!(sent.is_err(), "the abort answered: {sent:?}");
+            let status = child.wait_exit(Duration::from_secs(10)).expect("it exits");
+            assert!(!status.success());
+        }
+        assert!(
+            w.upstream.requests().is_empty(),
+            "nothing left before the abort"
+        );
+        let listed = w.in_progress();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].len() == 64 && listed[0].bytes().all(|b| b.is_ascii_hexdigit()));
+        let child = w.proxy(&[]);
+        let (status, _) = w
+            .send(&child, false, "/again", &body, &abort)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/again", &key);
+        let events = events_for(&w, "/again");
+        assert!(
+            events[0].contains(
+                "Rust scan engine failed (crash on an earlier try); redacted with ai-dlp's \
+                 built-in rules only"
+            ),
+            "{}",
+            events[0]
+        );
+        assert!(w.in_progress().is_empty(), "{:?}", w.in_progress());
+        // Another body is scanned by the engine as usual.
+        let other = aws_key();
+        let (status, _) = w
+            .send(&child, false, "/other", &message_with(&other), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_redacted(&w, "/other", &other);
+        assert!(!events_for(&w, "/other")[0].contains("Rust scan engine"));
+    }
+
+    /// A scan past the deadline (shortened to 2 s) gets the last resort; with no other
+    /// scan waiting, the watchdog leaves the proxy running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hang_hits_deadline() {
+        let w = World::new("hang", "");
+        let mut child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
+        let key = aws_key();
+        let started = Instant::now();
+        let (status, _) = w
+            .send(
+                &child,
+                true,
+                "/hang",
+                &message_with(&format!("deploy with {key} today")),
+                &[("x-ai-dlp-test-fault", "hang")],
+            )
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert_eq!(status, 200, "{}", child.log());
+        assert!(took >= Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        assert_redacted(&w, "/hang", &key);
+        let events = events_for(&w, "/hang");
+        assert!(
+            events[0].contains(
+                "Rust scan engine failed (timeout); redacted with ai-dlp's built-in rules only"
+            ),
+            "{}",
+            events[0]
+        );
+        // Nothing waits behind the hung scan: the proxy goes on, and scans.
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(child.wait_exit(Duration::ZERO).is_none(), "{}", child.log());
+        let other = aws_key();
+        let (status, _) = w
+            .send(&child, true, "/after", &message_with(&other), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_redacted(&w, "/after", &other);
+    }
+
+    /// 20 MB of JSON text holding `key` at its start, middle and end.
+    fn big_body(key: &str, mb: usize) -> Vec<u8> {
+        let filler = "lorem ipsum dolor sit amet consectetur ".repeat(mb * 1024 * 1024 / 40 / 2);
+        message_with(&format!("{key} {filler} {key} {filler} {key}"))
+    }
+
+    /// 8 bodies of 20 MB under `scan-memory = 64M`: each costs more than the whole budget,
+    /// so they run one at a time. All of them wait their turn and all leave redacted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overload_queues_and_redacts_all() {
+        let w = World::new("overload", "scan-memory = 64M\n");
+        let child = w.proxy(&[]);
+        let mut sends = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..8 {
+            let key = aws_key();
+            let body = big_body(&key, 20);
+            keys.push(key);
+            let sender = w.connect(&child, i % 2 == 0).await.unwrap();
+            sends.push(tokio::spawn(async move {
+                sender.send(&format!("/big-{i}"), &body, &[]).await
+            }));
+        }
+        for s in sends {
+            let (status, _) = s.await.unwrap().unwrap();
+            assert_eq!(status, 200, "{}", child.log());
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let path = format!("/big-{i}");
+            let got: Vec<_> = w
+                .upstream
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == path)
+                .collect();
+            assert_eq!(got.len(), 1);
+            assert!(
+                !contains(&got[0].body, key.as_bytes()),
+                "{path}: the key left"
+            );
+            assert!(got[0].body.len() > 19 << 20);
+        }
+        assert!(
+            !w.events().iter().any(|e| e.contains("Rust scan engine")),
+            "every body went through the engine"
+        );
+    }
+
+    /// A small gzip body that decodes past the decoding limit (scan-memory 64M: 12 MiB) is
+    /// replaced by the removal note, not decoded whole and not refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decompression_bomb_is_replaced_by_the_note() {
+        use std::io::Write;
+        let w = World::new("bomb", "scan-memory = 64M\n");
+        let child = w.proxy(&[]);
+        let key = aws_key();
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        e.write_all(format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"{key} ").as_bytes())
+            .unwrap();
+        let zeros = vec![b' '; 1 << 20];
+        for _ in 0..200 {
+            e.write_all(&zeros).unwrap();
+        }
+        e.write_all(b"\"}]}").unwrap();
+        let bomb = e.finish().unwrap();
+        assert!(bomb.len() < 1 << 20, "{}", bomb.len());
+        let (status, _) = w
+            .send(
+                &child,
+                true,
+                "/bomb",
+                &bomb,
+                &[("content-encoding", "gzip")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        let got = w.upstream.requests();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].body,
+            b"[REDACTED: request content removed by ai-dlp, it could not be scanned]"
+        );
+        assert_eq!(got[0].content_encoding, None);
+        let events = events_for(&w, "/bomb");
+        assert!(
+            events[0].contains("content-encoding decodes to more than 12 MiB"),
+            "{}",
+            events[0]
+        );
+    }
+
+    /// A request that waits for admission holds no thread: 600 of them queued behind one
+    /// scan that fills the budget (a hang, so it never ends) leave the thread count where
+    /// it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_requests_hold_no_blocking_thread() {
+        let w = World::new("threads", "scan-memory = 64M\nscan-workers = 1\n");
+        let child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "300")]);
+        let hung = w.connect(&child, true).await.unwrap();
+        let big = big_body(&aws_key(), 14);
+        let hang = tokio::spawn(async move {
+            hung.send("/hung", &big, &[("x-ai-dlp-test-fault", "hang")])
+                .await
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let before = child.threads();
+        let mut waiting = Vec::new();
+        for c in 0..6 {
+            let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
+            for i in 0..100 {
+                let sender = sender.clone();
+                let body = message_with(&format!("request {c}-{i} with {}", aws_key()));
+                waiting.push(tokio::spawn(async move {
+                    sender.send(&format!("/w-{c}-{i}"), &body, &[]).await
+                }));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let after = child.threads();
+        eprintln!("threads: {before} before, {after} with 600 requests waiting");
+        assert!(w.upstream.requests().is_empty(), "nothing is admitted");
+        assert!(waiting.iter().all(|t| !t.is_finished()), "all 600 wait");
+        assert!(
+            after <= before + 8,
+            "threads went from {before} to {after} with 600 requests waiting"
+        );
+        hang.abort();
+        for t in waiting {
+            t.abort();
+        }
+    }
+
+    /// The watchdog: no scan finishes for the whole window (2 s) while scans wait. The
+    /// waiting requests get the last resort with the hung note, and the proxy exits
+    /// non-zero so its service restarts it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watchdog_exits_when_no_scan_finishes() {
+        let w = World::new("watchdog", "scan-memory = 64M\nscan-workers = 1\n");
+        let mut child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
+        let hung = w.connect(&child, true).await.unwrap();
+        let big = big_body(&aws_key(), 14);
+        let _hang = tokio::spawn(async move {
+            hung.send("/hung", &big, &[("x-ai-dlp-test-fault", "hang")])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
+        let mut waiting = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let key = aws_key();
+            let body = message_with(&format!("deploy with {key} today"));
+            keys.push(key);
+            let sender = sender.clone();
+            waiting.push(tokio::spawn(async move {
+                sender.send(&format!("/wait-{i}"), &body, &[]).await
+            }));
+        }
+        for t in waiting {
+            let (status, _) = t.await.unwrap().unwrap();
+            assert_eq!(status, 200, "{}", child.log());
+        }
+        for (i, key) in keys.iter().enumerate() {
+            let path = format!("/wait-{i}");
+            assert_redacted(&w, &path, key);
+            assert!(
+                events_for(&w, &path)[0].contains(
+                    "Rust scan engine failed (timeout); redacted with ai-dlp's built-in rules \
+                     only"
+                ),
+                "{:?}",
+                events_for(&w, &path)
+            );
+        }
+        let status = child
+            .wait_exit(Duration::from_secs(30))
+            .expect("the proxy exits");
+        assert_eq!(status.code(), Some(1), "{}", child.log());
+        assert!(
+            child.log().contains("no scan finished in 2 s while"),
+            "{}",
+            child.log()
+        );
+    }
+
+    /// The fault names the test harness reads, and nothing else.
+    #[test]
+    fn fault_header_names() {
+        for name in ["decline", "fail", "panic", "hang", "abort"] {
+            assert_eq!(proxy::test_fault(name.as_bytes()), Some(name));
+        }
+        for other in [&b""[..], b"x", b"Decline", b"panic "] {
+            assert_eq!(proxy::test_fault(other), None);
+        }
+    }
+}

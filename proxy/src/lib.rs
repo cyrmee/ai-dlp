@@ -1,12 +1,14 @@
 //! ai-dlp's proxy daemon (`ai-dlp proxy`): listeners, the per-connection decision from the
 //! TLS ClientHello, passthrough of everything that is not inspected, interception (the CA's
 //! leaf certificates, upstream TLS, HTTP) of listed and relayed domains, and the scan hook
-//! that redacts inspected request bodies and writes their events. The rest comes in later phase-2 tasks
-//! (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
+//! that redacts inspected request bodies (and never sends one unscanned, nor refuses one
+//! because it could not be scanned) and writes their events. The rest comes in later
+//! phase-2 tasks (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
 mod addresses;
+mod admission;
 mod attachments;
 pub mod ca;
 pub mod clienthello;
@@ -15,11 +17,13 @@ pub mod decision;
 pub mod domains;
 pub mod encoding;
 mod events;
+mod guard;
 pub mod host;
 mod http;
 mod idle;
 pub mod inputs;
 mod intercept;
+mod lastresort;
 pub mod listen;
 pub mod log;
 mod lru;
@@ -27,6 +31,7 @@ pub mod passthrough;
 mod scan;
 pub mod stats;
 pub mod upstream;
+mod watchdog;
 
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
@@ -57,6 +62,13 @@ pub(crate) struct Shared {
     pub upstream: Upstream,
     /// The scan engine and its inputs.
     pub scanner: Arc<scan::Scanner>,
+}
+
+/// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
+/// `panic`, `hang` or `abort` in a test-harness build; always None in any other build,
+/// where the header means nothing.
+pub fn test_fault(value: &[u8]) -> Option<&'static str> {
+    scan::Fault::parse(value).map(scan::Fault::name)
 }
 
 /// Why the proxy stopped (or never started).
@@ -156,6 +168,8 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     shared.domains.current();
     // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
     tokio::spawn(addresses::resolve_loop(shared.clone()));
+    // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).
+    tokio::spawn(watchdog::run(shared.scanner.clone()));
     #[allow(unused_mut)]
     let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     #[cfg(feature = "test-harness")]

@@ -9,6 +9,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// 0.6.0's config folder on Linux (CONFIG_DIR).
 pub const DEFAULT_CONFIG_DIR: &str = "/etc/ai-dlp";
@@ -54,6 +55,10 @@ pub struct Config {
     pub gitleaks_cmd: String,
     /// `AI_DLP_MARKER_IDS` (MARKER_IDS): ids in the markers unless it is `0`.
     pub marker_ids: bool,
+    /// `WORKER_TIMEOUT` (360 s): a scan running longer gets the last resort, and the
+    /// watchdog's window. Test harness builds read `AIDLP_TEST_WORKER_TIMEOUT` (whole
+    /// seconds, at least 1) to shorten it.
+    pub worker_timeout: Duration,
     /// An extra CA the upstream connections trust (`--trust-upstream-ca`): the e2e fake
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
@@ -139,6 +144,7 @@ impl Config {
             policy_dir: path("AI_DLP_POLICY_DIR", config_dir.join("policy")),
             events_file: path("AI_DLP_EVENTS", log_dir.join("events.jsonl")),
             marker_ids: var("AI_DLP_MARKER_IDS").is_none_or(|v| v != "0"),
+            worker_timeout: worker_timeout(&var),
             state_dir,
             secrets_file,
             harvested_file,
@@ -149,6 +155,19 @@ impl Config {
             extra_upstream_ca: None,
         })
     }
+}
+
+/// `WORKER_TIMEOUT`; in a test harness build, `AIDLP_TEST_WORKER_TIMEOUT` seconds when it
+/// is a whole number from 1 on.
+fn worker_timeout(var: &impl Fn(&str) -> Option<OsString>) -> Duration {
+    let default = Duration::from_secs(aidlp_scan::pypatterns::WORKER_TIMEOUT as u64);
+    if !cfg!(feature = "test-harness") {
+        return default;
+    }
+    var("AIDLP_TEST_WORKER_TIMEOUT")
+        .and_then(|v| v.to_str()?.parse::<u64>().ok())
+        .filter(|&s| s >= 1)
+        .map_or(default, Duration::from_secs)
 }
 
 /// `shutil.which(name)` for a bare name: the first file `name` in a folder of `path` (as
