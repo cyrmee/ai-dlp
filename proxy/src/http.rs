@@ -169,7 +169,14 @@ async fn forward(
     let mut req = to_upstream(req, conn, activity.clone());
     // Not inspected (a relay host's, say): its WebSocket is a tunnel, as 0.6.0 scans no
     // message of a request it does not inspect.
-    let ws = ws.map(websocket::Asked::tunnelled);
+    let ws = ws.map(|asked| {
+        asked.tunnelled(websocket::Gate {
+            server_name: conn.server_name.clone(),
+            hosts: hosts.clone(),
+            forced: conn.forced,
+            no_sni_dest: conn.no_sni.then(|| conn.dest.host.clone()),
+        })
+    });
     if let Some(ws) = &ws {
         websocket::prepare(req.headers_mut(), ws);
     }

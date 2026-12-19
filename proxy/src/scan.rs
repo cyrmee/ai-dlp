@@ -661,11 +661,11 @@ impl Scanner {
         });
     }
 
-    /// The largest WebSocket message that is scanned: the decoding limit of the scan memory
-    /// budget as options.conf sets it now ([`decode_limit`]). Blocking: it may read
-    /// options.conf.
+    /// The largest WebSocket message that is scanned: the decoding limit ([`decode_limit`])
+    /// of the scan memory budget as last applied (every scan applies options.conf's limits
+    /// first, the WebSocket's handshake's too). Reads no file.
     pub(crate) fn message_limit(&self) -> usize {
-        decode_limit(self.apply_limits(self.inputs.limits()).1)
+        decode_limit(self.limits.lock().unwrap_or_else(|e| e.into_inner()).1)
     }
 
     /// A WebSocket message that is not scanned (`why`: over the limit, say): it becomes the

@@ -19,7 +19,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tungstenite::Bytes;
@@ -403,9 +403,30 @@ struct World {
     upstream: Upstream,
     proxy: SocketAddr,
     dir: PathBuf,
+    _turn: Turn,
+}
+
+/// The tests run side by side, but one that measures the process's memory runs alone.
+static PARALLEL: RwLock<()> = RwLock::new(());
+
+#[allow(dead_code)]
+enum Turn {
+    Shared(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
 }
 
 fn world(options: &str) -> World {
+    let turn = Turn::Shared(PARALLEL.read().unwrap_or_else(|e| e.into_inner()));
+    world_with(options, turn)
+}
+
+/// A world while no other test of this file runs.
+fn world_alone(options: &str) -> World {
+    let turn = Turn::Alone(PARALLEL.write().unwrap_or_else(|e| e.into_inner()));
+    world_with(options, turn)
+}
+
+fn world_with(options: &str, turn: Turn) -> World {
     let ca = TestCa::new("ai-dlp websocket test CA");
     let upstream_ca = TestCa::new("websocket test upstream CA");
     let upstream = Upstream::start(&upstream_ca);
@@ -415,7 +436,20 @@ fn world(options: &str) -> World {
         upstream,
         proxy,
         dir,
+        _turn: turn,
     }
+}
+
+/// This process's resident memory (VmRSS), in bytes.
+fn rss() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()
+        << 10
 }
 
 type Tls = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
@@ -924,4 +958,72 @@ async fn other_upgrades_are_refused() {
         assert!(seen[i].frames.is_empty());
     }
     assert_eq!(w.upstream.seen().len(), requests.len());
+}
+
+/// Fix round 1: a frame header's claimed length is not memory. Twelve WebSockets each send
+/// only a header claiming just under the scan limit (12 MiB at 64M), and nothing more: the
+/// process's memory stays about where it was (the claims would be 144 MiB), and the proxy
+/// goes on serving. (The budget side: websocket.rs's unit test
+/// `a_claimed_length_holds_nothing_until_its_bytes_arrive`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn claimed_lengths_take_no_memory() {
+    let w = world_alone("scan-memory = 64M\n");
+    let (mut first, _) = w.websocket(HOST, HOST, "/echo", "").await;
+    put(&mut first, &client(TEXT, true, b"warm up")).await;
+    assert_eq!(next(&mut first).await.payload, b"warm up");
+    let before = rss();
+    let claim = (12 << 20) - 1;
+    let mut open = Vec::new();
+    for _ in 0..12 {
+        let (mut tls, _) = w.websocket(HOST, HOST, "/echo", "").await;
+        let header = FrameHeader {
+            is_final: false,
+            rsv1: false,
+            rsv2: false,
+            rsv3: false,
+            opcode: TEXT,
+            mask: Some([9, 9, 9, 9]),
+        };
+        let mut head = Vec::new();
+        header.format(claim, &mut head).unwrap();
+        put(&mut tls, &head).await;
+        open.push(tls);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let grown = rss().saturating_sub(before);
+    assert!(
+        grown < 40 << 20,
+        "memory grew by {} MiB for claims alone",
+        grown >> 20
+    );
+    put(&mut first, &client(TEXT, true, b"still here")).await;
+    assert_eq!(next(&mut first).await.payload, b"still here");
+}
+
+/// R-3.7: a relay host's WebSocket is a tunnel, and once domains.txt lists its host it is
+/// closed (0.6.0 asks for every message whether it is inspected); the client's next
+/// WebSocket to it is scanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnelled_websocket_closes_when_its_host_becomes_inspected() {
+    let w = world("");
+    let (mut tls, _) = w.websocket("relay.test", "relay.test", "/echo", "").await;
+    put(&mut tls, &client(TEXT, true, b"before")).await;
+    assert_eq!(next(&mut tls).await.payload, b"before");
+    std::fs::write(w.dir.join("domains.txt"), "anthropic.com\nrelay.test\n").unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut tls)).await;
+    assert!(
+        matches!(closed, Ok(None)),
+        "the tunnel stayed open: {closed:?}"
+    );
+    let key = aws_key();
+    let (mut tls, _) = w.websocket("relay.test", "relay.test", "/echo", "").await;
+    put(
+        &mut tls,
+        &client(TEXT, true, format!("key {key} here").as_bytes()),
+    )
+    .await;
+    let got = next(&mut tls).await;
+    assert!(!contains(&got.payload, key.as_bytes()), "the key left");
+    assert!(contains(&got.payload, b"[REDACTED:"));
+    assert_eq!(w.wait_ws_events(1).len(), 1);
 }

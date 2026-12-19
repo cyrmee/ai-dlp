@@ -13,9 +13,10 @@
 //! **Inspected** (the request was): frames are read with tungstenite's frame codec.
 //! - A client message is put together from its frames and scanned as a body is
 //!   (crate::scan: admission, deadline, crash guard, declined path, last resort), as
-//!   `text/plain`, or `audio/x-websocket-binary` when binary (0.6.0's choice: binary that is
-//!   not text is not scanned and not noted, as audio). None of it leaves before its scan has
-//!   answered. It goes on in the fragments it came in when its length is unchanged, else in
+//!   `text/plain`, or `audio/x-websocket-binary` when binary (0.6.0's choice). A binary
+//!   message is scanned as text all the same (bytes that are not UTF-8 kept as they are);
+//!   being "audio" only spares it the extra view of its readable runs and the "binary
+//!   content" note. None of it leaves before its scan has answered. It goes on in the fragments it came in when its length is unchanged, else in
 //!   4,000-byte fragments (mitmproxy's `Fragmentizer`), each masked afresh.
 //! - Its event (method `WS`, the handshake's host and path, `bytes` the length sent) is
 //!   written only when something was redacted; what it held is learned for the account that
@@ -32,12 +33,17 @@
 //!   uncompressed.)
 //!
 //! **Not inspected** (a relay host's, say; 0.6.0 scans no message there): a tunnel, both ways
-//! as they come, extensions and all.
+//! as they come, extensions and all, its framing not checked. It asks the host gate again
+//! every second (one `stat` of domains.txt), and once the handshake would be inspected (a
+//! relay host listed since, say) it is closed: the client's next WebSocket is scanned
+//! (ruling R-3.7; 0.6.0 asks for every message).
 //!
 //! Bounds:
 //! - a message is scanned up to the decoding limit of the scan memory budget
-//!   ([`crate::scan::decode_limit`]: 12 MiB at the smallest `scan-memory`), its bytes held
-//!   under that budget while it is read and scanned ([`crate::buffers`]); a larger one, or
+//!   ([`crate::scan::decode_limit`] of the limits last applied: 12 MiB at the smallest
+//!   `scan-memory`), its bytes held under that budget ([`crate::buffers`]) as they arrive,
+//!   in pieces of at most 16 KiB, until its scan ends (a frame's claimed length is checked
+//!   against the limit, never held or allocated ahead of its bytes); a larger one, or
 //!   one in more than [`MAX_FRAMES`] frames, is not kept: what comes of it is read and
 //!   dropped, and the removal note goes in its place, with an event;
 //! - one message in hand per connection, server frames through a 16 KiB buffer, and the
@@ -117,9 +123,35 @@ pub(crate) struct Context {
     pub fault: Option<Fault>,
 }
 
+/// What the host gate looked at for a tunnelled WebSocket's handshake, to ask it again
+/// when the domains change (ruling R-3.7).
+pub(crate) struct Gate {
+    /// The connection's server name, and every host the handshake named.
+    pub server_name: String,
+    pub hosts: Vec<String>,
+    /// The connection is inspected whatever its hosts (R-2.18).
+    pub forced: bool,
+    /// The client sent no server name: the destination, which is inspected once it is a
+    /// known AI address.
+    pub no_sni_dest: Option<String>,
+}
+
+impl Gate {
+    /// Whether the handshake would be inspected now.
+    async fn inspected_now(&self, shared: &Arc<Shared>) -> bool {
+        let lists = shared.domains.current().await;
+        let address_known = self.forced
+            || self
+                .no_sni_dest
+                .as_deref()
+                .is_some_and(|dest| shared.addresses.contains(dest));
+        crate::http::inspected(&lists, &self.server_name, &self.hosts, address_known)
+    }
+}
+
 enum Mode {
     Scan(Context),
-    Tunnel,
+    Tunnel(Gate),
 }
 
 /// A handshake on its way upstream, and what becomes of its messages.
@@ -136,10 +168,10 @@ impl Asked {
         }
     }
 
-    pub(crate) fn tunnelled(self) -> Upgrade {
+    pub(crate) fn tunnelled(self, gate: Gate) -> Upgrade {
         Upgrade {
             asked: self,
-            mode: Mode::Tunnel,
+            mode: Mode::Tunnel(gate),
         }
     }
 }
@@ -242,11 +274,36 @@ async fn relay(client: OnUpgrade, server: OnUpgrade, mode: Mode, shared: Arc<Sha
         }
     };
     match mode {
-        Mode::Tunnel => {
-            let _ =
-                crate::passthrough::copy_until_idle(&mut client, &mut server, IDLE_TIMEOUT).await;
+        Mode::Tunnel(gate) => {
+            let copied =
+                crate::passthrough::copy_until_idle(&mut client, &mut server, IDLE_TIMEOUT);
+            tokio::select! {
+                _ = copied => {}
+                () = until_inspected(&gate, &shared) => {
+                    // Closed (both connections dropped): the client connects again, and that
+                    // WebSocket is scanned. 0.6.0 asks `_inspected` for every message.
+                    log::line(format_args!(
+                        "ai-dlp: closing a WebSocket to {}: its host is inspected now",
+                        gate.server_name
+                    ));
+                }
+            }
         }
         Mode::Scan(context) => scanned(client, server, context, shared).await,
+    }
+}
+
+/// How often an open tunnelled WebSocket asks the host gate again (each time one `stat` of
+/// domains.txt, and a read when it changed).
+const GATE_RECHECK: Duration = Duration::from_secs(1);
+
+/// Returns once the tunnelled WebSocket's handshake would be inspected (R-3.7).
+async fn until_inspected(gate: &Gate, shared: &Arc<Shared>) {
+    loop {
+        tokio::time::sleep(GATE_RECHECK).await;
+        if gate.inspected_now(shared).await {
+            return;
+        }
     }
 }
 
@@ -342,8 +399,13 @@ async fn read_head<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Head>, Brok
 
 /// XORs `data` with `mask` (RFC 6455 5.3), from the start of a payload.
 fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
+    apply_mask_at(data, mask, 0);
+}
+
+/// XORs `data`, the payload's bytes from `offset` on, with `mask`.
+fn apply_mask_at(data: &mut [u8], mask: [u8; 4], offset: usize) {
     for (i, b) in data.iter_mut().enumerate() {
-        *b ^= mask[i % 4];
+        *b ^= mask[(offset + i) % 4];
     }
 }
 
@@ -535,7 +597,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
             };
             let is_final = h.is_final;
             if message.is_none() {
-                let limit = message_limit(self.shared.scanner.clone()).await;
+                // The limits the scanner applied last (at the latest, to the handshake's
+                // own scan): no file read and no blocking hop per message.
+                let limit = self.shared.scanner.message_limit();
                 message = Some(Message {
                     text,
                     data: Vec::new(),
@@ -589,12 +653,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
             let mut buf = vec![0u8; CHUNK];
             return copy_exact(&mut self.from, &mut tokio::io::sink(), len, &mut buf).await;
         }
+        // The claimed length is only a claim: the payload is read in pieces of at most
+        // CHUNK, and each piece's bytes are taken from the budget (and held) only once they
+        // have arrived, as a body's frames are.
         let len = len as usize;
-        m.held.take(len).await;
-        let start = m.data.len();
-        m.data.resize(start + len, 0);
-        self.from.read_exact(&mut m.data[start..]).await?;
-        apply_mask(&mut m.data[start..], mask);
+        let mut piece = vec![0u8; CHUNK.min(len)];
+        let mut done = 0;
+        while done < len {
+            let want = piece.len().min(len - done);
+            let n = self.from.read(&mut piece[..want]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            m.held.take(n).await;
+            let start = m.data.len();
+            m.data.extend_from_slice(&piece[..n]);
+            apply_mask_at(&mut m.data[start..], mask, done);
+            done += n;
+        }
         m.fragments.push(len);
         Ok(())
     }
@@ -720,13 +796,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
     }
 }
 
-/// The scan limit as of now ([`crate::scan::Scanner::message_limit`]).
-async fn message_limit(scanner: Arc<crate::scan::Scanner>) -> usize {
-    tokio::task::spawn_blocking(move || scanner.message_limit())
-        .await
-        .unwrap_or(aidlp_scan::SMALL_BODY)
-}
-
 /// A frame header into `out` (tungstenite's `FrameHeader::format`); false if it failed.
 fn frame_header(
     opcode: OpCode,
@@ -750,6 +819,133 @@ fn frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// What a proxy's connections share, in a scratch folder with `options` as options.conf.
+    fn shared_in(name: &str, options: &str) -> (Arc<Shared>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ws-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("options.conf"), options).unwrap();
+        let vars = {
+            let dir = dir.clone();
+            move |name: &str| match name {
+                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
+                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
+                _ => None,
+            }
+        };
+        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let provider = crate::ca::provider();
+        let shared = Arc::new(Shared {
+            domains: Arc::new(crate::domains::DomainList::new(
+                dir.join("domains.txt"),
+                None,
+            )),
+            addresses: crate::addresses::Addresses::new(),
+            own_listeners: Vec::new(),
+            ca: None,
+            provider: provider.clone(),
+            upstream: crate::upstream::Upstream::new(provider.clone(), Vec::new(), Vec::new())
+                .unwrap(),
+            scanner: Arc::new(crate::scan::Scanner::new(&config, &provider)),
+            places: Arc::new(tokio::sync::Semaphore::new(16)),
+            accounts: Arc::new(crate::account::Accounts::new(&config)),
+        });
+        (shared, dir)
+    }
+
+    fn context() -> Context {
+        Context {
+            host: "api.anthropic.com".into(),
+            path: "/v1/realtime".into(),
+            uid: None,
+            #[cfg(feature = "test-harness")]
+            fault: None,
+        }
+    }
+
+    /// Fix round 1: a frame header's claimed length is a claim, not memory. Twelve
+    /// connections each send only a header claiming just under the scan limit: nothing is
+    /// held under the budget. Bytes are held as they arrive, and a payload read in pieces is
+    /// unmasked across them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claimed_length_holds_nothing_until_its_bytes_arrive() {
+        let (shared, dir) = shared_in("claim", "scan-memory = 64M\n");
+        let limit = shared.scanner.message_limit();
+        assert_eq!(limit >> 20, 12);
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        let mut ends = Vec::new();
+        for _ in 0..12 {
+            let (mut client, proxy_client) = tokio::io::duplex(64 << 10);
+            let (proxy_server, server) = tokio::io::duplex(64 << 10);
+            tokio::spawn(scanned(
+                proxy_client,
+                proxy_server,
+                context(),
+                shared.clone(),
+            ));
+            let mut head = Vec::new();
+            assert!(frame_header(
+                OpCode::Data(Data::Text),
+                false,
+                Some(mask),
+                limit - 1,
+                &mut head
+            ));
+            client.write_all(&head).await.unwrap();
+            ends.push((client, server));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(shared.scanner.buffers().held(), 0, "a claim held memory");
+        // Some of one payload: only what arrived is held.
+        ends[0].0.write_all(&[b'a' ^ 0x11; 1000]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(shared.scanner.buffers().held(), 1000);
+        drop(ends);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(shared.scanner.buffers().held(), 0, "given back");
+
+        // A 50,001-byte message, written in odd pieces, arrives whole and unmasked.
+        let (mut client, proxy_client) = tokio::io::duplex(64 << 10);
+        let (proxy_server, mut server) = tokio::io::duplex(64 << 10);
+        tokio::spawn(scanned(
+            proxy_client,
+            proxy_server,
+            context(),
+            shared.clone(),
+        ));
+        let text: Vec<u8> = (0..50_001).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut wire = Vec::new();
+        assert!(frame_header(
+            OpCode::Data(Data::Text),
+            true,
+            Some(mask),
+            text.len(),
+            &mut wire
+        ));
+        let start = wire.len();
+        wire.extend_from_slice(&text);
+        apply_mask(&mut wire[start..], mask);
+        let writer = tokio::spawn(async move {
+            for piece in wire.chunks(7_777) {
+                client.write_all(piece).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client
+        });
+        let Ok(Some(head)) = read_head(&mut server).await else {
+            panic!("no frame upstream")
+        };
+        let mut got = vec![0u8; head.len as usize];
+        server.read_exact(&mut got).await.unwrap();
+        if let Some(m) = head.header.mask {
+            apply_mask(&mut got, m);
+        }
+        assert!(got == text, "the message changed");
+        drop(writer.await.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn handshake(edit: impl FnOnce(&mut Request<()>)) -> bool {
         let mut req = Request::get("/ws")
