@@ -18,6 +18,10 @@ path = "tests/tables_pinned.rs"
 name = "api"
 path = "tests/api.rs"
 
+[[test]]
+name = "pcre2_settings"
+path = "tests/pcre2_settings.rs"
+
 [lib]
 name = "aidlp_scan"
 crate-type = ["cdylib", "rlib"]

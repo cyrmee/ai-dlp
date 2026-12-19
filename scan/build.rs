@@ -4,6 +4,8 @@ use std::path::PathBuf;
 mod digest;
 #[path = "codegen/emit.rs"]
 mod emit;
+#[path = "codegen/pcre2.rs"]
+mod pcre2;
 #[path = "codegen/rules.rs"]
 mod rules;
 
@@ -11,7 +13,30 @@ fn main() {
     // The Python module only: an extension module does not link libpython.
     #[cfg(feature = "python")]
     pyo3_build_config::add_extension_module_link_args();
+    check_pcre2_settings();
     write_rules();
+}
+
+/// Fails the build unless PCRE2 is built with the settings scan/.cargo/config.toml's [env]
+/// sets (see codegen/pcre2.rs): a crate that depends on this one does not get them from it.
+fn check_pcre2_settings() {
+    let manifest =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let config = manifest.join(".cargo").join("config.toml");
+    println!("cargo:rerun-if-changed={}", config.display());
+    let text = std::fs::read_to_string(&config)
+        .unwrap_or_else(|e| panic!("{}: cannot be read: {e}", config.display()));
+    let required =
+        pcre2::required_defines(&text).unwrap_or_else(|e| panic!("{}: {e}", config.display()));
+    let target = std::env::var("TARGET").expect("TARGET");
+    let host = std::env::var("HOST").expect("HOST");
+    let vars = pcre2::cflags_vars(&target, &host);
+    for var in vars.iter().map(String::as_str).chain([pcre2::STATIC_VAR]) {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    if let Err(e) = pcre2::check(|v| std::env::var(v).ok(), &target, &host, &required) {
+        panic!("{e}");
+    }
 }
 
 /// OUT_DIR/rules.rs, from core/rules/*.json and core/ai_dlp.py's VERSION line, in Rust (no
