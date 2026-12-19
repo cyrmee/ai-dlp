@@ -1080,3 +1080,34 @@ async fn client_without_alpn_gets_http1_only() {
     assert_eq!(resp.status(), 200);
     assert_eq!(w.upstream.requests()[0].version, Version::HTTP_11);
 }
+
+/// A transfer-coding other than chunked (hyper undoes chunked only) on an inspected
+/// request: 501, and nothing is sent. A gzip transfer-coding would otherwise be scanned
+/// still compressed and forwarded as it came.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_transfer_codings_are_refused_on_inspected_requests() {
+    let w = world();
+    let key = aws_key();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &message_with(&format!("key {key} here"))).unwrap();
+    let gz = gz.finish().unwrap();
+    for te in ["gzip, chunked", "identity, chunked", "deflate,chunked"] {
+        let mut tls =
+            tls_without_alpn(w.proxy, w.upstream.addr, "api.anthropic.com", &[w.ca.der()]).await;
+        let mut req = format!(
+            "POST /json HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: {te}\r\nConnection: close\r\n\r\n{:x}\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&gz);
+        req.extend_from_slice(b"\r\n0\r\n\r\n");
+        tls.write_all(&req).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut reply)).await;
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 501 "), "{te}: {reply}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(w.upstream.requests().is_empty());
+}

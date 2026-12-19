@@ -10,9 +10,12 @@
 //! - the marker key, `<state>/marker.key` (`marker_key()`);
 //! - the marker labels (`MARKER_LABELS`), which grow with the engine's replies.
 //!
-//! As in 0.6.0 each file is read again when its modification time changes, at the next
-//! request that needs it (the e2e suite edits secrets.txt under a running proxy). The marker
-//! key is read once. Phase 3 adds the rest of live reload (the CA, events, reveal).
+//! As in 0.6.0 each file is read again when it changes, at the next request that needs it
+//! (the e2e suite edits secrets.txt under a running proxy). A read is keyed on the file's
+//! modification time, size and inode ([`FileStamp`]), and a file changed within the last
+//! second is read again at every request ([`settled`]): a write that lands within the
+//! mtime's granularity, or a truncate-then-write caught in the middle, is never kept. The
+//! marker key is read once. Phase 3 adds the rest of live reload (the CA, events, reveal).
 //!
 //! Texts handed to the engine are in surrogatepass form (aidlp_scan::text): a file read
 //! with Python's `errors="surrogateescape"` is converted with `decode_surrogateescape`.
@@ -135,9 +138,66 @@ impl Inputs {
     }
 }
 
-/// A file's modification time, or None when it cannot be read (missing or not reachable).
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// What a read of a file is keyed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+/// A file's stamp, or None when it cannot be read (missing or not reachable).
+fn stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        mtime: meta.modified().ok()?,
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// How long after a change a file is read again at every request.
+const UNSETTLED: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a read of a file with this stamp may be kept: it last changed more than
+/// UNSETTLED ago (or it is missing). A later write in the same mtime tick could otherwise
+/// leave a stale read in place.
+fn settled(stamp: &Option<FileStamp>) -> bool {
+    stamp.is_none_or(|s| {
+        SystemTime::now()
+            .duration_since(s.mtime)
+            .is_ok_and(|age| age >= UNSETTLED)
+    })
+}
+
+/// The stamps of a file and of its team-policy counterpart.
+type Stamps = (Option<FileStamp>, Option<FileStamp>);
+
+/// A cached read: its stamps, whether it may be kept, and what was read.
+struct Cached<T> {
+    stamps: Stamps,
+    keep: bool,
+    value: Arc<T>,
+}
+
+impl<T> Cached<T> {
+    fn new(stamps: Stamps, value: T) -> Cached<T> {
+        Cached {
+            keep: settled(&stamps.0) && settled(&stamps.1),
+            stamps,
+            value: Arc::new(value),
+        }
+    }
+
+    /// The value, if it was read at these stamps and may be kept.
+    fn hit(this: &Option<Cached<T>>, stamps: &Stamps) -> Option<Arc<T>> {
+        this.as_ref()
+            .filter(|c| c.keep && c.stamps == *stamps)
+            .map(|c| c.value.clone())
+    }
 }
 
 /// Sorted longest first (in characters), as `sorted(..., key=len, reverse=True)`; values of
@@ -194,40 +254,38 @@ fn first_word(s: &str) -> Option<&str> {
 }
 
 /// One list of values (`SecretList`): the lines of at least MIN_LEN characters, longest
-/// first, read again when the file's modification time changes. A missing file is an
-/// empty list.
+/// first, read again when the file changes. A missing file is an empty list.
 struct SecretList {
     path: PathBuf,
-    state: Mutex<SecretsRead>,
+    state: Mutex<Option<Cached<Vec<Vec<u8>>>>>,
 }
-
-/// (the modification time read at, the values).
-type SecretsRead = (Option<SystemTime>, Arc<Vec<Vec<u8>>>);
-
-/// The modification times of a file and of its team-policy counterpart.
-type Stamps = (Option<SystemTime>, Option<SystemTime>);
 
 impl SecretList {
     fn new(path: PathBuf) -> SecretList {
         SecretList {
             path,
-            state: Mutex::new((None, Arc::new(Vec::new()))),
+            state: Mutex::new(None),
         }
     }
 
     fn current(&self) -> Arc<Vec<Vec<u8>>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let modified = match std::fs::metadata(&self.path) {
+        let before = || {
+            state
+                .as_ref()
+                .map_or_else(|| Arc::new(Vec::new()), |c| c.value.clone())
+        };
+        let stamps = match std::fs::metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                *state = (None, Arc::new(Vec::new()));
-                return state.1.clone();
+                *state = Some(Cached::new((None, None), Vec::new()));
+                return Arc::new(Vec::new());
             }
             // 0.6.0 raises here; keep what was read before.
-            Err(_) => return state.1.clone(),
-            Ok(meta) => meta.modified().ok(),
+            Err(_) => return before(),
+            Ok(_) => (stamp(&self.path), None),
         };
-        if modified.is_some() && modified == state.0 {
-            return state.1.clone();
+        if let Some(values) = Cached::hit(&state, &stamps) {
+            return values;
         }
         let raw = match std::fs::read(&self.path) {
             Ok(raw) => raw,
@@ -236,7 +294,7 @@ impl SecretList {
                     "ai-dlp: cannot read {}: {e}; keeping the values read before",
                     self.path.display()
                 ));
-                return state.1.clone();
+                return before();
             }
         };
         let text = decode_surrogateescape(&raw);
@@ -246,6 +304,16 @@ impl SecretList {
             .filter(|l| py_len(l) >= min)
             .collect();
         let values = longest_first(set.into_iter().map(<[u8]>::to_vec).collect());
+        // A file read again only because it changed recently, and found the same, is not
+        // logged again.
+        let same = state
+            .as_ref()
+            .is_some_and(|c| c.stamps == stamps && *c.value == values);
+        *state = Some(Cached::new(stamps, values));
+        let values = state.as_ref().map(|c| c.value.clone()).unwrap_or_default();
+        if same {
+            return values;
+        }
         // Log contract (tests/e2e/README.md): "loaded N known secret(s) from secrets.txt".
         log::line(format_args!(
             "ai-dlp: loaded {} known secret(s) from {}",
@@ -255,8 +323,7 @@ impl SecretList {
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default()
         ));
-        *state = (modified, Arc::new(values));
-        state.1.clone()
+        values
     }
 }
 
@@ -266,7 +333,7 @@ impl SecretList {
 struct AllowList {
     path: PathBuf,
     plain: PathBuf,
-    state: Mutex<Option<(Stamps, Arc<HashSet<String>>)>>,
+    state: Mutex<Option<Cached<HashSet<String>>>>,
 }
 
 impl AllowList {
@@ -279,12 +346,10 @@ impl AllowList {
     }
 
     fn current(&self, key: &[u8]) -> Arc<HashSet<String>> {
-        let stamp = (mtime(&self.path), mtime(&self.plain));
+        let stamps = (stamp(&self.path), stamp(&self.plain));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, values)) = state.as_ref()
-            && *seen == stamp
-        {
-            return values.clone();
+        if let Some(values) = Cached::hit(&state, &stamps) {
+            return values;
         }
         let mut values = HashSet::new();
         if let Ok(raw) = std::fs::read(&self.path) {
@@ -307,8 +372,9 @@ impl AllowList {
                 }
             }
         }
-        let values = Arc::new(values);
-        *state = Some((stamp, values.clone()));
+        let cached = Cached::new(stamps, values);
+        let values = cached.value.clone();
+        *state = Some(cached);
         values
     }
 }
@@ -319,10 +385,8 @@ impl AllowList {
 struct Options {
     path: PathBuf,
     policy: PathBuf,
-    state: Mutex<Option<OptionsRead>>,
+    state: Mutex<Option<Cached<HashMap<String, String>>>>,
 }
-
-type OptionsRead = (Stamps, Arc<HashMap<String, String>>);
 
 impl Options {
     fn new(path: PathBuf, policy: PathBuf) -> Options {
@@ -348,18 +412,17 @@ impl Options {
     }
 
     fn current(&self) -> Arc<HashMap<String, String>> {
-        let stamp = (mtime(&self.path), mtime(&self.policy));
+        let stamps = (stamp(&self.path), stamp(&self.policy));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((seen, values)) = state.as_ref()
-            && *seen == stamp
-        {
-            return values.clone();
+        if let Some(values) = Cached::hit(&state, &stamps) {
+            return values;
         }
         let mut values = HashMap::new();
         Options::read(&self.path, &mut values);
         Options::read(&self.policy, &mut values);
-        let values = Arc::new(values);
-        *state = Some((stamp, values.clone()));
+        let cached = Cached::new(stamps, values);
+        let values = cached.value.clone();
+        *state = Some(cached);
         values
     }
 }
@@ -469,7 +532,7 @@ struct GitleaksConfig {
     state: Mutex<Option<GitleaksRead>>,
 }
 
-type GitleaksRead = (Stamps, Option<PathBuf>);
+type GitleaksRead = Cached<Option<PathBuf>>;
 
 impl GitleaksConfig {
     fn new(config: PathBuf, extra: PathBuf, state_dir: PathBuf) -> GitleaksConfig {
@@ -483,20 +546,20 @@ impl GitleaksConfig {
 
     /// (the config path gitleaks is given, the stamp).
     fn current(&self) -> (Option<String>, String) {
-        let stamp = (mtime(&self.config), mtime(&self.extra));
+        let stamps = (stamp(&self.config), stamp(&self.extra));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let effective = match state.as_ref() {
-            Some((seen, effective)) if *seen == stamp => effective.clone(),
-            _ => {
-                let effective = stamp.1.and_then(|_| self.combine());
-                *state = Some((stamp, effective.clone()));
+        let effective = match Cached::hit(&state, &stamps) {
+            Some(effective) => effective.as_ref().clone(),
+            None => {
+                let effective = stamps.1.and_then(|_| self.combine());
+                *state = Some(Cached::new(stamps, effective.clone()));
                 effective
             }
         };
         let path = effective.or_else(|| self.config.exists().then(|| self.config.clone()));
         (
             path.map(|p| p.to_string_lossy().into_owned()),
-            python_repr(stamp),
+            stamp_text(stamps),
         )
     }
 
@@ -533,19 +596,21 @@ impl GitleaksConfig {
     }
 }
 
-/// Python's `repr` of a (float | None, float | None) tuple of modification times.
-fn python_repr(stamp: Stamps) -> String {
-    let one = |t: Option<SystemTime>| match t {
-        Some(t) => {
-            let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
+/// The rules' stamp for the engine's gitleaks cache: 0.6.0's `repr` of the two
+/// modification times, with each file's size and inode too, so a rewrite within one mtime
+/// tick also changes it.
+fn stamp_text(stamps: Stamps) -> String {
+    let one = |s: Option<FileStamp>| match s {
+        Some(s) => {
+            let secs = match s.mtime.duration_since(SystemTime::UNIX_EPOCH) {
                 Ok(d) => d.as_secs_f64(),
                 Err(e) => -e.duration().as_secs_f64(),
             };
-            format!("{secs:?}")
+            format!("{secs:?}/{}/{}:{}", s.len, s.dev, s.ino)
         }
         None => "None".to_string(),
     };
-    format!("({}, {})", one(stamp.0), one(stamp.1))
+    format!("({}, {})", one(stamps.0), one(stamps.1))
 }
 
 /// Writes a new file only its owner can read (O_EXCL, O_NOFOLLOW, mode 0600), replacing a
@@ -560,16 +625,10 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     f.write_all(data)
 }
-
-/// O_NOFOLLOW on Linux (asm-generic fcntl.h; x86, arm and riscv alike).
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_NOFOLLOW: i32 = 0o100000;
 
 /// `marker_key()`: `<state>/marker.key`, made with 32 random bytes when missing. A key that
 /// cannot be read or made, or is shorter than 32 bytes, is replaced by a random one for
@@ -594,7 +653,7 @@ fn marker_key(state_dir: &Path, provider: &CryptoProvider) -> Vec<u8> {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .custom_flags(O_NOFOLLOW)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&path)?;
                 f.write_all(&random())?;
                 drop(f);
@@ -678,19 +737,69 @@ mod tests {
                 b"abcd".to_vec(),
             ]
         );
-        // Unchanged: the same list; changed: read again.
+        // Changed within the last second: read again at every call.
+        assert!(!Arc::ptr_eq(&got, &list.current()));
+        // Settled (an old mtime): kept; changed: read again.
+        set_mtime(
+            &file,
+            SystemTime::now() - std::time::Duration::from_secs(60),
+        );
+        let got = list.current();
         assert!(Arc::ptr_eq(&got, &list.current()));
         std::fs::write(&file, b"another-one\n").unwrap();
-        let later = SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(later)
-            .unwrap();
+        set_mtime(
+            &file,
+            SystemTime::now() - std::time::Duration::from_secs(30),
+        );
         assert_eq!(list.current().as_slice(), [b"another-one".to_vec()]);
         std::fs::remove_file(&file).unwrap();
         assert!(list.current().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn set_mtime(file: &Path, when: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// A writer that truncates the file, then writes it: a read that lands in between sees
+    /// an empty file. With a coarse mtime the full file can then carry the very same mtime;
+    /// it is still read, because the size differs, and while the mtime is recent the file
+    /// is read again whatever its stamp.
+    #[test]
+    fn truncate_then_write_is_never_kept() {
+        let dir = scratch("truncate");
+        let file = dir.join("secrets.txt");
+        let list = SecretList::new(file.clone());
+        let tick = SystemTime::now();
+        // The reader comes between the truncate and the write.
+        std::fs::write(&file, b"").unwrap();
+        set_mtime(&file, tick);
+        assert!(list.current().is_empty());
+        std::fs::write(&file, b"first-value\n").unwrap();
+        set_mtime(&file, tick);
+        assert_eq!(list.current().as_slice(), [b"first-value".to_vec()]);
+        // Same size and same mtime, other content (a rewrite within the tick): read again
+        // while the mtime is recent.
+        std::fs::write(&file, b"other-value\n").unwrap();
+        set_mtime(&file, tick);
+        assert_eq!(list.current().as_slice(), [b"other-value".to_vec()]);
+        // The same for a file replaced by another (a new inode), and for options.conf.
+        let options = Options::new(dir.join("options.conf"), dir.join("none.conf"));
+        std::fs::write(dir.join("options.conf"), "").unwrap();
+        set_mtime(&dir.join("options.conf"), tick);
+        assert!(options.current().is_empty());
+        std::fs::write(dir.join("new.conf"), "pii-email = off\n").unwrap();
+        set_mtime(&dir.join("new.conf"), tick);
+        std::fs::rename(dir.join("new.conf"), dir.join("options.conf")).unwrap();
+        assert_eq!(
+            options.current().get("pii-email").map(String::as_str),
+            Some("off")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

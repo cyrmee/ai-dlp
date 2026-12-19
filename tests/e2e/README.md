@@ -50,7 +50,7 @@ Every behaviour in the design's "What it covers" (docs/superpowers/specs/2026-12
 - Forced inspection: U tests/decisions.rs `no_sni_to_known_ai_address_is_inspected`. ECH is not covered, see "Not covered".
 - HTTP/1.1 and h2: U tests/http.rs `h1_and_h2_both_redact`, `h2_body_split_across_frames_is_redacted`, `concurrent_requests_each_get_their_own_redacted_body`, `h2_streams_on_one_connection_each_get_their_own_redacted_body` (16 streams multiplexed on one h2 connection), `large_body_is_forwarded_redacted`, `response_body_is_not_modified`, `upstream_down_fails_fast_and_proxy_survives`.
 - Chunked bodies: U tests/http.rs `chunked_h1_body_split_is_redacted`.
-- Compressed bodies: U tests/bodies.rs `gzip_body_is_decoded_and_redacted`, `deflate_...`, `br_...`, `zstd_...`, `unknown_content_encoding_with_secret_is_replaced_by_note`, and the Rust-only `unknown_content_encoding_note_has_correct_framing`.
+- Compressed bodies: U tests/bodies.rs `gzip_body_is_decoded_and_redacted`, `deflate_...`, `br_...`, `zstd_...`, `unknown_content_encoding_with_secret_is_replaced_by_note`, `base64_content_encoding_is_scanned`, and the Rust-only `unknown_content_encoding_note_has_correct_framing`, `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned`.
 - Other body types and rules: U tests/bodies.rs `form_body_is_redacted`, `multipart_part_with_secret_is_redacted`, `listed_secret_value_is_redacted`, `echo_header_is_answered_locally`, `fayda_number_is_redacted_and_order_number_is_not`; tests/config.rs `image_with_secret_is_removed_when_tesseract_present` (OCR, see "Tests that can check nothing").
 - Detection corpus and seeded fuzz: U tests/engine_cases.rs `engine_cases_match_saved_results` (see "Saved engine results").
 - WebSockets: U tests/ws_reveal.rs `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned`.
@@ -146,6 +146,7 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 
 - `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs).
 - `options_change_applies_to_a_repeated_body` (tests/config.rs).
+- `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned` (tests/bodies.rs).
 
 ## Adding the rust target (phase 2)
 
@@ -305,6 +306,24 @@ Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix i
 
 - `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs): the unknown-content-encoding path replaces the body with a note but keeps the old content-length, so a larger original makes the upstream wait and a smaller one truncates the note.
 - `options_change_applies_to_a_repeated_body` (tests/config.rs): 0.6.0 keeps its earlier result for a text it already scanned, so after `pii-email = off` the same body is still redacted (only a new text sees the change). An options change must apply to every body.
+- Data a content decoder skips is forwarded unscanned (tests/bodies.rs: `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused`, `second_gzip_member_is_scanned`). mitmproxy's decoders stop at the end of the first stream: bytes after a gzip, zlib, deflate or brotli stream, every gzip member after the first, and zstd skippable frames are never decoded, so they are never scanned, and when the decoded part needs no redaction the body goes upstream as it came, with them. The Rust proxy decodes every gzip member (a changed body is re-encoded as one member) and refuses (400) a body holding any byte its content-encoding does not decode: data after the end of a stream, or a zstd skippable frame. The same rule holds for the Python codecs (see "Differences from 0.6.0").
+
+## Differences from 0.6.0
+
+Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above. Each is in the direction of scanning more or sending less.
+
+- **Request trailers.** The trailers of an inspected request are dropped; 0.6.0 forwards them unscanned. Response trailers pass through on both.
+- **Echo on an undecodable body.** A request with `x-ai-dlp-echo: 1` is answered by the proxy on every path; 0.6.0 forwards it when its content-encoding cannot be decoded (its echo check comes after that path returns).
+- **`scan-workers = auto`.** One engine thread per CPU the process may run on (affinity and cgroup quota); 0.6.0's `os.cpu_count()` counts every CPU of the machine.
+- **Stacked content-encodings.** `gzip, br` and the like are decoded last-applied first, scanned and re-encoded; mitmproxy reads the header as one name, so 0.6.0 takes its raw-scan path.
+- **Python codecs as content-encoding.** mitmproxy decodes any name Python's `codecs.decode` knows that gives bytes: base64, hex, quopri, uu, zlib (and zip), bz2, with their aliases. 0.6.0 scans the decoded body and re-encodes it with the codec. The Rust proxy decodes the same names (bz2 aside), scans the decoded body and the readable bytes as sent, and when anything is found replaces the body with the removal note (content-encoding dropped, content-length correct); otherwise the body goes as it came. bz2 is not decoded (no bzip2 crate): it takes the raw-scan path. A uu body with lines before `begin` or anything after the `end` line, a zlib body with data after its stream, or a uu line Python decodes only in part, is refused (400). Pinned by `base64_content_encoding_is_scanned` on every target.
+- **New refusals.**
+  - 400: a body with data its content-encoding does not decode (see KNOWN_0_6_0_BUGS).
+  - 501: an inspected request whose `transfer-encoding` is anything other than `chunked` (`gzip, chunked` and the like). hyper undoes chunked only, so the body would be scanned still coded; 0.6.0 forwards it.
+  - 502: a body the engine declines or fails on is not sent (until phase 2 Task 7 adds the declined and last-resort paths); 0.6.0 scans it with its Python engine.
+  - 400: a request whose host is ambiguous or malformed (more than one Host, an h2 `host` unlike `:authority`, an authority outside `host[:port]`); 0.6.0 joins or forwards some of these.
+- **Plain HTTP.** Served by the same HTTP code as intercepted TLS and inspected by every host it names under the same strict gate; see "Non-TLS input".
+- **Non-TLS input.** Non-HTTP bytes to a listed or relay destination are closed, where 0.6.0 passes them raw; a request line cut by TCP is still seen as HTTP; see "Non-TLS input".
 
 ## Tests that can check nothing
 

@@ -478,3 +478,193 @@ fn unknown_content_encoding_note_has_correct_framing() {
         assert_eq!(cl, NOTE.len().to_string());
     }
 }
+
+/// Runs a Rust-only test: on the python targets it skips, naming the 0.6.0 bug.
+fn rust_only(kind: TargetKind, bug: &str) -> bool {
+    if kind != TargetKind::Rust {
+        aidlp_e2e::target::skip_expected(&format!("0.6.0 bug: {bug}"));
+        return false;
+    }
+    true
+}
+
+/// Sends `body` labelled `content-encoding: <enc>` and returns the response, or the error.
+fn send_encoded(world: &World, up: &FakeUpstream, enc: &str, body: Vec<u8>) -> Resp {
+    let req = Req::post_json(HOST, "/v1/messages", body).with_header("content-encoding", enc);
+    world
+        .client()
+        .try_send_trusting_within(
+            std::time::Duration::from_secs(20),
+            &[world.ca_pem().to_string()],
+            Some(HOST),
+            up.addr(),
+            req,
+        )
+        .expect("the client gets a response within 20 s")
+}
+
+/// A compressed body with plain text after the end of its stream: the decoder stops at the
+/// end, so 0.6.0 never sees the text, and forwards it. The Rust proxy refuses the request
+/// (400) and the upstream gets nothing. KNOWN_0_6_0_BUGS.
+fn trailing_data_is_refused(kind: TargetKind, enc: &str, encode: fn(&[u8]) -> Vec<u8>) {
+    if !rust_only(
+        kind,
+        "data after the end of a compressed body is forwarded unscanned",
+    ) {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(19).aws_key();
+    let mut body = encode(&json_with("hello"));
+    body.extend_from_slice(format!(" key {key} here").as_bytes());
+
+    let resp = send_encoded(&world, &up, enc, body);
+
+    assert_eq!(
+        up.requests().len(),
+        0,
+        "the upstream got the key: data after the {enc} stream was forwarded"
+    );
+    assert_eq!(resp.status, 400);
+}
+
+#[test]
+fn gzip_trailing_data_is_refused() {
+    trailing_data_is_refused(target_or_skip!(), "gzip", gzip);
+}
+
+#[test]
+fn deflate_trailing_data_is_refused() {
+    trailing_data_is_refused(target_or_skip!(), "deflate", deflate);
+}
+
+#[test]
+fn br_trailing_data_is_refused() {
+    trailing_data_is_refused(target_or_skip!(), "br", brotli_enc);
+}
+
+/// A zstd skippable frame (magic 0x184D2A50) carrying a key, then the real frame: the
+/// decoder skips the frame, so 0.6.0 forwards it unscanned. The Rust proxy refuses the
+/// request. KNOWN_0_6_0_BUGS.
+#[test]
+fn zstd_skippable_frame_is_refused() {
+    let kind = target_or_skip!();
+    if !rust_only(kind, "a zstd skippable frame is forwarded unscanned") {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(20).aws_key();
+    let hidden = format!("key {key} here");
+    let mut body = vec![0x50, 0x2a, 0x4d, 0x18];
+    body.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
+    body.extend_from_slice(hidden.as_bytes());
+    body.extend(zstd_enc(&json_with("hello")));
+
+    let resp = send_encoded(&world, &up, "zstd", body);
+
+    assert_eq!(
+        up.requests().len(),
+        0,
+        "the upstream got the key: a zstd skippable frame was forwarded"
+    );
+    assert_eq!(resp.status, 400);
+}
+
+/// A gzip body in two members, the key cut across them: 0.6.0 decodes the first member
+/// only and forwards the body as sent. The Rust proxy decodes every member, redacts the
+/// key, and sends the result as one member. KNOWN_0_6_0_BUGS.
+#[test]
+fn second_gzip_member_is_scanned() {
+    let kind = target_or_skip!();
+    if !rust_only(kind, "only the first gzip member is scanned") {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(21).aws_key();
+    let plain = json_with(&format!("key {key} here"));
+    let at = plain.windows(4).position(|w| w == b"key ").unwrap() + 4 + 8;
+    let mut body = gzip(&plain[..at]);
+    body.extend(gzip(&plain[at..]));
+
+    let resp = send_encoded(&world, &up, "gzip", body);
+
+    assert_eq!(resp.status, 200);
+    let got = up.requests();
+    assert_eq!(got.len(), 1);
+    assert_eq!(header(&got[0], "content-encoding"), Some("gzip"));
+    let mut sent = Vec::new();
+    flate2::read::MultiGzDecoder::new(&got[0].body[..])
+        .read_to_end(&mut sent)
+        .expect("the upstream body is gzip");
+    assert_redacted(&sent, &key);
+    serde_json::from_slice::<serde_json::Value>(&sent).expect("the decoded body is JSON");
+}
+
+/// Base64 as a content-encoding: mitmproxy decodes it through Python's codecs, so 0.6.0
+/// scans and redacts it. The Rust proxy scans it too, and replaces a body with a finding
+/// by the removal note. Either way the key never reaches the upstream.
+fn base64_content_encoding_is_scanned_run(kind: TargetKind) {
+    let (world, up) = setup(kind);
+    let key = Gen::new(22).aws_key();
+    let body = b64_encode(&json_with(&format!("key {key} here")));
+
+    let resp = send_encoded(&world, &up, "base64", body);
+
+    assert_eq!(resp.status, 200);
+    let got = up.requests();
+    assert_eq!(got.len(), 1);
+    let sent = match header(&got[0], "content-encoding") {
+        Some("base64") => b64_decode(&got[0].body),
+        _ => got[0].body.clone(),
+    };
+    assert_redacted(&sent, &key);
+}
+
+#[test]
+fn base64_content_encoding_is_scanned() {
+    base64_content_encoding_is_scanned_run(target_or_skip!());
+}
+#[test]
+#[ignore = "no-addon proof: run with --ignored"]
+fn base64_content_encoding_is_scanned_fails_without_addon() {
+    World::expect_fails_without_addon(
+        "the upstream got the key",
+        base64_content_encoding_is_scanned_run,
+    );
+}
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding, one line (as `base64.b64encode`).
+fn b64_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| (n << 8) | b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize]);
+            } else {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+/// Base64 back to bytes, skipping anything outside the alphabet (newlines, padding).
+fn b64_decode(text: &[u8]) -> Vec<u8> {
+    let (mut out, mut n, mut bits) = (Vec::new(), 0u32, 0);
+    for &c in text {
+        let Some(v) = B64.iter().position(|&b| b == c) else {
+            continue;
+        };
+        n = (n << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+            n &= (1 << bits) - 1;
+        }
+    }
+    out
+}

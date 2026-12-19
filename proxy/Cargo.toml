@@ -35,6 +35,8 @@ tower-service = "0.3"
 # rcgen take the issuer name and key identifier from the CA certificate as it is.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 x509-parser = "0.18"
+# O_NOFOLLOW for the private files the proxy writes (marker.key, the combined gitleaks rules).
+libc = "0.2"
 # content-encoding of inspected request bodies, as mitmproxy decodes and re-encodes them:
 # gzip and deflate (flate2, pure Rust backend), br, and zstd (the reference C library).
 flate2 = "1.1"

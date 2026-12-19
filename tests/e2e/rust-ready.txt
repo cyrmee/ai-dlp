@@ -57,3 +57,11 @@ allow_listed_value_is_not_redacted
 # gets no learned values yet).
 # Phase 3: echo_header_is_answered_locally (the echo header). The Rust proxy already answers
 # an echo request itself and never forwards it, but the test stays out until phase 3.
+# Task 4, fix round 1: every byte of a compressed body is decoded or the request is refused
+# (KNOWN_0_6_0_BUGS), and Python-codec content-encodings are scanned.
+gzip_trailing_data_is_refused
+deflate_trailing_data_is_refused
+br_trailing_data_is_refused
+zstd_skippable_frame_is_refused
+second_gzip_member_is_scanned
+base64_content_encoding_is_scanned

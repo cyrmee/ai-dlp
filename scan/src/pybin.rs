@@ -157,7 +157,7 @@ pub fn a2b_qp(data: &[u8]) -> Vec<u8> {
 }
 
 /// `binascii.a2b_uu(line)`.
-fn a2b_uu(line: &[u8]) -> Result<Vec<u8>, ()> {
+pub fn a2b_uu(line: &[u8]) -> Result<Vec<u8>, ()> {
     let mut data = line;
     let mut bin_len = match data.first() {
         Some(&b) => ((b as i32 - 32) & 63) as usize,

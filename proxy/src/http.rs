@@ -10,13 +10,11 @@
 
 use crate::Shared;
 use crate::domains::Lists;
-use crate::encoding::Codings;
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
 use crate::log;
-use crate::scan::{self, Fault, REMOVED_NOTE};
+use crate::scan::{self, Fault, Outcome};
 use crate::upstream::{Body, Route};
-use aidlp_scan::ScanError;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -88,7 +86,7 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     };
     let lists = shared.domains.current();
     if inspected(&lists, &conn.server_name, &hosts) {
-        return inspect(req, conn, shared, &hosts).await;
+        return inspect(req, conn, shared).await;
     }
     // The exchange's idle bound (crate::idle): the wait for the response head ends after
     // IDLE_TIMEOUT with neither a request-body frame nor an answer, and the response body
@@ -98,25 +96,35 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     send(req, conn, shared, activity).await
 }
 
-/// An inspected request: its whole body is read, decoded, scanned and re-encoded first.
-/// The upstream sees nothing of it before the scan has answered, and nothing at all when
-/// the scan does not answer.
-async fn inspect(
-    req: Request<Incoming>,
-    conn: &Conn,
-    shared: &Arc<Shared>,
-    hosts: &[String],
-) -> Response<Body> {
+/// An inspected request: its whole body is read, then decoded, scanned and re-encoded
+/// ([`scan::Scanner::inspect`]). The upstream sees nothing of it before the scan has
+/// answered, and nothing at all when the scan does not answer.
+async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> Response<Body> {
     let (parts, body) = req.into_parts();
-    // 0.6.0's `where`: the request's host and its path without the query.
+    // 0.6.0's `where`: mitmproxy's `pretty_host` (the Host header, else the URI's host)
+    // and the path without the query.
     let path = parts.uri.path();
     let place = format!(
         "{} {}",
-        hosts
-            .first()
-            .map_or(conn.server_name.as_str(), String::as_str),
+        pretty_host(&parts).unwrap_or_else(|| conn.server_name.clone()),
         if path.is_empty() { "/" } else { path }
     );
+    // hyper undoes chunked and nothing else: a body in any other transfer-coding would be
+    // scanned still coded. 501, as RFC 9112 6.1 asks of a coding the server cannot decode.
+    if let Some(te) = joined(&parts.headers, &header::TRANSFER_ENCODING)
+        && !te.trim_ascii().eq_ignore_ascii_case(b"chunked")
+    {
+        log::line(format_args!(
+            "ai-dlp: {place}: transfer-encoding {:?} is not supported on inspected requests; \
+             not sent",
+            String::from_utf8_lossy(&te)
+        ));
+        return text(
+            StatusCode::NOT_IMPLEMENTED,
+            "ai-dlp: a transfer-encoding other than chunked cannot be inspected; the request \
+             was not sent",
+        );
+    }
     // On h2 a silent stream must not wait forever while others keep the connection busy:
     // the body fails after IDLE_TIMEOUT without a frame, as a response body does.
     let body = Watch::bounded(body, Arc::new(Activity::new()), IDLE_TIMEOUT);
@@ -132,86 +140,32 @@ async fn inspect(
             );
         }
     };
-    let fault = fault_of(&parts.headers);
-    let echo = parts
-        .headers
-        .get(ECHO_HEADER)
-        .is_some_and(|v| v.as_bytes() == b"1");
-    let codings = match joined(&parts.headers, &header::CONTENT_ENCODING) {
-        None => Some(Codings::default()),
-        Some(value) => std::str::from_utf8(&value).ok().and_then(Codings::parse),
-    };
-    let decoded = codings.and_then(|c| match c.is_identity() {
-        // Shared, not copied: the engine reads the body where it is.
-        true => Some((c, raw.clone())),
-        false => c.decode(&raw).ok().map(|content| (c, Bytes::from(content))),
-    });
-    let (body, changed, drop_encoding) = match decoded {
-        Some((codings, content)) => {
-            let content_type = aidlp_scan::text::decode_surrogateescape(
+    let outcome = shared
+        .scanner
+        .inspect(scan::Inspected {
+            raw,
+            content_encoding: joined(&parts.headers, &header::CONTENT_ENCODING),
+            content_type: aidlp_scan::text::decode_surrogateescape(
                 &joined(&parts.headers, &header::CONTENT_TYPE).unwrap_or_default(),
-            );
-            let scanned = shared
-                .scanner
-                .redact(content.clone(), content_type, fault)
-                .await;
-            let reply = match scanned {
-                Ok(reply) => reply,
-                Err(e) => return not_scanned(&place, &e),
-            };
-            if !reply.counts.is_empty() {
-                log::line(format_args!(
-                    "ai-dlp: redacted {} in {place}",
-                    scan::summary(&reply.counts)
-                ));
-            }
-            for line in &reply.log {
-                log::line(format_args!("{line}"));
-            }
-            for note in &reply.notes {
-                log::line(format_args!(
-                    "ai-dlp: {place}: {}",
-                    String::from_utf8_lossy(note)
-                ));
-            }
-            if echo {
-                return echo_answer(reply.cleaned);
-            }
-            if reply.cleaned == content {
-                // Unchanged: the body goes as it came, still encoded as the client sent it.
-                (raw, false, false)
-            } else {
-                match codings.encode(&reply.cleaned) {
-                    Ok(encoded) => (Bytes::from(encoded), true, false),
-                    // mitmproxy: an encoding that fails drops content-encoding.
-                    Err(_) => (Bytes::from(reply.cleaned), true, true),
-                }
-            }
-        }
-        // 0.6.0: a content-encoding that cannot be decoded. The readable bytes are scanned;
-        // when they hold a secret the body is replaced by a note.
-        None => {
-            let found = match shared.scanner.raw_scan(raw.clone(), fault).await {
-                Ok(found) => found,
-                Err(e) => return not_scanned(&place, &e),
-            };
-            log::line(format_args!(
-                "ai-dlp: {place}: undecodable content-encoding; {}",
-                if found.is_empty() {
-                    "sent after a raw scan"
-                } else {
-                    "content removed"
-                }
-            ));
-            let out = if found.is_empty() {
-                (raw, false, false)
-            } else {
-                (Bytes::from_static(REMOVED_NOTE), true, true)
-            };
-            if echo {
-                return echo_answer(out.0.to_vec());
-            }
-            out
+            ),
+            fault: fault_of(&parts.headers),
+            echo: parts
+                .headers
+                .get(ECHO_HEADER)
+                .is_some_and(|v| v.as_bytes() == b"1"),
+            place,
+        })
+        .await;
+    let (body, changed, drop_encoding) = match outcome {
+        Outcome::Forward {
+            body,
+            changed,
+            drop_encoding,
+        } => (body, changed, drop_encoding),
+        Outcome::Echo(body) => return echo_answer(body),
+        Outcome::Answer(status, message) => {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            return text(status, &message);
         }
     };
     let chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
@@ -238,6 +192,24 @@ async fn inspect(
     #[cfg(feature = "test-harness")]
     up.headers_mut().remove(scan::FAULT_HEADER);
     send(up, conn, shared, activity).await
+}
+
+/// mitmproxy's `pretty_host`: the host of `host_header` (HTTP/1: the Host header; h2: the
+/// :authority), else of the URI; lowercased, without the port.
+fn pretty_host(parts: &Parts) -> Option<String> {
+    let host_header = if parts.version == Version::HTTP_2 {
+        parts.uri.authority().map(|a| a.as_str().to_string())
+    } else {
+        parts
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let authority = host_header.or_else(|| parts.uri.authority().map(|a| a.to_string()))?;
+    plain_authority(&authority)
+        .ok()
+        .map(|h| h.to_ascii_lowercase())
 }
 
 /// Every value of a header, joined with ", " as mitmproxy's `headers.get` joins them; None
@@ -270,42 +242,13 @@ fn fault_of(_: &HeaderMap) -> Option<Fault> {
 /// The answer to an echo request: the body as it would have left (0.6.0's
 /// `Response.make(200, cleaned, {"content-type": "application/octet-stream"})`). The request
 /// is never forwarded.
-fn echo_answer(body: Vec<u8>) -> Response<Body> {
-    let mut resp = Response::new(
-        Full::new(Bytes::from(body))
-            .map_err(|never| match never {})
-            .boxed(),
-    );
+fn echo_answer(body: Bytes) -> Response<Body> {
+    let mut resp = Response::new(Full::new(body).map_err(|never| match never {}).boxed());
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
     resp
-}
-
-/// A request the engine declined or failed on. 0.6.0 scans it with its Python engine; here
-/// (until Task 7's declined and last-resort paths) it is answered by the proxy and never
-/// forwarded.
-fn not_scanned(place: &str, e: &ScanError) -> Response<Body> {
-    let reason: String = e
-        .message()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(80)
-        .collect();
-    let (kind, reason) = match e {
-        ScanError::Declined(_) => ("declined", reason),
-        ScanError::Failed(_) => ("failed", reason),
-    };
-    log::line(format_args!(
-        "ai-dlp: {place}: the scan engine {kind} this request ({reason}); it was not sent"
-    ));
-    text(
-        StatusCode::BAD_GATEWAY,
-        &format!("ai-dlp: this request could not be scanned (engine {kind}); it was not sent"),
-    )
 }
 
 /// Sends `req` upstream along the connection's route and streams the answer back; a 502

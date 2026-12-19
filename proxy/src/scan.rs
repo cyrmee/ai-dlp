@@ -7,6 +7,7 @@
 //! the caller answers such a request itself and never forwards it ([`crate::http`]).
 
 use crate::config::Config;
+use crate::encoding::{self, Codec, Codings, DecodeError, Encoding};
 use crate::inputs::Inputs;
 use crate::log;
 use aidlp_scan::engine::Job;
@@ -79,32 +80,136 @@ impl Scanner {
         }
     }
 
+    /// An inspected request's body, decoded, scanned and re-encoded: all of it on one
+    /// blocking thread (the decoders, the engine and the encoders all block; R-2.1).
+    pub(crate) async fn inspect(self: &Arc<Self>, req: Inspected) -> Outcome {
+        let this = self.clone();
+        let place = req.place.clone();
+        tokio::task::spawn_blocking(move || this.inspect_blocking(req))
+            .await
+            .unwrap_or_else(|e| {
+                not_scanned(
+                    &place,
+                    &ScanError::Failed(format!("the scan task ended: {e}")),
+                )
+            })
+    }
+
+    fn inspect_blocking(&self, req: Inspected) -> Outcome {
+        let encoding = match &req.content_encoding {
+            None => Encoding::Codings(Codings::default()),
+            Some(value) => encoding::classify(value),
+        };
+        let decoded = match &encoding {
+            Encoding::Codings(c) => c.decode(&req.raw),
+            Encoding::Codec(c) => c.decode(&req.raw).map(Bytes::from),
+            Encoding::Unknown => Err(DecodeError::Undecodable(String::new())),
+        };
+        match (encoding, decoded) {
+            (Encoding::Codings(codings), Ok(content)) => self.decoded(&req, &codings, content),
+            (Encoding::Codec(codec), Ok(content)) => self.codec(&req, codec, content),
+            (_, Err(DecodeError::Unconsumed(why))) => {
+                log::line(format_args!(
+                    "ai-dlp: {}: the body holds data its content-encoding does not cover ({why}); \
+                     not sent",
+                    req.place
+                ));
+                Outcome::Answer(
+                    400,
+                    "ai-dlp: the request body holds data outside its content-encoding; it was \
+                     not sent"
+                        .into(),
+                )
+            }
+            (_, Err(DecodeError::Undecodable(_))) | (Encoding::Unknown, Ok(_)) => {
+                self.undecodable(&req)
+            }
+        }
+    }
+
+    /// A decoded body: redacted; re-encoded when it changed, else forwarded as it came.
+    fn decoded(&self, req: &Inspected, codings: &Codings, content: Bytes) -> Outcome {
+        let reply = match self.redact_blocking(content.clone(), req) {
+            Ok(reply) => reply,
+            Err(e) => return not_scanned(&req.place, &e),
+        };
+        log_reply(&req.place, &reply);
+        if req.echo {
+            return Outcome::Echo(Bytes::from(reply.cleaned));
+        }
+        if reply.cleaned == content {
+            // Unchanged, and every byte was decoded: the body goes as it came.
+            return Outcome::Forward {
+                body: req.raw.clone(),
+                changed: false,
+                drop_encoding: false,
+            };
+        }
+        match codings.encode(&reply.cleaned) {
+            Ok(encoded) => Outcome::Forward {
+                body: Bytes::from(encoded),
+                changed: true,
+                drop_encoding: false,
+            },
+            // mitmproxy: an encoding that fails drops content-encoding.
+            Err(_) => Outcome::Forward {
+                body: Bytes::from(reply.cleaned),
+                changed: true,
+                drop_encoding: true,
+            },
+        }
+    }
+
+    /// A body in a Python codec (base64, hex, ...): its decoded content is redacted and its
+    /// readable bytes scanned as they are. With a finding it is replaced by the removal note;
+    /// without, it goes as it came. (0.6.0 re-encodes the redacted content with the codec.)
+    fn codec(&self, req: &Inspected, codec: Codec, content: Bytes) -> Outcome {
+        let reply = match self.redact_blocking(content.clone(), req) {
+            Ok(reply) => reply,
+            Err(e) => return not_scanned(&req.place, &e),
+        };
+        log_reply(&req.place, &reply);
+        let raw_found = match self.raw_scan_blocking(&req.raw, req.fault) {
+            Ok(found) => found,
+            Err(e) => return not_scanned(&req.place, &e),
+        };
+        let found = reply.cleaned != content || !raw_found.is_empty();
+        log::line(format_args!(
+            "ai-dlp: {}: content-encoding {codec:?} decoded for scanning; {}",
+            req.place,
+            if found {
+                "content removed"
+            } else {
+                "sent as it came"
+            }
+        ));
+        removed_or_raw(req, found)
+    }
+
+    /// 0.6.0's path for a content-encoding it cannot decode: the readable bytes are scanned;
+    /// when they hold a secret the body is replaced by the removal note.
+    fn undecodable(&self, req: &Inspected) -> Outcome {
+        let found = match self.raw_scan_blocking(&req.raw, req.fault) {
+            Ok(found) => found,
+            Err(e) => return not_scanned(&req.place, &e),
+        };
+        log::line(format_args!(
+            "ai-dlp: {}: undecodable content-encoding; {}",
+            req.place,
+            if found.is_empty() {
+                "sent after a raw scan"
+            } else {
+                "content removed"
+            }
+        ));
+        removed_or_raw(req, !found.is_empty())
+    }
+
     /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, no learned
     /// values (phase 3), the allow list, the personal-data settings, no OCR text (phase 3),
     /// the gitleaks rules and the marker labels. The labels in the reply are kept.
-    pub(crate) async fn redact(
-        self: &Arc<Self>,
-        body: Bytes,
-        content_type: Vec<u8>,
-        fault: Option<Fault>,
-    ) -> Result<Redacted, ScanError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.redact_blocking(body, content_type, fault))
-            .await
-            .unwrap_or_else(|e| Err(ScanError::Failed(format!("the scan task ended: {e}"))))
-    }
-
-    fn redact_blocking(
-        &self,
-        body: Bytes,
-        content_type: Vec<u8>,
-        fault: Option<Fault>,
-    ) -> Result<Redacted, ScanError> {
-        match fault {
-            Some(Fault::Decline) => return Err(ScanError::Declined("test fault".into())),
-            Some(Fault::Fail) => return Err(ScanError::Failed("test fault".into())),
-            None => {}
-        }
+    fn redact_blocking(&self, body: Bytes, req: &Inspected) -> Result<Redacted, ScanError> {
+        fault_error(req.fault)?;
         let engine = self
             .engine
             .as_ref()
@@ -114,7 +219,7 @@ impl Scanner {
         // The body is shared with the engine, not copied (ruling R-4b).
         let reply = engine.redact_job(Job {
             body: Arc::new(body),
-            content_type,
+            content_type: req.content_type.clone(),
             known: input.known,
             learned: Vec::new(),
             allow: input.allow,
@@ -146,32 +251,121 @@ impl Scanner {
     /// 0.6.0's scan of a body whose content-encoding cannot be decoded: the built-in rules
     /// over its readable runs, and the listed values found in them. Returns (rule, value)
     /// for each finding.
-    pub(crate) async fn raw_scan(
-        self: &Arc<Self>,
-        raw: Bytes,
+    fn raw_scan_blocking(
+        &self,
+        raw: &[u8],
         fault: Option<Fault>,
     ) -> Result<Vec<(String, Vec<u8>)>, ScanError> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            match fault {
-                Some(Fault::Decline) => return Err(ScanError::Declined("test fault".into())),
-                Some(Fault::Fail) => return Err(ScanError::Failed("test fault".into())),
-                None => {}
+        fault_error(fault)?;
+        let failed = |e: aidlp_scan::extract::ScanError| ScanError::Failed(e.message);
+        let runs = aidlp_scan::extract::readable_runs(raw).map_err(failed)?;
+        let mut found =
+            aidlp_scan::rules::fallback_scan(std::slice::from_ref(&runs), &[]).map_err(failed)?;
+        for known in self.inputs.known() {
+            if aidlp_scan::present::contains_secret(&runs, &known).map_err(failed)? {
+                found.push(("known-secret".to_string(), known));
             }
-            let failed = |e: aidlp_scan::extract::ScanError| ScanError::Failed(e.message);
-            let runs = aidlp_scan::extract::readable_runs(&raw).map_err(failed)?;
-            let mut found = aidlp_scan::rules::fallback_scan(std::slice::from_ref(&runs), &[])
-                .map_err(failed)?;
-            for known in this.inputs.known() {
-                if aidlp_scan::present::contains_secret(&runs, &known).map_err(failed)? {
-                    found.push(("known-secret".to_string(), known));
-                }
-            }
-            Ok(found)
-        })
-        .await
-        .unwrap_or_else(|e| Err(ScanError::Failed(format!("the scan task ended: {e}"))))
+        }
+        Ok(found)
     }
+}
+
+/// An inspected request's body and what its scan needs from the head.
+pub(crate) struct Inspected {
+    pub raw: Bytes,
+    /// Every content-encoding value, joined with ", "; None: no header.
+    pub content_encoding: Option<Vec<u8>>,
+    /// The content-type, in surrogatepass form.
+    pub content_type: Vec<u8>,
+    pub fault: Option<Fault>,
+    /// The echo header asks for the body back instead.
+    pub echo: bool,
+    /// 0.6.0's `where`, for the log.
+    pub place: String,
+}
+
+/// What becomes of an inspected request.
+pub(crate) enum Outcome {
+    /// Sent upstream: the body, whether it differs from what came, and whether the
+    /// content-encoding header goes (the body is no longer encoded).
+    Forward {
+        body: Bytes,
+        changed: bool,
+        drop_encoding: bool,
+    },
+    /// The echo header's answer: the body as it would have left. Nothing is sent.
+    Echo(Bytes),
+    /// The proxy answers with this status and text. Nothing is sent.
+    Answer(u16, String),
+}
+
+fn fault_error(fault: Option<Fault>) -> Result<(), ScanError> {
+    match fault {
+        Some(Fault::Decline) => Err(ScanError::Declined("test fault".into())),
+        Some(Fault::Fail) => Err(ScanError::Failed("test fault".into())),
+        None => Ok(()),
+    }
+}
+
+/// The removal note when something was found (content-encoding dropped), else the body as
+/// it came; for an echo request, that body as the answer.
+fn removed_or_raw(req: &Inspected, found: bool) -> Outcome {
+    let (body, changed) = match found {
+        true => (Bytes::from_static(REMOVED_NOTE), true),
+        false => (req.raw.clone(), false),
+    };
+    if req.echo {
+        return Outcome::Echo(body);
+    }
+    Outcome::Forward {
+        body,
+        changed,
+        drop_encoding: changed,
+    }
+}
+
+/// 0.6.0's log lines for a reply: the counts, the engine's warnings and the notes.
+fn log_reply(place: &str, reply: &Redacted) {
+    if !reply.counts.is_empty() {
+        log::line(format_args!(
+            "ai-dlp: redacted {} in {place}",
+            summary(&reply.counts)
+        ));
+    }
+    for line in &reply.log {
+        log::line(format_args!("{line}"));
+    }
+    for note in &reply.notes {
+        log::line(format_args!(
+            "ai-dlp: {place}: {}",
+            String::from_utf8_lossy(note)
+        ));
+    }
+}
+
+/// A request the engine declined or failed on. 0.6.0 scans it with its Python engine; here
+/// (until Task 7's declined and last-resort paths) it is answered by the proxy (502) and
+/// never forwarded.
+fn not_scanned(place: &str, e: &ScanError) -> Outcome {
+    let reason: String = e
+        .message()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    let kind = match e {
+        ScanError::Declined(_) => "declined",
+        ScanError::Failed(_) => "failed",
+    };
+    log::line(format_args!(
+        "ai-dlp: {place}: the scan engine {kind} this request ({reason}); it was not sent"
+    ));
+    Outcome::Answer(
+        502,
+        format!("ai-dlp: this request could not be scanned (engine {kind}); it was not sent"),
+    )
 }
 
 /// `_summary(counts)`: "rule xN, ..." in rule order.
