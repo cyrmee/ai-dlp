@@ -6,11 +6,14 @@
 //! no Python here: until the declined, failed and last-resort paths exist (phase 2, Task 7),
 //! the caller answers such a request itself and never forwards it ([`crate::http`]).
 
+use crate::attachments::{Attachment, Tracker};
 use crate::config::Config;
 use crate::encoding::{self, Codec, Codings, DecodeError, Encoding};
+use crate::events::{Event, Events};
 use crate::inputs::Inputs;
 use crate::log;
 use aidlp_scan::engine::Job;
+use aidlp_scan::replace::Counts;
 use aidlp_scan::{Engine, EngineConfig, Redacted, ScanError};
 use hyper::body::Bytes;
 use rustls::crypto::CryptoProvider;
@@ -35,7 +38,27 @@ pub(crate) struct Scanner {
     inputs: Inputs,
     /// The limits the engine was last given.
     limits: Mutex<(usize, usize)>,
+    /// events.jsonl.
+    events: Events,
+    /// The attachments reported so far.
+    attachments: Tracker,
 }
+
+/// What an inspected request's event says that the scan knows (the head's part is
+/// [`Inspected`]): 0.6.0's `record_event` arguments, none of them a value from the request.
+struct Record {
+    action: &'static str,
+    /// The decoded body's length; 0 for a body that was not decoded.
+    size: usize,
+    counts: Counts,
+    notes: Vec<Vec<u8>>,
+    test: bool,
+    attachments: Vec<Attachment>,
+}
+
+/// An outcome and the event that records it, if the request is one 0.6.0 records. A
+/// request the proxy refuses (400, 415, 501, 502) has no 0.6.0 counterpart and no event.
+type Scanned = (Outcome, Option<Record>);
 
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
 pub(crate) const REMOVED_NOTE: &[u8] =
@@ -77,6 +100,8 @@ impl Scanner {
             engine,
             inputs,
             limits: Mutex::new(limits),
+            events: Events::new(config.events_file.clone()),
+            attachments: Tracker::new(),
         }
     }
 
@@ -95,7 +120,27 @@ impl Scanner {
             })
     }
 
+    /// The scan, then the event, before anything is answered or sent (so an echo answer is
+    /// never seen before its event).
     fn inspect_blocking(&self, req: Inspected) -> Outcome {
+        let (outcome, record) = self.scan_request(&req);
+        if let Some(r) = record {
+            self.events.record(&Event {
+                action: r.action,
+                host: &req.host,
+                method: &req.method,
+                path: &req.path,
+                size: r.size,
+                notes: &r.notes,
+                counts: &r.counts,
+                test: r.test,
+                attachments: &r.attachments,
+            });
+        }
+        outcome
+    }
+
+    fn scan_request(&self, req: &Inspected) -> Scanned {
         let encoding = match &req.content_encoding {
             None => Encoding::Codings(Codings::default()),
             Some(value) => encoding::classify(value),
@@ -103,7 +148,7 @@ impl Scanner {
         let decoded = match &encoding {
             Encoding::Codings(c) => c.decode(&req.raw),
             Encoding::Codec(c) => c.decode(&req.raw).map(Bytes::from),
-            Encoding::Unknown => return self.undecodable(&req),
+            Encoding::Unknown => return self.undecodable(req),
             Encoding::Unsupported(name) => {
                 // 0.6.0 decodes bz2 (and refuses compress like any unknown name); nothing
                 // here can decode either, so neither is sent unscanned (R-2.14, R-2.15).
@@ -111,12 +156,15 @@ impl Scanner {
                     "ai-dlp: {}: a {name} content-encoding cannot be inspected; not sent",
                     req.place
                 ));
-                return Outcome::Answer(
-                    415,
-                    format!(
-                        "ai-dlp: a {name} content-encoding cannot be inspected; the request \
-                         was not sent"
+                return (
+                    Outcome::Answer(
+                        415,
+                        format!(
+                            "ai-dlp: a {name} content-encoding cannot be inspected; the \
+                             request was not sent"
+                        ),
                     ),
+                    None,
                 );
             }
         };
@@ -130,47 +178,81 @@ impl Scanner {
                      ({why}); not sent",
                     req.place
                 ));
-                return Outcome::Answer(
-                    400,
-                    "ai-dlp: the request body does not decode whole under its \
-                     content-encoding; it was not sent"
-                        .into(),
+                return (
+                    Outcome::Answer(
+                        400,
+                        "ai-dlp: the request body does not decode whole under its \
+                         content-encoding; it was not sent"
+                            .into(),
+                    ),
+                    None,
                 );
             }
         };
         match encoding {
-            Encoding::Codings(codings) => self.decoded(&req, &codings, content),
-            Encoding::Codec(codec) => self.codec(&req, codec, content),
+            Encoding::Codings(codings) => self.decoded(req, &codings, content),
+            Encoding::Codec(codec) => self.codec(req, codec, content),
             Encoding::Unknown | Encoding::Unsupported(_) => unreachable!("answered above"),
         }
     }
 
-    /// The raw-bytes scan of an encoded body (R-2.15, belt and braces): whether its
-    /// readable bytes, as they came, hold a finding that is not in the decoded `content`
+    /// The raw-bytes scan of an encoded body (R-2.15, belt and braces): the rules of the
+    /// findings in its readable bytes, as they came, that are not in the decoded `content`
     /// (a gzip header field, brotli metadata, ...). A value that is in the content was
     /// scanned there, and what leaves is re-encoded from the scanned content.
-    fn raw_finding(&self, req: &Inspected, content: &[u8]) -> Result<bool, ScanError> {
+    fn raw_finding(&self, req: &Inspected, content: &[u8]) -> Result<Vec<String>, ScanError> {
         let found = self.raw_scan_blocking(&req.raw, req.fault)?;
         Ok(found
-            .iter()
-            .any(|(_, value)| !content.windows(value.len().max(1)).any(|w| w == &value[..])))
+            .into_iter()
+            .filter(|(_, value)| !content.windows(value.len().max(1)).any(|w| w == &value[..]))
+            .map(|(rule, _)| rule)
+            .collect())
+    }
+
+    /// The event of a request that was scanned: `redacted` when anything was redacted, else
+    /// `allowed`; its attachments are the ones in the decoded body (found after the scan,
+    /// as 0.6.0 does).
+    fn record(
+        &self,
+        req: &Inspected,
+        content: &[u8],
+        reply: &Redacted,
+        extra: &[String],
+    ) -> Record {
+        let mut counts = reply.counts.clone();
+        for rule in extra {
+            *counts.entry(rule.clone()).or_insert(0) += 1;
+        }
+        Record {
+            action: if counts.is_empty() {
+                "allowed"
+            } else {
+                "redacted"
+            },
+            size: content.len(),
+            counts,
+            notes: reply.notes.clone(),
+            test: req.echo,
+            attachments: self.attachments.find(content, &req.content_type),
+        }
     }
 
     /// A decoded body: redacted. Without a content-encoding it goes as it came when the
     /// scan changed nothing; with one, it is always re-encoded from what was scanned
     /// (R-2.15), or replaced by the removal note when its raw bytes hold a finding.
-    fn decoded(&self, req: &Inspected, codings: &Codings, content: Bytes) -> Outcome {
+    fn decoded(&self, req: &Inspected, codings: &Codings, content: Bytes) -> Scanned {
         let reply = match self.redact_blocking(content.clone(), req) {
             Ok(reply) => reply,
-            Err(e) => return not_scanned(&req.place, &e),
+            Err(e) => return (not_scanned(&req.place, &e), None),
         };
         log_reply(&req.place, &reply);
         if codings.is_identity() {
+            let record = self.record(req, &content, &reply, &[]);
             if req.echo {
-                return Outcome::Echo(Bytes::from(reply.cleaned));
+                return (Outcome::Echo(Bytes::from(reply.cleaned)), Some(record));
             }
             let changed = reply.cleaned != content;
-            return Outcome::Forward {
+            let outcome = Outcome::Forward {
                 body: match changed {
                     true => Bytes::from(reply.cleaned),
                     false => req.raw.clone(),
@@ -178,23 +260,25 @@ impl Scanner {
                 changed,
                 drop_encoding: false,
             };
+            return (outcome, Some(record));
         }
-        let raw_found = match self.raw_finding(req, &content) {
-            Ok(found) => found,
-            Err(e) => return not_scanned(&req.place, &e),
+        let raw_rules = match self.raw_finding(req, &content) {
+            Ok(rules) => rules,
+            Err(e) => return (not_scanned(&req.place, &e), None),
         };
-        if raw_found {
+        let record = self.record(req, &content, &reply, &raw_rules);
+        if !raw_rules.is_empty() {
             log::line(format_args!(
                 "ai-dlp: {}: the encoded bytes hold a finding outside the content; content \
                  removed",
                 req.place
             ));
-            return removed(req);
+            return (removed(req), Some(record));
         }
         if req.echo {
-            return Outcome::Echo(Bytes::from(reply.cleaned));
+            return (Outcome::Echo(Bytes::from(reply.cleaned)), Some(record));
         }
-        match codings.encode(&reply.cleaned) {
+        let outcome = match codings.encode(&reply.cleaned) {
             Ok(encoded) => Outcome::Forward {
                 body: Bytes::from(encoded),
                 changed: true,
@@ -206,24 +290,25 @@ impl Scanner {
                 changed: true,
                 drop_encoding: true,
             },
-        }
+        };
+        (outcome, Some(record))
     }
 
     /// A body in a Python codec (base64, hex, ...): its decoded content is redacted and its
     /// readable bytes scanned as they came. With a finding it is replaced by the removal
     /// note; without, the content is re-encoded with the codec. (0.6.0 re-encodes the
     /// redacted content.)
-    fn codec(&self, req: &Inspected, codec: Codec, content: Bytes) -> Outcome {
+    fn codec(&self, req: &Inspected, codec: Codec, content: Bytes) -> Scanned {
         let reply = match self.redact_blocking(content.clone(), req) {
             Ok(reply) => reply,
-            Err(e) => return not_scanned(&req.place, &e),
+            Err(e) => return (not_scanned(&req.place, &e), None),
         };
         log_reply(&req.place, &reply);
-        let raw_found = match self.raw_finding(req, &content) {
-            Ok(found) => found,
-            Err(e) => return not_scanned(&req.place, &e),
+        let raw_rules = match self.raw_finding(req, &content) {
+            Ok(rules) => rules,
+            Err(e) => return (not_scanned(&req.place, &e), None),
         };
-        let found = reply.cleaned != content || raw_found;
+        let found = reply.cleaned != content || !raw_rules.is_empty();
         log::line(format_args!(
             "ai-dlp: {}: content-encoding {codec:?} decoded for scanning; {}",
             req.place,
@@ -233,25 +318,32 @@ impl Scanner {
                 "re-encoded"
             }
         ));
+        let mut record = self.record(req, &content, &reply, &raw_rules);
         if found {
-            return removed(req);
+            // The body is replaced, so the event says so even when the findings left no
+            // rule behind in the counts.
+            record.action = "redacted";
+            return (removed(req), Some(record));
         }
         if req.echo {
-            return Outcome::Echo(content);
+            return (Outcome::Echo(content), Some(record));
         }
-        Outcome::Forward {
+        let outcome = Outcome::Forward {
             body: Bytes::from(codec.encode(&content)),
             changed: true,
             drop_encoding: false,
-        }
+        };
+        (outcome, Some(record))
     }
 
     /// 0.6.0's path for a content-encoding it cannot decode: the readable bytes are scanned;
-    /// when they hold a secret the body is replaced by the removal note.
-    fn undecodable(&self, req: &Inspected) -> Outcome {
+    /// when they hold a secret the body is replaced by the removal note. Its event has the
+    /// rules of the findings, `bytes` 0 and the note, as 0.6.0's (no echo flag, no
+    /// attachments).
+    fn undecodable(&self, req: &Inspected) -> Scanned {
         let found = match self.raw_scan_blocking(&req.raw, req.fault) {
             Ok(found) => found,
-            Err(e) => return not_scanned(&req.place, &e),
+            Err(e) => return (not_scanned(&req.place, &e), None),
         };
         log::line(format_args!(
             "ai-dlp: {}: undecodable content-encoding; {}",
@@ -262,7 +354,28 @@ impl Scanner {
                 "content removed"
             }
         ));
-        removed_or_raw(req, !found.is_empty())
+        let mut counts = Counts::new();
+        for (rule, _) in &found {
+            *counts.entry(rule.clone()).or_insert(0) += 1;
+        }
+        let mut note = aidlp_scan::pypatterns::UNDECODABLE_NOTE.as_bytes().to_vec();
+        note.extend_from_slice(match found.is_empty() {
+            true => b"only readable bytes scanned",
+            false => b"content removed",
+        });
+        let record = Record {
+            action: if found.is_empty() {
+                "allowed"
+            } else {
+                "redacted"
+            },
+            size: 0,
+            counts,
+            notes: vec![note],
+            test: false,
+            attachments: Vec::new(),
+        };
+        (removed_or_raw(req, !found.is_empty()), Some(record))
     }
 
     /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, no learned
@@ -342,6 +455,11 @@ pub(crate) struct Inspected {
     pub echo: bool,
     /// 0.6.0's `where`, for the log.
     pub place: String,
+    /// What the event names: mitmproxy's `pretty_host`, the method, and the path without
+    /// its query.
+    pub host: String,
+    pub method: String,
+    pub path: String,
 }
 
 /// What becomes of an inspected request.

@@ -104,11 +104,8 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     // 0.6.0's `where`: mitmproxy's `pretty_host` (the Host header, else the URI's host)
     // and the path without the query.
     let path = parts.uri.path();
-    let place = format!(
-        "{} {}",
-        pretty_host(&parts).unwrap_or_else(|| conn.server_name.clone()),
-        if path.is_empty() { "/" } else { path }
-    );
+    let host = pretty_host(&parts).unwrap_or_else(|| conn.server_name.clone());
+    let place = format!("{host} {}", if path.is_empty() { "/" } else { path });
     // hyper undoes chunked and nothing else: a body in any other transfer-coding would be
     // scanned still coded. 501, as RFC 9112 6.1 asks of a coding the server cannot decode.
     if let Some(te) = joined(&parts.headers, &header::TRANSFER_ENCODING)
@@ -154,6 +151,9 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
                 .get(ECHO_HEADER)
                 .is_some_and(|v| v.as_bytes() == b"1"),
             place,
+            host,
+            method: parts.method.as_str().to_string(),
+            path: path.to_string(),
         })
         .await;
     let (body, changed, drop_encoding) = match outcome {

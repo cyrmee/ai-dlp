@@ -12,6 +12,8 @@ use std::path::PathBuf;
 
 /// 0.6.0's config folder on Linux (CONFIG_DIR).
 pub const DEFAULT_CONFIG_DIR: &str = "/etc/ai-dlp";
+/// 0.6.0's log folder on Linux (LOG_DIR).
+pub const DEFAULT_LOG_DIR: &str = "/var/log/ai-dlp";
 /// 0.6.0's state folder on Linux (STATE_DIR), which the service also passes to mitmdump as
 /// its confdir (`--set confdir=/var/lib/ai-dlp` in linux/ai-dlp-proxy.service).
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/ai-dlp";
@@ -44,6 +46,9 @@ pub struct Config {
     /// `AI_DLP_POLICY_DIR` (POLICY_DIR), default `<config dir>/policy`: a team policy's
     /// options.conf, allow-values.txt and rules.toml.
     pub policy_dir: PathBuf,
+    /// `AI_DLP_EVENTS` (EVENTS_FILE), default `<log dir>/events.jsonl` with the log dir
+    /// `AI_DLP_LOG_DIR` or /var/log/ai-dlp: one JSON line per request.
+    pub events_file: PathBuf,
     /// The gitleaks command (GITLEAKS_CMD): `AI_DLP_GITLEAKS` when set and not empty, else
     /// `gitleaks` found on PATH, else `gitleaks`.
     pub gitleaks_cmd: String,
@@ -119,6 +124,7 @@ impl Config {
             "AI_DLP_HARVESTED",
             secrets_file.with_file_name("harvested.txt"),
         );
+        let log_dir = path("AI_DLP_LOG_DIR", PathBuf::from(DEFAULT_LOG_DIR));
         let gitleaks_cmd = match var("AI_DLP_GITLEAKS") {
             Some(cmd) if !cmd.is_empty() => cmd.to_string_lossy().into_owned(),
             _ => which("gitleaks", var("PATH"))
@@ -131,6 +137,7 @@ impl Config {
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             policy_dir: path("AI_DLP_POLICY_DIR", config_dir.join("policy")),
+            events_file: path("AI_DLP_EVENTS", log_dir.join("events.jsonl")),
             marker_ids: var("AI_DLP_MARKER_IDS").is_none_or(|v| v != "0"),
             state_dir,
             secrets_file,
@@ -218,6 +225,7 @@ mod tests {
         assert_eq!(c.gitleaks_config, PathBuf::from("/x/etc/gitleaks.toml"));
         assert_eq!(c.policy_dir, PathBuf::from("/x/etc/policy"));
         assert!(c.marker_ids);
+        assert_eq!(c.events_file, PathBuf::from("/var/log/ai-dlp/events.jsonl"));
         assert_eq!(c.gitleaks_cmd, "gitleaks", "no PATH: the bare name");
         let c = Config::from_vars(
             confdir(),
@@ -233,6 +241,21 @@ mod tests {
         assert_eq!(c.state_dir, PathBuf::from("/st"));
         assert!(!c.marker_ids);
         assert_eq!(c.gitleaks_cmd, "/opt/gl");
+    }
+
+    #[test]
+    fn events_file_follows_the_log_dir_unless_set() {
+        let c = Config::from_vars(confdir(), vars(&[("AI_DLP_LOG_DIR", "/x/log")])).unwrap();
+        assert_eq!(c.events_file, PathBuf::from("/x/log/events.jsonl"));
+        let c = Config::from_vars(
+            confdir(),
+            vars(&[
+                ("AI_DLP_LOG_DIR", "/x/log"),
+                ("AI_DLP_EVENTS", "/e/ev.jsonl"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.events_file, PathBuf::from("/e/ev.jsonl"));
     }
 
     #[test]

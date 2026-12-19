@@ -1,17 +1,19 @@
 //! ai-dlp's proxy daemon (`ai-dlp proxy`): listeners, the per-connection decision from the
 //! TLS ClientHello, passthrough of everything that is not inspected, interception (the CA's
 //! leaf certificates, upstream TLS, HTTP) of listed and relayed domains, and the scan hook
-//! that redacts inspected request bodies. Events and the rest come in later phase-2 tasks
+//! that redacts inspected request bodies and writes their events. The rest comes in later phase-2 tasks
 //! (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
+mod attachments;
 pub mod ca;
 pub mod clienthello;
 pub mod config;
 pub mod decision;
 pub mod domains;
 pub mod encoding;
+mod events;
 pub mod host;
 mod http;
 mod idle;

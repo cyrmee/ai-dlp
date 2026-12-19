@@ -51,8 +51,13 @@ secrets_file_edit_takes_effect
 options_change_applies_to_a_repeated_body
 # Task 4 too: the allow list (allow.txt fingerprints, keyed with marker.key).
 allow_listed_value_is_not_redacted
-# Task 5: listed_request_secret_is_redacted_at_upstream (tests/redaction.rs) also checks the
-# request's event (world.events()).
+# Task 5: request events (events.jsonl in 0.6.0's format).
+listed_request_secret_is_redacted_at_upstream
+event_line_never_contains_secret_values
+request_store_skips_unidentified_account
+# Phase 3: engine_cases_match_saved_results (tests/engine_cases.rs). With events and echo it
+# replays on rust and 797 of 1,008 cases match; the other 211 (197 of the fuzz:51 series, 14
+# suite cases) need 0.6.0's per-account learning.
 # Phase 3: learned_value_is_redacted_later_without_a_rule (per-account learning; the engine
 # gets no learned values yet).
 # Phase 3: echo_header_is_answered_locally (the echo header). The Rust proxy already answers
