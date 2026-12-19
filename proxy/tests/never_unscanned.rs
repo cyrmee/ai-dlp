@@ -540,19 +540,9 @@ mod paths {
     use super::harness::*;
     use std::time::{Duration, Instant};
 
-    /// What a last-resort event says after 0.6.0's note.
-    pub const BUILT_IN_ONLY: &str =
-        "the Rust proxy has no Python engine: redacted with ai-dlp's built-in rules only";
-
     /// A request carrying `fault` (and a key): forwarded redacted on h1 and h2. The event of
-    /// each carries `note` (0.6.0's, word for word) and then `done`.
-    async fn faulted_requests_are_redacted(
-        w: &World,
-        child: &Child,
-        fault: &str,
-        note: &str,
-        done: &str,
-    ) {
+    /// each carries one note, `note`.
+    async fn faulted_requests_are_redacted(w: &World, child: &Child, fault: &str, note: &str) {
         for h2 in [false, true] {
             let key = aws_key();
             let path = format!("/{fault}-{h2}");
@@ -565,7 +555,7 @@ mod paths {
             assert_redacted(w, &path, &key);
             let events = events_for(w, &path);
             assert_eq!(events.len(), 1, "{events:?}");
-            let notes = format!("\"notes\": [\"{note}\", \"{done}\"]");
+            let notes = format!("\"notes\": [\"{note}\"]");
             assert!(events[0].contains(&notes), "{fault}: {}", events[0]);
             assert!(
                 events[0].contains("\"action\": \"redacted\""),
@@ -585,8 +575,7 @@ mod paths {
             &w,
             &child,
             "decline",
-            "Rust scan engine declined (test fault); scanned by the Python engine",
-            "the Rust proxy has no Python engine: scanned in every readable form with all rules",
+            "Rust scan engine declined (test fault); scanned in every readable form with all rules",
         )
         .await;
     }
@@ -600,8 +589,7 @@ mod paths {
             &w,
             &child,
             "fail",
-            "Rust scan engine failed (RuntimeError); scanned by the Python engine",
-            BUILT_IN_ONLY,
+            "Rust scan engine failed (error); redacted with ai-dlp's built-in rules only",
         )
         .await;
     }
@@ -615,8 +603,7 @@ mod paths {
             &w,
             &child,
             "panic",
-            "Rust scan engine failed (RuntimeError); scanned by the Python engine",
-            BUILT_IN_ONLY,
+            "Rust scan engine failed (panic); redacted with ai-dlp's built-in rules only",
         )
         .await;
         // Still serving, with the engine.
@@ -773,9 +760,8 @@ mod paths {
         let events = events_for(&w, "/hang");
         assert!(
             events[0].contains(
-                "\"notes\": [\"Rust scan engine failed (TimeoutError); scanned by the Python \
-                 engine\", \"the Rust proxy has no Python engine: redacted with ai-dlp's \
-                 built-in rules only\"]"
+                "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan ended \
+                 (hung); redacted with ai-dlp's built-in rules only\"]"
             ),
             "{}",
             events[0]
@@ -817,9 +803,8 @@ mod paths {
         let events = events_for(&w, "/slow");
         assert!(
             events[0].contains(
-                "\"notes\": [\"Rust scan engine too busy (TimeoutError); scanned by the Python \
-                 engine\", \"the Rust proxy has no Python engine: redacted with ai-dlp's \
-                 built-in rules only\"]"
+                "\"notes\": [\"Rust scan engine did not answer in 3 s while busy; redacted \
+                 with ai-dlp's built-in rules only\"]"
             ),
             "{}",
             events[0]
@@ -994,9 +979,8 @@ mod paths {
             assert_redacted(&w, &path, key);
             assert!(
                 events_for(&w, &path)[0].contains(
-                    "\"notes\": [\"Rust scan engine failed (TimeoutError); scanned by the \
-                     Python engine\", \"the Rust proxy has no Python engine: redacted with \
-                     ai-dlp's built-in rules only\"]"
+                    "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan \
+                     ended (hung); redacted with ai-dlp's built-in rules only\"]"
                 ),
                 "{:?}",
                 events_for(&w, &path)

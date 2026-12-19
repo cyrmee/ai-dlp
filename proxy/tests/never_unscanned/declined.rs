@@ -524,11 +524,8 @@ async fn declined_redacts_at_least_what_python_did() {
         // In place, as Python redacted them: neither the removal note nor the declined
         // path's removal wording.
         assert!(
-            events[0].contains("\"Rust scan engine declined (")
-                && events[0].contains(
-                    "; scanned by the Python engine\", \"the Rust proxy has no Python engine: \
-                 scanned in every readable form with all rules\""
-                ),
+            events[0].contains("\"notes\": [\"Rust scan engine declined (")
+                && events[0].contains("); scanned in every readable form with all rules\"]"),
             "{}: not redacted in place: {}",
             case.name,
             events[0]

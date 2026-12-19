@@ -13,7 +13,7 @@
 //!   own ([`crate::scan`]), and the others are not held up by it.
 //! - **What.** It logs the hung line and declares the engine hung: every request being
 //!   inspected (waiting for admission, waiting in the engine's pool, or scanning) and every
-//!   one that comes in meanwhile gets the last resort with 0.6.0's hung note in its event,
+//!   one that comes in meanwhile gets the last resort with the hung note in its event,
 //!   as 0.6.0 noted every request after its engine hung. Once no request is being
 //!   inspected (or after `DRAIN` at most), and `GRACE` later for their forwarding, the
 //!   process exits with status 1.

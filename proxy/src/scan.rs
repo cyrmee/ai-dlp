@@ -17,7 +17,7 @@
 //!   body, and the same body sent again after the restart gets the last resort.
 //! - **Deadline.** A scan running past `WORKER_TIMEOUT` (360 s) is left to finish on its
 //!   own and the request gets the last resort, on a separate pool of `LAST_RESORT_THREADS`
-//!   threads, with 0.6.0's busy note (other scans ended meanwhile) or hung note (none did).
+//!   threads, with a busy note (other scans ended meanwhile) or a hung note (none did).
 //!   The watchdog ([`crate::watchdog`]) restarts a proxy whose scans no longer end.
 //! - **Decoding limit.** A content-encoded body is decoded to at most
 //!   [`decode_limit`] bytes; past that it is replaced by the removal note.
@@ -146,52 +146,48 @@ enum Route {
 pub(crate) const REMOVED_NOTE: &[u8] =
     b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
 
-/// What a last-resort event says after 0.6.0's note (whose "scanned by the Python
-/// engine" is kept word for word, for 0.6.0's `ai-dlp stats`): what was done instead.
-const BUILT_IN_ONLY: &[u8] =
-    b"the Rust proxy has no Python engine: redacted with ai-dlp's built-in rules only";
+/// The tail of every last-resort note.
+const BUILT_IN_ONLY: &str = "redacted with ai-dlp's built-in rules only";
 
-/// 0.6.0's note of an engine failure (`_scan`, `Rust scan engine failed ({kind}); ...`,
-/// the kind being the Python module's exception, RuntimeError), then what was done.
-fn failed_notes() -> Vec<Vec<u8>> {
+// One note per event, saying what was done, in 0.6.0's shape. Declined and failed keep
+// 0.6.0's prefixes (`Rust scan engine declined (` / `Rust scan engine failed (`), which its
+// `ai-dlp stats` classifies; busy and hung have texts of their own (0.6.0's stats matches
+// its RUST_BUSY_NOTE and RUST_HUNG_NOTE whole, and those say "scanned by the Python
+// engine"). tests/e2e/README.md "Differences from 0.6.0" maps every note to its kind.
+
+/// An engine error (`error`) or a panic (`panic`): the last resort.
+fn failed_notes(kind: &str) -> Vec<Vec<u8>> {
+    vec![format!("Rust scan engine failed ({kind}); {BUILT_IN_ONLY}").into_bytes()]
+}
+
+/// The deadline passed and no other scan ended meanwhile, or the watchdog found the
+/// engine hung (0.6.0's RUST_HUNG_NOTE case).
+fn hung_notes(secs: u64) -> Vec<Vec<u8>> {
     vec![
-        b"Rust scan engine failed (RuntimeError); scanned by the Python engine".to_vec(),
-        BUILT_IN_ONLY.to_vec(),
+        format!(
+            "Rust scan engine did not answer in {secs} s and no other scan ended (hung); \
+             {BUILT_IN_ONLY}"
+        )
+        .into_bytes(),
     ]
 }
 
-/// RUST_HUNG_NOTE (the deadline passed and no other scan ended meanwhile, or the watchdog
-/// found the engine hung), then what was done.
-fn hung_notes() -> Vec<Vec<u8>> {
+/// The deadline passed while other scans ended (0.6.0's RUST_BUSY_NOTE case).
+fn busy_notes(secs: u64) -> Vec<Vec<u8>> {
     vec![
-        aidlp_scan::pypatterns::RUST_HUNG_NOTE.as_bytes().to_vec(),
-        BUILT_IN_ONLY.to_vec(),
+        format!("Rust scan engine did not answer in {secs} s while busy; {BUILT_IN_ONLY}")
+            .into_bytes(),
     ]
 }
 
-/// RUST_BUSY_NOTE (the deadline passed while other scans ended), then what was done.
-fn busy_notes() -> Vec<Vec<u8>> {
-    vec![
-        aidlp_scan::pypatterns::RUST_BUSY_NOTE.as_bytes().to_vec(),
-        BUILT_IN_ONLY.to_vec(),
-    ]
-}
-
-/// 0.6.0's note of a declined body (`_scan`), then what was done (`what`).
+/// A declined body, and what was done (`what`).
 fn declined_notes(reason: &str, what: &str) -> Vec<Vec<u8>> {
-    vec![
-        format!("Rust scan engine declined ({reason}); scanned by the Python engine").into_bytes(),
-        format!("the Rust proxy has no Python engine: {what}").into_bytes(),
-    ]
+    vec![format!("Rust scan engine declined ({reason}); {what}").into_bytes()]
 }
 
 /// The note of a body the crash guard remembers (new; 0.6.0 has no crash guard).
 fn crash_notes() -> Vec<Vec<u8>> {
-    vec![
-        b"Rust scan engine failed (crash on an earlier try); redacted with ai-dlp's built-in \
-          rules only"
-            .to_vec(),
-    ]
+    vec![format!("Rust scan engine failed (crash on an earlier try); {BUILT_IN_ONLY}").into_bytes()]
 }
 
 /// The note of a body whose last resort stopped the proxy too (new).
@@ -314,7 +310,10 @@ impl Scanner {
         let _inspecting = Inspecting(&self.inspecting);
         let permit = match self.gate.acquire(req.raw.len()).await {
             Ok(permit) => permit,
-            Err(Hung) => return self.last_resort(req, hung_notes()).await,
+            Err(Hung) => {
+                let secs = self.worker_timeout.as_secs();
+                return self.last_resort(req, hung_notes(secs)).await;
+            }
         };
         let finished_before = self.gate.finished();
         // Whoever takes it first records the event: the scan, or the last resort that
@@ -342,7 +341,7 @@ impl Scanner {
                     "ai-dlp: {}: the scan task ended ({e}); redacting with the built-in rules",
                     req.place
                 ));
-                self.last_resort(req, failed_notes()).await
+                self.last_resort(req, failed_notes("panic")).await
             }
             None if claim.swap(true, Ordering::SeqCst) => {
                 // The scan ended just now and recorded its event: its outcome stands.
@@ -361,8 +360,8 @@ impl Scanner {
                     }
                 ));
                 let notes = match busy {
-                    true => busy_notes(),
-                    false => hung_notes(),
+                    true => busy_notes(secs),
+                    false => hung_notes(secs),
                 };
                 self.last_resort(req, notes).await
             }
@@ -465,7 +464,7 @@ impl Scanner {
                     action: "redacted",
                     size: 0,
                     counts,
-                    notes: failed_notes(),
+                    notes: failed_notes("panic"),
                     test: req.echo,
                     attachments: Vec::new(),
                 };
@@ -810,13 +809,12 @@ impl Scanner {
                     true => "panic",
                     false => "error",
                 };
-                // 0.6.0's note names the Python module's exception (RuntimeError) either way.
                 log::line(format_args!(
                     "ai-dlp: Rust scan engine failed ({kind}: {}); redacting with the \
                      built-in rules",
                     message.chars().take(200).collect::<String>()
                 ));
-                self.last_resort_reply(&content, failed_notes())
+                self.last_resort_reply(&content, failed_notes(kind))
             }
             Err(panic) => {
                 log::line(format_args!(
@@ -824,7 +822,7 @@ impl Scanner {
                      rules",
                     aidlp_scan::pool::panic_message(&*panic)
                 ));
-                self.last_resort_reply(&content, failed_notes())
+                self.last_resort_reply(&content, failed_notes("panic"))
             }
         }
     }
@@ -1163,19 +1161,16 @@ mod tests {
     fn notes_keep_0_6_0_shapes() {
         // `ai-dlp stats` (0.6.0's aidlp_tool) counts "Rust scan engine failed (" notes as
         // failures and "declined (" as declined.
-        assert_eq!(
-            failed_notes()[0],
-            b"Rust scan engine failed (RuntimeError); scanned by the Python engine"
-        );
-        assert_eq!(
-            hung_notes()[0],
-            aidlp_scan::pypatterns::RUST_HUNG_NOTE.as_bytes()
-        );
-        assert_eq!(
-            busy_notes()[0],
-            aidlp_scan::pypatterns::RUST_BUSY_NOTE.as_bytes()
-        );
+        // 0.6.0's `ai-dlp stats` classifies these two by prefix; busy and hung by its own
+        // exact texts, which these are not.
+        assert!(failed_notes("error")[0].starts_with(b"Rust scan engine failed (error); "));
         assert!(crash_notes()[0].starts_with(b"Rust scan engine failed ("));
+        for note in [&hung_notes(360)[0], &busy_notes(360)[0]] {
+            assert!(!note.starts_with(b"Rust scan engine failed ("));
+            assert!(!note.starts_with(b"Rust scan engine declined ("));
+            assert_ne!(&note[..], aidlp_scan::pypatterns::RUST_HUNG_NOTE.as_bytes());
+            assert_ne!(&note[..], aidlp_scan::pypatterns::RUST_BUSY_NOTE.as_bytes());
+        }
         assert!(declined_notes("x", "y")[0].starts_with(b"Rust scan engine declined (x); "));
         assert_eq!(short("  a \n b  "), "a b");
         assert_eq!(short(""), "no reason given");

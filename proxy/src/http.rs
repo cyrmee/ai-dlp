@@ -642,7 +642,7 @@ mod tests {
             events[0]
         );
         assert!(
-            events[1].contains("Rust scan engine failed (RuntimeError)"),
+            events[1].contains("Rust scan engine failed (error)"),
             "{}",
             events[1]
         );
