@@ -13,6 +13,7 @@ pub mod host;
 pub mod listen;
 pub mod log;
 pub mod passthrough;
+pub mod stats;
 
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;

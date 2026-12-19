@@ -21,7 +21,6 @@ pub const MAX_PEEK: usize = MAX_RECORD + RECORD_HEADER;
 pub const PEEK_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CONTENT_HANDSHAKE: u8 = 22;
-const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const EXT_SERVER_NAME: u16 = 0;
 const SERVER_NAME_HOST: u8 = 0;
 const EXT_ALPN: u16 = 16;
@@ -88,6 +87,21 @@ pub async fn peek_within<R: AsyncRead + Unpin>(
     }
 }
 
+/// Whether mitmproxy treats a stream whose first bytes are `data` (not TLS) as raw TCP,
+/// not HTTP: `NextLayer`'s `probably_no_http` (addons/next_layer.py) with no server
+/// greeting. mitmproxy reads the first chunk that arrives; this takes whatever is held.
+pub fn is_raw_tcp(data: &[u8]) -> bool {
+    let space = data.iter().position(|b| *b == b' ');
+    let newline = data.iter().position(|b| *b == b'\n');
+    data.len() < 3
+        || space.is_none()
+        // The space must come in the first line: Python's `find(b" ") > find(b"\n")`,
+        // where a missing newline is -1.
+        || space.map(|i| i as isize) > Some(newline.map_or(-1, |i| i as isize))
+        || !data[..3].iter().all(u8::is_ascii_alphabetic)
+        || data.starts_with(b"SSH")
+}
+
 enum Parse {
     Done(Peek),
     NeedMore,
@@ -113,7 +127,9 @@ fn parse(data: &[u8]) -> Parse {
         let Some(header) = data.get(at..at + RECORD_HEADER) else {
             return Parse::NeedMore;
         };
-        if header[0] != CONTENT_HANDSHAKE || header[1] != 3 {
+        // As mitmproxy's handshake_record_contents: every record must start like a TLS
+        // handshake record.
+        if !tls_magic(header) {
             return Parse::Done(Peek::Malformed("a record that is not a handshake"));
         }
         let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
@@ -126,11 +142,8 @@ fn parse(data: &[u8]) -> Parse {
         handshake.extend_from_slice(body);
         at += RECORD_HEADER + len;
         if handshake.len() >= 4 {
-            if handshake[0] != HANDSHAKE_CLIENT_HELLO {
-                return Parse::Done(Peek::Malformed(
-                    "the first handshake message is not a ClientHello",
-                ));
-            }
+            // The handshake type is not checked: mitmproxy parses the message as a
+            // ClientHello whatever its type byte says.
             let msg_len = usize::from(handshake[1]) << 16
                 | usize::from(handshake[2]) << 8
                 | usize::from(handshake[3]);
@@ -253,6 +266,8 @@ fn alpn_well_formed(data: &[u8]) -> Option<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 
     /// A ClientHello handshake message (no record header) with `sni` and, if `ech`, an
     /// encrypted_client_hello extension; `pad` bytes of padding extension make it larger.
@@ -523,6 +538,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn raw_tcp_or_http_as_mitmproxy_decides() {
+        for raw in [
+            &b""[..],
+            b"GE",
+            b"\x00\x01binary\r\nmore",
+            b"GET/ HTTP/1.1",
+            b"GET / HTTP/1.1", // no newline yet: mitmproxy's find gives -1
+            b"GET\nx y",
+            b"12 3 4\n",
+            b"SSH-2.0-OpenSSH_9.6 x\r\n",
+            b"\xffET / HTTP/1.1\r\n",
+        ] {
+            assert!(is_raw_tcp(raw), "{raw:?}");
+        }
+        for http in [
+            &b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            b"POST /v1 HTTP/1.1\n",
+            b"BREW a b\n",
+        ] {
+            assert!(!is_raw_tcp(http), "{http:?}");
+        }
+    }
+
+    #[test]
     fn not_tls() {
         assert_eq!(parse_all(b"GET / HTTP/1.1\r\n"), Peek::NotTls);
         assert_eq!(parse_all(&[0x16, 0x02]), Peek::NotTls);
@@ -538,11 +577,17 @@ pub(crate) mod tests {
             parse_all(&[0x16, 0x03, 0x01, 0x40, 0x01]),
             Peek::Malformed(_)
         ));
-        // A ServerHello (type 2), not a ClientHello.
-        let mut msg = hello_message(Some("a.example"), false, 0);
-        msg[0] = 2;
+        // A second record that does not start like a TLS record.
+        let msg = hello_message(Some("a.example"), false, 0);
+        let mut two = records(&msg[..40], 40);
+        two.extend_from_slice(&[0x16, 0x03, 0x09, 0x00, 0x02, 0, 0]);
+        assert!(matches!(parse_all(&two), Peek::Malformed(_)));
+        two.truncate(45);
+        two.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x02, 0, 0]);
+        assert!(matches!(parse_all(&two), Peek::Malformed(_)));
+        // An empty record.
         assert!(matches!(
-            parse_all(&records(&msg, MAX_RECORD)),
+            parse_all(&[0x16, 0x03, 0x01, 0x00, 0x00]),
             Peek::Malformed(_)
         ));
         // Garbage inside a well-framed ClientHello.
@@ -557,6 +602,21 @@ pub(crate) mod tests {
             parse_all(&records(&big, MAX_RECORD)),
             Peek::Malformed(_)
         ));
+    }
+
+    #[test]
+    fn handshake_type_is_not_checked_as_in_mitmproxy() {
+        // A ServerHello's type byte (2) over a ClientHello's body: mitmproxy reads it as a
+        // ClientHello, so its server name decides.
+        let mut msg = hello_message(Some("a.example"), false, 0);
+        msg[0] = 2;
+        assert_eq!(
+            parse_all(&records(&msg, MAX_RECORD)),
+            Peek::Hello(ClientHello {
+                sni: Some("a.example".into()),
+                ech: false
+            })
+        );
     }
 
     #[test]

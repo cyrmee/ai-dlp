@@ -1,0 +1,344 @@
+//! The ClientHello peek and the connection limits, through a running proxy (the CONNECT
+//! front-end, so test-harness only) and a plain TCP upstream that records what reaches it.
+#![cfg(feature = "test-harness")]
+
+use proxy::{Config, Listeners};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The tests share the process-wide connection count: one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A proxy on a free loopback port, in this process, that inspects `anthropic.com`. It reads
+/// no settings from the machine (a scratch confdir and domains file).
+fn start_proxy() -> SocketAddr {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir: PathBuf = [
+        env!("CARGO_TARGET_TMPDIR"),
+        &format!(
+            "clienthello-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ),
+    ]
+    .iter()
+    .collect();
+    std::fs::create_dir_all(&dir).unwrap();
+    let domains = dir.join("domains.txt");
+    std::fs::write(&domains, "anthropic.com\n").unwrap();
+    let vars = {
+        let dir = dir.clone();
+        move |name: &str| match name {
+            "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
+            "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
+            _ => None,
+        }
+    };
+    let config = Config::from_vars(dir, vars).unwrap();
+    let addr = {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        free.local_addr().unwrap()
+    };
+    let listeners = Listeners {
+        connect: vec![addr],
+    };
+    std::thread::spawn(move || {
+        let _ = proxy::run_blocking(config, listeners);
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(addr).is_err() {
+        assert!(Instant::now() < until, "the proxy did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_open(0, Duration::from_secs(5));
+    addr
+}
+
+/// Waits until the proxy counts `n` open connections.
+fn wait_for_open(n: usize, within: Duration) -> Duration {
+    let start = Instant::now();
+    while proxy::stats::open_connections() != n {
+        assert!(
+            start.elapsed() < within,
+            "{} connections still open after {within:?}, wanted {n}",
+            proxy::stats::open_connections()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    start.elapsed()
+}
+
+/// A TCP upstream: records every byte that reaches it, and answers `reply` to a first read.
+struct Upstream {
+    addr: SocketAddr,
+    got: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Upstream {
+    fn start(reply: &'static [u8]) -> Upstream {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let record = got.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut conn, _)) = listener.accept() {
+                let record = record.clone();
+                std::thread::spawn(move || {
+                    conn.set_read_timeout(Some(Duration::from_secs(8))).ok();
+                    let mut buf = [0u8; 4096];
+                    let mut answered = false;
+                    while let Ok(n) = conn.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        record.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if !answered && !reply.is_empty() {
+                            answered = true;
+                            let _ = conn.write_all(reply);
+                        }
+                    }
+                });
+            }
+        });
+        Upstream { addr, got }
+    }
+
+    /// What has arrived, waiting up to `wait` for at least `at_least` bytes.
+    fn received(&self, at_least: usize, wait: Duration) -> Vec<u8> {
+        let end = Instant::now() + wait;
+        while Instant::now() < end && self.got.lock().unwrap().len() < at_least {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.got.lock().unwrap().clone()
+    }
+}
+
+/// A client connection through the proxy's CONNECT to `to` (an authority).
+fn tunnel(proxy: SocketAddr, to: &str) -> TcpStream {
+    let mut tcp = TcpStream::connect(proxy).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut byte).expect("the CONNECT answer");
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{head:?}");
+    tcp
+}
+
+/// Reads until the proxy closes the connection or `wait` passes; whether it closed, and
+/// what came back.
+fn read_until_closed(tcp: &mut TcpStream, wait: Duration) -> (bool, Vec<u8>) {
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let end = Instant::now() + wait;
+    let mut back = Vec::new();
+    let mut buf = [0u8; 4096];
+    while Instant::now() < end {
+        match tcp.read(&mut buf) {
+            Ok(0) => return (true, back),
+            Ok(n) => back.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return (true, back),
+        }
+    }
+    (false, back)
+}
+
+/// A ClientHello message with `sni`, in the records `per_record` bytes apart.
+fn hello_records(sni: &str, per_record: usize) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut entry = vec![0u8];
+    entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    entry.extend_from_slice(name);
+    let mut list = (entry.len() as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&entry);
+    let mut exts = vec![0x00, 0x00];
+    exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&list);
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02, 0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let mut msg = vec![0x01];
+    msg.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    msg.extend_from_slice(&body);
+    let mut out = Vec::new();
+    for piece in msg.chunks(per_record) {
+        out.extend_from_slice(&[0x16, 0x03, 0x01]);
+        out.extend_from_slice(&(piece.len() as u16).to_be_bytes());
+        out.extend_from_slice(piece);
+    }
+    out
+}
+
+#[test]
+fn split_clienthello_is_assembled() {
+    let _one = serial();
+    let proxy = start_proxy();
+    let up = Upstream::start(b"");
+    let hello = hello_records("example.org", 4096);
+    let mut client = tunnel(proxy, &up.addr.to_string());
+
+    // Three writes, 50 ms apart, cut inside the record header and inside the hello.
+    let (a, rest) = hello.split_at(3);
+    let (b, c) = rest.split_at(rest.len() / 2);
+    for piece in [a, b, c] {
+        client.write_all(piece).unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Unlisted name: decided only on the whole hello, then passed through byte for byte.
+    assert_eq!(up.received(hello.len(), Duration::from_secs(5)), hello);
+}
+
+#[test]
+fn hello_over_several_records_is_assembled() {
+    let _one = serial();
+    let proxy = start_proxy();
+    let up = Upstream::start(b"");
+    let hello = hello_records("example.org", 40);
+    let mut client = tunnel(proxy, &up.addr.to_string());
+    client.write_all(&hello).unwrap();
+    assert_eq!(up.received(hello.len(), Duration::from_secs(5)), hello);
+}
+
+#[test]
+fn oversized_record_is_refused_without_panic() {
+    let _one = serial();
+    let proxy = start_proxy();
+    let up = Upstream::start(b"");
+    let started = Instant::now();
+
+    // A record header claiming 0x4001 bytes (one more than TLS allows), and nothing after
+    // it: refused from the header alone, without waiting for a body.
+    let mut client = tunnel(proxy, &up.addr.to_string());
+    client.write_all(&[0x16, 0x03, 0x01, 0x40, 0x01]).unwrap();
+    let (closed, back) = read_until_closed(&mut client, Duration::from_secs(3));
+    assert!(closed, "the connection was not refused");
+    assert_eq!(back, b"");
+
+    // A well-framed record whose ClientHello claims 16 MiB: refused as soon as it says so.
+    let mut client = tunnel(proxy, &up.addr.to_string());
+    client
+        .write_all(&[
+            0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0xff, 0xff, 0xff, 1, 2, 3, 4,
+        ])
+        .unwrap();
+    let (closed, back) = read_until_closed(&mut client, Duration::from_secs(3));
+    assert!(closed, "the connection was not refused");
+    assert_eq!(back, b"");
+
+    // Both were refused far inside the 10 s peek time, and nothing reached the upstream.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(up.received(1, Duration::from_millis(300)), b"");
+
+    // The proxy still serves.
+    let hello = hello_records("example.org", 4096);
+    let mut client = tunnel(proxy, &up.addr.to_string());
+    client.write_all(&hello).unwrap();
+    assert_eq!(up.received(hello.len(), Duration::from_secs(5)), hello);
+}
+
+#[test]
+fn idle_connections_time_out() {
+    let _one = serial();
+    let proxy = start_proxy();
+    let up = Upstream::start(b"");
+    let baseline = proxy::stats::open_connections();
+    assert_eq!(baseline, 0);
+
+    // 200 that never say anything (not even a CONNECT) and 200 that CONNECT, then send the
+    // start of a TLS record and stop: each waits for the 10 s limit, all at once.
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        held.push(TcpStream::connect(proxy).unwrap());
+    }
+    for _ in 0..200 {
+        let mut c = tunnel(proxy, &up.addr.to_string());
+        c.write_all(&[0x16, 0x03, 0x01, 0x01, 0x00, 0x01]).unwrap();
+        held.push(c);
+    }
+    assert!(proxy::stats::open_connections() >= 400);
+
+    // A normal connection works meanwhile.
+    let hello = hello_records("example.org", 4096);
+    let mut client = tunnel(proxy, &up.addr.to_string());
+    client.write_all(&hello).unwrap();
+    assert_eq!(up.received(hello.len(), Duration::from_secs(5)), hello);
+    drop(client);
+
+    let took = wait_for_open(baseline, Duration::from_secs(15));
+    eprintln!("400 idle and garbage connections gone after {took:?}");
+    // The proxy closed them (the clients see the end), none is a leak.
+    for c in held.iter_mut().step_by(37) {
+        let (closed, _) = read_until_closed(c, Duration::from_secs(1));
+        assert!(closed);
+    }
+}
+
+#[test]
+fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
+    let _one = serial();
+    let proxy = start_proxy();
+    let up = Upstream::start(b"\x00pong");
+    let dest = up.addr.to_string();
+    let port = up.addr.port();
+
+    // Not TLS and not an HTTP request line: raw TCP in mitmproxy, so raw bytes here, to an
+    // unlisted destination. Both ways.
+    let raw = b"\x00\x01binary\xff\r\nhello".to_vec();
+    let mut c = tunnel(proxy, &dest);
+    c.write_all(&raw).unwrap();
+    assert_eq!(up.received(raw.len(), Duration::from_secs(5)), raw);
+    let (_, back) = read_until_closed(&mut c, Duration::from_millis(500));
+    assert_eq!(back, b"\x00pong");
+    drop(c);
+
+    // A listed destination (by name) is closed before anything reaches it.
+    let before = up.received(0, Duration::ZERO).len();
+    let mut c = tunnel(proxy, &format!("api.anthropic.com:{port}"));
+    c.write_all(&raw).unwrap();
+    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+    assert!(closed && back.is_empty());
+
+    // Plain HTTP (0.6.0 inspects it by Host): closed until the proxy does too.
+    let mut c = tunnel(proxy, &dest);
+    c.write_all(b"POST /x HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 1\r\n\r\nx")
+        .unwrap();
+    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+    assert!(closed && back.is_empty());
+
+    // A ClientHello mitmproxy cannot parse: closed, whatever the destination.
+    let mut c = tunnel(proxy, &dest);
+    let mut bad = vec![0x16, 0x03, 0x01, 0x00, 0x0e, 0x01, 0x00, 0x00, 0x0a];
+    bad.extend_from_slice(&[0x03, 0x03, 1, 2, 3, 4, 5, 6, 7, 8]);
+    c.write_all(&bad).unwrap();
+    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
+    assert!(closed && back.is_empty());
+
+    assert_eq!(up.received(0, Duration::ZERO).len(), before);
+}

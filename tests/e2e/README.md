@@ -121,6 +121,15 @@ The normaliser (`cmd::normalize`) masks the ai-dlp version as `<AIDLP-VERSION>`,
 - `doctor_reports_the_world_without_systemd` in tests/commands.rs checks the doctor's first line;
 - `system_commands` in tests/system.rs checks `status` and `doctor`.
 
+## Non-TLS input
+
+tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshake, through the world's CONNECT tunnel to a plain TCP upstream. The decision is mitmproxy's, taken from the first bytes before the addon's `tls_clienthello` runs (the same code serves `--mode regular` and `--mode transparent`):
+- Not TLS and not an HTTP request line: raw TCP, passed through whatever the destination (no addon hook sees it). Pinned by `non_tls_bytes_to_unlisted_destination_are_passed_through`.
+- An HTTP request line (a space, then a newline, in the first chunk): mitmproxy's HTTP layer, and the addon inspects it by Host. Pinned by `plain_http_in_the_tunnel_is_inspected_by_host` and `plain_http_to_unlisted_host_arrives`.
+- TLS magic but a ClientHello its parser rejects: closed with "Cannot parse ClientHello" before the addon is asked. Pinned by `malformed_client_hello_never_reaches_the_upstream`.
+
+0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy deviates deliberately until it inspects plain HTTP: it closes plain HTTP (the two plain-HTTP tests are not in rust-ready.txt), and it closes any non-TLS stream whose CONNECT destination is a listed or relay name, where 0.6.0 passes non-HTTP bytes raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
+
 ## Rust-only tests
 
 Skipped on the python targets because 0.6.0 has the bug; each matches a bullet in KNOWN_0_6_0_BUGS below. They print "skipped: 0.6.0 bug: ..." and pass on python.

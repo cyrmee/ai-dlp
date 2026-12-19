@@ -17,10 +17,10 @@ test-harness = []
 # The rules 0.6.0 decides with (DEFAULT_DOMAINS, ECH_EXTENSION, _DOMAIN_RX through its
 # Python-regex translation), and from Task 4 the scan engine. No Python.
 aidlp-scan = { path = "../scan", default-features = false }
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }  # macros: select! in passthrough
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["macros"] }
+tokio = { version = "1.54", features = ["test-util"] }
 
 [profile.release]
 panic = "unwind"

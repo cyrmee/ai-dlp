@@ -107,13 +107,9 @@ pub(crate) async fn handle<C>(
 {
     let hello = match clienthello::peek(&mut conn, &mut already_read).await {
         Ok(Peek::Hello(hello)) => hello,
-        // Not decided by a ClientHello: closed, so nothing passes undecided.
-        Ok(Peek::NotTls) => {
-            log::line(format_args!(
-                "ai-dlp: closing a connection to {dest}: it does not start with TLS"
-            ));
-            return;
-        }
+        Ok(Peek::NotTls) => return not_tls(conn, already_read, dest, shared).await,
+        // mitmproxy's TLS layer refuses a hello it cannot parse ("Cannot parse
+        // ClientHello") before the addon is asked: closed, whatever the destination.
         Ok(Peek::Malformed(why)) => {
             log::line(format_args!(
                 "ai-dlp: closing a connection to {dest}: {why}"
@@ -123,24 +119,71 @@ pub(crate) async fn handle<C>(
         Ok(Peek::Closed | Peek::TimedOut) | Err(_) => return,
     };
     match decision::decide(&hello, &shared.domains.current()) {
-        Decision::PassThrough => {
-            let own = &shared.own_listeners;
-            match passthrough::splice(&mut conn, &already_read, &dest, own).await {
-                Ok(()) | Err(SpliceError::Copy(_)) => {}
-                Err(SpliceError::Connect(e)) => log::line(format_args!(
-                    "ai-dlp: cannot pass a connection through to {dest}: {e}"
-                )),
-                Err(SpliceError::SelfConnect(addr)) => log::line(format_args!(
-                    "ai-dlp: refusing a connection to {dest}: it is the proxy's own listener \
-                     at {addr}"
-                )),
-            }
-        }
+        Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
         // Interception arrives in Task 3; until then a listed connection is closed, never
         // passed through unscanned.
         Decision::Inspect | Decision::Relay => log::line(format_args!(
             "ai-dlp: closing a connection to {} ({dest}): interception is not implemented yet",
             hello.sni.as_deref().unwrap_or("")
+        )),
+    }
+}
+
+/// How long a connection that is not TLS may take to show what it is, once its first bytes
+/// are in: until a first line, 1 KiB, or this.
+const CLASSIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const CLASSIFY_BYTES: usize = 1024;
+
+/// A connection whose first bytes are not TLS. 0.6.0 (mitmproxy's NextLayer, before the
+/// addon runs) sends it to its HTTP layer, whose requests the addon inspects by Host, or
+/// to a raw TCP relay when it does not look like an HTTP request line. Here:
+/// - a destination named in the lists is closed: nothing for it passes uninspected;
+/// - HTTP is closed until plain-HTTP inspection exists (its Host may be a listed name);
+/// - anything else is passed through as raw bytes, as 0.6.0 does.
+async fn not_tls<C>(mut conn: C, mut seen: Vec<u8>, dest: Destination, shared: &Shared)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    // Let the first line arrive, so a request line cut by TCP is still seen as one.
+    let more = async {
+        let mut chunk = [0u8; 512];
+        while !seen.contains(&b'\n') && seen.len() < CLASSIFY_BYTES {
+            match conn.read(&mut chunk).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            }
+        }
+        true
+    };
+    if tokio::time::timeout(CLASSIFY_WAIT, more).await == Ok(false) && seen.is_empty() {
+        return;
+    }
+    let lists = shared.domains.current();
+    let why = if lists.inspected(Some(&dest.host)) || lists.relayed(Some(&dest.host)) {
+        "it does not start with TLS, and the destination is listed"
+    } else if !clienthello::is_raw_tcp(&seen) {
+        "it is plain HTTP, which is not inspected yet"
+    } else {
+        return splice_or_log(conn, seen, dest, shared).await;
+    };
+    log::line(format_args!(
+        "ai-dlp: closing a connection to {dest}: {why}"
+    ));
+}
+
+async fn splice_or_log<C>(mut conn: C, already_read: Vec<u8>, dest: Destination, shared: &Shared)
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let own = &shared.own_listeners;
+    match passthrough::splice(&mut conn, &already_read, &dest, own).await {
+        Ok(()) | Err(SpliceError::Copy(_)) => {}
+        Err(SpliceError::Connect(e)) => log::line(format_args!(
+            "ai-dlp: cannot pass a connection through to {dest}: {e}"
+        )),
+        Err(SpliceError::SelfConnect(addr)) => log::line(format_args!(
+            "ai-dlp: refusing a connection to {dest}: it is the proxy's own listener at {addr}"
         )),
     }
 }
@@ -168,7 +211,12 @@ pub(crate) mod connect {
                 Ok((conn, _)) => {
                     let _ = conn.set_nodelay(true);
                     let shared = shared.clone();
-                    tokio::spawn(async move { serve(conn, &shared).await });
+                    // Counted from accept to the end of the task, however it ends.
+                    let counted = crate::stats::ConnectionGuard::new();
+                    tokio::spawn(async move {
+                        let _counted = counted;
+                        serve(conn, &shared).await
+                    });
                 }
                 Err(e) => {
                     // Out of file descriptors and the like: wait a little, keep serving.

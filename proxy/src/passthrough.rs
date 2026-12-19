@@ -16,6 +16,10 @@ use tokio::net::TcpStream;
 /// How long connecting to the destination may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a spliced connection may be silent in both directions before it is closed:
+/// mitmproxy's `tcp_timeout` default (600 s), which applies to every connection 0.6.0 runs.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Why a splice ended early.
 #[derive(Debug)]
 pub enum SpliceError {
@@ -72,10 +76,65 @@ where
         .write_all(already_read)
         .await
         .map_err(SpliceError::Copy)?;
-    tokio::io::copy_bidirectional(client, &mut upstream)
+    copy_until_idle(client, &mut upstream, IDLE_TIMEOUT)
         .await
         .map_err(SpliceError::Copy)?;
     Ok(())
+}
+
+/// One direction of [`copy_until_idle`]: copies until `from` ends, then shuts `to`'s write
+/// side. Every read and write is noted in `last` (milliseconds since `start`).
+async fn half<R, W>(
+    from: &mut R,
+    to: &mut W,
+    last: &std::sync::atomic::AtomicU64,
+    start: tokio::time::Instant,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+    let note = || last.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        note();
+        to.write_all(&buf[..n]).await?;
+        note();
+    }
+}
+
+/// Copies both ways until each side has closed its half (a read of 0 shuts the other
+/// side's write), or until neither has sent anything for `idle` (a `TimedOut` error).
+async fn copy_until_idle<A, B>(a: &mut A, b: &mut B, idle: Duration) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let start = tokio::time::Instant::now();
+    let last = AtomicU64::new(0);
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let watch = async {
+        loop {
+            let seen = std::time::Duration::from_millis(last.load(Ordering::Relaxed));
+            let until = start + seen + idle;
+            tokio::time::sleep_until(until).await;
+            if last.load(Ordering::Relaxed) == seen.as_millis() as u64 {
+                return io::Error::new(io::ErrorKind::TimedOut, "idle connection");
+            }
+        }
+    };
+    tokio::select! {
+        done = async { tokio::try_join!(half(&mut ar, &mut bw, &last, start), half(&mut br, &mut aw, &last, start)) } => done.map(|_| ()),
+        err = watch => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +168,26 @@ mod tests {
         assert_eq!(back, b"reply:peeked rest");
         spliced.await.unwrap().unwrap();
         echo.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_connection_is_closed_after_the_idle_time() {
+        let (mut app, mut proxy_side) = tokio::io::duplex(1024);
+        let (mut far, mut near) = tokio::io::duplex(1024);
+        let idle = Duration::from_secs(600);
+        let copy =
+            tokio::spawn(async move { copy_until_idle(&mut proxy_side, &mut near, idle).await });
+        // Traffic now and then keeps it open past the idle time in total.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(400)).await;
+            app.write_all(b"x").await.unwrap();
+            let mut one = [0u8; 1];
+            far.read_exact(&mut one).await.unwrap();
+        }
+        assert!(!copy.is_finished());
+        tokio::time::sleep(Duration::from_secs(601)).await;
+        let got = copy.await.unwrap();
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

@@ -7,3 +7,9 @@
 unlisted_sni_is_passed_through_untouched
 lookalike_domain_is_not_inspected
 no_sni_to_unknown_address_is_passed_through
+
+# Task 2: non-TLS and malformed first bytes (tests/nontls.rs). The two plain-HTTP tests are
+# not listed: the Rust proxy closes plain HTTP until it inspects it (see README, "Non-TLS
+# input").
+non_tls_bytes_to_unlisted_destination_are_passed_through
+malformed_client_hello_never_reaches_the_upstream
