@@ -24,7 +24,7 @@ fn usage() -> String {
          \x20 --confdir=DIR   the folder holding mitmproxy-ca.pem (default: $AI_DLP_STATE_DIR \
          or /var/lib/ai-dlp)\n\
          \x20 --listen=HOST:PORT  a transparent listener, for traffic the nftables redirect sends \
-         (repeatable; default: 127.0.0.1:18443 and 0.0.0.0:18444, as the 0.6.0 service)\n\
+         (repeatable; a packaged build defaults to 127.0.0.1:18443 and 0.0.0.0:18444, as the 0.6.0 service)\n\
          \x20 AI_DLP_MAX_CONNECTIONS  the most client connections open at once (default 4096)\n",
         aidlp_scan::VERSION
     ) + HARNESS_USAGE
@@ -145,10 +145,17 @@ fn run_proxy(args: ProxyArgs) -> ExitCode {
         config.extra_upstream_ca = args.trust_upstream_ca;
         listeners.connect = args.connect_listen;
     }
-    // As the 0.6.0 service: 18443 and 18444 unless told otherwise. A test harness build
-    // given only CONNECT listeners keeps only those (the e2e suite must never bind the
-    // host's own ports).
     if listeners.is_empty() {
+        // A packaged build runs as the 0.6.0 service does: 18443 and 18444. A test harness
+        // build never falls back to them (the host's own proxy uses those ports): it needs
+        // an explicit listener.
+        if cfg!(feature = "test-harness") {
+            eprintln!(
+                "ai-dlp: a test harness build needs --listen or --connect-listen\n{}",
+                usage()
+            );
+            return ExitCode::from(USAGE_EXIT);
+        }
         listeners = Listeners::packaged_default();
     }
     match proxy::run_blocking(config, listeners) {

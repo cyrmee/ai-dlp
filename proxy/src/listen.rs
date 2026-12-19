@@ -215,16 +215,35 @@ const ACCEPT_LOG_EVERY: Duration = Duration::from_secs(60);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
+/// One accept loop's error state: its backoff and log throttle live as long as the loop,
+/// so a successful accept does not reopen the log.
+pub(crate) struct AcceptErrors {
+    pause: Duration,
+    last_log: Option<Instant>,
+    quiet: u64,
+}
+
+impl AcceptErrors {
+    pub(crate) fn new() -> AcceptErrors {
+        AcceptErrors {
+            pause: ACCEPT_BACKOFF_MIN,
+            last_log: None,
+            quiet: 0,
+        }
+    }
+}
+
 /// The next connection on `listener`, once there is a place for it under the cap
 /// (`AI_DLP_MAX_CONNECTIONS`, shared by every listener). At the cap this does not accept:
 /// waiting clients queue in the kernel's backlog and are taken as connections end, so the
 /// loop neither spins nor accepts only to close. An `accept` error (out of file
 /// descriptors, say) is retried after a pause that doubles up to a second; the error is
 /// logged once a minute at most.
-pub(crate) async fn accept_admitted(listener: &TcpListener, shared: &Shared) -> Admitted {
-    let mut pause = ACCEPT_BACKOFF_MIN;
-    let mut last_log: Option<Instant> = None;
-    let mut quiet = 0u64;
+pub(crate) async fn accept_admitted(
+    listener: &TcpListener,
+    shared: &Shared,
+    errors: &mut AcceptErrors,
+) -> Admitted {
     loop {
         // Wait for a free place without holding it: a loop that held one while idle would
         // take places from the cap, one per listener.
@@ -238,6 +257,7 @@ pub(crate) async fn accept_admitted(listener: &TcpListener, shared: &Shared) -> 
         match listener.accept().await {
             Ok((conn, _)) => {
                 let _ = conn.set_nodelay(true);
+                errors.pause = ACCEPT_BACKOFF_MIN;
                 // Normally free at once. Another listener may have taken the place in the
                 // meantime: then this connection (one per listener at most) waits here,
                 // accepted but not counted, so open_connections() never exceeds the cap.
@@ -255,17 +275,21 @@ pub(crate) async fn accept_admitted(listener: &TcpListener, shared: &Shared) -> 
                 };
             }
             Err(e) => {
-                if last_log.is_none_or(|at| at.elapsed() >= ACCEPT_LOG_EVERY) {
+                if errors
+                    .last_log
+                    .is_none_or(|at| at.elapsed() >= ACCEPT_LOG_EVERY)
+                {
                     log::line(format_args!(
-                        "ai-dlp: accept failed: {e} ({quiet} more error(s) since the last line)"
+                        "ai-dlp: accept failed: {e} ({} more error(s) since the last line)",
+                        errors.quiet
                     ));
-                    last_log = Some(Instant::now());
-                    quiet = 0;
+                    errors.last_log = Some(Instant::now());
+                    errors.quiet = 0;
                 } else {
-                    quiet += 1;
+                    errors.quiet += 1;
                 }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(ACCEPT_BACKOFF_MAX);
+                tokio::time::sleep(errors.pause).await;
+                errors.pause = (errors.pause * 2).min(ACCEPT_BACKOFF_MAX);
             }
         }
     }
@@ -273,7 +297,7 @@ pub(crate) async fn accept_admitted(listener: &TcpListener, shared: &Shared) -> 
 
 /// The transparent listeners' accept loop and per-connection step.
 pub(crate) mod transparent {
-    use super::{Destination, accept_admitted, destination_or_local, handle, log};
+    use super::{AcceptErrors, Destination, accept_admitted, destination_or_local, handle, log};
     use crate::Shared;
     use crate::passthrough::is_own_listener;
     use std::sync::Arc;
@@ -281,8 +305,9 @@ pub(crate) mod transparent {
 
     /// Accepts connections on `listener` for as long as the proxy runs.
     pub(crate) async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+        let mut errors = AcceptErrors::new();
         loop {
-            let admitted = accept_admitted(&listener, &shared).await;
+            let admitted = accept_admitted(&listener, &shared, &mut errors).await;
             let shared = shared.clone();
             tokio::spawn(async move {
                 let admitted = admitted;
@@ -452,7 +477,7 @@ where
 /// The explicit-proxy CONNECT front-end: test harness only, never in a packaged build.
 #[cfg(feature = "test-harness")]
 pub(crate) mod connect {
-    use super::{Destination, accept_admitted, handle};
+    use super::{AcceptErrors, Destination, accept_admitted, handle};
     use crate::Shared;
     use std::sync::Arc;
     use std::time::Duration;
@@ -466,8 +491,9 @@ pub(crate) mod connect {
 
     /// Accepts connections on `listener` for as long as the proxy runs.
     pub(crate) async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+        let mut errors = AcceptErrors::new();
         loop {
-            let admitted = accept_admitted(&listener, &shared).await;
+            let admitted = accept_admitted(&listener, &shared, &mut errors).await;
             let shared = shared.clone();
             tokio::spawn(async move {
                 let admitted = admitted;

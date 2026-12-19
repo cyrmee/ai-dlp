@@ -124,52 +124,153 @@ impl Drop for Daemon {
     }
 }
 
-#[test]
-fn direct_connection_to_listener_is_refused_not_looped() {
-    // The packaged binary, configured as the unit configures it: `--listen`.
-    let dir = scratch("direct");
+/// A TLS record holding a ClientHello that names `sni`.
+fn client_hello(sni: &str) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut entry = vec![0u8];
+    entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    entry.extend_from_slice(name);
+    let mut list = (entry.len() as u16).to_be_bytes().to_vec();
+    list.extend_from_slice(&entry);
+    let mut exts = vec![0x00, 0x00];
+    exts.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&list);
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02, 0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let mut msg = vec![0x01];
+    msg.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    msg.extend_from_slice(&body);
+    let mut out = vec![0x16, 0x03, 0x01];
+    out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+    out.extend_from_slice(&msg);
+    out
+}
+
+/// Starts `ai-dlp proxy --listen=<free port>` (the packaged build, as the unit runs it) in
+/// `dir`, with `extra_env`, and waits until it listens. Its stderr is `dir/proxy.log`.
+fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemon, SocketAddr) {
     let addr = free_addr();
     let log = std::fs::File::create(dir.join("proxy.log")).unwrap();
-    let child = Command::new(packaged_binary())
-        .arg("proxy")
+    let bin = packaged_binary();
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(&bin);
+            c
+        }
+        None => Command::new(&bin),
+    };
+    cmd.arg("proxy")
         .arg(format!("--confdir={}", dir.display()))
         .arg(format!("--listen={addr}"))
-        .env("AI_DLP_CONFIG_DIR", &dir)
-        .env("AI_DLP_STATE_DIR", &dir)
-        .env("AI_DLP_LOG_DIR", &dir)
+        .env("AI_DLP_CONFIG_DIR", dir)
+        .env("AI_DLP_STATE_DIR", dir)
+        .env("AI_DLP_LOG_DIR", dir)
+        .envs(extra_env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log)
-        .spawn()
-        .expect("run ai-dlp proxy");
-    let _daemon = Daemon(child);
+        .stderr(log);
+    let daemon = Daemon(cmd.spawn().expect("run ai-dlp proxy"));
     let until = Instant::now() + Duration::from_secs(10);
-    let mut conn = loop {
-        if let Ok(c) = TcpStream::connect(addr) {
-            break c;
-        }
-        assert!(Instant::now() < until, "the daemon is not listening");
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    // Not TLS, not HTTP: before the guard this would have been passed through to the
-    // listener itself, again and again.
-    conn.write_all(b"\x01\x02\x03 no newline, not http")
-        .unwrap();
-    assert!(
-        closed_within(&mut conn, Duration::from_secs(5)),
-        "the connection to the listener itself was not closed"
-    );
-    let until = Instant::now() + Duration::from_secs(5);
     loop {
-        let text = std::fs::read_to_string(dir.join("proxy.log")).unwrap();
-        if text.contains(&format!("listening at {addr}"))
-            && text.contains("is the proxy's own listener")
-        {
-            break;
+        let text = std::fs::read_to_string(dir.join("proxy.log")).unwrap_or_default();
+        if text.contains(&format!("listening at {addr}")) {
+            return (daemon, addr);
         }
-        assert!(Instant::now() < until, "proxy.log:\n{text}");
+        assert!(
+            Instant::now() < until,
+            "the daemon is not listening: {text}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn log_lines(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("proxy.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// What each kind of first bytes does when sent straight at a listener: the connection is
+/// closed by the loop guard, with its log line, once, and the proxy makes no upstream
+/// connection (no passthrough line, no second refusal from a loop).
+#[test]
+fn direct_connection_to_listener_is_refused_not_looped() {
+    for (what, payload) in [
+        ("tls", client_hello("example.org")),
+        ("raw", b"\x01\x02\x03 no newline, not http".to_vec()),
+    ] {
+        let dir = scratch(&format!("direct-{what}"));
+        let (_daemon, addr) = spawn_daemon(&dir, &[], &[]);
+        let mut conn = TcpStream::connect(addr).unwrap();
+        let client = conn.local_addr().unwrap();
+        conn.write_all(&payload).unwrap();
+        assert!(
+            closed_within(&mut conn, Duration::from_secs(5)),
+            "{what}: the connection to the listener itself was not closed"
+        );
+        // Give a loop (the same connection coming back) time to show itself.
+        std::thread::sleep(Duration::from_millis(500));
+        let lines = log_lines(&dir);
+        let guard: Vec<_> = lines
+            .iter()
+            .filter(|l| l.starts_with("ai-dlp: refusing a connection from"))
+            .collect();
+        let want = format!(
+            "ai-dlp: refusing a connection from {client} to {addr}: it is the proxy's own listener"
+        );
+        assert!(
+            guard.len() == 1 && guard[0].starts_with(&want),
+            "{what}: want one `{want}`, log:\n{}",
+            lines.join("\n")
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("cannot pass a connection")
+                || l.contains("refusing a connection to")),
+            "{what}: the proxy tried an upstream connection:\n{}",
+            lines.join("\n")
+        );
+    }
+}
+
+/// R-2.23: a hard open-file limit too low for the cap lowers the cap, with one log line.
+#[test]
+fn low_open_file_limit_lowers_the_cap() {
+    let dir = scratch("nofile");
+    // `prlimit` runs the daemon with a soft and hard limit of 200: (200 - 64) / 2 = 68.
+    let (_daemon, _addr) = spawn_daemon(
+        &dir,
+        &[("AI_DLP_MAX_CONNECTIONS", "4096")],
+        &["prlimit", "--nofile=200:200"],
+    );
+    let lines = log_lines(&dir);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("open-file limit 200")
+                && l.contains("connection cap is 68, not 4096")),
+        "log:\n{}",
+        lines.join("\n")
+    );
+    // A roomy limit says nothing.
+    let dir = scratch("nofile-roomy");
+    let (_daemon, _addr) = spawn_daemon(
+        &dir,
+        &[("AI_DLP_MAX_CONNECTIONS", "100")],
+        &["prlimit", "--nofile=100000:100000"],
+    );
+    assert!(
+        !log_lines(&dir)
+            .iter()
+            .any(|l| l.contains("open-file limit"))
+    );
 }
 
 /// What a connection nobody redirected reports. Without conntrack state the option fails

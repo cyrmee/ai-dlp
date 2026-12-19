@@ -12,10 +12,17 @@ fn ai_dlp_crate() -> PathBuf {
 /// Builds ai-dlp as a package does (no features), in a target folder of its own so the
 /// test-harness build in ai-dlp/target is left alone, and returns the binary.
 fn packaged_binary() -> PathBuf {
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ai-dlp-packaged");
+    build("ai-dlp-packaged", &[])
+}
+
+/// ai-dlp built with `extra` cargo arguments in its own folder under the tests' tmp dir.
+fn build(folder: &str, extra: &[&str]) -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
     let status = Command::new(env!("CARGO"))
         .current_dir(ai_dlp_crate())
-        .args(["build", "--locked", "--target-dir"])
+        .args(["build", "--locked"])
+        .args(extra)
+        .arg("--target-dir")
         .arg(&target)
         .status()
         .expect("run cargo build in ai-dlp/");
@@ -92,4 +99,24 @@ fn packaged_build_takes_transparent_listeners() {
         stderr.contains(&format!("cannot listen at {addr}")),
         "{stderr}"
     );
+}
+
+/// A test harness build never falls back to 18443/18444 (the host's own proxy uses them):
+/// with no listener flag it is a usage error. Ports are never bound by this test.
+#[test]
+fn harness_build_requires_an_explicit_listener() {
+    let bin = build("ai-dlp-harness", &["--features", "test-harness"]);
+    let out = Command::new(&bin)
+        .arg("proxy")
+        .arg(format!("--confdir={}", std::env::temp_dir().display()))
+        .env("AI_DLP_CONFIG_DIR", std::env::temp_dir())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("needs --listen or --connect-listen"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("usage: ai-dlp proxy"), "{stderr}");
 }

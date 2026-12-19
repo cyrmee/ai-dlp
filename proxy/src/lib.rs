@@ -24,6 +24,7 @@ mod idle;
 pub mod inputs;
 mod intercept;
 mod lastresort;
+mod limits;
 pub mod listen;
 pub mod log;
 mod lru;
@@ -121,6 +122,8 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     if listeners.is_empty() {
         return Err(RunError::NoListeners);
     }
+    // R-2.23: descriptors first, then the cap they allow.
+    let max_connections = limits::apply(config.max_connections);
     // Every listener is bound first: each must know all their addresses (self-connect guard).
     let mut transparent = Vec::new();
     for addr in &listeners.transparent {
@@ -173,7 +176,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         provider,
         upstream,
         scanner,
-        places: Arc::new(tokio::sync::Semaphore::new(config.max_connections)),
+        places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current();
