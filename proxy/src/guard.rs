@@ -27,14 +27,21 @@
 //!   renamed over it. No value from a request is ever in it. A line not of this form is
 //!   skipped at start (logged), the others kept.
 //! - **Failures.** A file that cannot be written is logged once; scans go on.
+//! - **Not started.** A scan's line is written before its body is decoded, and the engine's
+//!   own pool may then queue the scan behind others. A line whose scan still waits in that
+//!   queue names a body nothing has run on yet: when the watchdog ends the process
+//!   ([`crate::watchdog`]), those lines are taken out first ([`CrashGuard::forget_queued`]),
+//!   and the lines of scans that ran are kept (the body that hung is among them).
 //! - **Leftovers.** Temporary files of a process that died while it wrote
 //!   (`.scan-in-progress.<pid>.tmp`) are removed at start.
 
 use crate::log;
+use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The most lines the file holds.
 pub(crate) const MAX_ENTRIES: usize = 64;
@@ -67,6 +74,9 @@ struct State {
     /// Bodies whose last resort died too (for the whole process lifetime).
     doomed: HashSet<String>,
     next_id: u64,
+    /// The lines whose scan was handed to the engine, by id: true while it waits in the
+    /// engine's queue (set false by the engine when it starts the scan).
+    queued: HashMap<u64, Arc<AtomicBool>>,
     /// A write failed (logged once).
     failed: bool,
 }
@@ -91,6 +101,16 @@ pub(crate) struct Entry<'a> {
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
         self.guard.leave(self.id);
+    }
+}
+
+impl Entry<'_> {
+    /// The flag that says the body waits in the engine's queue: set when it is handed to
+    /// the engine, cleared by the engine as the scan starts.
+    pub(crate) fn engine_queue(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.guard.lock().queued.insert(self.id, flag.clone());
+        flag
     }
 }
 
@@ -146,6 +166,7 @@ impl CrashGuard {
             key: key.to_vec(),
             state: Mutex::new(State {
                 next_id: lines.len() as u64,
+                queued: HashMap::new(),
                 lines,
                 suspects,
                 doomed,
@@ -224,10 +245,30 @@ impl CrashGuard {
 
     fn leave(&self, id: u64) {
         let mut st = self.lock();
+        st.queued.remove(&id);
         if let Some(i) = st.lines.iter().position(|l| l.ours && l.id == id) {
             st.lines.remove(i);
             self.write(&mut st);
         }
+    }
+
+    /// Takes out the lines of scans that still wait in the engine's queue (nothing ran on
+    /// their bodies), before the process ends on purpose. Returns how many.
+    pub(crate) fn forget_queued(&self) -> usize {
+        let mut st = self.lock();
+        let waiting: HashSet<u64> = st
+            .queued
+            .iter()
+            .filter(|(_, flag)| flag.load(Ordering::SeqCst))
+            .map(|(id, _)| *id)
+            .collect();
+        let before = st.lines.len();
+        st.lines.retain(|l| !(l.ours && waiting.contains(&l.id)));
+        let gone = before - st.lines.len();
+        if gone > 0 {
+            self.write(&mut st);
+        }
+        gone
     }
 
     /// The file, whole: a temporary file renamed over it.
@@ -411,6 +452,32 @@ mod tests {
         std::mem::forget(engine);
         let after = CrashGuard::new(&dir, &key);
         assert_eq!(after.status(&fp), Status::Doomed);
+    }
+
+    /// Before a deliberate exit, the lines of scans still queued in the engine go; those
+    /// of scans that started, or are in another phase (decoding, the last resort), stay.
+    #[test]
+    fn queued_lines_are_forgotten_and_started_ones_kept() {
+        let dir = scratch("queued");
+        let guard = CrashGuard::new(&dir, &[5u8; 32]);
+        let (ran, waits, decoding) = (
+            guard.fingerprint(b"ran"),
+            guard.fingerprint(b"waits"),
+            guard.fingerprint(b"decoding"),
+        );
+        let a = guard.enter(ran.clone());
+        let b = guard.enter(waits.clone());
+        let c = guard.enter(decoding.clone());
+        let started = a.engine_queue();
+        started.store(true, Ordering::SeqCst); // handed to the engine
+        started.store(false, Ordering::SeqCst); // the engine started it
+        b.engine_queue().store(true, Ordering::SeqCst); // handed to it, not started
+        assert_eq!(guard.forget_queued(), 1);
+        assert_eq!(listed(&dir), vec![ran.clone(), decoding.clone()]);
+        std::mem::forget((a, b, c));
+        let after = CrashGuard::new(&dir, &[5u8; 32]);
+        assert_eq!(after.status(&ran), Status::Suspect);
+        assert_eq!(after.status(&waits), Status::Fresh);
     }
 
     #[test]

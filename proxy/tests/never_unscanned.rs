@@ -1195,20 +1195,37 @@ mod paths {
         }
     }
 
-    /// The watchdog: no scan finishes for the whole window (2 s) while scans wait. The
-    /// waiting requests get the last resort with the hung note, and the proxy exits
-    /// non-zero so its service restarts it.
+    /// The watchdog: no scan finishes for the whole window (2 s) while scans wait, for
+    /// admission and in the engine's own pool. A scan hangs on one of the engine's two
+    /// threads; a gzip body, admitted here (its encoded size is small), waits in the
+    /// engine's pool for room for its decoded size; three more wait for admission. Every
+    /// request gets the last resort with the hung note, exactly one event each, and the
+    /// proxy exits non-zero so its service restarts it. The crash guard keeps the line of
+    /// the scan that ran (the hung body) and forgets the one that never started.
     #[tokio::test(flavor = "multi_thread")]
     async fn watchdog_exits_when_no_scan_finishes() {
-        let w = World::new("watchdog", "scan-memory = 64M\nscan-workers = 1\n");
+        use std::io::Write;
+        let w = World::new("watchdog", "scan-memory = 64M\nscan-workers = 2\n");
         let mut child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
         let hung = w.connect(&child, true).await.unwrap();
-        let big = big_body(&aws_key(), 14);
-        let _hang = tokio::spawn(async move {
-            hung.send("/hung", &big, &[("x-ai-dlp-test-fault", "hang")])
+        let hung_body = big_body(&aws_key(), 8);
+        let sent = hung_body.clone();
+        let hang = tokio::spawn(async move {
+            hung.send("/hung", &sent, &[("x-ai-dlp-test-fault", "hang")])
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let queued = w.connect(&child, true).await.unwrap();
+        let queued_key = aws_key();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&big_body(&queued_key, 10)).unwrap();
+        let gz = gz.finish().unwrap();
+        let in_engine = tokio::spawn(async move {
+            queued
+                .send("/queued", &gz, &[("content-encoding", "gzip")])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
         let mut waiting = Vec::new();
         let mut keys = Vec::new();
@@ -1221,20 +1238,30 @@ mod paths {
                 sender.send(&format!("/wait-{i}"), &body, &[]).await
             }));
         }
-        for t in waiting {
+        for t in waiting.into_iter().chain([hang, in_engine]) {
             let (status, _) = t.await.unwrap().unwrap();
             assert_eq!(status, 200, "{}", child.log());
         }
         for (i, key) in keys.iter().enumerate() {
-            let path = format!("/wait-{i}");
-            assert_redacted(&w, &path, key);
+            assert_redacted(&w, &format!("/wait-{i}"), key);
+        }
+        assert!(
+            w.upstream
+                .requests()
+                .iter()
+                .all(|r| !contains(&r.body, queued_key.as_bytes())),
+            "the queued body's key left"
+        );
+        for path in ["/hung", "/queued", "/wait-0", "/wait-1", "/wait-2"] {
+            let events = events_for(&w, path);
+            assert_eq!(events.len(), 1, "{path}: {events:?}");
             assert!(
-                events_for(&w, &path)[0].contains(
+                events[0].contains(
                     "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan \
                      ended (hung); redacted with ai-dlp's built-in rules only\"]"
                 ),
-                "{:?}",
-                events_for(&w, &path)
+                "{path}: {}",
+                events[0]
             );
         }
         let status = child
@@ -1245,6 +1272,94 @@ mod paths {
             child.log().contains("no scan finished in 2 s while"),
             "{}",
             child.log()
+        );
+        let key = std::fs::read(w.dir.join("marker.key")).unwrap();
+        assert_eq!(
+            w.in_progress(),
+            vec![aidlp_scan::marker::fingerprint(&key, &hung_body)],
+            "only the hung body is remembered: {}",
+            child.log()
+        );
+        assert!(
+            child
+                .log()
+                .contains("1 scan(s) still queued in the engine were never started"),
+            "the gzip body did not wait in the engine's pool: {}",
+            child.log()
+        );
+    }
+
+    /// The engine fails, and so does the last resort: the body is the "could not be
+    /// scanned" note, and the one note says so. (Before, it said the body was "redacted
+    /// with ai-dlp's built-in rules only".)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_last_resort_says_the_content_was_removed() {
+        let w = World::new("lr-fail", "");
+        let child = w.proxy(&[]);
+        let key = aws_key();
+        let (status, _) = w
+            .send(
+                &child,
+                true,
+                "/lr-fail",
+                &message_with(&format!("deploy with {key} today")),
+                &[("x-ai-dlp-test-fault", "fail-last-resort")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_eq!(bodies_at(&w, "/lr-fail"), vec![UNSCANNABLE.to_vec()]);
+        let events = events_for(&w, "/lr-fail");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains(
+                "\"notes\": [\"Rust scan engine failed (error); the built-in rules failed too: \
+                 content removed, not scanned\"]"
+            ),
+            "{}",
+            events[0]
+        );
+    }
+
+    /// A declined body whose sweep runs without gitleaks (the command is missing): its event
+    /// has one note, which says gitleaks failed. (Before, a second note.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_body_gets_one_note_when_gitleaks_fails() {
+        let w = World::new("declined-gitleaks", "");
+        let missing = w.dir.join("no-such-gitleaks");
+        let child = w.proxy(&[("AI_DLP_GITLEAKS", missing.to_str().unwrap())]);
+        let key = aws_key();
+        let (status, _) = w
+            .send(
+                &child,
+                true,
+                "/declined",
+                &message_with(&format!("deploy with {key} today")),
+                &[("x-ai-dlp-test-fault", "decline")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/declined", &key);
+        let events = events_for(&w, "/declined");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let notes = events[0]
+            .split("\"notes\": [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .unwrap_or_default();
+        assert!(
+            notes.starts_with(
+                "\"Rust scan engine declined (test fault); scanned in every readable form with \
+                 all rules; gitleaks failed ("
+            ),
+            "{}",
+            events[0]
+        );
+        assert!(
+            !notes.contains("\", \""),
+            "one note per event: {}",
+            events[0]
         );
     }
 
@@ -1261,6 +1376,7 @@ mod paths {
             "abort-last-resort",
             "hang-last-resort",
             "hang-abort-last-resort",
+            "fail-last-resort",
         ] {
             assert_eq!(proxy::test_fault(name.as_bytes()), Some(name));
         }

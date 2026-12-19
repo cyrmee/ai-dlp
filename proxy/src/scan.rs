@@ -48,8 +48,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `sleep`,
-/// `hang`, `abort`, `abort-last-resort`, `hang-last-resort` or `hang-abort-last-resort`.
-/// Test harness builds only.
+/// `hang`, `abort`, `abort-last-resort`, `hang-last-resort`, `hang-abort-last-resort` or
+/// `fail-last-resort`. Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
@@ -58,7 +58,8 @@ pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 /// takes `SLEEP` and then scans, never ends, or takes the process down (`std::process::abort`, without a core dump).
 /// `AbortLastResort` aborts in the engine call and in the last resort too;
 /// `HangLastResort` and `HangAbortLastResort` never end in the engine call, and in the last
-/// resort never end, or abort.
+/// resort never end, or abort; `FailLastResort` fails in the engine call and panics in the
+/// last resort.
 #[cfg(feature = "test-harness")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -71,6 +72,7 @@ pub(crate) enum Fault {
     AbortLastResort,
     HangLastResort,
     HangAbortLastResort,
+    FailLastResort,
 }
 
 #[cfg(feature = "test-harness")]
@@ -87,6 +89,7 @@ impl Fault {
             b"abort-last-resort" => Some(Fault::AbortLastResort),
             b"hang-last-resort" => Some(Fault::HangLastResort),
             b"hang-abort-last-resort" => Some(Fault::HangAbortLastResort),
+            b"fail-last-resort" => Some(Fault::FailLastResort),
             _ => None,
         }
     }
@@ -102,6 +105,7 @@ impl Fault {
             Fault::AbortLastResort => "abort-last-resort",
             Fault::HangLastResort => "hang-last-resort",
             Fault::HangAbortLastResort => "hang-abort-last-resort",
+            Fault::FailLastResort => "fail-last-resort",
         }
     }
 }
@@ -152,8 +156,9 @@ type Scanned = (Outcome, Option<Record>);
 /// How a request's content is scanned.
 #[derive(Clone, Debug)]
 enum Route {
-    /// By the engine (and the declined and last-resort paths when it does not).
-    Engine,
+    /// By the engine (and the declined and last-resort paths when it does not); with the
+    /// crash guard's flag that says the scan waits in the engine's queue.
+    Engine(Option<Arc<AtomicBool>>),
     /// By the last resort only, for this reason.
     LastResort(Why),
 }
@@ -206,6 +211,12 @@ impl Why {
     /// The last resort redacted the body.
     fn redacted(&self) -> Vec<Vec<u8>> {
         self.note("redacted with ai-dlp's built-in rules only")
+    }
+
+    /// The scan failed outside the engine and the last resort (a panic while decoding, say):
+    /// the body is the "could not be scanned" note.
+    fn removed(&self) -> Vec<Vec<u8>> {
+        self.note("content removed, not scanned")
     }
 
     /// The last resort failed: the body is the "could not be scanned" note.
@@ -336,6 +347,12 @@ impl Scanner {
 
     pub(crate) fn worker_timeout(&self) -> Duration {
         self.worker_timeout
+    }
+
+    /// Before a deliberate exit: the crash guard forgets the scans still queued in the
+    /// engine (nothing ran on their bodies). Returns how many.
+    pub(crate) fn forget_queued(&self) -> usize {
+        self.guard.forget_queued()
     }
 
     /// Requests being inspected now.
@@ -545,8 +562,8 @@ impl Scanner {
                 self.scan_blocking(req, &Route::LastResort(Why::crash()), claim)
             }
             Status::Fresh => {
-                let _entry = self.guard.enter(fingerprint);
-                self.scan_blocking(req, &Route::Engine, claim)
+                let entry = self.guard.enter(fingerprint);
+                self.scan_blocking(req, &Route::Engine(Some(entry.engine_queue())), claim)
             }
         }
     }
@@ -568,8 +585,8 @@ impl Scanner {
                     size: 0,
                     counts,
                     notes: match route {
-                        Route::Engine => Why::failed("panic").last_resort_failed(),
-                        Route::LastResort(why) => why.last_resort_failed(),
+                        Route::Engine(_) => Why::failed("panic").removed(),
+                        Route::LastResort(why) => why.removed(),
                     },
                     test: req.echo,
                     attachments: Vec::new(),
@@ -852,7 +869,7 @@ impl Scanner {
         #[cfg(not(feature = "test-harness"))]
         let _ = route;
         #[cfg(feature = "test-harness")]
-        if let Route::Engine = route
+        if let Route::Engine(_) = route
             && let Err(e) = raw_fault(req.fault)
         {
             return self.raw_scan_failed(req, &e);
@@ -900,10 +917,14 @@ impl Scanner {
         if let Route::LastResort(why) = route {
             #[cfg(feature = "test-harness")]
             last_resort_fault(req.fault);
-            return self.last_resort_reply(&content, why);
+            return self.last_resort_reply(&content, why, req);
         }
+        let queued = match route {
+            Route::Engine(queued) => queued.clone(),
+            Route::LastResort(_) => None,
+        };
         let tried = catch_unwind(AssertUnwindSafe(|| {
-            self.redact_blocking(content.clone(), req)
+            self.redact_blocking(content.clone(), req, queued)
         }));
         match tried {
             Ok(Ok(reply)) => reply,
@@ -918,7 +939,7 @@ impl Scanner {
                      built-in rules",
                     message.chars().take(200).collect::<String>()
                 ));
-                self.last_resort_reply(&content, &Why::failed(kind))
+                self.last_resort_reply(&content, &Why::failed(kind), req)
             }
             Err(panic) => {
                 log::line(format_args!(
@@ -926,7 +947,7 @@ impl Scanner {
                      rules",
                     aidlp_scan::pool::panic_message(&*panic)
                 ));
-                self.last_resort_reply(&content, &Why::failed("panic"))
+                self.last_resort_reply(&content, &Why::failed("panic"), req)
             }
         }
     }
@@ -939,30 +960,36 @@ impl Scanner {
         }
     }
 
-    /// `_fallback_redact`: the last resort, with `note`; if even that fails, the removal
-    /// note (and the count `unscannable`), as 0.6.0.
-    fn last_resort_reply(&self, content: &[u8], why: &Why) -> Redacted {
+    /// `_fallback_redact`: the last resort, its note saying why it ran; if even that fails,
+    /// the removal note (and the count `unscannable`), as 0.6.0, its note saying so.
+    fn last_resort_reply(&self, content: &[u8], why: &Why, req: &Inspected) -> Redacted {
+        #[cfg(not(feature = "test-harness"))]
+        let _ = req;
         let known = self.inputs.known();
         let labels = Labels::new(self.inputs.labels());
         let key = self.marker_key();
         let done = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "test-harness")]
+            if req.fault == Some(Fault::FailLastResort) {
+                panic!("test fault");
+            }
             lastresort::last_resort(content, &known, &key, &labels)
         }));
-        let (cleaned, counts) = match done {
-            Ok(Ok(done)) => done,
+        let (cleaned, counts, notes) = match done {
+            Ok(Ok((cleaned, counts))) => (cleaned, counts, why.redacted()),
             failed => {
-                let why = match failed {
+                let reason = match failed {
                     Ok(Err(e)) => e.message,
                     Err(panic) => aidlp_scan::pool::panic_message(&*panic),
                     Ok(Ok(_)) => unreachable!(),
                 };
                 log::line(format_args!(
                     "ai-dlp: built-in rules failed too ({}); request body replaced by a note",
-                    short(&why)
+                    short(&reason)
                 ));
                 let mut counts = Counts::new();
                 counts.insert("unscannable".into(), 1);
-                (UNSCANNABLE.to_vec(), counts)
+                (UNSCANNABLE.to_vec(), counts, why.last_resort_failed())
             }
         };
         let labels: Vec<String> = labels.snapshot().into_iter().collect();
@@ -970,7 +997,7 @@ impl Scanner {
         Redacted {
             cleaned,
             counts,
-            notes: why.redacted(),
+            notes,
             labels,
             ..Redacted::default()
         }
@@ -1008,8 +1035,13 @@ impl Scanner {
                     true => "content removed (it could not be redacted in place)",
                     false => "scanned in every readable form with all rules",
                 };
-                let mut notes = declined_notes(&reason, what);
-                notes.extend(swept.notes);
+                // One note per event (R-2.22): what failed in the sweep goes into it.
+                let notes = match swept.failures.is_empty() {
+                    true => declined_notes(&reason, what),
+                    false => {
+                        declined_notes(&reason, &format!("{what}; {}", swept.failures.join("; ")))
+                    }
+                };
                 Redacted {
                     cleaned: swept.cleaned,
                     counts: swept.counts,
@@ -1047,7 +1079,12 @@ impl Scanner {
     /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, no learned
     /// values (phase 3), the allow list, the personal-data settings, no OCR text (phase 3),
     /// the gitleaks rules and the marker labels. The labels in the reply are kept.
-    fn redact_blocking(&self, body: Bytes, req: &Inspected) -> Result<Redacted, ScanError> {
+    fn redact_blocking(
+        &self,
+        body: Bytes,
+        req: &Inspected,
+        queued: Option<Arc<AtomicBool>>,
+    ) -> Result<Redacted, ScanError> {
         #[cfg(feature = "test-harness")]
         act_out(req.fault)?;
         let engine = self
@@ -1056,21 +1093,43 @@ impl Scanner {
             .ok_or_else(|| ScanError::Failed("the scan engine could not be made".into()))?;
         let input = self.inputs.snapshot();
         self.configure(engine, input.limits);
+        // Waiting in the engine's queue until the engine starts the scan (crate::guard).
+        if let Some(queued) = &queued {
+            queued.store(true, Ordering::SeqCst);
+        }
+        #[cfg(feature = "test-harness")]
+        let fault = req.fault;
+        let started = move || {
+            if let Some(queued) = queued {
+                queued.store(false, Ordering::SeqCst);
+            }
+            // A scan that never ends runs on the engine's thread, holding its place there.
+            #[cfg(feature = "test-harness")]
+            if matches!(
+                fault,
+                Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort)
+            ) {
+                hang();
+            }
+        };
         // The body is shared with the engine, not copied (ruling R-4b).
-        let reply = engine.redact_job(Job {
-            body: Arc::new(body),
-            content_type: req.content_type.clone(),
-            known: input.known,
-            learned: Vec::new(),
-            allow: input.allow,
-            pii_enabled: input.pii_enabled,
-            email_allow: input.email_allow,
-            media_text: Vec::new(),
-            ocr_notes: Vec::new(),
-            gitleaks_config: input.gitleaks_config,
-            config_stamp: input.config_stamp,
-            labels: input.labels,
-        })?;
+        let reply = engine.redact_job_started(
+            Job {
+                body: Arc::new(body),
+                content_type: req.content_type.clone(),
+                known: input.known,
+                learned: Vec::new(),
+                allow: input.allow,
+                pii_enabled: input.pii_enabled,
+                email_allow: input.email_allow,
+                media_text: Vec::new(),
+                ocr_notes: Vec::new(),
+                gitleaks_config: input.gitleaks_config,
+                config_stamp: input.config_stamp,
+                labels: input.labels,
+            },
+            started,
+        )?;
         self.inputs.add_labels(&reply.labels);
         Ok(reply)
     }
@@ -1157,13 +1216,14 @@ const SLEEP: Duration = Duration::from_secs(15);
 fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
     match fault {
         Some(Fault::Decline) => Err(ScanError::Declined("test fault".into())),
-        Some(Fault::Fail) => Err(ScanError::Failed("test fault".into())),
+        Some(Fault::Fail | Fault::FailLastResort) => Err(ScanError::Failed("test fault".into())),
         Some(Fault::Panic) => panic!("test fault"),
         Some(Fault::Sleep) => {
             std::thread::sleep(SLEEP);
             Ok(())
         }
-        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort) => hang(),
+        // Acted out on the engine's thread (`redact_blocking`).
+        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort) => Ok(()),
         Some(Fault::Abort | Fault::AbortLastResort) => abort(),
         None => Ok(()),
     }
@@ -1300,9 +1360,14 @@ mod tests {
         assert!(Why::crash().redacted()[0].starts_with(b"Rust scan engine failed ("));
         // What the last resort did, after the reason; the stats prefix stays.
         let why = Why::failed("error");
-        for note in [why.last_resort_failed(), why.timed_out(), why.no_thread()] {
+        for note in [
+            why.last_resort_failed(),
+            why.timed_out(),
+            why.no_thread(),
+            why.removed(),
+        ] {
             assert!(note[0].starts_with(b"Rust scan engine failed (error); "));
-            assert!(note[0].ends_with(b": content removed, not scanned"));
+            assert!(note[0].ends_with(b"content removed, not scanned"));
         }
         for note in [&Why::hung(360).redacted()[0], &Why::busy(360).redacted()[0]] {
             assert!(!note.starts_with(b"Rust scan engine failed ("));

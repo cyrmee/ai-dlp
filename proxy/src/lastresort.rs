@@ -77,8 +77,8 @@ pub(crate) struct Swept {
     pub counts: Counts,
     /// A finding was still readable after the replacements: the body is the removal note.
     pub removed: bool,
-    /// The scan's own notes (gitleaks or the loose patterns failing).
-    pub notes: Vec<Vec<u8>>,
+    /// What failed in the scan, for the request's one note (gitleaks, the loose patterns).
+    pub failures: Vec<String>,
     /// Lines for proxy.log.
     pub log: Vec<String>,
 }
@@ -86,7 +86,7 @@ pub(crate) struct Swept {
 /// Every readable view of a declined body, scanned with all the rules (the module's doc).
 pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> {
     let views = views_of(body)?;
-    let mut notes = Vec::new();
+    let mut failures = Vec::new();
     let mut log = Vec::new();
     let mut hits: BTreeSet<Hit> = BTreeSet::new();
     // gitleaks; when it fails, the built-in rules stand in (they run anyway, below).
@@ -102,10 +102,9 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
                 "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
             ));
             let short: String = msg.chars().take(80).collect();
-            notes.push(
-                format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
-                    .into_bytes(),
-            );
+            failures.push(format!(
+                "gitleaks failed ({short}), the built-in rules stood in"
+            ));
         }
     }
     hits.extend(rules::fallback_scan(&views, &[])?);
@@ -122,7 +121,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
             Err(e) if e.is_raise() => {
                 log.push(format!("ai-dlp: loose patterns failed ({})", e.message));
                 let short: String = e.message.chars().take(80).collect();
-                notes.push(format!("loose patterns failed: {short}").into_bytes());
+                failures.push(format!("the loose patterns failed ({short})"));
             }
             Err(e) => return Err(e),
         }
@@ -201,7 +200,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
             cleaned,
             counts,
             removed: false,
-            notes,
+            failures,
             log,
         });
     }
@@ -221,7 +220,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
         cleaned: crate::scan::REMOVED_NOTE.to_vec(),
         counts,
         removed: true,
-        notes,
+        failures,
         log,
     })
 }

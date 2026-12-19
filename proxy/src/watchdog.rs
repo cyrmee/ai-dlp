@@ -16,7 +16,8 @@
 //!   one that comes in meanwhile gets the last resort with the hung note in its event,
 //!   as 0.6.0 noted every request after its engine hung. Once no request is being
 //!   inspected (or after `DRAIN` at most), and `GRACE` later for their forwarding, the
-//!   process exits with status 1.
+//!   process exits with status 1. Before it does, the crash guard forgets the scans that
+//!   only waited in the engine's queue, and keeps those that ran ([`crate::guard`]).
 //! - **The last resort's pool.** Its two threads are watched the same way, apart from the
 //!   engine: requests wait for one of them, and no last resort has ended for the whole
 //!   window. The pool is then declared stuck: every request waiting for it, and every one
@@ -131,6 +132,15 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tokio::time::sleep(GRACE).await;
+        // A deliberate exit is not a crash: the crash guard keeps the lines of scans that
+        // ran (the hung body is among them) and forgets those still queued in the engine.
+        let forgotten = scanner.forget_queued();
+        if forgotten > 0 {
+            log::line(format_args!(
+                "ai-dlp: {forgotten} scan(s) still queued in the engine were never started; \
+                 their bodies are not remembered as suspect"
+            ));
+        }
         std::process::exit(HUNG_EXIT);
     }
 }

@@ -70,7 +70,8 @@ pub(crate) struct Shared {
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
-/// `panic`, `sleep`, `hang`, `abort` or `abort-last-resort` (test harness builds only: no other
+/// `panic`, `sleep`, `hang`, `abort`, `abort-last-resort`, `hang-last-resort`,
+/// `hang-abort-last-resort` or `fail-last-resort` (test harness builds only: no other
 /// build has this function, nor reads the header).
 #[cfg(feature = "test-harness")]
 pub fn test_fault(value: &[u8]) -> Option<&'static str> {

@@ -249,11 +249,23 @@ impl Engine {
     /// engine's thread. The job's body is only read: a caller that keeps another reference
     /// to it (the Python module keeps the bytes object's) drops the last one itself.
     pub fn redact_job(&self, job: Job) -> Result<Redacted, ScanError> {
+        self.redact_job_started(job, || {})
+    }
+
+    /// `redact_job`, with `started` called on the engine's thread once the pool has admitted
+    /// the job, before its scan begins (the Rust proxy's crash guard tells a scan that ran
+    /// from one that only waited in the pool's queue).
+    pub fn redact_job_started(
+        &self,
+        job: Job,
+        started: impl FnOnce() + Send + 'static,
+    ) -> Result<Redacted, ScanError> {
         let (cost, small) = admission((*job.body).as_ref().len());
         let state = self.state.clone();
         let int_max = self.int_max_str_digits;
         self.pool
             .submit(cost, small, move || {
+                started();
                 json::with_int_max_str_digits(int_max, || redact::redact(&job, &state))
             })
             .and_then(|r| r)
