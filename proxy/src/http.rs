@@ -140,7 +140,9 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Respon
 /// and its Host header's, lowercased, without port or brackets. A request whose host is
 /// ambiguous or malformed is refused (the reason is the error):
 /// - more than one Host header (mitmproxy joins them, so 0.6.0 matched the joined text);
-/// - a Host header that is not a valid authority;
+/// - any authority (Host, :authority, absolute-form URI) outside [`plain_authority`]'s
+///   grammar: userinfo, commas, `*` and the like could carry a listed name past the gate
+///   to an upstream that routes on it;
 /// - over h2, a host header unlike :authority (mitmproxy's h2 validation refuses it).
 pub(crate) fn request_hosts<B>(req: &Request<B>) -> Result<Vec<String>, &'static str> {
     let values: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
@@ -149,24 +151,19 @@ pub(crate) fn request_hosts<B>(req: &Request<B>) -> Result<Vec<String>, &'static
     }
     let mut hosts = Vec::new();
     let mut add = |host: &str| {
-        let host = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_ascii_lowercase();
+        let host = host.to_ascii_lowercase();
         if !hosts.contains(&host) {
             hosts.push(host);
         }
     };
-    if let Some(host) = req.uri().host() {
-        add(host);
+    if let Some(authority) = req.uri().authority() {
+        add(plain_authority(authority.as_str())?);
     }
     if let Some(value) = values.first() {
         let text = value
             .to_str()
             .map_err(|_| "a Host header that is not text")?;
-        let authority = text
-            .parse::<hyper::http::uri::Authority>()
-            .map_err(|_| "a Host header that does not parse")?;
+        add(plain_authority(text)?);
         if req.version() == Version::HTTP_2
             && req
                 .uri()
@@ -175,9 +172,49 @@ pub(crate) fn request_hosts<B>(req: &Request<B>) -> Result<Vec<String>, &'static
         {
             return Err("a host header unlike :authority");
         }
-        add(authority.host());
     }
     Ok(hosts)
+}
+
+/// The host of a request authority (Host, :authority, absolute-form URI) in the one grammar
+/// accepted: a DNS-style name (`[A-Za-z0-9._-]+`, which covers IPv4 literals) or a
+/// bracketed IPv6 literal, then optionally `:` and a port of 1 to 5 digits, 1-65535. No
+/// userinfo; nothing else. Returns the host without brackets.
+pub(crate) fn plain_authority(text: &str) -> Result<&str, &'static str> {
+    const BAD: &str = "a request host that is not a plain host[:port]";
+    if text.contains('@') {
+        return Err("userinfo in a request host");
+    }
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => {
+            let (v6, after) = rest.split_once(']').ok_or(BAD)?;
+            v6.parse::<std::net::Ipv6Addr>().map_err(|_| BAD)?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or(BAD)?),
+            };
+            (v6, port)
+        }
+        None => match text.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (text, None),
+        },
+    };
+    let dns_style = |h: &str| {
+        !h.is_empty()
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !text.starts_with('[') && !dns_style(host) {
+        return Err(BAD);
+    }
+    if let Some(port) = port {
+        let digits = (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+        if !digits || !(1..=65535).contains(&port.parse::<u32>().unwrap_or(0)) {
+            return Err(BAD);
+        }
+    }
+    Ok(host)
 }
 
 /// The request as it goes upstream: an absolute URI (the client's authority, else the
@@ -323,6 +360,38 @@ mod tests {
         assert_eq!(h(Version::HTTP_11, "/x", Some("[::1]:8443")), ok(&["::1"]));
         assert_eq!(h(Version::HTTP_11, "/x", None), ok(&[]));
         assert!(h(Version::HTTP_11, "/x", Some("api.anthropic.com/")).is_err());
+        for bad in [
+            "api.anthropic.com@relay.test",
+            "user:pw@relay.test",
+            "api.anthropic.com,relay.test",
+            "api.anthropic.com;relay.test",
+            "*",
+            "relay.test:abc",
+            "relay.test:0",
+            "relay.test:65536",
+            "relay.test:000443",
+            "relay.test:",
+            ":443",
+            "",
+            "a:1:2",
+            "[::1",
+            "[nope]:443",
+            "[::1]x",
+            "relay.test api",
+            "relay%2etest",
+        ] {
+            assert!(plain_authority(bad).is_err(), "{bad:?}");
+        }
+        for (good, host) in [
+            ("relay.test", "relay.test"),
+            ("relay.test:443", "relay.test"),
+            ("127.0.0.1:65535", "127.0.0.1"),
+            ("[2001:db8::1]:8443", "2001:db8::1"),
+            ("[::1]", "::1"),
+            ("under_score-x.example:1", "under_score-x.example"),
+        ] {
+            assert_eq!(plain_authority(good), Ok(host), "{good:?}");
+        }
         assert!(h(Version::HTTP_11, "/x", Some("a b")).is_err());
         assert!(h(Version::HTTP_2, "https://a.example/x", Some("b.example")).is_err());
         let mut two = req(Version::HTTP_11, "/x", Some("relay.test"));

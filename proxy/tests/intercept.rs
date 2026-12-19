@@ -2,8 +2,8 @@
 //! CA's leaf certificates, upstream TLS, the relay path, and the rule that a connection or
 //! request that must be inspected is never forwarded while there is no scan hook.
 //!
-//! Each test has its own proxy, CA (ECDSA: ring cannot make RSA keys; the e2e suite runs
-//! make_ca.py's RSA CA), upstream CA and TLS upstream, all on 127.0.0.1.
+//! Each test has its own proxy, CA (ECDSA, quick to make; ca.rs's unit tests and the e2e
+//! suite cover make_ca.py's RSA-3072 CA), upstream CA and TLS upstream, all on 127.0.0.1.
 #![cfg(feature = "test-harness")]
 
 use http_body_util::{BodyExt, Full};
@@ -632,6 +632,58 @@ async fn inspected_names_are_never_forwarded() {
                 "{what}: answered {} by the upstream?",
                 got.status
             );
+        }
+    }
+    // One strict grammar for every request authority (h1 Host, an absolute-form URI, h2
+    // :authority and host): a DNS-style name, an IPv4 or bracketed IPv6 literal, and an
+    // optional port 1-65535; no userinfo. Anything else is refused with 400, so a lenient
+    // upstream can never route on a listed name hidden where the gate does not look.
+    const BAD: [&str; 8] = [
+        "api.anthropic.com@relay.test",
+        "api.anthropic.com,relay.test",
+        "api.anthropic.com;relay.test",
+        "*",
+        "relay.test:abc",
+        "relay.test:0",
+        "relay.test:65536",
+        "relay.test api.anthropic.com",
+    ];
+    for bad in BAD {
+        let uri = format!("https://{bad}/json");
+        let host_too = [("host", bad)];
+        let forms: [Case; 4] = [
+            ("h1 Host", false, bad, "/json", &[]),
+            ("h1 absolute-form URI", false, "relay.test", &uri, &[]),
+            ("h2 :authority", true, "relay.test", &uri, &[]),
+            (
+                "h2 :authority and host",
+                true,
+                "relay.test",
+                &uri,
+                &host_too,
+            ),
+        ];
+        for (what, h2, host, path, extra) in forms {
+            if path.parse::<hyper::Uri>().is_err() {
+                continue; // a client cannot even send that URI (a space in it)
+            }
+            let sent = send_with(
+                w.proxy,
+                to,
+                "relay.test",
+                &roots,
+                h2,
+                host,
+                path,
+                secret,
+                extra,
+            )
+            .await;
+            // An error: the client could not send it, or the proxy closed. Fine as long as
+            // nothing left (checked below).
+            if let Ok(got) = sent {
+                assert_eq!(got.status, 400, "{what} {bad:?}");
+            }
         }
     }
     // Nothing reached the upstream: not a connection, not a request.
