@@ -236,16 +236,20 @@ mod harness {
 
         /// A connection through `child` to the upstream, as `api.anthropic.com`.
         pub async fn connect(&self, child: &Child, h2: bool) -> Result<Sender, String> {
-            Ok(self.connect_local(child, h2).await?.0)
+            Ok(self.connect_local(child, h2, |_| ()).await?.0)
         }
 
-        /// As `connect`, with the client socket's own address (the proxy's `peer`).
+        /// As `connect`, with the client socket's own address (the proxy's `peer`), which
+        /// `before` is given once the tunnel is open and before the TLS handshake: the
+        /// proxy looks the account up as soon as it intercepts, so a test's table must be
+        /// written by then.
         pub async fn connect_local(
             &self,
             child: &Child,
             h2: bool,
+            before: impl FnOnce(SocketAddr),
         ) -> Result<(Sender, SocketAddr), String> {
-            let tls = self.tls(child, h2).await?;
+            let tls = self.tls_with(child, h2, before).await?;
             let local = tls.get_ref().0.local_addr().map_err(|e| e.to_string())?;
             self.sender(tls, h2).await.map(|s| (s, local))
         }
@@ -279,6 +283,15 @@ mod harness {
             child: &Child,
             h2: bool,
         ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+            self.tls_with(child, h2, |_| ()).await
+        }
+
+        async fn tls_with(
+            &self,
+            child: &Child,
+            h2: bool,
+            before: impl FnOnce(SocketAddr),
+        ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
             let mut tcp = tokio::net::TcpStream::connect(child.addr)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -296,6 +309,7 @@ mod harness {
             if !head.starts_with(b"HTTP/1.1 200") {
                 return Err(format!("CONNECT: {}", String::from_utf8_lossy(&head)));
             }
+            before(tcp.local_addr().map_err(|e| e.to_string())?);
             let mut roots = rustls::RootCertStore::empty();
             roots.add(self.ca.der()).unwrap();
             let mut config = rustls::ClientConfig::builder_with_provider(provider())
@@ -1608,8 +1622,10 @@ mod account {
         let mut vars = vec![("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap())];
         vars.extend_from_slice(env);
         let child = w.proxy(&vars);
-        let (sender, local) = w.connect_local(&child, false).await.unwrap();
-        set_row(&w, local, uid);
+        let (sender, local) = w
+            .connect_local(&child, false, |l| set_row(&w, l, uid))
+            .await
+            .unwrap();
         let key = aws_key();
         let (status, _) = sender
             .send("/own", &message_with(&format!("use {key} now")), &[])
@@ -1674,8 +1690,10 @@ mod account {
             ("AI_DLP_REQUESTS_UID", "4242"),
             ("AI_DLP_KEEP_REQUESTS", "50"),
         ]);
-        let (sender, local) = w.connect_local(&child, false).await.unwrap();
-        set_row(&w, local, Some(4242));
+        let (sender, local) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
         for path in ["/one", "/two"] {
             let (status, _) = sender
                 .send(path, &message_with("no secret here"), &[])
@@ -1693,11 +1711,41 @@ mod account {
                 "{path}: {events:?}"
             );
         }
-        let (other, _) = w.connect_local(&child, false).await.unwrap();
+        let (other, _) = w.connect_local(&child, false, |_| ()).await.unwrap();
         other
             .send("/three", &message_with("no secret here"), &[])
             .await
             .unwrap();
         assert!(!events_for(&w, "/three")[0].contains("\"port\""));
+    }
+
+    /// The table is read as the connection is intercepted, not at its first request: a row
+    /// that is gone by then still attributes the request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_account_is_looked_up_as_the_connection_is_intercepted() {
+        let w = World::new("acct-eager", "");
+        let procdir = proc_net(&w);
+        let child = w.proxy(&[
+            ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", "50"),
+        ]);
+        let (sender, local) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        // Let the proxy's lookup run, then take the row away: only an eager lookup has it.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::remove_file(procdir.join("tcp")).unwrap();
+        let (status, _) = sender
+            .send("/eager", &message_with("no secret here"), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let event = &events_for(&w, "/eager")[0];
+        assert!(
+            event.ends_with(&format!(", \"port\": {}}}", local.port())),
+            "{event}"
+        );
     }
 }

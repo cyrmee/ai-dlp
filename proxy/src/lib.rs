@@ -69,7 +69,7 @@ pub(crate) struct Shared {
     /// one before it accepts, and the connection holds it until its task ends.
     pub places: Arc<tokio::sync::Semaphore>,
     /// Which account sent a request, and whose are stored.
-    pub accounts: account::Accounts,
+    pub accounts: Arc<account::Accounts>,
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
@@ -183,7 +183,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         upstream,
         scanner,
         places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
-        accounts: account::Accounts::new(&config),
+        accounts: Arc::new(account::Accounts::new(&config)),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;

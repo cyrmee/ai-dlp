@@ -43,6 +43,8 @@ pub(crate) async fn intercept<C>(
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // The account behind the connection, looked up from now on (crate::account).
+    let uid = shared.accounts.start(peer, &dest);
     let no_sni = sni.is_none();
     let name = sni.unwrap_or_else(|| dest.host.clone());
     let Some(ca) = shared.ca.clone() else {
@@ -86,7 +88,7 @@ pub(crate) async fn intercept<C>(
         no_sni,
         forced,
         peer,
-        uid: tokio::sync::OnceCell::new(),
+        uid,
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
@@ -104,6 +106,7 @@ pub(crate) async fn serve_plain<C>(
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let uid = shared.accounts.start(peer, &dest);
     let activity = Arc::new(Activity::new());
     let io = Watched::new(Prefixed::new(already_read, conn), activity.clone());
     let conn = Arc::new(Conn {
@@ -114,7 +117,7 @@ pub(crate) async fn serve_plain<C>(
         no_sni: true,
         forced: false,
         peer,
-        uid: tokio::sync::OnceCell::new(),
+        uid,
     });
     let served = idle::until_idle(http::serve(io, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;

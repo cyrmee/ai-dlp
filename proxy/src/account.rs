@@ -8,9 +8,14 @@
 //! answer is None: a request is never attributed to an account by guesswork.
 
 use crate::http::Conn;
+use crate::listen::Destination;
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The account of one connection, once looked up.
+pub(crate) type UidCell = tokio::sync::OnceCell<Option<u32>>;
 
 /// Who the proxy keeps requests for, and where it finds out who sent one.
 pub(crate) struct Accounts {
@@ -28,11 +33,34 @@ impl Accounts {
         }
     }
 
-    /// The account of `conn`'s client, looked up once per connection (on its first request
-    /// that needs it) and kept: the socket table is read off the runtime, and a connection
-    /// with many requests reads it once. None: unknown (a destination that is a name, a
-    /// connection that came through the CONNECT front-end, whose client socket points at
-    /// the proxy, or a socket that is gone).
+    /// Starts the lookup of the account behind an intercepted connection at once, off the
+    /// runtime, and returns the cell the answer lands in (the connection's `uid`). 0.6.0
+    /// asks for every inspected request's account (learning is per account), so the lookup
+    /// is made for every intercepted connection, and early: a client that has closed its
+    /// socket leaves a row in TIME_WAIT, which the kernel gives uid 0.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        peer: Option<SocketAddr>,
+        dest: &Destination,
+    ) -> Arc<UidCell> {
+        let cell = Arc::new(UidCell::new());
+        if let (Some(peer), Some(ip)) = (peer, dest.ip()) {
+            let (accounts, cell, dest) =
+                (self.clone(), cell.clone(), SocketAddr::new(ip, dest.port));
+            tokio::spawn(async move {
+                cell.get_or_init(|| uid_of(accounts.proc_net.clone(), peer, dest))
+                    .await;
+            });
+        } else {
+            let _ = cell.set(None);
+        }
+        cell
+    }
+
+    /// The account of `conn`'s client: the lookup [`Accounts::start`] began, awaited, and
+    /// kept (a connection with many requests reads the table once). None: unknown (a
+    /// destination that is a name, a connection that came through the CONNECT front-end,
+    /// whose client socket points at the proxy, or a socket that is gone).
     pub(crate) async fn uid(&self, conn: &Conn) -> Option<u32> {
         *conn
             .uid
@@ -347,5 +375,39 @@ mod tests {
         // A uid that is not a valid account number is no answer.
         let t = format!("{HEAD}{}", row(L4, R4, "01", "-1"));
         assert_eq!(uid_in(&dir(&t, None), p, q), None);
+    }
+
+    /// The account is looked up for every intercepted connection, whether or not an
+    /// installer's account is set (learning is per account), and the lookup starts at once.
+    #[tokio::test]
+    async fn start_looks_up_the_account_with_no_installer_set() {
+        let d = dir(&format!("{HEAD}{}", row(L4, R4, "01", "1234")), None);
+        let accounts = Arc::new(Accounts {
+            requests_uid: None,
+            keep_requests: 0,
+            proc_net: d.clone(),
+        });
+        let dest = Destination {
+            host: "93.184.216.34".into(),
+            port: 443,
+        };
+        let cell = accounts.start(Some(v4([10, 0, 0, 5], 40000)), &dest);
+        // Gone before anyone asks: the lookup was made when it started.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(*cell.get_or_init(|| async { None }).await, Some(1234));
+        // A destination that is a name, or no peer: unknown.
+        let name = Destination {
+            host: "example.com".into(),
+            port: 443,
+        };
+        assert_eq!(
+            *accounts
+                .start(Some(v4([10, 0, 0, 5], 40000)), &name)
+                .get()
+                .unwrap(),
+            None
+        );
+        assert_eq!(*accounts.start(None, &dest).get().unwrap(), None);
     }
 }

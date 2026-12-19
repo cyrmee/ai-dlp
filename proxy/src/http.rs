@@ -68,7 +68,7 @@ pub(crate) struct Conn {
     /// say).
     pub peer: Option<std::net::SocketAddr>,
     /// The account that opened the connection, once looked up (crate::account).
-    pub uid: tokio::sync::OnceCell<Option<u32>>,
+    pub uid: Arc<crate::account::UidCell>,
 }
 
 /// Serves the client's requests on `io` until the connection ends.
