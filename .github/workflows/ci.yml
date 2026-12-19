@@ -197,6 +197,96 @@ jobs:
         working-directory: tests/e2e
         run: cargo test --locked -- --ignored
 
+  # The Rust proxy (proxy/, ai-dlp/): their own tests and clippy, then the outside-in suite
+  # (tests/e2e) on the rust target, then the packaged-style build check. The setup is the
+  # `e2e` job's: the harness still runs mitmdump for its no-scan twins and core/make_ca.py
+  # for the world's CA (uv's CPython and mitmproxy at the packaging pins), with gitleaks,
+  # tesseract and ImageMagick. This job also stands in for a packaging check until the
+  # Linux packages ship the Rust binary: the package build is a later phase.
+  e2e-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      AIDLP_E2E_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: pins (packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          {
+            echo "MITMPROXY_VERSION=$MITMPROXY_VERSION"
+            echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
+            echo "RUST_VERSION=$RUST_VERSION"
+            echo "UV_VERSION=$UV_VERSION"
+            echo "PYTHON_VERSION=$PYTHON_VERSION"
+          } >> "$GITHUB_ENV"
+      - name: Python (as packaged), mitmproxy (pinned), OCR tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick
+          uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
+          uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
+          curl -fsSL -o "$RUNNER_TEMP/$uv_tar" "$uv_url/$uv_tar"
+          want=$(curl -fsSL "$uv_url/$uv_tar.sha256" | awk '{print $1}')
+          [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "no checksum for $uv_tar (got: $want)" >&2; exit 1; }
+          echo "$want  $RUNNER_TEMP/$uv_tar" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$uv_tar" -C "$RUNNER_TEMP"
+          uv="$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv"
+          export UV_NO_CONFIG=1
+          "$uv" python install --quiet --managed-python --install-dir "$RUNNER_TEMP/python" "$PYTHON_VERSION"
+          real=$(find "$RUNNER_TEMP/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1)
+          "$uv" venv --quiet --python "$real/bin/python3" "$RUNNER_TEMP/mitmproxy"
+          "$uv" pip install --quiet --python "$RUNNER_TEMP/mitmproxy/bin/python" "mitmproxy==$MITMPROXY_VERSION"
+          "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version
+          echo "$RUNNER_TEMP/mitmproxy/bin" >> "$GITHUB_PATH"
+      - name: gitleaks (pinned, checksum verified)
+        run: |
+          tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
+          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks" && tar -xzf "$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      - name: proxy and ai-dlp, format and clippy (both feature sets)
+        run: |
+          set -euo pipefail
+          for crate in proxy ai-dlp; do
+            (cd "$crate"
+             cargo fmt --check
+             cargo clippy --locked --all-targets -- -D warnings
+             cargo clippy --locked --all-targets --features test-harness -- -D warnings)
+          done
+      - name: proxy and ai-dlp, cargo test (both feature sets)
+        run: |
+          set -euo pipefail
+          for crate in proxy ai-dlp; do
+            (cd "$crate"
+             cargo test --locked
+             cargo test --locked --features test-harness)
+          done
+      - name: build ai-dlp with the test harness
+        working-directory: ai-dlp
+        run: cargo build --locked --features test-harness
+      - name: e2e tests (target rust)
+        working-directory: tests/e2e
+        env:
+          AIDLP_E2E_TARGET: rust
+          AIDLP_E2E_RUST_BIN: ${{ github.workspace }}/ai-dlp/target/debug/ai-dlp
+        run: cargo test --locked
+      # The build a package would carry: no features, so no test flags. The proxy refuses
+      # the harness's front-end as an unknown argument (exit 2).
+      - name: packaged-style build has no test-only flags
+        run: |
+          cd ai-dlp
+          cargo build --locked --release
+          code=0
+          target/release/ai-dlp proxy --connect-listen=127.0.0.1:1 2> flag.txt || code=$?
+          cat flag.txt
+          test "$code" -eq 2 || { echo "::error::ai-dlp proxy --connect-listen exited $code without test-harness, expected 2"; exit 1; }
+
   # The full tier (tests/e2e/tests/system.rs): the .deb built from this branch, installed in
   # a systemd container with the real nftables redirect, requests sent as ordinary accounts
   # (tests/e2e/container/run.sh; it builds the test programs in the manylinux_2_28 image, with

@@ -27,12 +27,12 @@ Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
 - Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
 - Targets:
   - `python` (default): today's 0.6.0, mitmdump plus `core/ai_dlp.py`.
-  - `rust`: the Rust proxy, `$AIDLP_E2E_RUST_BIN proxy`. `AIDLP_E2E_RUST_BIN` is the absolute path of an ai-dlp built with `cargo build --features test-harness` in ai-dlp/ (only that build has the CONNECT front-end the harness needs). Only the tests listed in `rust-ready.txt` run; every other test prints "skipped: rust target: not ready yet" (see "The rust-ready list" under "Adding the rust target (phase 2)"). For example: `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=$PWD/../../ai-dlp/target/debug/ai-dlp AIDLP_E2E_STRICT=1 cargo test --locked`.
+  - `rust`: the Rust proxy, `$AIDLP_E2E_RUST_BIN proxy`. `AIDLP_E2E_RUST_BIN` is the absolute path of an ai-dlp built with `cargo build --features test-harness` in ai-dlp/ (only that build has the CONNECT front-end the harness needs). Only the tests listed in `rust-ready.txt` run; every other test prints "skipped: rust target: not ready yet" (see "The rust target" below). For example: `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=$PWD/../../ai-dlp/target/debug/ai-dlp AIDLP_E2E_STRICT=1 cargo test --locked`.
   - `python-no-addon`: mitmdump with no addon. Run it as `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`: each `*_fails_without_addon` twin must pass, and it passes by failing inside (it proves the test would notice a proxy that scans nothing). The full tier's equivalent is `AIDLP_E2E_NO_SCAN=1`.
 - `AIDLP_E2E_KEEP=1` keeps a test's folder (config, logs, proxy.log) for a look. `AIDLP_E2E_BLESS=1` rewrites the goldens.
 - `AIDLP_E2E_LIB_DIR=DIR`: the proxy's `AI_DLP_LIB_DIR` (where it looks for the scan engine module). Default: an empty folder in the world, so no module is loaded.
 - `AIDLP_E2E_SCAN_ENGINE=rust|python|auto` (tests/engine_cases.rs only): `scan-engine` in that world's options.conf. With `rust` the test also fails unless proxy.log shows the Rust engine started and no request was left to Python (no "Rust scan engine declined/failed/too busy" note in events.jsonl). The module must load: set `AIDLP_E2E_LIB_DIR`, or use `AIDLP_E2E_BUILD_SCAN=1` on the reference stack.
-- `AIDLP_E2E_STRICT=1`: a test that would skip fails instead. CI's `e2e` job sets it. Every skip prints a line that starts with `skipped:` (src/target.rs, `skip`). Three kinds are exempt, because they are the expected outcome (`skip_expected`):
+- `AIDLP_E2E_STRICT=1`: a test that would skip fails instead. CI's `e2e` and `e2e-rust` jobs set it. Every skip prints a line that starts with `skipped:` (src/target.rs, `skip`). Three kinds are exempt, because they are the expected outcome (`skip_expected`):
   - the Rust-only "0.6.0 bug:" tests on the python targets;
   - the full tier outside its container. It runs in container/run.sh, CI's `e2e-system` job;
   - on the rust target, the tests `rust-ready.txt` does not list yet ("rust target: not ready yet").
@@ -159,28 +159,39 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 - `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned` (tests/bodies.rs).
 - `gzip_header_fields_never_reach_the_upstream`, `brotli_metadata_never_reaches_the_upstream`, `broken_compressed_bodies_are_refused` and `base64_after_padding_is_refused` (tests/bodies.rs).
 
-## Adding the rust target (phase 2)
+## The rust target: the phase 2 gate, and what phases 3 to 5 add
 
-The harness was written around mitmdump and Python. These are the places that assumption lives, and where each stands now that `AIDLP_E2E_TARGET=rust` runs tests.
+Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, locally and in CI (the `e2e-rust` job in .github/workflows/ci.yml builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only). What the harness does for rust:
 
-- **The rust-ready list.** `target_or_skip!` (src/target.rs) names the test it is expanded in, and on rust runs it only if that name is a line of `rust-ready.txt` (one `#[test]` function name per line, `#` comments). Otherwise the test prints "skipped: rust target: not ready yet" and returns, an expected skip that strict mode lets through. Each phase-2 task adds the tests it makes pass. A unit test (`target::tests::rust_ready_names_real_tests`) fails on a name that is no test, so a typo cannot skip silently. Start every test with `target_or_skip!()` in the test function itself: it finds the name from the function it is expanded in. The no-addon twins (`World::expect_fails_without_addon`) are never listed; on rust they print "skipped: no-addon twins run on the python targets only", also an expected skip. The unit test also fails on a listed name defined in more than one file, since the gate matches bare names.
-- **The launch.** `ProxyProcess::spawn` (src/world.rs:667-749) runs mitmdump with `--mode regular`, the listen host and port, `confdir`, `upstream_cert=false`, `ssl_verify_upstream_trusted_ca` and `-s core/ai_dlp.py` on the python targets. On rust it runs `$AIDLP_E2E_RUST_BIN proxy --confdir=<state> --connect-listen=127.0.0.1:<port> --trust-upstream-ca=<upstream CA PEM>` with the same `proxy_env` (src/world.rs:450-487), including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`. Its stderr goes to proxy.log, where it writes `listening at <addr>` (see "Log contracts").
+- **The rust-ready list.** `target_or_skip!` (src/target.rs) names the test it is expanded in, and on rust runs it only if that name is a line of `rust-ready.txt` (one `#[test]` function name per line, `#` comments; the file's tail says which phase each unlisted test waits for). Otherwise the test prints "skipped: rust target: not ready yet" and returns, an expected skip that strict mode lets through. A unit test (`target::tests::rust_ready_names_real_tests`) fails on a name that is no test, or one defined in more than one file. Start every test with `target_or_skip!()` in the test function itself. The no-addon twins (`World::expect_fails_without_addon`) are never listed; on rust they print "skipped: no-addon twins run on the python targets only", also an expected skip.
+- **The launch.** On rust, `ProxyProcess::spawn` (src/world.rs) runs `$AIDLP_E2E_RUST_BIN proxy --confdir=<state> --connect-listen=127.0.0.1:<port> --trust-upstream-ca=<upstream CA PEM>` with the same `proxy_env`, including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`. Its stderr goes to proxy.log, where it writes `listening at <addr>` (see "Log contracts"). The CONNECT front-end and the extra upstream trust exist only in an ai-dlp built with `--features test-harness`; without it the two flags are unknown arguments (exit 2). proxy/tests/flags.rs checks that, and CI's `e2e-rust` job runs the packaged-style build (no features) with `proxy --connect-listen=127.0.0.1:1` and expects exit 2.
+- **Finding the proxy by its command line.** Stale-world cleanup and `proxies_for` (tests/interrupt.rs) match an argument naming the world's state folder, mitmdump's `confdir=<state>` or ai-dlp's `--confdir=<state>` (`world::cmdline_names_confdir`).
+- **The readiness probe.** Python and Rust use the pass-through probe: an unlisted name must come back with the upstream's own certificate. python-no-addon uses the intercepted probe.
+- **Buffered bodies.** `system_proxy_restart_keeps_traffic_safe` assumes the proxy buffers an inspected request body before it forwards anything. The Rust proxy does.
+- **The world's CA** comes from core/make_ca.py, run with `target::python()`: the harness needs Python for this until phase 4, and it breaks at phase 9, when core/ goes.
 
-  The CONNECT front-end and the extra upstream trust are test-only features. They exist only in an ai-dlp built with `--features test-harness`: without it the two flags are unknown arguments (exit 2), which proxy/tests/flags.rs checks on a build without the feature.
-- **The world's CA.** It comes from core/make_ca.py, run with `target::python()`, in mitmproxy's confdir layout (src/world.rs:189-208). The harness therefore needs Python for this until phase 4, and it breaks at phase 9, when core/ goes.
-- **Finding the proxy by its command line.** Two places look in /proc/PID/cmdline for an argument naming the world's state folder, mitmdump's `confdir=<state>` or ai-dlp's `--confdir=<state>` (`world::cmdline_names_confdir`):
-  - stale-world cleanup (src/world.rs:571-578);
-  - `proxies_for` (tests/interrupt.rs:101-115).
+### Rust-ready tests
 
-  tests/interrupt.rs is therefore no longer skipped on rust for this reason; it runs once `rust-ready.txt` lists it and its helper, `helper_world_then_wait`.
-- **The readiness probe.** `World::start` (src/world.rs:264-269) matches on all three targets. Python and Rust use the pass-through probe: an unlisted name must come back with the upstream's own certificate. python-no-addon uses the intercepted probe.
-- **The no-addon twins.** They always run mitmdump without the addon (`World::expect_fails_without_addon`, src/world.rs:311-333), so mitmproxy stays a prerequisite on every target.
-- **The commands.** `Cli` runs core/aidlp_tool.py, the 0.6.0 tool (src/cmd.rs:107). `cli_or_skip!` (src/cmd.rs:42) skips on rust with a "phase 4" reason, so the old tool cannot pass for the Rust commands. Phase 4 points `Cli` at the Rust commands.
-- **Buffered bodies.** `system_proxy_restart_keeps_traffic_safe` (tests/system.rs:609) assumes the proxy buffers an inspected request body before it forwards anything. This is a requirement on the Rust proxy: a streamed body would leak its unscanned start when the proxy is killed.
-- **The full tier.** container/run.sh has two mitmproxy-specific steps, and both need a Rust equivalent:
-  - it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp to trust the fake service's CA (container/run.sh:117-118);
-  - `AIDLP_E2E_NO_SCAN=1` patches the installed /etc/ai-dlp/ai_dlp.py (container/run.sh:123-131).
-- **An entry gate.** A test that multiplexes several h2 streams on one connection: tests/http.rs `h2_streams_on_one_connection_each_get_their_own_redacted_body` (16 concurrent streams on one connection, `Client::send_h2_streams`), on every target.
+52 of the 67 unprivileged tests run on rust (the 53rd listed name is the interrupt helper). By file:
+
+- tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
+- tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
+- tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
+- tests/config.rs: live domains, options and secrets edits, the allow list.
+- tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account.
+- tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
+- tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (the proxy never fills a marker yet; phase 3 must keep that for an unidentified account).
+
+### Waiting tests, and the phase each waits for
+
+- Phase 3 (what the proxy still lacks):
+  - learning and the per-account store: `learned_value_is_redacted_later_without_a_rule`, and `engine_cases_match_saved_results` (the echo-dependent engine cases: 797 of 1,008 cases match on rust today; the other 211, 197 of the fuzz:51 series and 14 suite cases, need learning);
+  - WebSockets: `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned` (the proxy answers an Upgrade with 400 today);
+  - refusal events: `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`;
+  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them);
+  - image OCR in the scan hook: `image_with_secret_is_removed_when_tesseract_present`.
+- Phase 4 (the commands; `Cli` runs the 0.6.0 tool and `cli_or_skip!` skips on rust until then): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `domains_lists_the_inspected_names`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`.
+- Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
 
 ## Not covered
 
