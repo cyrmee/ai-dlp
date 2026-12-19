@@ -640,14 +640,18 @@ mod tests {
         };
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
         let scanner = Arc::new(scan::Scanner::new(&config, &crate::ca::provider()));
-        let mut key = ["AK", "IA"].concat();
-        let mut x = std::process::id() as u64 | 1;
-        for _ in 0..16 {
+        // An access-key-shaped value with 16 different characters after its prefix (entropy
+        // 4 bits, over gitleaks' 3 for this rule), the same on every run (R-3.4): a fixed
+        // shuffle of the base32 alphabet (Fisher-Yates with a fixed xorshift seed).
+        let mut alphabet = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in (1..alphabet.len()).rev() {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            key.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(x % 32) as usize] as char);
+            alphabet.swap(i, (x % (i as u64 + 1)) as usize);
         }
+        let key = ["AK", "IA", std::str::from_utf8(&alphabet[..16]).unwrap()].concat();
         let body = format!(r#"{{"messages":[{{"role":"user","content":"use {key} now"}}]}}"#);
         let mut bodies = Vec::new();
         for value in values {

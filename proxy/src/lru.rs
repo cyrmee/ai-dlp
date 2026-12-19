@@ -56,8 +56,8 @@ impl<K: Hash + Eq + Clone, V: Clone> Lru<K, V> {
     }
 }
 
-/// Keys in order, as an `OrderedDict`: lookups O(1), order changes O(log n).
-#[derive(Clone, Debug)]
+/// Keys in order, as an `OrderedDict`: lookups O(1), order changes O(log n). No `Debug`:
+/// it holds learned values and the vault's.
 pub(crate) struct Ordered<K, V> {
     next: u64,
     map: HashMap<K, (V, u64)>,
@@ -156,13 +156,6 @@ impl<K: Hash + Eq + Clone, V> Ordered<K, V> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.order.values().map(|k| (k, &self.map[k].0))
     }
-
-    /// Pops the oldest entries until at most `cap` are left.
-    pub(crate) fn trim(&mut self, cap: usize) {
-        while self.len() > cap {
-            self.pop_first();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -202,7 +195,7 @@ mod tests {
             [(&"a", &4), (&"b", &12), (&"c", &8)]
         );
         assert_eq!(od.retain(|_, v| *v != 12), 1);
-        od.trim(1);
+        assert_eq!(od.pop_first(), Some(("a", 4)));
         assert_eq!(od.iter().collect::<Vec<_>>(), [(&"c", &8)]);
         assert_eq!(od.pop_first(), Some(("c", 8)));
         assert!(od.is_empty() && od.get(&"a").is_none());

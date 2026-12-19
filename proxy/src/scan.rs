@@ -322,10 +322,13 @@ impl Scanner {
             }
         };
         let guard = CrashGuard::new(&config.state_dir, inputs.marker_key());
-        let vault = Vault::new(MarkerKey {
-            key: inputs.marker_key().to_vec(),
-            ids: config.marker_ids,
-        });
+        let vault = Vault::new(
+            MarkerKey {
+                key: inputs.marker_key().to_vec(),
+                ids: config.marker_ids,
+            },
+            config.requests_uid,
+        );
         Scanner {
             engine,
             limits: Mutex::new(limits),
@@ -342,7 +345,10 @@ impl Scanner {
             last_resorts: LastResortPool::new(LAST_RESORT_THREADS),
             inspecting: AtomicUsize::new(0),
             marker_ids: config.marker_ids,
-            learned: Arc::new(Learned::new(config.state_dir.join("learned.json"))),
+            learned: Arc::new(Learned::new(
+                config.state_dir.join("learned.json"),
+                config.requests_uid,
+            )),
             vault,
             inputs,
         }
@@ -365,11 +371,15 @@ impl Scanner {
     /// body (KNOWN_0_6_0_BUGS, `options_change_applies_to_a_repeated_body`), the way 0.6.0
     /// applies the allow list to learned values. The values stay learned.
     fn learned_for(&self, uid: Option<u32>, enabled: &[String]) -> Vec<learned::Pair> {
-        let mut values = self.learned.current(uid);
-        values.retain(|(rule, _)| {
-            !aidlp_scan::pypatterns::PII_RULES.contains(&rule.as_str()) || enabled.contains(rule)
-        });
-        values
+        self.learned
+            .current(uid)
+            .iter()
+            .filter(|(rule, _)| {
+                !aidlp_scan::pypatterns::PII_RULES.contains(&rule.as_str())
+                    || enabled.contains(rule)
+            })
+            .cloned()
+            .collect()
     }
 
     /// 0.6.0's `_remember(uid, found)`: the rule findings that are learnable become the
@@ -1046,17 +1056,33 @@ impl Scanner {
     /// `_fallback_redact`: the last resort, its note saying why it ran; if even that fails,
     /// the removal note (and the count `unscannable`), as 0.6.0, its note saying so.
     fn last_resort_reply(&self, content: &[u8], why: &Why, req: &Inspected) -> Redacted {
-        #[cfg(not(feature = "test-harness"))]
-        let _ = req;
-        let known = self.inputs.known();
-        let labels = Labels::new(self.inputs.labels());
+        let input = self.inputs.snapshot();
+        let known = input.known;
+        // The account's learned values too, as 0.6.0's Python engine gets them when its Rust
+        // engine does not answer, filtered as its `_redact` filters them (not listed, not a
+        // word of the API, not allowed) and by the personal-data settings (`learned_for`).
         let key = self.marker_key();
+        let listed: std::collections::HashSet<&[u8]> = known.iter().map(Vec::as_slice).collect();
+        let learned: Vec<learned::Pair> = self
+            .learned_for(req.uid, &input.pii_enabled)
+            .into_iter()
+            .filter(|(_, v)| {
+                !listed.contains(v.as_slice())
+                    && !aidlp_scan::rules::API_WORDS
+                        .iter()
+                        .any(|w| w.as_bytes() == v)
+                    && !input
+                        .allow
+                        .contains(&aidlp_scan::marker::fingerprint(&key.key, v))
+            })
+            .collect();
+        let labels = Labels::new(self.inputs.labels());
         let done = catch_unwind(AssertUnwindSafe(|| {
             #[cfg(feature = "test-harness")]
             if req.fault == Some(Fault::FailLastResort) {
                 panic!("test fault");
             }
-            lastresort::last_resort(content, &known, &key, &labels)
+            lastresort::last_resort(content, &known, &learned, &key, &labels)
         }));
         let (cleaned, counts, notes) = match done {
             Ok(Ok((cleaned, counts))) => (cleaned, counts, why.redacted()),
@@ -1615,6 +1641,33 @@ mod tests {
             std::fs::write(&options, setting).unwrap();
             let got = sent(&scanner, request(&text, Some(9), b"")).await;
             assert_eq!(!got.contains(&email), redacted, "{setting}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// When the engine fails, the last resort redacts the account's learned values too
+    /// (0.6.0's Python engine, which stood in there, gets them), with their marker; another
+    /// account's are not its.
+    #[cfg(feature = "test-harness")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_resort_redacts_learned_values() {
+        let (scanner, dir) = scanner_in("last-resort");
+        let value = password(5);
+        let first = sent(
+            &scanner,
+            request(&format!("run PGPASSWORD='{value}' psql"), Some(11), b""),
+        )
+        .await;
+        let bare = format!("the value is {value} ok");
+        for fault in [&b"fail"[..], b"panic"] {
+            let got = sent(&scanner, request(&bare, Some(11), fault)).await;
+            assert!(
+                !got.contains(&value),
+                "the last resort redacts the learned value"
+            );
+            assert_eq!(marker(&got), marker(&first), "with its marker");
+            let other = sent(&scanner, request(&bare, Some(12), fault)).await;
+            assert!(other.contains(&value), "another account has not learned it");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

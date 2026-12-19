@@ -39,9 +39,12 @@ pub(crate) const UNSCANNABLE: &[u8] =
 const BATCH: usize = 256;
 
 /// `_fallback_redact(body, known)` without its except: the redacted body and its counts.
+/// The account's `learned` values (filtered as the engine filters them) are replaced too,
+/// with their rules: the last resort stands in for 0.6.0's Python engine, which gets them.
 pub(crate) fn last_resort(
     body: &[u8],
     known: &[Vec<u8>],
+    learned: &[(String, Vec<u8>)],
     key: &MarkerKey,
     labels: &Labels,
 ) -> Result<(Vec<u8>, Counts), ScanError> {
@@ -50,6 +53,7 @@ pub(crate) fn last_resort(
         .iter()
         .map(|s| ("known-secret".to_string(), s.clone()))
         .collect();
+    secrets.extend(learned.iter().cloned());
     secrets.extend(rules::fallback_scan(&texts, &[])?);
     secrets.extend(rules::pii_scan(&texts, pp::PII_DEFAULT, &[])?);
     let mut counts = Counts::new();
@@ -507,7 +511,7 @@ mod tests {
         let body = [b"{\"text\":\"".as_slice(), &aws, b" and ", &listed, b"\"}"].concat();
         let labels = Labels::default();
         let (cleaned, counts) =
-            last_resort(&body, std::slice::from_ref(&listed), &key(), &labels).unwrap();
+            last_resort(&body, std::slice::from_ref(&listed), &[], &key(), &labels).unwrap();
         assert!(!contains(&cleaned, &aws));
         assert!(!contains(&cleaned, &listed));
         assert_eq!(counts.get("known-secret"), Some(&1));
