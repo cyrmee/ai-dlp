@@ -140,7 +140,13 @@ else
     runuser -u "$builder" -- env -i HOME="$bhome" USER="$builder" LANG=C.UTF-8 \
       PATH="$bhome/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
   }
-  if [[ -z $bhome ]]; then
+  # The module has Python 3.12's Unicode tables (scan/src/tables.rs) and refuses to load
+  # on another Python, so it is not built for one.
+  pyver=$("$PY" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) || pyver=
+  if [[ $pyver != 3.12 ]]; then
+    rm -f "$SO"
+    echo "Rust engine not built: it is for Python 3.12 only and $PY is Python ${pyver:-of an unknown version}: scans run in Python"
+  elif [[ -z $bhome ]]; then
     rm -f "$SO"   # never an older build of another version
     echo "Rust engine not built (cannot tell who owns $SCAN): scans run in Python"
   elif ! as_builder sh -c 'command -v cargo' >/dev/null; then

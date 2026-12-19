@@ -34,7 +34,7 @@ build() {
   # The Rust scan engine, for the Python the proxy runs: the module is checked against that
   # Python's Unicode tables when it loads (it falls back to Python scans after a Python
   # upgrade, until this package is rebuilt). PCRE2's build settings: scan/.cargo/config.toml.
-  # No bytecode: the generators import core/ai_dlp.py, which package() copies.
+  # No bytecode in the sources package() copies (build.py imports only the standard library).
   # build.py runs `cargo build --locked`; offline, that is --frozen.
   PYTHONDONTWRITEBYTECODE=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$srcdir/target" \
     /usr/bin/python3 scan/build.py --features python --python /usr/bin/python3 --out "$srcdir/lib"

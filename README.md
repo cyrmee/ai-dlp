@@ -14,7 +14,7 @@ It targets the most common way secrets reach an AI service by accident: a coding
 - **macOS:** experimental. CI runs the installer on GitHub's macOS runners, but capture itself has not been tested on a Mac. Uses mitmproxy's local capture mode, a launchd daemon and the System keychain. Everything the root daemon runs lives in root-owned `/Library/ai-dlp`: pinned, checksum-verified downloads of uv, Python and gitleaks.
 - **Windows:** experimental. CI runs the installer on GitHub's Windows runners, but capture itself has not been tested on Windows. Uses mitmproxy's local capture mode (WinDivert), a SYSTEM scheduled task and the machine certificate store. The MSI brings its own Python; installing from a checkout requires an all-users Python instead, because the proxy runs as SYSTEM. A checkout install never builds the Rust scan engine on Windows (see How it works): use the MSI to get it.
 
-The Rust scan engine (see How it works) comes with every package, but it is opt-in: scans run in Python until you turn it on. A Linux or macOS install from a checkout builds it when `cargo` is available (on macOS also Xcode's command line tools); without `cargo`, scans always run in Python.
+The Rust scan engine (see How it works) comes with every package, but it is opt-in: scans run in Python until you turn it on. A Linux or macOS install from a checkout builds it when `cargo` is available (on macOS also Xcode's command line tools); without `cargo`, scans always run in Python. The engine works only with Python 3.12, so a Linux install whose Python is another version does not build it either.
 
 The core (`core/`) is the same everywhere; CI runs its tests on Linux, macOS and Windows. Reports from macOS and Windows users are very welcome.
 

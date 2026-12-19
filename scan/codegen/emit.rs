@@ -1,6 +1,7 @@
 //! The Rust text of the rules: what build.rs writes to OUT_DIR/rules.rs from core/rules and
-//! core/ai_dlp.py's VERSION line, with no Python. It is scan/gen_patterns.py's output, item
-//! for item and byte for byte (tests/rules_codegen.rs compares them), without the comments'
+//! core/ai_dlp.py's VERSION line, with no Python. It is the output of the former
+//! scan/gen_patterns.py, item for item and byte for byte (tests/rules_codegen.rs compares it
+//! with that output, kept as tests/rules.snapshot.rs), without the comments'
 //! wording and the inner `#![allow]` lines (lib.rs puts them on `rules_data`):
 //!
 //! - every rule whose value is a str, bytes, int, float, bool or compiled pattern, or a
@@ -18,15 +19,15 @@
 //! - VERSION, from the literal line `VERSION = "x.y.z"` of ai_dlp.py, after the rules;
 //! - SOURCE_DIGEST (see digest.rs);
 //! - ALL_PATTERNS: every pattern, also those inside containers, under its Python expression
-//!   (`_DOMAIN_RX`, `_FALLBACK_RULES[3]`, `_PII_RX['iban']`), as gen_patterns.py's
-//!   iter_patterns() lists them for the parity tests.
+//!   (`_DOMAIN_RX`, `_FALLBACK_RULES[3]`, `_PII_RX['iban']`), as the former
+//!   gen_patterns.py's iter_patterns() listed them, for the parity tests.
 //!
 //! Used by build.rs and by tests/rules_codegen.rs (no serde_json here: rules.rs decodes the
 //! files into `Val`s).
 
 use std::cmp::Ordering;
 
-/// Names that are settings read at run time, never constants (gen_patterns.py's RUNTIME).
+/// Names that are settings read at run time, never constants (the former gen_patterns.py's RUNTIME).
 pub const RUNTIME: [&str; 7] = [
     "GITLEAKS_CMD",
     "MARKER_IDS",
@@ -63,8 +64,8 @@ pub enum Val {
     Dict(Vec<(Val, Val)>),
 }
 
-/// Why a value has no Rust form: Skip (a `// skipped` line, as gen_patterns.py writes) or
-/// Error (gen_patterns.py would fail too: the build fails).
+/// Why a value has no Rust form: Skip (a `// skipped` line, as the former gen_patterns.py
+/// wrote) or Error (gen_patterns.py failed too: the build fails).
 #[derive(Debug, PartialEq)]
 pub enum Fail {
     Skip(String),
@@ -157,7 +158,7 @@ impl Val {
 }
 
 /// A Rust literal of s: `"`, `\` escaped, printable ASCII as is, any other character as
-/// `\u{hex}` (gen_patterns.py's str_lit).
+/// `\u{hex}` (the former gen_patterns.py's str_lit).
 pub fn str_lit(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
@@ -172,7 +173,7 @@ pub fn str_lit(s: &str) -> String {
     out
 }
 
-/// A Rust byte string literal of b (gen_patterns.py's bytes_lit).
+/// A Rust byte string literal of b (the former gen_patterns.py's bytes_lit).
 pub fn bytes_lit(b: &[u8]) -> String {
     let mut out = String::from("b\"");
     for &c in b {
@@ -187,7 +188,7 @@ pub fn bytes_lit(b: &[u8]) -> String {
     out
 }
 
-/// The `Pat { .. }` of a pattern (gen_patterns.py's pat_lit).
+/// The `Pat { .. }` of a pattern (the former gen_patterns.py's pat_lit).
 fn pat_lit(text: &Val, flags: i64) -> Result<String, Fail> {
     let (lit, bytes) = match text {
         Val::Str(s) => (str_lit(s), "false"),
@@ -306,8 +307,8 @@ pub fn py_repr(v: &Val) -> Result<String, Fail> {
     })
 }
 
-// A value is first turned into a node, then given a type (gen_patterns.py's node, type_of,
-// unify, type_str and render).
+// A value is first turned into a node, then given a type (the former gen_patterns.py's node,
+// type_of, unify, type_str and render).
 #[derive(Debug)]
 enum Node {
     None,
@@ -490,7 +491,7 @@ fn render(n: &Node, t: &Ty) -> Result<String, Fail> {
     })
 }
 
-/// (Rust type, Rust expression) of a value, or why it has none (gen_patterns.py's rust).
+/// (Rust type, Rust expression) of a value, or why it has none (the former gen_patterns.py's rust).
 pub fn rust(v: &Val) -> Result<(String, String), Fail> {
     let n = node(v)?;
     let t = type_of(&n)?;
@@ -584,7 +585,7 @@ pub fn generate(rules: &[(String, Val)], version: &str, digest: &str) -> Result<
     lines.push("/// module whose digest differs from that of its own ai_dlp.py and rules.".into());
     lines.push(format!("pub const SOURCE_DIGEST: &str = \"{digest}\";"));
     lines.push(String::new());
-    lines.push("/// Every pattern, under its Python expression (as iter_patterns in gen_patterns.py lists them).".into());
+    lines.push("/// Every pattern, under its Python expression (`_DOMAIN_RX`, `_PII_RX['iban']`), for the parity tests.".into());
     lines.push("pub const ALL_PATTERNS: &[(&str, Pat)] = &[".into());
     for (expr, text, flags) in patterns {
         let pat = pat_lit(text, flags).map_err(|e| format!("{expr}: {e:?}"))?;
