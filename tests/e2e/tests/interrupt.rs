@@ -1,9 +1,8 @@
 //! A run killed mid-test (Ctrl-C, a CI or tool timeout) leaves no proxy running, and the
 //! next run removes the folder it left (it holds the CA key and the marker key).
 
-use aidlp_e2e::target::{skip, TargetKind};
 use aidlp_e2e::target_or_skip;
-use aidlp_e2e::world::{World, WorldConfig};
+use aidlp_e2e::world::{cmdline_names_confdir, World, WorldConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,12 +13,6 @@ const HELPER_ENV: &str = "AIDLP_E2E_INTERRUPT_HELPER";
 #[test]
 fn interrupted_run_leaves_no_proxy_and_no_keys() {
     let kind = target_or_skip!();
-    if kind == TargetKind::Rust {
-        // `proxies_for` finds the proxy by mitmdump's `confdir=<state>` argument; the Rust
-        // proxy's command line will not have it.
-        skip("phase 2: proxy detection by confdir");
-        return;
-    }
     // This same test binary, running only the helper below: it starts a world and waits.
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([
@@ -104,9 +97,8 @@ fn helper_world_then_wait() {
     drop(world);
 }
 
-/// Pids of processes whose command line names `state` as mitmproxy's confdir.
+/// Pids of processes whose command line names `state` as the proxy's confdir.
 fn proxies_for(state: &Path) -> Vec<i32> {
-    let needle = format!("confdir={}", state.display());
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
@@ -115,10 +107,7 @@ fn proxies_for(state: &Path) -> Vec<i32> {
         let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        if cmdline
-            .split(|b| *b == 0)
-            .any(|arg| arg == needle.as_bytes())
-        {
+        if cmdline_names_confdir(&cmdline, state) {
             pids.push(pid);
         }
     }

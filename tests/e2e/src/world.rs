@@ -4,7 +4,7 @@
 use crate::ca::{certs_from_pem, subject_cn, TestCa};
 use crate::checkout;
 use crate::client::{Client, Req};
-use crate::target::{python, which, TargetKind, RUST_SKIP};
+use crate::target::{python, which, TargetKind, RUST_NOT_READY};
 use crate::upstream::{FakeUpstream, Reply};
 use std::fs;
 use std::io::Write;
@@ -118,11 +118,9 @@ pub struct World {
 impl World {
     /// Sets up the folders, creates the CA, starts the proxy and waits until it is ready.
     /// Panics if it is not ready within `START_TIMEOUT` (with the proxy's output).
-    /// Tests get `kind` from `target_or_skip!()`, which never hands over `Rust` before phase 2.
+    /// Tests get `kind` from `target_or_skip!()`, which hands over `Rust` only to the tests
+    /// rust-ready.txt lists.
     pub fn start(kind: TargetKind, cfg: WorldConfig) -> World {
-        if kind == TargetKind::Rust {
-            panic!("{RUST_SKIP}: start the test with target_or_skip!()");
-        }
         assert!(
             !cfg.domains.is_empty() || !cfg.relay.is_empty(),
             "WorldConfig lists no domains and no relay domains: make_ca.py cannot make a CA for nothing"
@@ -265,8 +263,7 @@ impl World {
             };
             let ready = || match kind {
                 TargetKind::Python => passed_through(),
-                // The Rust proxy decides by SNI as 0.6.0 does (unreachable until phase 2:
-                // `start` refuses rust above).
+                // The Rust proxy decides by SNI as 0.6.0 does.
                 TargetKind::Rust => passed_through(),
                 TargetKind::PythonNoAddon => intercepted(),
             };
@@ -312,8 +309,9 @@ impl World {
     /// The same check by hand: `AIDLP_E2E_TARGET=python-no-addon cargo test --test <file>`
     /// must fail on that assertion.
     pub fn expect_fails_without_addon(expected: &str, body: impl FnOnce(TargetKind)) {
-        if let Some(why) = TargetKind::from_env().skip_reason() {
-            crate::target::skip(why);
+        // The twins prove something about the python targets only.
+        if TargetKind::from_env() == TargetKind::Rust {
+            crate::target::skip_expected(RUST_NOT_READY);
             return;
         }
         let outcome =
@@ -571,9 +569,8 @@ pub fn remove_stale_worlds() {
             }
         }
         if let Some(proxy) = pid_in(PROXY_PID) {
-            let confdir = format!("confdir={}", dir.join("state").display());
             let ours = fs::read(format!("/proc/{proxy}/cmdline"))
-                .is_ok_and(|c| c.split(|b| *b == 0).any(|arg| arg == confdir.as_bytes()));
+                .is_ok_and(|c| cmdline_names_confdir(&c, &dir.join("state")));
             if ours {
                 // SAFETY: kill(2) on a pid just checked to be this folder's proxy.
                 unsafe { libc::kill(proxy, libc::SIGKILL) };
@@ -581,6 +578,38 @@ pub fn remove_stale_worlds() {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// Whether a /proc/PID/cmdline names `state` as the proxy's confdir: mitmdump's
+/// `--set confdir=<state>` or ai-dlp's `--confdir=<state>`. Used to find a world's proxy
+/// (stale-world cleanup, tests/interrupt.rs).
+pub fn cmdline_names_confdir(cmdline: &[u8], state: &Path) -> bool {
+    let confdir = format!("confdir={}", state.display());
+    let flag = format!("--{confdir}");
+    cmdline
+        .split(|b| *b == 0)
+        .any(|arg| arg == confdir.as_bytes() || arg == flag.as_bytes())
+}
+
+/// The Rust proxy binary: `AIDLP_E2E_RUST_BIN`, an ai-dlp built with `--features
+/// test-harness` (only that build has the CONNECT front-end and the extra upstream CA).
+fn rust_bin() -> PathBuf {
+    let bin = std::env::var_os("AIDLP_E2E_RUST_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!(
+                "AIDLP_E2E_TARGET=rust needs AIDLP_E2E_RUST_BIN: the absolute path of an ai-dlp \
+                 built with `cargo build --features test-harness` in ai-dlp/"
+            )
+        });
+    assert!(
+        bin.is_absolute() && bin.is_file(),
+        "AIDLP_E2E_RUST_BIN={}: not an absolute path to a file (build it with \
+         `cargo build --features test-harness` in ai-dlp/)",
+        bin.display()
+    );
+    bin
 }
 
 /// Spawns `cmd` from a thread that lives as long as the test process. The proxy is told
@@ -644,8 +673,6 @@ impl ProxyProcess {
     ) -> ProxyProcess {
         let port = free_port();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let mitmdump =
-            which("mitmdump").expect("mitmdump not found on PATH (install mitmproxy 12)");
         let log = paths.log.join("proxy.log");
         let out = fs::File::options()
             .create(true)
@@ -653,25 +680,41 @@ impl ProxyProcess {
             .open(&log)
             .expect("proxy.log");
         let log_from = out.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut cmd = Command::new(mitmdump);
-        cmd.args([
-            "--mode",
-            "regular",
-            "--listen-host",
-            "127.0.0.1",
-            "--listen-port",
-            &port.to_string(),
-        ])
-        .args(["--set", &format!("confdir={}", paths.state.display())])
-        .args(["--set", "upstream_cert=false"])
-        .args([
-            "--set",
-            &format!("ssl_verify_upstream_trusted_ca={}", upstream_ca.display()),
-        ])
-        .args(["--set", "flow_detail=0"]);
-        if kind == TargetKind::Python {
-            cmd.arg("-s").arg(checkout().join("core/ai_dlp.py"));
-        }
+        let mut cmd = match kind {
+            TargetKind::Rust => {
+                let mut cmd = Command::new(rust_bin());
+                // `--confdir=` in one argument: `cmdline_names_confdir` finds it.
+                cmd.arg("proxy")
+                    .arg(format!("--confdir={}", paths.state.display()))
+                    .arg(format!("--connect-listen={addr}"))
+                    .arg(format!("--trust-upstream-ca={}", upstream_ca.display()));
+                cmd
+            }
+            TargetKind::Python | TargetKind::PythonNoAddon => {
+                let mitmdump =
+                    which("mitmdump").expect("mitmdump not found on PATH (install mitmproxy 12)");
+                let mut cmd = Command::new(mitmdump);
+                cmd.args([
+                    "--mode",
+                    "regular",
+                    "--listen-host",
+                    "127.0.0.1",
+                    "--listen-port",
+                    &port.to_string(),
+                ])
+                .args(["--set", &format!("confdir={}", paths.state.display())])
+                .args(["--set", "upstream_cert=false"])
+                .args([
+                    "--set",
+                    &format!("ssl_verify_upstream_trusted_ca={}", upstream_ca.display()),
+                ])
+                .args(["--set", "flow_detail=0"]);
+                if kind == TargetKind::Python {
+                    cmd.arg("-s").arg(checkout().join("core/ai_dlp.py"));
+                }
+                cmd
+            }
+        };
         without_inherited_ai_dlp_env(&mut cmd);
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: the closure runs between fork and exec and only makes async-signal-safe
@@ -695,7 +738,8 @@ impl ProxyProcess {
             .stdout(out.try_clone().expect("proxy.log"))
             .stderr(out)
             .process_group(0);
-        let child = spawn_from_keeper_thread(cmd).unwrap_or_else(|e| panic!("start mitmdump: {e}"));
+        let child = spawn_from_keeper_thread(cmd)
+            .unwrap_or_else(|e| panic!("start {}: {e}", kind_name(kind)));
         ProxyProcess {
             child,
             addr,
@@ -728,7 +772,8 @@ impl ProxyProcess {
         )))
     }
 
-    /// mitmdump prints "HTTP(S) proxy listening at 127.0.0.1:PORT." once it has bound the port.
+    /// mitmdump prints "HTTP(S) proxy listening at 127.0.0.1:PORT." once it has bound the
+    /// port; the Rust proxy prints a line with "listening at 127.0.0.1:PORT" (on stderr).
     fn says_listening(&self) -> bool {
         let Ok(bytes) = fs::read(&self.log) else {
             return false;

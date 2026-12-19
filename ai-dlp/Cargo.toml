@@ -1,0 +1,26 @@
+[package]
+name = "ai-dlp"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The ai-dlp program: `ai-dlp proxy` runs the proxy daemon"
+
+[[bin]]
+name = "ai-dlp"
+path = "src/main.rs"
+
+[features]
+# The proxy's test-only flags (--connect-listen, --trust-upstream-ca), for the e2e harness.
+# No package build enables it: without it those flags are unknown arguments.
+test-harness = ["aidlp-proxy/test-harness"]
+
+[dependencies]
+aidlp-proxy = { path = "../proxy" }
+aidlp-scan = { path = "../scan", default-features = false }
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+
+[profile.dev]
+panic = "unwind"

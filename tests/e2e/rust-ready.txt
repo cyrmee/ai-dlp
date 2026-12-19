@@ -1,0 +1,9 @@
+# The tests the Rust proxy must pass (AIDLP_E2E_TARGET=rust): one #[test] function name
+# per line, without its file. Every other test skips on rust with "rust target: not ready
+# yet" (src/target.rs, target_or_skip!). Each phase-2 task adds the tests it makes pass.
+# A test that needs a helper test (interrupt.rs's helper_world_then_wait) lists both.
+
+# Task 1: passthrough of unlisted sites.
+unlisted_sni_is_passed_through_untouched
+lookalike_domain_is_not_inspected
+no_sni_to_unknown_address_is_passed_through

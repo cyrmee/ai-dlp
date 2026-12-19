@@ -10,12 +10,46 @@ pub enum TargetKind {
     /// mitmdump without the addon (`python-no-addon`): it decrypts and forwards but never
     /// scans. Only for proving that a test can fail (see `World::expect_fails_without_addon`).
     PythonNoAddon,
-    /// The Rust proxy (`rust`). Until it exists every test skips.
+    /// The Rust proxy (`rust`): `$AIDLP_E2E_RUST_BIN proxy`. Only the tests listed in
+    /// tests/e2e/rust-ready.txt run on it; every other test skips (see [`rust_ready`]).
     Rust,
 }
 
-/// What a test prints when it skips because the Rust target does not exist yet.
-pub const RUST_SKIP: &str = "rust target arrives in phase 2";
+/// What a test prints when it skips because the Rust proxy cannot pass it yet (it is not
+/// listed in tests/e2e/rust-ready.txt). An expected skip: strict mode lets it through.
+pub const RUST_NOT_READY: &str = "rust target: not ready yet";
+
+/// tests/e2e/rust-ready.txt: the tests the Rust proxy must pass, one name per line (the
+/// `#[test]` function's name, without its file); `#` starts a comment. Each phase-2 task
+/// adds the tests it makes pass.
+const RUST_READY: &str = include_str!("../rust-ready.txt");
+
+/// The test names listed in rust-ready.txt.
+pub fn rust_ready_list() -> impl Iterator<Item = &'static str> {
+    RUST_READY
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+}
+
+/// Whether the test named `test` (its function name) is listed in rust-ready.txt.
+pub fn rust_ready(test: &str) -> bool {
+    rust_ready_list().any(|t| t == test)
+}
+
+/// The name of the test function a `std::any::type_name` path points into: the last
+/// segment before `marker`, past any closures (`decisions::my_test::{{closure}}::marker`
+/// gives `my_test`). Used by [`target_or_skip!`] with a function it defines in the test.
+pub fn test_name_from_path<'a>(path: &'a str, marker: &str) -> &'a str {
+    let mut segments: Vec<&str> = path.split("::").collect();
+    if segments.last() == Some(&marker) {
+        segments.pop();
+    }
+    while segments.last() == Some(&"{{closure}}") {
+        segments.pop();
+    }
+    segments.last().copied().unwrap_or("")
+}
 
 impl TargetKind {
     /// `AIDLP_E2E_TARGET`: `python` (default, also when unset or empty), `python-no-addon`
@@ -31,11 +65,12 @@ impl TargetKind {
         }
     }
 
-    /// Why tests skip on this target, if they do.
-    pub fn skip_reason(self) -> Option<&'static str> {
+    /// Why the test named `test` skips on this target, if it does: on rust, every test
+    /// that rust-ready.txt does not list.
+    pub fn skip_reason(self, test: &str) -> Option<&'static str> {
         match self {
-            TargetKind::Rust => Some(RUST_SKIP),
-            TargetKind::Python | TargetKind::PythonNoAddon => None,
+            TargetKind::Rust if !rust_ready(test) => Some(RUST_NOT_READY),
+            TargetKind::Rust | TargetKind::Python | TargetKind::PythonNoAddon => None,
         }
     }
 }
@@ -60,15 +95,17 @@ pub fn skip(why: &str) {
 
 /// A skip that is the expected outcome, never an error even under `AIDLP_E2E_STRICT=1`:
 /// the Rust-only tests on the python targets (`why` starts with "0.6.0 bug:", see
-/// KNOWN_0_6_0_BUGS in the README), and the full tier outside its container (it runs in
-/// container/run.sh, CI's `e2e-system` job). Prints `skipped: <why>`; the caller returns.
+/// KNOWN_0_6_0_BUGS in the README), the full tier outside its container (it runs in
+/// container/run.sh, CI's `e2e-system` job), and the tests rust-ready.txt does not list yet
+/// on the rust target ([`RUST_NOT_READY`]). Prints `skipped: <why>`; the caller returns.
 pub fn skip_expected(why: &str) {
     eprintln!("skipped: {why}");
 }
 
-/// The target from `AIDLP_E2E_TARGET`; on a target that cannot run yet, prints why and
-/// returns from the calling test (which then passes as skipped; see [`skip`]). Start every
-/// test with it:
+/// The target from `AIDLP_E2E_TARGET`. On the rust target, a test that rust-ready.txt
+/// does not list prints `skipped: rust target: not ready yet` and returns (an expected
+/// skip, see [`skip_expected`]). Start every test with it, in the test function itself (it
+/// names the test by the function it is expanded in):
 ///
 /// ```text
 /// let kind = aidlp_e2e::target_or_skip!();
@@ -76,9 +113,14 @@ pub fn skip_expected(why: &str) {
 #[macro_export]
 macro_rules! target_or_skip {
     () => {{
+        fn __aidlp_e2e_here() {}
+        let test = $crate::target::test_name_from_path(
+            ::std::any::type_name_of_val(&__aidlp_e2e_here),
+            "__aidlp_e2e_here",
+        );
         let kind = $crate::target::TargetKind::from_env();
-        if let Some(why) = kind.skip_reason() {
-            $crate::target::skip(why);
+        if let Some(why) = kind.skip_reason(test) {
+            $crate::target::skip_expected(why);
             return;
         }
         kind
@@ -136,4 +178,55 @@ fn is_executable(p: &Path) -> bool {
     p.metadata()
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_name_is_the_enclosing_function() {
+        fn marker() {}
+        let path = std::any::type_name_of_val(&marker);
+        assert_eq!(
+            test_name_from_path(path, "marker"),
+            "test_name_is_the_enclosing_function"
+        );
+        let in_closure = || {
+            fn marker() {}
+            test_name_from_path(std::any::type_name_of_val(&marker), "marker")
+        };
+        assert_eq!(in_closure(), "test_name_is_the_enclosing_function");
+    }
+
+    /// Every name in rust-ready.txt is a test in tests/*.rs: a typo would skip silently.
+    #[test]
+    fn rust_ready_names_real_tests() {
+        let dir = crate::checkout().join("tests/e2e/tests");
+        let mut sources = String::new();
+        for entry in std::fs::read_dir(&dir).expect("tests/e2e/tests").flatten() {
+            if entry.path().extension().is_some_and(|e| e == "rs") {
+                sources += &std::fs::read_to_string(entry.path()).expect("test source");
+            }
+        }
+        for name in rust_ready_list() {
+            assert!(
+                sources.contains(&format!("fn {name}() {{")),
+                "rust-ready.txt names {name:?}, which is no #[test] function in tests/*.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn only_listed_tests_run_on_rust() {
+        let listed = rust_ready_list()
+            .next()
+            .expect("rust-ready.txt lists a test");
+        assert_eq!(TargetKind::Rust.skip_reason(listed), None);
+        assert_eq!(
+            TargetKind::Rust.skip_reason("not_a_listed_test"),
+            Some(RUST_NOT_READY)
+        );
+        assert_eq!(TargetKind::Python.skip_reason("not_a_listed_test"), None);
+    }
 }

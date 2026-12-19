@@ -7,3 +7,5 @@ scan/target/
 scan/dist/
 .superpowers/
 tests/e2e/target/
+proxy/target/
+ai-dlp/target/

@@ -1,0 +1,29 @@
+[package]
+name = "aidlp-proxy"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "ai-dlp's proxy daemon: listeners, per-connection decisions, passthrough"
+
+[lib]
+name = "proxy"
+
+[features]
+# Test-only entry points the e2e harness needs: the explicit-proxy CONNECT front-end and an
+# extra trusted upstream CA. No package build enables it, so a packaged ai-dlp has neither.
+test-harness = []
+
+[dependencies]
+# The rules 0.6.0 decides with (DEFAULT_DOMAINS, ECH_EXTENSION, _DOMAIN_RX through its
+# Python-regex translation), and from Task 4 the scan engine. No Python.
+aidlp-scan = { path = "../scan", default-features = false }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["macros"] }
+
+[profile.release]
+panic = "unwind"
+
+[profile.dev]
+panic = "unwind"

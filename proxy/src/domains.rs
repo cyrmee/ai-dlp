@@ -1,0 +1,317 @@
+//! domains.txt as 0.6.0 reads it (core/ai_dlp.py: `_entries`, `DomainList`): one domain per
+//! line, `#` comments, `relay <domain>` lines for relayed domains, entries lowercased and
+//! stripped of trailing dots, invalid entries (not `_DOMAIN_RX`) skipped with a warning, and
+//! a name matching a domain when it is that domain or ends in `.<domain>`.
+//!
+//! The CA's name constraints (`DomainList.current` keeps only covered domains) come with the
+//! CA, in Task 3.
+
+use crate::log;
+use aidlp_scan::pyre::Rx;
+use aidlp_scan::rules_data::{_DOMAIN_RX, DEFAULT_DOMAINS};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+/// The inspected and relayed domains of one domains.txt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lists {
+    /// Inspected: decrypted and scanned (with their subdomains).
+    pub inspect: Vec<String>,
+    /// Relayed (`relay <domain>`): decrypted, passed on without scanning.
+    pub relay: Vec<String>,
+}
+
+impl Lists {
+    /// What 0.6.0 uses when domains.txt does not exist: DEFAULT_DOMAINS, no relay.
+    pub fn defaults() -> Lists {
+        Lists {
+            inspect: DEFAULT_DOMAINS.iter().map(|d| d.to_string()).collect(),
+            relay: Vec::new(),
+        }
+    }
+
+    /// Parses a domains.txt text; `warn` gets each invalid entry (at most 80 characters of
+    /// it), like 0.6.0's `parse_domains`/`parse_relay`.
+    pub fn parse(text: &str, mut warn: impl FnMut(&str)) -> Lists {
+        let mut lists = Lists::default();
+        for line in py_splitlines(text) {
+            let entry = py_strip(line.split('#').next().unwrap_or("")).to_lowercase();
+            if entry.is_empty() {
+                continue;
+            }
+            let (list, entry) = match entry.strip_prefix("relay ") {
+                Some(rest) => (&mut lists.relay, py_strip(rest)),
+                None => (&mut lists.inspect, entry.as_str()),
+            };
+            let entry = entry.trim_end_matches('.');
+            if valid_domain(entry) {
+                if !list.iter().any(|d| d == entry) {
+                    list.push(entry.to_string());
+                }
+            } else {
+                let shown: String = entry.chars().take(80).collect();
+                warn(&shown);
+            }
+        }
+        lists
+    }
+
+    /// Whether `host` (an SNI) is an inspected domain or a subdomain of one.
+    pub fn inspected(&self, host: Option<&str>) -> bool {
+        host.is_some_and(|h| host_matches(h, &self.inspect))
+    }
+
+    /// Whether `host` is a relayed domain or a subdomain of one.
+    pub fn relayed(&self, host: Option<&str>) -> bool {
+        host.is_some_and(|h| host_matches(h, &self.relay))
+    }
+}
+
+/// 0.6.0's match: `host` lowercased and stripped of trailing dots is one of `domains`, or
+/// ends in `.` and one of them. An empty host matches nothing.
+pub fn host_matches(host: &str, domains: &[String]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let host = host.to_lowercase();
+    let host = host.trim_end_matches('.');
+    domains.iter().any(|d| {
+        host == d
+            || host
+                .strip_suffix(d.as_str())
+                .is_some_and(|rest| rest.ends_with('.'))
+    })
+}
+
+/// Whether `entry` matches 0.6.0's `_DOMAIN_RX` (from core/rules, through the scan
+/// engine's translation of Python's `re`, so the two cannot drift).
+pub fn valid_domain(entry: &str) -> bool {
+    static RX: OnceLock<Rx> = OnceLock::new();
+    let rx = RX.get_or_init(|| Rx::pat(&_DOMAIN_RX).expect("_DOMAIN_RX compiles"));
+    matches!(rx.match_at(entry.as_bytes(), 0), Ok(Some(_)))
+}
+
+/// Python's `str.splitlines()`: lines end at \n, \r, \r\n, \v, \f, \x1c, \x1d, \x1e,
+/// \x85, U+2028 and U+2029.
+fn py_splitlines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\r' => {
+                if let Some((_, '\n')) = chars.peek() {
+                    chars.next();
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
+            '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}'
+            | '\u{2029}' => i + c.len_utf8(),
+            _ => continue,
+        };
+        lines.push(&text[start..i]);
+        start = end;
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
+}
+
+/// Python's `str.strip()`: Rust's whitespace plus \x1c..\x1f, which Python also strips.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+}
+
+/// domains.txt, read again whenever its modification time changes (as 0.6.0's
+/// `DomainList.current` does). A missing file means [`Lists::defaults`].
+pub struct DomainList {
+    path: PathBuf,
+    state: Mutex<Loaded>,
+}
+
+struct Loaded {
+    /// The mtime the lists were read at; `Some(None)`: read while the file was missing;
+    /// `None`: never read.
+    stamp: Option<Option<SystemTime>>,
+    lists: Arc<Lists>,
+}
+
+impl DomainList {
+    pub fn new(path: PathBuf) -> DomainList {
+        DomainList {
+            path,
+            state: Mutex::new(Loaded {
+                stamp: None,
+                lists: Arc::new(Lists::defaults()),
+            }),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The current lists, read again first if the file changed. If it cannot be read, the
+    /// previous lists stay (logged), and the next call tries again.
+    pub fn current(&self) -> Arc<Lists> {
+        let mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stamp == Some(mtime) {
+            return state.lists.clone();
+        }
+        let lists = match mtime {
+            None => Lists::defaults(),
+            Some(_) => match std::fs::read(&self.path) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    Lists::parse(&text, |entry| {
+                        log::line(format_args!(
+                            "ai-dlp: ignoring invalid domain {entry:?} in {}",
+                            self.path.display()
+                        ))
+                    })
+                }
+                Err(e) => {
+                    log::line(format_args!(
+                        "ai-dlp: cannot read {}: {e}; keeping the domains read before",
+                        self.path.display()
+                    ));
+                    return state.lists.clone();
+                }
+            },
+        };
+        log::line(format_args!(
+            "ai-dlp: inspecting {} domain(s): {}",
+            lists.inspect.len(),
+            lists.inspect.join(", ")
+        ));
+        state.stamp = Some(mtime);
+        state.lists = Arc::new(lists);
+        state.lists.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> (Lists, Vec<String>) {
+        let mut warned = Vec::new();
+        let lists = Lists::parse(text, |e| warned.push(e.to_string()));
+        (lists, warned)
+    }
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_like_0_6_0() {
+        let text = "Anthropic.COM.  # the API\n\n  claude.ai\nrelay  Gemini.Google.com..\n\
+                    # comment only\nanthropic.com\nrelay\nnot_a_domain\nx.c\n";
+        let (lists, warned) = parse(text);
+        assert_eq!(lists.inspect, list(&["anthropic.com", "claude.ai"]));
+        assert_eq!(lists.relay, list(&["gemini.google.com"]));
+        // "relay" alone is not a relay line: it is an entry, and not a valid domain.
+        assert_eq!(warned, list(&["relay", "not_a_domain", "x.c"]));
+    }
+
+    #[test]
+    fn python_line_breaks_and_whitespace() {
+        let (lists, _) =
+            parse("a.example.com\rb.example.com\x0bc.example.com\u{2028}\x1cd.example.com\x1f");
+        assert_eq!(
+            lists.inspect,
+            list(&[
+                "a.example.com",
+                "b.example.com",
+                "c.example.com",
+                "d.example.com"
+            ])
+        );
+    }
+
+    #[test]
+    fn domain_rx_is_0_6_0s() {
+        for ok in [
+            "ab.cd",
+            "a.example.com",
+            "xn--bcher-kva.example",
+            "a-b.co",
+            "1.2.ab",
+        ] {
+            assert!(valid_domain(ok), "{ok}");
+        }
+        for bad in [
+            "a.b",      // too short (4..=253)
+            "example",  // one label
+            "-a.com",   // label starts with '-'
+            "a-.com",   // label ends with '-'
+            "a..com",   // empty label
+            "a.c0m",    // last label: letters only
+            "a.com.",   // trailing dot (stripped before matching)
+            "a b.com",  // space
+            "ä.com",    // not ASCII
+            "a.com\nb", // newline
+        ] {
+            assert!(!valid_domain(bad), "{bad:?}");
+        }
+        let label63 = "a".repeat(63);
+        assert!(valid_domain(&format!("{label63}.com")));
+        assert!(!valid_domain(&format!("a{label63}.com")));
+    }
+
+    #[test]
+    fn suffix_match_like_0_6_0() {
+        let d = list(&["anthropic.com"]);
+        assert!(host_matches("anthropic.com", &d));
+        assert!(host_matches("api.anthropic.com", &d));
+        assert!(host_matches("API.Anthropic.COM", &d));
+        assert!(host_matches("api.anthropic.com.", &d));
+        assert!(host_matches("api.anthropic.com...", &d));
+        assert!(!host_matches("evilanthropic.com", &d));
+        assert!(!host_matches("anthropic.com.evil.net", &d));
+        assert!(!host_matches("nthropic.com", &d));
+        assert!(!host_matches("", &d));
+        assert!(!host_matches(".", &d));
+        // A leading dot is a subdomain of nothing but still ends in ".anthropic.com".
+        assert!(host_matches(".anthropic.com", &d));
+    }
+
+    #[test]
+    fn none_or_empty_sni_is_never_listed() {
+        let lists = Lists::defaults();
+        assert!(!lists.inspected(None));
+        assert!(!lists.inspected(Some("")));
+        assert!(lists.inspected(Some("claude.ai")));
+        assert!(!lists.relayed(Some("claude.ai")));
+    }
+
+    #[test]
+    fn missing_file_means_default_domains_and_edits_are_reread() {
+        let dir = std::env::temp_dir().join(format!("aidlp-proxy-domains-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("domains.txt");
+        let _ = std::fs::remove_file(&path);
+        let list = DomainList::new(path.clone());
+        assert_eq!(*list.current(), Lists::defaults());
+
+        std::fs::write(&path, "example.org\nrelay relay.test\n").unwrap();
+        let lists = list.current();
+        assert_eq!(lists.inspect, ["example.org"]);
+        assert_eq!(lists.relay, ["relay.test"]);
+
+        std::fs::write(&path, "example.net\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(list.current().inspect, ["example.net"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
