@@ -37,6 +37,15 @@ const ECHO_HEADER: &str = aidlp_scan::pypatterns::ECHO_HEADER;
 /// The most h2 streams a client connection has open at once (mitmproxy's, python-h2's
 /// MAX_CONCURRENT_STREAMS default).
 const MAX_STREAMS: u32 = 100;
+/// An h2 stream's flow-control window: 256 KiB (hyper's default is 1 MiB). Large enough
+/// for uploads at full speed (64 KiB slowed a 14 MB upload past 2 s in a debug build),
+/// small enough that the connection window below stays moderate.
+const STREAM_WINDOW: u32 = 256 << 10;
+/// The connection's window holds every stream's (25 MiB; hyper's default, 1 MiB, is one
+/// stream's): data a stream waiting for scan memory leaves unread holds that stream's share
+/// of the connection window, and never the share the stream whose turn it is needs
+/// (crate::buffers). It is also the most a connection can hold unread.
+const CONNECTION_WINDOW: u32 = MAX_STREAMS * STREAM_WINDOW;
 
 /// One intercepted (or plain-HTTP) connection, as its requests need it.
 #[derive(Debug)]
@@ -71,7 +80,9 @@ where
     builder
         .http2()
         .timer(TokioTimer::new())
-        .max_concurrent_streams(MAX_STREAMS);
+        .max_concurrent_streams(MAX_STREAMS)
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW);
     // h2 only when negotiated: a client without ALPN speaks HTTP/1, as with mitmproxy
     // (no h2 prior knowledge).
     let builder = match conn.alpn.as_deref() {

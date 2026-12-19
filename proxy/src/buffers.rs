@@ -1,4 +1,4 @@
-//! Inspected request bodies, as they are read, under `scan-memory` (final review 2).
+//! Inspected request bodies, as they are read, under `scan-memory` (final review 2, N1).
 //!
 //! An inspected body is read whole before its scan is admitted ([`crate::admission`]), and
 //! nothing bounded how many were read at once: every h2 stream of every connection, any
@@ -8,18 +8,34 @@
 //! - **Reading.** Before it asks for the next frame, a body's reader takes the bytes of the
 //!   one it got. While it cannot, it stops reading, so the client is held back by h2 flow
 //!   control or TCP; nothing is dropped and nothing is refused.
-//! - **Rule.** Bytes are taken when they fit in the budget, and no older reader waits for
-//!   room (first come, first served). A body larger than the whole budget is still read:
-//!   when every byte held belongs to it, it goes on alone. And when every byte held belongs
-//!   to bodies still being read (none waits for its scan, so none will give bytes back),
-//!   the oldest reader goes on past the budget, so readers never wait on each other. Held
-//!   bytes are then at most the budget plus one body, plus the frame each reader holds.
+//! - **Within the budget.** Bytes are taken when they fit in the budget and no older reader
+//!   waits for room (first come, first served).
+//! - **Alone.** A body larger than the whole budget is still read: when every byte held is
+//!   its own, it goes on alone.
+//! - **Turns.** When every byte held belongs to bodies still being read (none waits for its
+//!   scan, so none will give bytes back), one waiting reader at a time has the turn and goes
+//!   on past the budget: the oldest that waits. The turn passes, in arrival order, to the
+//!   next reader that waits once it has been held for [`TURN`] (5 s), or at once when its
+//!   reader is read whole or gone. So no reader depends on any one other: a client that
+//!   trickles its body, or a stream its client stopped sending, holds the turn 5 s at most.
+//!   Past the budget, then, only turn holders read, each for its turn; once a body is read
+//!   whole, everyone waits for room again until scans end.
+//! - **h2.** A stream that waits for room keeps the data it was sent unread, which holds
+//!   that much of its connection's flow-control window. The connection window is sized so
+//!   the streams that wait cannot hold all of it ([`crate::http`]), and the turn holder's
+//!   stream still gets its frames.
 //! - **Release.** A body's bytes are given back when its scan has ended (the
 //!   [`Reservation`] is dropped), or when its request goes away while it is read.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+/// How long a turn lasts once another reader waits for it.
+pub(crate) const TURN: Duration = Duration::from_secs(5);
+/// How often a waiting reader looks again, whatever it was told (turns pass by time).
+const RECHECK: Duration = Duration::from_secs(1);
 
 pub(crate) struct Buffers {
     state: Mutex<State>,
@@ -35,6 +51,10 @@ struct State {
     reading: BTreeMap<u64, Reader>,
     /// Bytes held by bodies read whole (waiting for their scan, or in it).
     read_whole: usize,
+    /// The reader whose turn it is, and since when.
+    turn: Option<(u64, Instant)>,
+    /// How long a turn lasts once another reader waits ([`TURN`]; shorter in unit tests).
+    turn_len: Duration,
 }
 
 #[derive(Default)]
@@ -53,6 +73,10 @@ pub(crate) struct Reservation {
 
 impl Buffers {
     pub(crate) fn new(budget: usize) -> Arc<Buffers> {
+        Buffers::with_turn(budget, TURN)
+    }
+
+    fn with_turn(budget: usize, turn_len: Duration) -> Arc<Buffers> {
         Arc::new(Buffers {
             state: Mutex::new(State {
                 budget,
@@ -60,6 +84,8 @@ impl Buffers {
                 next_id: 0,
                 reading: BTreeMap::new(),
                 read_whole: 0,
+                turn: None,
+                turn_len,
             }),
             changed: Notify::new(),
         })
@@ -97,40 +123,79 @@ impl Buffers {
 }
 
 impl State {
-    /// Whether reader `id` may take `n` more bytes now (the module's rule).
-    fn may_take(&self, id: u64, n: usize) -> bool {
+    /// Whether reader `id` (marked waiting) may take `n` more bytes now (the module's
+    /// rule), and whether the turn moved meanwhile.
+    fn may_take(&mut self, id: u64, n: usize, now: Instant) -> (bool, bool) {
         let own = self.reading.get(&id).map_or(0, |r| r.held);
         if self.held - own == 0 {
-            return true;
+            return (true, false);
         }
         let older_waits = self.reading.range(..id).any(|(_, r)| r.waiting);
         if !older_waits && self.held.saturating_add(n) <= self.budget {
-            return true;
+            return (true, false);
         }
-        self.read_whole == 0 && self.reading.keys().next() == Some(&id)
+        if self.read_whole != 0 {
+            return (false, false);
+        }
+        let moved = self.pass_turn(now);
+        (self.turn.is_some_and(|(t, _)| t == id), moved)
+    }
+
+    /// Gives the turn to the oldest waiting reader when nobody holds it (or its reader is
+    /// done), and passes it on to the next waiting reader in arrival order once it has been
+    /// held for TURN. Whether it moved.
+    fn pass_turn(&mut self, now: Instant) -> bool {
+        let waits = |(id, r): (&u64, &Reader)| r.waiting.then_some(*id);
+        let next = match self.turn {
+            Some((t, since)) if self.reading.contains_key(&t) => {
+                if now.duration_since(since) < self.turn_len {
+                    return false;
+                }
+                self.reading
+                    .range(t + 1..)
+                    .find_map(waits)
+                    .or_else(|| self.reading.range(..t).find_map(waits))
+            }
+            _ => self.reading.iter().find_map(waits),
+        };
+        match next {
+            Some(id) => {
+                self.turn = Some((id, now));
+                true
+            }
+            None => false,
+        }
     }
 }
 
 impl Reservation {
     /// Waits until `n` more bytes may be held, then holds them.
     pub(crate) async fn take(&mut self, n: usize) {
-        // Marks the reader as waiting while this runs, also when it is cancelled.
+        // Marks the reader as waiting while this runs, also when it is cancelled; when it
+        // stops waiting, the readers behind it are told (an older reader that waits holds
+        // them back).
         struct Waiting<'a>(&'a Buffers, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
                 if let Some(r) = self.0.lock().reading.get_mut(&self.1) {
                     r.waiting = false;
                 }
+                self.0.changed.notify_waiters();
             }
         }
         let _waiting = Waiting(&self.buffers, self.id);
+        let recheck = RECHECK.min(self.buffers.lock().turn_len / 2);
         loop {
             let changed = self.buffers.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
+            let moved = {
                 let mut st = self.buffers.lock();
-                if st.may_take(self.id, n) {
+                if let Some(r) = st.reading.get_mut(&self.id) {
+                    r.waiting = true;
+                }
+                let (ok, moved) = st.may_take(self.id, n, Instant::now());
+                if ok {
                     st.held += n;
                     if let Some(r) = st.reading.get_mut(&self.id) {
                         r.held += n;
@@ -138,11 +203,15 @@ impl Reservation {
                     self.held += n;
                     return;
                 }
-                if let Some(r) = st.reading.get_mut(&self.id) {
-                    r.waiting = true;
-                }
+                moved
+            };
+            if moved {
+                self.buffers.changed.notify_waiters();
             }
-            changed.await;
+            tokio::select! {
+                () = &mut changed => {}
+                () = tokio::time::sleep(recheck) => {}
+            }
         }
     }
 
@@ -177,7 +246,6 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     const MB: usize = 1 << 20;
 
@@ -217,23 +285,30 @@ mod tests {
         next.take(MB).await;
     }
 
-    #[tokio::test]
-    async fn readers_holding_the_whole_budget_never_wait_on_each_other() {
-        let b = Buffers::new(10 * MB);
+    /// The budget full of part-read bodies: the first reader that waits gets the turn and
+    /// goes on past the budget; another that waits gets it once the turn has lasted its
+    /// time, whether or not its holder still reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turns_pass_on_when_the_budget_is_full_of_part_read_bodies() {
+        let turn = Duration::from_millis(300);
+        let b = Buffers::with_turn(10 * MB, turn);
         let mut old = b.reader();
         let mut young = b.reader();
         old.take(5 * MB).await;
         young.take(5 * MB).await;
-        assert!(blocked(&mut young, MB).await, "the younger one waits");
-        // Nobody waits for a scan, so the oldest reader goes on past the budget.
-        old.take(MB).await;
-        old.read_whole();
+        // The young one waits first: its turn.
+        young.take(MB).await;
+        assert!(blocked(&mut old, MB).await, "not its turn");
+        // The holder stops asking (a trickling client); the old one gets the turn later.
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), old.take(MB))
+            .await
+            .expect("the turn passed on");
+        assert!(started.elapsed() >= turn / 2, "{:?}", started.elapsed());
         assert!(
             blocked(&mut young, MB).await,
-            "until the old body's scan ends"
+            "the turn is the old one's now"
         );
-        drop(old);
-        young.take(MB).await;
     }
 
     #[tokio::test]
@@ -262,11 +337,40 @@ mod tests {
         drop(old);
     }
 
+    /// An older reader that stops waiting wakes the younger one it held back, at once
+    /// rather than at its next look (N2).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_stops_waiting_wakes_the_ones_behind() {
+        let b = Buffers::with_turn(10 * MB, Duration::from_secs(10));
+        let mut holder = b.reader();
+        holder.take(8 * MB).await;
+        holder.read_whole();
+        let mut old = b.reader();
+        let mut young = b.reader();
+        let young_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            young.take(MB).await;
+            young
+        });
+        // The old one waits 200 ms for room it does not get, then stops waiting (its
+        // reservation stays).
+        let waited = tokio::time::timeout(Duration::from_millis(200), old.take(4 * MB)).await;
+        assert!(waited.is_err());
+        assert!(!young_task.is_finished(), "an older one waited");
+        let young = tokio::time::timeout(Duration::from_millis(300), young_task)
+            .await
+            .expect("woken when the older one stopped waiting")
+            .unwrap();
+        assert_eq!(b.held(), 9 * MB);
+        drop((young, old, holder));
+    }
+
     #[tokio::test]
     async fn a_reader_that_goes_away_gives_its_bytes_back() {
         let b = Buffers::new(10 * MB);
         let mut gone = b.reader();
         gone.take(10 * MB).await;
+        gone.read_whole();
         let mut other = b.reader();
         assert!(blocked(&mut other, MB).await);
         drop(gone);

@@ -236,6 +236,31 @@ mod harness {
 
         /// A connection through `child` to the upstream, as `api.anthropic.com`.
         pub async fn connect(&self, child: &Child, h2: bool) -> Result<Sender, String> {
+            let tls = self.tls(child, h2).await?;
+            let io = TokioIo::new(tls);
+            Ok(if h2 {
+                let (sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                tokio::spawn(conn);
+                Sender::H2(sender)
+            } else {
+                let (sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::spawn(conn);
+                Sender::H1(tokio::sync::Mutex::new(sender))
+            })
+        }
+
+        /// A TLS connection through `child` to the upstream, as `api.anthropic.com`,
+        /// offering h2 or HTTP/1.1.
+        pub async fn tls(
+            &self,
+            child: &Child,
+            h2: bool,
+        ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
             let mut tcp = tokio::net::TcpStream::connect(child.addr)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -264,25 +289,10 @@ mod harness {
                 true => b"h2".to_vec(),
                 false => b"http/1.1".to_vec(),
             }];
-            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            tokio_rustls::TlsConnector::from(Arc::new(config))
                 .connect(ServerName::try_from(HOST).unwrap(), tcp)
                 .await
-                .map_err(|e| format!("TLS: {e}"))?;
-            let io = TokioIo::new(tls);
-            Ok(if h2 {
-                let (sender, conn) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                tokio::spawn(conn);
-                Sender::H2(sender)
-            } else {
-                let (sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                tokio::spawn(conn);
-                Sender::H1(tokio::sync::Mutex::new(sender))
-            })
+                .map_err(|e| format!("TLS: {e}"))
         }
     }
 
@@ -1108,6 +1118,107 @@ mod paths {
             "RSS grew by {} MB while the uploads waited: they were read all at once",
             grew >> 20
         );
+    }
+
+    /// How long the uploads of the two tests below may take, all of them: about a minute
+    /// each in a debug build, run alone; under the 600 s idle bound, so a stall fails here.
+    const UPLOADS_BOUND: Duration = Duration::from_secs(420);
+
+    /// Sends `body` to `/<name>-<i>` on each sender at once; every upload must be answered
+    /// 200 within UPLOADS_BOUND, and arrive once, redacted (`key` gone, a marker in).
+    async fn uploads_arrive_redacted(
+        w: &World,
+        child: &Child,
+        senders: Vec<std::sync::Arc<Sender>>,
+        name: &str,
+        body: hyper::body::Bytes,
+        key: &str,
+    ) {
+        let mut sends = Vec::new();
+        for (i, sender) in senders.into_iter().enumerate() {
+            let (path, body) = (format!("/{name}-{i}"), body.clone());
+            sends.push(tokio::spawn(async move {
+                sender.send_bytes(&path, body, &[]).await
+            }));
+        }
+        let n = sends.len();
+        let all = tokio::time::timeout(UPLOADS_BOUND, async {
+            let mut out = Vec::new();
+            for s in sends {
+                out.push(s.await.unwrap());
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the uploads did not all finish in {UPLOADS_BOUND:?}"));
+        for (i, sent) in all.into_iter().enumerate() {
+            let (status, _) = sent.unwrap_or_else(|e| panic!("upload {i}: {e}"));
+            assert_eq!(status, 200, "upload {i}: {}", child.log());
+        }
+        let got = w.upstream.requests();
+        for i in 0..n {
+            let path = format!("/{name}-{i}");
+            let mine: Vec<_> = got.iter().filter(|r| r.path == path).collect();
+            assert_eq!(mine.len(), 1, "{path}");
+            assert!(
+                !contains(&mine[0].body, key.as_bytes()),
+                "{path}: the key left"
+            );
+            assert!(contains(&mine[0].body, &marker()), "{path}: no marker");
+        }
+    }
+
+    /// Four 40 MB uploads multiplexed on one h2 connection, under scan-memory 64M: they fill
+    /// the budget part-read. The reader whose turn it is must still get its frames: the
+    /// streams that wait for room must not hold the connection's whole flow-control window.
+    /// (Before, they did: all four stalled at about 17 MB, and failed after 600 s.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn four_large_uploads_on_one_h2_connection_finish() {
+        let w = World::new("h2-four", "scan-memory = 64M\n");
+        let child = w.proxy(&[]);
+        let key = aws_key();
+        let body = hyper::body::Bytes::from(big_body(&key, 40));
+        let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
+        let senders = vec![sender; 4];
+        uploads_arrive_redacted(&w, &child, senders, "h2-four", body, &key).await;
+    }
+
+    /// A client trickling its body at 2 KB/s comes first, then three 40 MB uploads on other
+    /// connections fill scan-memory 64M part-read. Their reading must not hinge on the
+    /// trickler: turns pass on. (Before, only the oldest reader, the trickler, could go on,
+    /// and the three stalled.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trickling_upload_does_not_hold_up_the_others() {
+        use tokio::io::AsyncWriteExt;
+        let w = World::new("trickle", "scan-memory = 64M\n");
+        let child = w.proxy(&[]);
+        let mut slow = w.tls(&child, false).await.unwrap();
+        let trickle = tokio::spawn(async move {
+            let head = format!(
+                "POST /trickle HTTP/1.1\r\nhost: {HOST}\r\ncontent-type: application/json\r\n\
+                 content-length: 10000000\r\n\r\n"
+            );
+            slow.write_all(head.as_bytes()).await.unwrap();
+            let chunk = vec![b'a'; 2048];
+            loop {
+                if slow.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                let _ = slow.flush().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let key = aws_key();
+        let body = hyper::body::Bytes::from(big_body(&key, 40));
+        let mut senders = Vec::new();
+        for i in 0..3 {
+            senders.push(std::sync::Arc::new(
+                w.connect(&child, i % 2 == 0).await.unwrap(),
+            ));
+        }
+        uploads_arrive_redacted(&w, &child, senders, "big", body, &key).await;
+        trickle.abort();
     }
 
     /// A small gzip body that decodes past the decoding limit (scan-memory 64M: 12 MiB) is
