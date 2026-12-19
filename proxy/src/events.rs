@@ -3,12 +3,12 @@
 //!
 //! The line is `json.dumps(event)` of 0.6.0: keys in its order, `", "` and `": "` between
 //! items, non-ASCII escaped. Fields, in order: `time` (milliseconds since the epoch),
-//! `action` (`redacted` or `allowed`), `host` (at most 253 characters), `method` (10),
+//! `action` (`redacted`, `allowed`, `rejected` or `refused`), `host` (at most 253 characters), `method` (10),
 //! `path` (without its query, 200), `bytes` (the decoded body's length), then, only when
 //! there is something to say: `notes` (at most 20, 200 characters each), `rules` (rule name
-//! to count, never a value), `test` (`true` on an echo request) and `attachments` (at most
+//! to count, never a value), `reason` (certificate refusals), `test` (`true` on an echo request) and `attachments` (at most
 //! 50), and last `port` (the sending port, for the installer's account only). `id` (the
-//! stored copy) comes after `bytes`. Not written here: `reason` (certificate refusals).
+//! stored copy) comes after `bytes`.
 //!
 //! A line never holds a value from the request: the notes are the engine's, which name
 //! rules and counts, and the rules are rule names.
@@ -25,7 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What one event says (0.6.0's `record_event` arguments).
 pub(crate) struct Event<'a> {
-    /// `redacted` or `allowed`.
+    /// `redacted`, `allowed`, `rejected` (a refused certificate) or `refused` (a request the
+    /// proxy itself refused; no 0.6.0 action, which `ai-dlp stats` and the widget skip).
     pub action: &'static str,
     pub host: &'a str,
     pub method: &'a str,
@@ -35,6 +36,8 @@ pub(crate) struct Event<'a> {
     /// Surrogatepass text, in the engine's order.
     pub notes: &'a [Vec<u8>],
     pub counts: &'a Counts,
+    /// Why a certificate was refused (`reason`, at most 200 characters); `rejected` only.
+    pub reason: Option<&'a str>,
     /// The request asked for the echo answer.
     pub test: bool,
     pub attachments: &'a [Attachment],
@@ -130,6 +133,10 @@ fn line(e: &Event, time: u128) -> Vec<u8> {
             out.extend_from_slice(format!(": {n}").as_bytes());
         }
         out.push(b'}');
+    }
+    if let Some(reason) = e.reason.filter(|r| !r.is_empty()) {
+        out.extend_from_slice(b", \"reason\": ");
+        string(&mut out, reason.as_bytes(), 200);
     }
     if e.test {
         out.extend_from_slice(b", \"test\": true");
@@ -235,6 +242,7 @@ mod tests {
             size: 42,
             notes,
             counts,
+            reason: None,
             test: false,
             attachments: &[],
             id: None,
@@ -307,6 +315,53 @@ mod tests {
         assert!(
             !got.contains("\"id\"") && !got.contains("\"port\""),
             "{got}"
+        );
+    }
+
+    /// A certificate refusal (0.6.0's `record_event("rejected", host, "", "TLS", reason=,
+    /// notes=, client_port=)`): `reason` after `rules` and before `test`, cut at 200
+    /// characters; `port` last; neither when empty.
+    #[test]
+    fn a_rejected_event_has_its_reason_and_port_in_0_6_0s_order() {
+        let counts = Counts::new();
+        let notes = vec![b"the app refused it".to_vec()];
+        let reason = "r".repeat(300);
+        let mut e = event(&counts, &notes);
+        e.action = "rejected";
+        e.method = "TLS";
+        e.path = "";
+        e.size = 0;
+        e.reason = Some(&reason);
+        e.port = Some(41000);
+        assert_eq!(
+            String::from_utf8(line(&e, 7)).unwrap(),
+            format!(
+                "{{\"time\": 7, \"action\": \"rejected\", \"host\": \"api.anthropic.com\", \
+                 \"method\": \"TLS\", \"path\": \"\", \"bytes\": 0, \"notes\": \
+                 [\"the app refused it\"], \"reason\": \"{}\", \"port\": 41000}}\n",
+                "r".repeat(200)
+            )
+        );
+        e.reason = Some("");
+        e.port = None;
+        let got = String::from_utf8(line(&e, 7)).unwrap();
+        assert!(!got.contains("reason") && !got.contains("port"), "{got}");
+    }
+
+    /// A request the proxy refused: `refused`, the request's method and path, bytes 0, one
+    /// note, no rules (R-2.17).
+    #[test]
+    fn a_refused_event_has_one_note_and_no_counts() {
+        let counts = Counts::new();
+        let notes = vec![b"refused by ai-dlp (501): nothing was sent".to_vec()];
+        let mut e = event(&counts, &notes);
+        e.action = "refused";
+        e.size = 0;
+        assert_eq!(
+            String::from_utf8(line(&e, 3)).unwrap(),
+            "{\"time\": 3, \"action\": \"refused\", \"host\": \"api.anthropic.com\", \
+             \"method\": \"POST\", \"path\": \"/v1/messages\", \"bytes\": 0, \"notes\": \
+             [\"refused by ai-dlp (501): nothing was sent\"]}\n"
         );
     }
 

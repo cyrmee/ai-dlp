@@ -154,6 +154,18 @@ async fn forward(
                 "ai-dlp: refusing a request on a connection to {}: {why}",
                 conn.server_name
             ));
+            // The event names the connection's server name: the request's own host is what
+            // was refused.
+            let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+            refused(
+                shared,
+                conn,
+                &conn.server_name,
+                &method,
+                &path,
+                scan::REFUSED_HOST,
+            )
+            .await;
             return text(StatusCode::BAD_REQUEST, &format!("ai-dlp: refused: {why}"));
         }
     };
@@ -183,6 +195,28 @@ async fn forward(
     send(req, conn, shared, activity, None, ws).await
 }
 
+/// The `refused` event of a request the proxy refused itself (ruling R-2.17): who sent it
+/// is named by `port` for the installer's account only, as any event (0.6.0's `_may_store`).
+async fn refused(
+    shared: &Arc<Shared>,
+    conn: &Conn,
+    host: &str,
+    method: &str,
+    path: &str,
+    note: &'static str,
+) {
+    let port = match conn.peer {
+        Some(peer) if shared.accounts.may_store(conn).await => Some(peer.port()),
+        _ => None,
+    };
+    let scanner = shared.scanner.clone();
+    let (host, method, path) = (host.to_string(), method.to_string(), path.to_string());
+    let _ = tokio::task::spawn_blocking(move || {
+        scanner.record_refusal(&host, &method, &path, note, port);
+    })
+    .await;
+}
+
 /// An inspected request: its whole body is read, then decoded, scanned and re-encoded
 /// ([`scan::Scanner::inspect`]). The upstream sees nothing of it before the scan has
 /// answered, and nothing at all when the scan does not answer. A WebSocket handshake is
@@ -209,6 +243,15 @@ async fn inspect(
              not sent",
             String::from_utf8_lossy(&te)
         ));
+        refused(
+            shared,
+            conn,
+            &host,
+            parts.method.as_str(),
+            path,
+            scan::REFUSED_TRANSFER_ENCODING,
+        )
+        .await;
         return text(
             StatusCode::NOT_IMPLEMENTED,
             "ai-dlp: a transfer-encoding other than chunked cannot be inspected; the request \
@@ -224,6 +267,15 @@ async fn inspect(
             log::line(format_args!(
                 "ai-dlp: {place}: the request body did not arrive whole ({e}); not sent"
             ));
+            refused(
+                shared,
+                conn,
+                &host,
+                parts.method.as_str(),
+                path,
+                scan::REFUSED_BODY,
+            )
+            .await;
             return text(
                 StatusCode::BAD_REQUEST,
                 "ai-dlp: the request body did not arrive whole; it was not sent",

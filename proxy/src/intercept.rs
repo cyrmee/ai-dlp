@@ -12,6 +12,7 @@ use crate::http::{self, Conn};
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watched};
 use crate::listen::Destination;
 use crate::log;
+use crate::refusal::{self, Stage as RefusalStage};
 use rustls::ServerConfig;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -46,6 +47,7 @@ pub(crate) async fn intercept<C>(
     // The account behind the connection, looked up from now on (crate::account).
     let uid = shared.accounts.start(peer, &dest);
     let no_sni = sni.is_none();
+    let hello_sni = sni.clone();
     let name = sni.unwrap_or_else(|| dest.host.clone());
     let Some(ca) = shared.ca.clone() else {
         log::line(format_args!(
@@ -69,16 +71,42 @@ pub(crate) async fn intercept<C>(
     let activity = Arc::new(Activity::new());
     let io = Watched::new(Prefixed::new(already_read, conn), activity.clone());
     let handshake = async {
-        let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
-        let config = server_config(&shared, leaf, start.client_hello())?;
-        start.into_stream(Arc::new(config)).await
+        let start = LazyConfigAcceptor::new(Acceptor::default(), io)
+            .await
+            .map_err(|e| (Stage::Hello, e))?;
+        let config =
+            server_config(&shared, leaf, start.client_hello()).map_err(|e| (Stage::Setup, e))?;
+        start
+            .into_stream(Arc::new(config))
+            .await
+            .map_err(|e| (Stage::Handshake, e))
     };
     let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(tls)) => tls,
-        // A client that refuses the certificate or goes away: nothing was sent. Recording
-        // refusals comes later (spec, Proxy item 6).
-        Ok(Err(_)) | Err(_) => return,
+        // A client that refuses the certificate or goes away: nothing was sent. Real
+        // refusals, and hang-ups that keep happening, are recorded (crate::refusal).
+        Ok(Err((stage, e))) => {
+            if let Some(stage) = stage.refusal_stage() {
+                let flight = activity.wrote();
+                let at = Failing {
+                    shared: &shared,
+                    host: hello_sni.as_deref(),
+                    dest: &name,
+                    uid: &uid,
+                    peer,
+                    to: &dest,
+                };
+                at.record(&e, stage, flight).await;
+            }
+            return;
+        }
+        // The client never finished: it neither refused nor left (nothing to record).
+        Err(_) => return,
     };
+    // A handshake for this host worked: earlier hang-ups were not a refused certificate.
+    if let Some(host) = &hello_sni {
+        shared.refusals.established(host);
+    }
     let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     let conn = Arc::new(Conn {
         dest,
@@ -92,6 +120,88 @@ pub(crate) async fn intercept<C>(
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
+}
+
+/// Where a handshake failed (see [`RefusalStage`]): `Setup` is the proxy's own failure,
+/// which says nothing about the client.
+enum Stage {
+    Hello,
+    Setup,
+    Handshake,
+}
+
+impl Stage {
+    fn refusal_stage(&self) -> Option<RefusalStage> {
+        match self {
+            Stage::Hello => Some(RefusalStage::Hello),
+            Stage::Handshake => Some(RefusalStage::Handshake),
+            Stage::Setup => None,
+        }
+    }
+}
+
+/// A failed client handshake, and what is needed to record it as 0.6.0's `tls_failed_client`
+/// does.
+struct Failing<'a> {
+    shared: &'a Arc<Shared>,
+    /// The client's server name, as sent.
+    host: Option<&'a str>,
+    /// What mitmproxy names: the server name, else the destination.
+    dest: &'a str,
+    uid: &'a Arc<crate::account::UidCell>,
+    peer: Option<SocketAddr>,
+    to: &'a Destination,
+}
+
+impl Failing<'_> {
+    /// Logs the failure as mitmproxy does (a hang-up as `The client disconnected during the
+    /// handshake...`, once for each, counted or not: tests/e2e/README.md "Log contracts"),
+    /// then records a refusal if it is one that counts.
+    async fn record(&self, err: &std::io::Error, stage: RefusalStage, flight: bool) {
+        let failure = refusal::failure(err, stage, flight, self.dest);
+        if let Some(line) = &failure.log {
+            log::line(format_args!("{line}"));
+        }
+        let host = self.host.unwrap_or("").to_lowercase();
+        let host = host.trim_end_matches('.');
+        if host.is_empty() || !self.shared.domains.current().await.inspected(Some(host)) {
+            return;
+        }
+        let Some(kind) = refusal::refusal_kind(&failure.error) else {
+            return;
+        };
+        let Some(reason) =
+            self.shared
+                .refusals
+                .failed(host, kind, &failure.error, std::time::Instant::now())
+        else {
+            return;
+        };
+        log::line(format_args!(
+            "ai-dlp: an app refused the certificate for {host} ({}): it pins certificates or \
+             does not trust the ai-dlp CA",
+            match reason.is_empty() {
+                true => "no reason given",
+                false => &reason,
+            }
+        ));
+        // The port lets the widget name the app, for the installer's own account only.
+        let own = match self.peer {
+            Some(peer) => {
+                let uid = self
+                    .shared
+                    .accounts
+                    .uid_in_cell(self.uid, self.peer, self.to)
+                    .await;
+                self.shared.accounts.installer(uid).map(|_| peer.port())
+            }
+            None => None,
+        };
+        let scanner = self.shared.scanner.clone();
+        let host = host.to_string();
+        let _ =
+            tokio::task::spawn_blocking(move || scanner.record_rejected(&host, &reason, own)).await;
+    }
 }
 
 /// Serves a plain-HTTP connection headed for `dest` (its first bytes, already read, are

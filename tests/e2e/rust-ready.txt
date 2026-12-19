@@ -95,9 +95,12 @@ ws_binary_frame_is_passed_and_flagged
 ws_binary_frame_with_key_is_redacted
 ws_server_frame_is_not_scanned
 
+# Phase 3, Task 6: certificate refusals (a TLS alert, or three hang-ups in two minutes)
+# are recorded as `rejected` events.
+refused_certificate_is_recorded_and_nothing_sent
+three_hangups_in_two_minutes_count_as_refusal
+
 # Still skipped on rust (every test not listed here), each with the phase that brings it:
-# - phase 3: refused_certificate_is_recorded_and_nothing_sent,
-#   three_hangups_in_two_minutes_count_as_refusal (refusal events).
 # - phase 3: image_with_secret_is_removed_when_tesseract_present (image OCR in the scan
 #   hook; the upstream still gets the image).
 # - phase 4: allow_writes_the_fingerprints_the_proxy_uses,

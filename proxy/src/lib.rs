@@ -34,6 +34,7 @@ mod looselog;
 mod lru;
 pub mod passthrough;
 mod pytext;
+mod refusal;
 mod reveal;
 mod scan;
 pub mod stats;
@@ -76,6 +77,8 @@ pub(crate) struct Shared {
     pub places: Arc<tokio::sync::Semaphore>,
     /// Which account sent a request, and whose are stored.
     pub accounts: Arc<account::Accounts>,
+    /// Hang-ups and refused certificates, by host (crate::refusal).
+    pub refusals: refusal::Refusals,
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
@@ -190,6 +193,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         scanner,
         places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
         accounts: Arc::new(account::Accounts::new(&config)),
+        refusals: refusal::Refusals::default(),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;

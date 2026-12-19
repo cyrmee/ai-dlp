@@ -14,6 +14,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -24,11 +25,16 @@ pub use crate::passthrough::IDLE_TIMEOUT;
 
 /// When something last happened.
 #[derive(Debug)]
-pub(crate) struct Activity(Mutex<Instant>);
+pub(crate) struct Activity(Mutex<Instant>, AtomicBool);
 
 impl Activity {
     pub(crate) fn new() -> Activity {
-        Activity(Mutex::new(Instant::now()))
+        Activity(Mutex::new(Instant::now()), AtomicBool::new(false))
+    }
+
+    /// Whether a write has gone out on the connection (the TLS handshake's first flight).
+    pub(crate) fn wrote(&self) -> bool {
+        self.1.load(Ordering::SeqCst)
     }
 
     pub(crate) fn touch(&self) {
@@ -97,6 +103,7 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for Watched<C> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
         if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+            this.activity.1.store(true, Ordering::SeqCst);
             this.activity.touch();
         }
         poll
@@ -110,6 +117,7 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for Watched<C> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+            this.activity.1.store(true, Ordering::SeqCst);
             this.activity.touch();
         }
         poll

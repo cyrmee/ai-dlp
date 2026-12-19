@@ -259,7 +259,7 @@ impl hyper::body::Body for ChannelBody {
 
 /// A proxy on a free loopback port, in this process, with its CA in a scratch confdir,
 /// DOMAINS_TXT as its domains, and the upstream CA trusted upstream.
-fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
+fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, PathBuf) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir: PathBuf = [
         env!("CARGO_TARGET_TMPDIR"),
@@ -288,9 +288,12 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
             // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
             "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
             "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
+            // Its events: never the host's /var/log/ai-dlp.
+            "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
             _ => None,
         }
     };
+    let events_dir = dir.clone();
     let mut config = Config::from_vars(dir, vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
     let addr = {
@@ -320,7 +323,7 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
         assert!(Instant::now() < until, "the proxy did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    addr
+    (addr, events_dir)
 }
 
 /// What the client got.
@@ -474,22 +477,54 @@ struct World {
     upstream_ca: TestCa,
     upstream: Upstream,
     proxy: SocketAddr,
+    /// The proxy's scratch folder (its events.jsonl).
+    dir: PathBuf,
 }
 
 fn world() -> World {
     let ca = TestCa::new(CA_CN, &CA_DOMAINS);
     let upstream_ca = TestCa::new(UPSTREAM_CN, &[]);
     let upstream = Upstream::start(&upstream_ca);
-    let proxy = start_proxy(&ca, &upstream_ca);
+    let (proxy, dir) = start_proxy(&ca, &upstream_ca);
     World {
         ca,
         upstream_ca,
         upstream,
         proxy,
+        dir,
     }
 }
 
 impl World {
+    /// The events written so far, as lines without their `time`.
+    fn events(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let (_, rest) = l.split_once(", \"action\"").expect("an event line");
+                format!("{{\"action\"{rest}")
+            })
+            .collect()
+    }
+
+    /// The events with this `action`, once there are `n` of them (up to 10 s).
+    async fn events_of(&self, action: &str, n: usize) -> Vec<String> {
+        let want = format!("{{\"action\": \"{action}\", ");
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found: Vec<_> = self
+                .events()
+                .into_iter()
+                .filter(|e| e.starts_with(&want))
+                .collect();
+            if found.len() >= n || Instant::now() > until {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// A request trusting only the proxy's CA.
     async fn send(
         &self,
@@ -1436,4 +1471,252 @@ async fn ech_with_an_outer_name_to_a_learned_address_inspects_every_request() {
     assert_eq!(seen.len(), 1);
     assert!(!contains(&seen[0].body, key.as_bytes()), "the key left");
     assert!(contains(&seen[0].body, b"[REDACTED:"));
+}
+
+// ---- certificate refusals and refused requests (phase 3, task 6) ----
+
+/// Trusting only the upstream's CA, the client refuses the proxy's certificate with an alert
+/// (unknown ca): a `rejected` event, the 0.6.0 one, and nothing reaches the upstream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_certificate_is_recorded_once_per_host() {
+    let w = world();
+    let roots = [w.upstream_ca.der()];
+    let refuse = |sni: &'static str| {
+        send(
+            w.proxy,
+            w.upstream.addr,
+            sni,
+            &roots,
+            false,
+            sni,
+            "/json",
+            b"{}",
+        )
+    };
+    assert!(refuse("api.anthropic.com").await.is_err());
+    let events = w.events_of("rejected", 1).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let e = &events[0];
+    // 0.6.0's `record_event("rejected", host, "", "TLS", reason=, notes=)`.
+    assert!(
+        e.starts_with(
+            "{\"action\": \"rejected\", \"host\": \"api.anthropic.com\", \"method\": \"TLS\", \
+             \"path\": \"\", \"bytes\": 0, \"notes\": [\"the app refused ai-dlp's certificate (it \
+             pins certificates or does not trust the CA); nothing was sent\"], \"reason\": \
+             \"The client does not trust the proxy's certificate for api.anthropic.com ("
+        ),
+        "{e}"
+    );
+    assert!(e.ends_with(")\"}"), "no port in this tier: {e}");
+    // The app retries in a loop: one event per host per REJECTED_EVERY.
+    for _ in 0..3 {
+        assert!(refuse("api.anthropic.com").await.is_err());
+    }
+    // A subdomain is its own host.
+    assert!(refuse("eu.api.anthropic.com").await.is_err());
+    let events = w.events_of("rejected", 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events_now = w.events_of("rejected", 3).await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events_now.len(), 2, "{events_now:?}");
+    assert!(events_now[1].contains("\"host\": \"eu.api.anthropic.com\""));
+    // A relayed host is not a listed one: its refusal is nobody's business here.
+    assert!(refuse("relay.test").await.is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.events_of("rejected", 3).await.len(), 2);
+    assert!(w.upstream.requests().is_empty());
+}
+
+/// CONNECT, a ClientHello, the wait for the proxy's first flight, then a clean close with
+/// no alert.
+fn hang_up(w: &World, sni: &str) {
+    let mut tcp = TcpStream::connect(w.proxy).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(tcp, "CONNECT {} HTTP/1.1\r\n\r\n", w.upstream.addr).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let name = ServerName::try_from(sni.to_string()).unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let mut hello = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut hello).unwrap();
+    }
+    tcp.write_all(&hello).unwrap();
+    // The first flight is out: the certificate the app now "dislikes".
+    tcp.read_exact(&mut byte).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut sink = [0u8; 4096];
+    while matches!(tcp.read(&mut sink), Ok(n) if n > 0) {}
+    tcp.shutdown(std::net::Shutdown::Write).unwrap();
+}
+
+/// Three hang-ups for a host in two minutes, with no handshake that worked in between,
+/// are a refusal; fewer are not, and a handshake that works starts the count again.
+#[tokio::test(flavor = "multi_thread")]
+async fn three_hangups_in_a_row_are_a_refusal_and_a_good_handshake_clears_the_count() {
+    let w = world();
+    let sni = "api.anthropic.com";
+    for _ in 0..2 {
+        hang_up(&w, sni);
+    }
+    // A handshake that works (a whole request) clears them.
+    let got = w.send(sni, false, sni, "/json", b"{}").await.unwrap();
+    assert_eq!(got.status, 200);
+    for _ in 0..2 {
+        hang_up(&w, sni);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        w.events().iter().all(|e| !e.contains("rejected")),
+        "{:?}",
+        w.events()
+    );
+    hang_up(&w, sni);
+    let events = w.events_of("rejected", 1).await;
+    assert_eq!(events.len(), 1, "{:?}", w.events());
+    assert!(
+        events[0].contains(
+            "\"method\": \"TLS\", \"path\": \"\", \"bytes\": 0, \"notes\": [\"the app refused \
+             ai-dlp's certificate (it pins certificates or does not trust the CA); nothing was \
+             sent\"], \"reason\": \"the app hung up during the handshake 3 times in a row\"}"
+        ),
+        "{}",
+        events[0]
+    );
+    // The upstream saw the one request that worked, nothing else.
+    assert_eq!(w.upstream.requests().len(), 1);
+}
+
+/// An app that leaves before it sees the certificate (a close with the hello unanswered), a
+/// hello that cannot be parsed, and a TLS version the proxy does not speak are not refusals.
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_before_the_certificate_is_not_a_refusal() {
+    let w = world();
+    for _ in 0..5 {
+        // A hello cut short, then gone: the proxy never answers it.
+        let mut tcp = TcpStream::connect(w.proxy).unwrap();
+        write!(tcp, "CONNECT {} HTTP/1.1\r\n\r\n", w.upstream.addr).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tcp.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        tcp.write_all(&[0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00])
+            .unwrap();
+        drop(tcp);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(w.events().is_empty(), "{:?}", w.events());
+}
+
+/// R-2.17, revisited: a request the Rust proxy refuses on its own (400, 415, 501) leaves a
+/// `refused` event (an action 0.6.0's `ai-dlp stats` and the widget skip), with the fixed
+/// note and never a value from the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_the_proxy_refuses_leave_a_refused_event() {
+    let w = world();
+    let key = aws_key();
+    let body = message_with(&format!("key {key} here"));
+    // 415: bz2.
+    let got = send_with(
+        w.proxy,
+        w.upstream.addr,
+        "api.anthropic.com",
+        &[w.ca.der()],
+        false,
+        "api.anthropic.com",
+        "/bz2?q=secret-query",
+        &body,
+        &[("content-encoding", "bz2")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 415);
+    // 400: a body that does not decode under its content-encoding.
+    let got = send_with(
+        w.proxy,
+        w.upstream.addr,
+        "api.anthropic.com",
+        &[w.ca.der()],
+        false,
+        "api.anthropic.com",
+        "/gz",
+        b"this is not gzip",
+        &[("content-encoding", "gzip")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 400);
+    // 501 and 400 (two Host headers), by hand.
+    for (head, status) in [
+        (
+            "POST /te HTTP/1.1\r\nHost: api.anthropic.com\r\nTransfer-Encoding: gzip, chunked\r\n",
+            "501",
+        ),
+        (
+            "POST /host HTTP/1.1\r\nHost: api.anthropic.com\r\nHost: evil.test\r\nContent-Length: 0\r\n",
+            "400",
+        ),
+    ] {
+        let mut tls =
+            tls_without_alpn(w.proxy, w.upstream.addr, "api.anthropic.com", &[w.ca.der()]).await;
+        let req = match status {
+            "501" => format!("{head}Connection: close\r\n\r\n0\r\n\r\n"),
+            _ => format!("{head}Connection: close\r\n\r\n"),
+        };
+        tls.write_all(req.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut reply)).await;
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+    }
+    let events = w.events_of("refused", 4).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    let line = |path: &str, note: &str| {
+        format!(
+            "{{\"action\": \"refused\", \"host\": \"api.anthropic.com\", \"method\": \"POST\", \
+             \"path\": \"{path}\", \"bytes\": 0, \"notes\": [\"{note}\"]}}"
+        )
+    };
+    let want = [
+        line(
+            "/bz2",
+            "refused by ai-dlp (415): a bz2 or compress content-encoding cannot be inspected; \
+             nothing was sent",
+        ),
+        line(
+            "/gz",
+            "refused by ai-dlp (400): the request body does not decode whole under its \
+             content-encoding; nothing was sent",
+        ),
+        line(
+            "/te",
+            "refused by ai-dlp (501): a transfer-encoding other than chunked cannot be \
+             inspected; nothing was sent",
+        ),
+        line(
+            "/host",
+            "refused by ai-dlp (400): the request's host is ambiguous or malformed; nothing \
+             was sent",
+        ),
+    ];
+    for want in &want {
+        assert!(events.contains(want), "{want}\n{events:?}");
+    }
+    // No other event: a refused request is not a scanned one.
+    assert_eq!(w.events().len(), 4);
+    let text = std::fs::read_to_string(w.dir.join("events.jsonl")).unwrap();
+    assert!(!text.contains(&key) && !text.contains("secret-query") && !text.contains("evil.test"));
+    assert!(w.upstream.requests().is_empty());
 }

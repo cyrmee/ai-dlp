@@ -175,8 +175,8 @@ struct Kept {
     loose: Vec<Hit>,
 }
 
-/// An outcome and the event that records it, if the request is one 0.6.0 records. A
-/// request the proxy refuses (400, 415, 501) has no 0.6.0 counterpart and no event.
+/// An outcome and the event that records it. A request the proxy refuses (400, 415, 501)
+/// has no 0.6.0 counterpart; its event is a `refused` one ([`refused_record`]).
 type Scanned = (Outcome, Option<Record>);
 
 /// How a request's content is scanned.
@@ -192,6 +192,41 @@ enum Route {
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
 pub(crate) const REMOVED_NOTE: &[u8] =
     b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
+
+// The `refused` events (ruling R-2.17, revisited): requests only the Rust proxy refuses,
+// which 0.6.0 forwards or scans. `action` is `refused`, which 0.6.0's `ai-dlp stats` and the
+// widget skip (they count `allowed`, `redacted` and `rejected` only), so no total moves;
+// `method` and `path` are the request's, `bytes` 0, and the one note says why in fixed text
+// (never a value from the request).
+/// A malformed or ambiguous host (400).
+pub(crate) const REFUSED_HOST: &str = "refused by ai-dlp (400): the request's host is ambiguous or \
+                                       malformed; nothing was sent";
+/// A transfer-encoding other than chunked (501).
+pub(crate) const REFUSED_TRANSFER_ENCODING: &str = "refused by ai-dlp (501): a transfer-encoding other \
+                                                    than chunked cannot be inspected; nothing was sent";
+/// A request body that did not arrive whole (400).
+pub(crate) const REFUSED_BODY: &str =
+    "refused by ai-dlp (400): the request body did not arrive whole; nothing was sent";
+/// A bz2 or compress content-encoding (415).
+pub(crate) const REFUSED_ENCODING: &str = "refused by ai-dlp (415): a bz2 or compress content-encoding cannot be \
+                                           inspected; nothing was sent";
+/// A body that does not decode whole under its content-encoding (400).
+pub(crate) const REFUSED_UNDECODABLE: &str = "refused by ai-dlp (400): the request body does not decode whole under its \
+                                              content-encoding; nothing was sent";
+
+/// The event of a request the proxy refused: see the notes above.
+fn refused_record(note: &str, test: bool) -> Record {
+    Record {
+        action: "refused",
+        size: 0,
+        counts: Counts::new(),
+        notes: vec![note.as_bytes().to_vec()],
+        test,
+        attachments: Vec::new(),
+        named: true,
+        kept: None,
+    }
+}
 
 // One note per event, saying what was done, in 0.6.0's shape. Declined and failed keep
 // 0.6.0's prefixes (`Rust scan engine declined (` / `Rust scan engine failed (`), which its
@@ -418,6 +453,7 @@ impl Scanner {
             size: 0,
             notes: &notes,
             counts: &Counts::new(),
+            reason: None,
             test: false,
             attachments: &[],
             id: None,
@@ -638,6 +674,53 @@ impl Scanner {
         unscannable_outcome(req.echo)
     }
 
+    /// The `rejected` event of a certificate an app refused (0.6.0's `tls_failed_client`):
+    /// `method` TLS, no path, `reason` as 0.6.0 words it, `port` only for the installer's
+    /// account. Blocking: it writes the event.
+    pub(crate) fn record_rejected(&self, host: &str, reason: &str, port: Option<u16>) {
+        self.events.record(&Event {
+            action: "rejected",
+            host,
+            method: "TLS",
+            path: "",
+            size: 0,
+            notes: &[crate::refusal::NOTE.as_bytes().to_vec()],
+            counts: &Counts::new(),
+            reason: Some(reason),
+            test: false,
+            attachments: &[],
+            id: None,
+            port,
+        });
+    }
+
+    /// The `refused` event of a request the proxy refused before the scan could see it (a
+    /// malformed host, a transfer-encoding, a body that did not arrive): `note` is one of the
+    /// `REFUSED_*` texts. Blocking.
+    pub(crate) fn record_refusal(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        note: &str,
+        port: Option<u16>,
+    ) {
+        self.events.record(&Event {
+            action: "refused",
+            host,
+            method,
+            path,
+            size: 0,
+            notes: &[note.as_bytes().to_vec()],
+            counts: &Counts::new(),
+            reason: None,
+            test: false,
+            attachments: &[],
+            id: None,
+            port,
+        });
+    }
+
     /// The event of a request whose body was replaced by the "could not be scanned" note.
     fn record_unscannable(&self, req: &Inspected, notes: Vec<Vec<u8>>) {
         let mut counts = Counts::new();
@@ -654,6 +737,7 @@ impl Scanner {
             },
             notes: &notes,
             counts: &counts,
+            reason: None,
             test: req.echo,
             attachments: &[],
             id: None,
@@ -789,6 +873,7 @@ impl Scanner {
                 size: r.size,
                 notes: &r.notes,
                 counts: &r.counts,
+                reason: None,
                 test: r.test,
                 attachments: &r.attachments,
                 id: id.as_deref(),
@@ -854,7 +939,7 @@ impl Scanner {
                              request was not sent"
                         ),
                     ),
-                    None,
+                    Some(refused_record(REFUSED_ENCODING, req.echo)),
                 );
             }
         };
@@ -901,7 +986,7 @@ impl Scanner {
                          content-encoding; it was not sent"
                             .into(),
                     ),
-                    None,
+                    Some(refused_record(REFUSED_UNDECODABLE, req.echo)),
                 );
             }
         };

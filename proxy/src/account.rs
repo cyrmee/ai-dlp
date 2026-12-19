@@ -62,16 +62,21 @@ impl Accounts {
     /// destination that is a name, a connection that came through the CONNECT front-end,
     /// whose client socket points at the proxy, or a socket that is gone).
     pub(crate) async fn uid(&self, conn: &Conn) -> Option<u32> {
-        *conn
-            .uid
+        self.uid_in_cell(&conn.uid, conn.peer, &conn.dest).await
+    }
+
+    /// [`Accounts::uid`] for a connection that has no [`Conn`] yet (one still in its TLS
+    /// handshake): the same cell, the same lookup.
+    pub(crate) async fn uid_in_cell(
+        &self,
+        cell: &UidCell,
+        peer: Option<SocketAddr>,
+        dest: &Destination,
+    ) -> Option<u32> {
+        *cell
             .get_or_init(|| async {
-                let (peer, ip) = (conn.peer?, conn.dest.ip()?);
-                uid_of(
-                    self.proc_net.clone(),
-                    peer,
-                    SocketAddr::new(ip, conn.dest.port),
-                )
-                .await
+                let (peer, ip) = (peer?, dest.ip()?);
+                uid_of(self.proc_net.clone(), peer, SocketAddr::new(ip, dest.port)).await
             })
             .await
     }

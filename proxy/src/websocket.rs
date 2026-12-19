@@ -851,6 +851,7 @@ mod tests {
             scanner: Arc::new(crate::scan::Scanner::new(&config, &provider)),
             places: Arc::new(tokio::sync::Semaphore::new(16)),
             accounts: Arc::new(crate::account::Accounts::new(&config)),
+            refusals: crate::refusal::Refusals::default(),
         });
         (shared, dir)
     }
