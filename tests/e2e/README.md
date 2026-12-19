@@ -130,6 +130,16 @@ tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshak
 
 0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy deviates deliberately until it inspects plain HTTP: it closes plain HTTP (the two plain-HTTP tests are not in rust-ready.txt), and it closes any non-TLS stream whose CONNECT destination is a listed or relay name, where 0.6.0 passes non-HTTP bytes raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
 
+The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when any of these holds, and HTTP otherwise:
+- it has fewer than 3 bytes;
+- it has no space, or the first space comes after the first newline (a missing newline counts as -1, so a chunk without one is raw);
+- its first 3 bytes are not all alphabetic;
+- it starts with `SSH`.
+
+Differences on the rust side, all in the closing direction:
+- mitmproxy classifies the first chunk that arrives. Rust waits for the first line, 1 KiB or 1 s (whichever comes first) before applying the rule, so a request line cut by TCP is still seen as HTTP and closed.
+- Under 3 first bytes: mitmproxy calls that non-TLS at once, whereas the TLS check on rust waits for the third byte before deciding.
+
 ## Rust-only tests
 
 Skipped on the python targets because 0.6.0 has the bug; each matches a bullet in KNOWN_0_6_0_BUGS below. They print "skipped: 0.6.0 bug: ..." and pass on python.

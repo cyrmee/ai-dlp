@@ -53,8 +53,21 @@ fn start_proxy() -> SocketAddr {
     std::thread::spawn(move || {
         let _ = proxy::run_blocking(config, listeners);
     });
+    // Ready means the accept loop has taken a connection: a probe that gets an answer
+    // (405) and the close has been accepted, counted, and (below) uncounted again. A bare
+    // connect is not enough: it succeeds from the backlog before anything is accepted.
     let until = Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect(addr).is_err() {
+    loop {
+        if let Ok(mut probe) = TcpStream::connect(addr) {
+            probe
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .ok();
+            let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
+            let mut sink = Vec::new();
+            if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
+                break;
+            }
+        }
         assert!(Instant::now() < until, "the proxy did not start");
         std::thread::sleep(Duration::from_millis(20));
     }

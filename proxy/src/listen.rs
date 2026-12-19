@@ -204,7 +204,9 @@ pub(crate) mod connect {
     /// How long a client may take to send its CONNECT request.
     const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// Accepts connections on `listener` for as long as the proxy runs.
+    /// Accepts connections on `listener` for as long as the proxy runs. Every accept loop
+    /// (the transparent ones too, Task 8) must create a `stats::ConnectionGuard` per
+    /// accepted connection and move it into the connection's task.
     pub(crate) async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         loop {
             match listener.accept().await {
