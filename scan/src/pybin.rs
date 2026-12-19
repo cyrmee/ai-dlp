@@ -1,7 +1,7 @@
 //! The byte decoders Python's email package uses on a part's payload (`binascii`, `quopri`,
 //! `email._encoded_words.decode_b`, `email.message._decode_uu`), with the same leniency.
 
-use crate::pytables::A2B_BASE64_STOPS_AT_PADDING as STOPS;
+use crate::tables::A2B_BASE64_STOPS_AT_PADDING as STOPS;
 
 /// `binascii.a2b_base64(data, strict_mode=strict)`; Err is a `binascii.Error`.
 pub fn a2b_base64(data: &[u8], strict: bool) -> Result<Vec<u8>, ()> {

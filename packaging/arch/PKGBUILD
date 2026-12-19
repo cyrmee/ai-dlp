@@ -43,13 +43,16 @@ build() {
 check() {
   cd "$srcdir/$pkgname-$pkgver"
   # The proxy's own checks (ai_dlp.scan_module: this version, this Python's version and Unicode tables, this ai_dlp.py's digest),
-  # with every ai-dlp path in a temporary folder (scan/gen_patterns.py).
+  # with every ai-dlp path in a temporary folder.
   AI_DLP_LIB_DIR="$srcdir/lib" /usr/bin/python3 -I -B -c '
-import logging, os, sys
+import logging, os, sys, tempfile
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-sys.path.insert(0, "scan")
-from gen_patterns import load_ai_dlp
-m = load_ai_dlp().scan_module()
+tmp = tempfile.mkdtemp(prefix="ai-dlp-check-")
+for k in ("STATE_DIR", "CONFIG_DIR", "LOG_DIR", "POLICY_DIR", "REQUESTS_DIR", "SECRETS", "HARVESTED", "ALLOW", "OPTIONS", "EVENTS", "DOMAINS", "CA"):
+    os.environ["AI_DLP_" + k] = os.path.join(tmp, k.lower())
+sys.path.insert(0, "core")
+import ai_dlp
+m = ai_dlp.scan_module()
 assert m is not None, "aidlp_scan fails the proxy'"'"'s checks (the line above says why)"
 assert os.path.dirname(m.__file__) == os.environ["AI_DLP_LIB_DIR"], m.__file__
 print("aidlp_scan", m.VERSION, "Python", m.PY_VERSION, "Unicode", m.UNIDATA_VERSION, "loads with /usr/bin/python3")'

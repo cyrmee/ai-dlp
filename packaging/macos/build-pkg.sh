@@ -71,12 +71,12 @@ chmod 755 "$work/rustup-init"
 export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
 # The runner may have a rustup of its own on the PATH; this one is used by its full path.
 RUSTUP_INIT_SKIP_PATH_CHECK=yes "$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
-# A copy of the sources: scan/build.py writes its generated files into scan/src, and the
+# A copy of the sources: scan/build.py builds in place, and the
 # checkout may hold a build for another Python.
 mkdir -p "$work/src"
 rsync -a --exclude /scan/target --exclude /scan/dist --exclude __pycache__ "$ROOT/scan" "$ROOT/core" "$work/src/"
-# The packaged Python runs the generators (its Unicode tables and patterns are the ones the
-# module is checked against when it loads) and writes no bytecode into $PREFIX.
+# build.py builds against the packaged Python (the module's Unicode tables are CPython 3.12's, pinned
+# in scan/src/tables.rs, as the packaged Python is) and writes no bytecode into $PREFIX.
 PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
   "$PREFIX/venv/bin/python" "$work/src/scan/build.py" --python "$PREFIX/venv/bin/python" --out "$work/lib"
 so="$work/lib/aidlp_scan.abi3.so"

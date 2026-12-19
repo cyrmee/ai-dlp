@@ -5,7 +5,7 @@
 //!
 //! - every character class, `\w`, `\d`, `\s` and their negations becomes an explicit list of
 //!   code-point ranges, built from the tables of the Python the module is built for
-//!   (pytables.rs): `\w` is `str.isalnum()` or `_`, `\d` is `str.isdecimal()`, `\s` is
+//!   (tables.rs): `\w` is `str.isalnum()` or `_`, `\d` is `str.isdecimal()`, `\s` is
 //!   `str.isspace()`; in bytes patterns and under ASCII they have their ASCII meanings;
 //! - IGNORECASE is resolved here, with Python's rules (re's lower and upper case mappings,
 //!   its extra equivalences, and how a class is matched against the lower-cased character),
@@ -35,7 +35,7 @@ use std::sync::{Mutex, OnceLock};
 
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
 
-use crate::pytables as tables;
+use crate::tables;
 use crate::text::{py_chars, PyChar};
 
 /// Python's `re` flags.
@@ -199,7 +199,7 @@ pub fn in_ranges(t: &[(u32, u32)], c: u32) -> bool {
 
 // --- Python's case rules ---------------------------------------------------------------
 
-/// re's IGNORECASE data for str patterns (Unicode), built once from pytables.rs.
+/// re's IGNORECASE data for str patterns (Unicode), built once from tables.rs.
 struct Case {
     lower: HashMap<u32, u32>,
     upper: HashMap<u32, u32>,

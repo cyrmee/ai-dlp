@@ -3332,6 +3332,29 @@ class ScanGateTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         self.assertEqual(r.stdout.splitlines()[-1], "None")      # no refusal
 
+    def test_module_refused_on_other_python(self):
+        """The module is built for Python 3.12 (its Unicode tables are pinned from it). A module
+        that is right in every other way (version, Unicode tables, digest) is refused on a
+        Python that is not 3.12, naming the Python it is built for. A fake module stands in,
+        since no real one is built for this host's Python; the module itself says the same
+        in scan/tests/tables_pinned.rs."""
+        import subprocess
+        if sys.version_info[:2] == (3, 12):
+            self.skipTest("this is Python 3.12, the Python the module is built for")
+        probe = ("import sys, types, unicodedata; sys.path.insert(0, sys.argv[1]); import ai_dlp\n"
+                 "mod = types.ModuleType('aidlp_scan'); mod.VERSION = ai_dlp.VERSION\n"
+                 "mod.PY_VERSION = '3.12'; mod.UNIDATA_VERSION = unicodedata.unidata_version\n"
+                 "mod.SOURCE_DIGEST = ai_dlp._source_digest(); sys.modules['aidlp_scan'] = mod\n"
+                 "print(ai_dlp.scan_module()); print(ai_dlp.scan_module_refusal())")
+        env = {k: v for k, v in os.environ.items() if k != "AI_DLP_RULES_DIR"}
+        r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT)],
+                           capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        module, refusal = r.stdout.splitlines()[-2:]
+        self.assertEqual(module, "None")
+        self.assertIn("built for Python 3.12", refusal)
+        self.assertIn(f"this is {sys.version_info[0]}.{sys.version_info[1]}", refusal)
+
 
 class FakeEngineModule:
     """A stand-in aidlp_scan for the proxy's engine choice: its Engine records the limits it
@@ -4153,47 +4176,8 @@ class EngineChoiceTests(unittest.TestCase):
         self.assertEqual(self.addon.workers.workers, [])
 
 
-# Run in a fresh interpreter by RulesFileTests: imports core/ai_dlp.py as scan/gen_patterns.py
-# does, exports its rules with scan/tools/export_rules.py into argv[1], loads them back with
-# ai_dlp.load_rules and prints, as JSON, the names whose loaded value differs from the module's.
-_ROUND_TRIP = r'''
-import json, re, sys
-from pathlib import Path
-scan = Path(sys.argv[2])
-sys.path[:0] = [str(scan), str(scan / "tools")]
-import gen_patterns, export_rules
-module = gen_patterns.load_ai_dlp()
-out = Path(sys.argv[1])
-export_rules.export(module, out)
-
-def same(a, b):
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, re.Pattern):
-        return type(a.pattern) is type(b.pattern) and a.pattern == b.pattern and a.flags == b.flags
-    if type(a) in (tuple, list):
-        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
-    if type(a) in (set, frozenset):
-        return a == b and same(sorted(a), sorted(b))
-    if type(a) is dict:
-        return len(a) == len(b) and all(same(k, j) and same(x, y) for (k, x), (j, y) in zip(a.items(), b.items()))
-    if type(a) is float:
-        return repr(a) == repr(b)
-    return a == b
-
-loaded = module.load_rules(out)
-names = [n for f in ("patterns.json", "constants.json")
-         for n in (i["name"] for i in json.loads((out / f).read_text(encoding="utf-8"))["items"])]
-want = [n for n, v, why in gen_patterns.selection(module) if why is None and n not in export_rules.KEPT_IN_SOURCE]
-print(json.dumps({"names": names, "want": want, "loaded": sorted(loaded),
-                  "differ": [n for n in want if n not in loaded or not same(loaded[n], getattr(module, n))]}))
-'''
-
-
 class RulesFileTests(unittest.TestCase):
     """core/rules/*.json: the patterns and constants ai_dlp.py loads at import (load_rules)."""
-
-    SCAN = HERE.parent / "scan"
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="ai-dlp-rules-"))
@@ -4209,23 +4193,6 @@ class RulesFileTests(unittest.TestCase):
         dest = self.tmp / name
         __import__("shutil").copytree(dlp.RULES_DIR, dest)
         return dest
-
-    def test_rules_round_trip_equals_the_module(self):
-        """Every name gen_patterns.py writes is exported, and loads back as the module's own
-        value: same type, same pattern text and flags, same container kinds and order. Run
-        on the module as it is now, the exporter writes core/rules/ byte for byte."""
-        import subprocess
-        out = self.tmp / "exported"
-        r = subprocess.run([sys.executable, "-I", "-c", _ROUND_TRIP, str(out), str(self.SCAN)],
-                           capture_output=True, text=True, env=self.env(), timeout=300)
-        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-        res = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(res["names"], res["want"])          # the same names, in the same order
-        self.assertEqual(res["loaded"], sorted(res["want"]))
-        self.assertGreater(len(res["want"]), 100)
-        self.assertEqual(res["differ"], [])
-        for f in ("patterns.json", "constants.json"):
-            self.assertEqual((out / f).read_bytes(), (ROOT / "rules" / f).read_bytes(), f)
 
     def test_bad_rules_refuse(self):
         """A missing file, bad JSON, another format, an unknown tag or a name given twice:

@@ -1,6 +1,14 @@
-//! The Rust rules build.rs writes (OUT_DIR/rules.rs, from core/rules) against what
-//! scan/gen_patterns.py wrote from the imported core/ai_dlp.py, and the source digest's
-//! definition, which core/ai_dlp.py's _read_source_digest() shares.
+//! The Rust rules build.rs writes (OUT_DIR/rules.rs, from core/rules) against the committed
+//! snapshot tests/rules.snapshot.rs, and the source digest's definition, which
+//! core/ai_dlp.py's _read_source_digest() shares.
+//!
+//! The snapshot is the output of the generator that first wrote these rules (checked, in
+//! Task 2, line by line against the former scan/gen_patterns.py's output on Python 3.12).
+//! When core/rules or the generator change on purpose, regenerate it and review the diff:
+//!
+//!     AIDLP_BLESS_SNAPSHOT=1 cargo test --test rules_codegen generated_rules_equal_the_snapshot
+//!
+//! (from scan/; it rewrites tests/rules.snapshot.rs from what build.rs wrote).
 
 use std::path::Path;
 
@@ -15,20 +23,17 @@ use emit::{Kind, Val};
 /// What build.rs wrote.
 const GENERATED: &str = include_str!(concat!(env!("OUT_DIR"), "/rules.rs"));
 
-/// The reference: scan/gen_patterns.py's output on Python 3.12, written by
-/// scan/tests/make_reference.sh (git-ignored, so absent from a fresh checkout).
-const REFERENCE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/pypatterns-from-python.rs"
-);
+/// The committed snapshot.
+const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rules.snapshot.rs");
 
-/// The lines that must be equal: every line but
-/// - comments (`//`, `///`: the generator's name and the skipped names are said differently);
-/// - the SOURCE_DIGEST line (its definition changed: it now covers core/rules too);
-/// - gen_patterns.py's two inner attributes, which `include!` does not allow: lib.rs puts
-///   them on `rules_data` (`#[allow(dead_code, clippy::all)]`).
+/// The lines that are compared and kept in the snapshot: every line but
+/// - comments (`//`, `///`);
+/// - the SOURCE_DIGEST line, which changes whenever core/ai_dlp.py or a rules file does (its
+///   definition is tested below);
+/// - the former generator's two inner attributes, which `include!` does not allow (lib.rs puts
+///   `#[allow(dead_code, clippy::all)]` on `rules_data`); only its own expected text has them.
 fn compared(text: &str) -> Vec<(usize, &str)> {
-    text.split('\n')
+    text.lines()
         .enumerate()
         .filter(|(_, l)| !l.trim_start().starts_with("//"))
         .filter(|(_, l)| !l.starts_with("pub const SOURCE_DIGEST: &str = "))
@@ -38,28 +43,37 @@ fn compared(text: &str) -> Vec<(usize, &str)> {
 }
 
 #[test]
-#[cfg_attr(
-    not(aidlp_has_reference),
-    ignore = "no reference: run scan/tests/make_reference.sh to write tests/fixtures/pypatterns-from-python.rs"
-)]
-fn generated_rules_equal_the_python_generator() {
-    let reference = std::fs::read(REFERENCE)
-        .unwrap_or_else(|e| panic!("{REFERENCE}: {e} (run scan/tests/make_reference.sh)"));
-    let reference = String::from_utf8(reference).expect("the reference is UTF-8");
-    assert!(reference.contains("\n#![allow(dead_code)]\n#![allow(clippy::all)]\n"));
+fn generated_rules_equal_the_snapshot() {
     assert!(!GENERATED.contains("#!["));
-    let (want, got) = (compared(&reference), compared(GENERATED));
+    let got = compared(GENERATED);
+    if std::env::var_os("AIDLP_BLESS_SNAPSHOT").is_some() {
+        let text: String = got.iter().map(|(_, l)| format!("{l}\n")).collect();
+        std::fs::write(SNAPSHOT, text).unwrap_or_else(|e| panic!("{SNAPSHOT}: {e}"));
+        return;
+    }
+    let snapshot = std::fs::read(SNAPSHOT).unwrap_or_else(|e| {
+        panic!("{SNAPSHOT}: {e}; regenerate the snapshot with AIDLP_BLESS_SNAPSHOT=1 cargo test --test rules_codegen")
+    });
+    let snapshot = String::from_utf8(snapshot).expect("the snapshot is UTF-8");
+    let want = compared(&snapshot);
     for (w, g) in want.iter().zip(&got) {
         assert!(
             w.1.as_bytes() == g.1.as_bytes(),
-            "reference line {} and rules.rs line {} differ (lengths {} and {})",
+            "snapshot line {} and rules.rs line {} differ (lengths {} and {}); if the rules \
+             changed on purpose, regenerate the snapshot with \
+             AIDLP_BLESS_SNAPSHOT=1 cargo test --test rules_codegen",
             w.0,
             g.0,
             w.1.len(),
             g.1.len()
         );
     }
-    assert_eq!(want.len(), got.len(), "number of compared lines");
+    assert_eq!(
+        want.len(),
+        got.len(),
+        "number of compared lines; regenerate the snapshot with \
+         AIDLP_BLESS_SNAPSHOT=1 cargo test --test rules_codegen"
+    );
     assert!(want.len() > 100, "only {} lines compared", want.len());
     // The digest is there, in its place, and is lowercase hex.
     let digest = GENERATED
@@ -121,8 +135,8 @@ fn digest_changes_with_one_byte_of_a_rules_file() {
     assert!(digest::source_digest(&py, &dir.path().join("missing")).is_err());
 }
 
-/// gen_patterns.py's own output (generate()) for a fake module holding `synthetic_rules()`,
-/// then VERSION = "1.2.3": written by code from gen_patterns.py, never by hand.
+/// the former gen_patterns.py's own output (generate()) for a fake module holding `synthetic_rules()`,
+/// then VERSION = "1.2.3": written by code from it, never by hand.
 const SYNTHETIC_EXPECTED: &str = r###"// Generated by scan/gen_patterns.py from core/ai_dlp.py. Do not edit.
 // Each item has its Python name; see gen_patterns.py for the types and what is skipped.
 #![allow(dead_code)]

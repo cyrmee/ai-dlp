@@ -32,7 +32,37 @@ from scan_cases import (dlp, require_module, use_parity_key, PARITY_KEY, suite, 
                         KNOWN_DIVERGENCES, corpus_cases, fuzz_cases, loose_cases, pii_cases, multipart_cases, multipart_fuzz_cases, multipart_header_fuzz_cases,
                         matcher_edge_cases, media_cases, python_outcome, python_result, python_texts, replace_edge_cases,
                         rebuild_cases, rust_outcome, suite_cases, wtf8, from_wtf8)
-from gen_patterns import iter_patterns  # noqa: E402
+
+# Module-level ALL_CAPS names that are settings read from the environment or the machine at
+# import time, not rules of the source (the names scan/build.rs leaves out of ALL_PATTERNS).
+RUNTIME = frozenset({"GITLEAKS_CMD", "MARKER_IDS", "SCAN_WORKERS", "KEEP_REQUESTS", "REQUESTS_UID", "_IS_WORKER",
+                     "_PY_VERSION"})
+RULE_NAME = re.compile(r"_?[A-Z][A-Z0-9_]*")
+
+
+def iter_patterns(module):
+    """(name, compiled pattern) for every pattern the engine holds in ALL_PATTERNS, in the same
+    order: the module-level patterns, and those inside module-level constants (nested to depth
+    4), each under its Python expression. The module's names come from core/rules
+    (ai_dlp.load_rules)."""
+    out = []
+
+    def walk(expr, v, depth):
+        if isinstance(v, re.Pattern):
+            out.append((expr, v))
+        elif depth > 3:
+            return
+        elif type(v) is dict:
+            for k, x in v.items():
+                walk(f"{expr}[{k!r}]", x, depth + 1)
+        elif isinstance(v, (tuple, list)):
+            for i, x in enumerate(v):
+                walk(f"{expr}[{i}]", x, depth + 1)
+
+    for name, v in vars(module).items():
+        if RULE_NAME.fullmatch(name) and name not in RUNTIME:
+            walk(name, v, 0)
+    return out
 
 M = "[" + "REDACTED" + ":"      # how a marker starts, written in pieces (no marker in this file)
 # The slowest timing tests: each costs 10-20 s of Python reference time.

@@ -27,7 +27,7 @@ pub mod rules_data {
 /// rules_data under the name the engine's files use.
 pub use rules_data as pypatterns;
 #[rustfmt::skip]
-pub mod pytables;
+pub mod tables;
 pub mod text;
 
 use std::collections::HashSet;
@@ -39,7 +39,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
-pub use pytables::{PY_VERSION, UNIDATA_VERSION};
+pub use tables::{PY_VERSION, UNIDATA_VERSION};
 
 pyo3::create_exception!(
     aidlp_scan,
@@ -349,8 +349,8 @@ impl Engine {
 #[cfg(feature = "parity")]
 mod parity {
     use super::{
-        checks, extract, gitleaks, json, marker, present, pybin, pypatterns, pyre, pytables,
-        replace, rules, text,
+        checks, extract, gitleaks, json, marker, present, pybin, pypatterns, pyre, replace, rules,
+        tables, text,
     };
     use pyo3::exceptions::{PyKeyError, PyValueError};
     use pyo3::prelude::*;
@@ -383,14 +383,14 @@ mod parity {
     #[pyfunction]
     fn char_table<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyBytes>> {
         let table = match name {
-            "isalnum" => pytables::ISALNUM,
-            "isalpha" => pytables::ISALPHA,
-            "isdecimal" => pytables::ISDECIMAL,
-            "isdigit" => pytables::ISDIGIT,
-            "isprintable" => pytables::ISPRINTABLE,
-            "isspace" => pytables::ISSPACE,
-            "islower" => pytables::ISLOWER,
-            "isupper" => pytables::ISUPPER,
+            "isalnum" => tables::ISALNUM,
+            "isalpha" => tables::ISALPHA,
+            "isdecimal" => tables::ISDECIMAL,
+            "isdigit" => tables::ISDIGIT,
+            "isprintable" => tables::ISPRINTABLE,
+            "isspace" => tables::ISSPACE,
+            "islower" => tables::ISLOWER,
+            "isupper" => tables::ISUPPER,
             _ => return Err(PyKeyError::new_err(name.to_string())),
         };
         let mut out = vec![0u8; 0x110000];

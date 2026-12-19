@@ -3,6 +3,16 @@ name = "aidlp-scan"
 version = "0.5.1"
 edition = "2021"
 publish = false
+# tests/rules.snapshot.rs is data (the rules build.rs writes), not a test: list the tests.
+autotests = false
+
+[[test]]
+name = "rules_codegen"
+path = "tests/rules_codegen.rs"
+
+[[test]]
+name = "tables_pinned"
+path = "tests/tables_pinned.rs"
 
 [lib]
 name = "aidlp_scan"

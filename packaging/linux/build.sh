@@ -89,12 +89,12 @@ fetch "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$uv_arch-unkn
 chmod 755 "$work/rustup-init"
 export RUSTUP_HOME="$work/rustup" CARGO_HOME="$work/cargo" CARGO_TARGET_DIR="$work/target"
 "$work/rustup-init" -y --quiet --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" >/dev/null
-# A copy of the sources: scan/build.py writes its generated files into scan/src, and the
+# A copy of the sources: scan/build.py builds in place, and the
 # checkout may be read-only (build-in-container.sh) or hold a build for another Python.
 install -d "$work/src"
 tar -C "$ROOT" --exclude=scan/target --exclude=scan/dist --exclude=__pycache__ -cf - scan core | tar -C "$work/src" -xf -
-# The packaged Python runs the generators (its Unicode tables and patterns are the ones the
-# module is checked against when it loads) and writes no bytecode into $RUNTIME.
+# build.py builds against the packaged Python (the module's Unicode tables are CPython 3.12's, pinned
+# in scan/src/tables.rs, as the packaged Python is) and writes no bytecode into $RUNTIME.
 PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
   "$RUNTIME/venv/bin/python" "$work/src/scan/build.py" --python "$RUNTIME/venv/bin/python" --out "$work/lib"
 so="$work/lib/aidlp_scan.abi3.so"

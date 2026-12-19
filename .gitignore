@@ -5,8 +5,5 @@ __pycache__/
 .claude/
 scan/target/
 scan/dist/
-scan/src/pytables.rs
 .superpowers/
-scan/src/pypatterns.rs
 tests/e2e/target/
-scan/tests/fixtures/

@@ -11,7 +11,7 @@
 //! (`_utf8()` in core/ai_dlp.py: the bytes Python hashes and looks for in a raw body).
 
 use crate::pyre::in_ranges;
-use crate::pytables as t;
+use crate::tables as t;
 
 /// One character of a Python `str`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

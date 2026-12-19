@@ -19,7 +19,7 @@
 #
 # The checkout is mounted read-only at /src and never written: the files git sees (tracked,
 # and untracked but not ignored, as they are in the working tree now) are copied to
-# /tmp/work in the container, where build.py writes its generated scan/src/py*.rs. The only
+# /tmp/work in the container, where the module is built. The only
 # writable mount is scan/target/parity (git-ignored), mounted at /out:
 #   /out/target   cargo's build; its scan/target links here, so the parity suite's case
 #                 cache (tests/scan_cases.py) is kept between runs too

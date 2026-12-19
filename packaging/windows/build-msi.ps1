@@ -130,7 +130,7 @@ try {
     & $rustupInit -y --quiet --no-modify-path --profile minimal --default-host x86_64-pc-windows-msvc `
         --default-toolchain $pins.RUST_VERSION | Out-Null
     Assert-Ok 'rustup-init'
-    # A copy of the sources: scan\build.py writes its generated files into scan\src, and the
+    # A copy of the sources: scan\build.py builds in place, and the
     # checkout may hold a build for another Python.
     $scanSrc = Join-Path $work 'src\scan'
     # This runs elevated, and cargo reads a .cargo\config.toml from every folder above its working
@@ -147,8 +147,8 @@ try {
     Get-ChildItem -Force (Join-Path $Root 'scan') | Where-Object { $_.Name -notin 'target', 'dist', '__pycache__' } |
         Copy-Item -Recurse -Destination $scanSrc
     Get-ChildItem (Join-Path $work 'src') -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
-    # The packaged Python runs the generators (its Unicode tables and patterns are the ones the
-    # module is checked against when it loads) and writes no bytecode into $Prefix.
+    # build.py builds against the packaged Python (the module's Unicode tables are CPython 3.12's, pinned
+    # in scan/src/tables.rs, as the packaged Python is) and writes no bytecode into $Prefix.
     $savedPath = $env:PATH
     $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
     $env:PYTHONDONTWRITEBYTECODE = '1'
