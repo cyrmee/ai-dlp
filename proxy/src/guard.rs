@@ -10,9 +10,14 @@
 //!   given to the engine again for as long as this process runs: it gets the last resort,
 //!   with a note. While that runs, its line says `last-resort`, and the line goes once
 //!   that scan ends.
-//! - **Doomed** (a `last-resort` line): the body died in the last resort too. For as long
-//!   as this process runs it gets the removal note, with nothing decoded or scanned, and
-//!   its line stays (until newer lines push it out), so a restart remembers it too.
+//! - **Doomed** (a `last-resort` line): the body died in the last resort. For as long as
+//!   this process runs it gets the removal note, with nothing decoded or scanned, and its
+//!   line stays (until newer lines push it out), so a restart remembers it too.
+//!
+//! Every last resort is listed with a `last-resort` line, whatever sent the body there (a
+//! suspect, an engine failure, the deadline, a hung engine), and every path to it checks
+//! the body's status first: a body whose last resort took the process down is never
+//! decoded or scanned again, so one body costs at most two restarts.
 //!
 //! - **The file.** One line per body: its fingerprint in lowercase hex (HMAC-SHA256 of the
 //!   body as it came, keyed with the marker key: `aidlp_scan::marker::fingerprint`, as
@@ -22,6 +27,8 @@
 //!   renamed over it. No value from a request is ever in it. A line not of this form is
 //!   skipped at start (logged), the others kept.
 //! - **Failures.** A file that cannot be written is logged once; scans go on.
+//! - **Leftovers.** Temporary files of a process that died while it wrote
+//!   (`.scan-in-progress.<pid>.tmp`) are removed at start.
 
 use crate::log;
 use std::collections::{HashSet, VecDeque};
@@ -44,8 +51,12 @@ pub(crate) struct CrashGuard {
 /// One line of the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Line {
+    /// This process's name for the line (not written).
+    id: u64,
     fingerprint: String,
     last_resort: bool,
+    /// Listed by a scan of this process (else read at start).
+    ours: bool,
 }
 
 struct State {
@@ -55,6 +66,7 @@ struct State {
     suspects: HashSet<String>,
     /// Bodies whose last resort died too (for the whole process lifetime).
     doomed: HashSet<String>,
+    next_id: u64,
     /// A write failed (logged once).
     failed: bool,
 }
@@ -73,12 +85,12 @@ pub(crate) enum Status {
 /// A body's line while it is scanned; the line goes when this is dropped.
 pub(crate) struct Entry<'a> {
     guard: &'a CrashGuard,
-    line: Line,
+    id: u64,
 }
 
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
-        self.guard.leave(&self.line);
+        self.guard.leave(self.id);
     }
 }
 
@@ -87,6 +99,7 @@ impl CrashGuard {
     /// the doomed.
     pub(crate) fn new(state_dir: &Path, key: &[u8]) -> CrashGuard {
         let path = state_dir.join("scan-in-progress");
+        sweep_leftovers(state_dir);
         let bytes = std::fs::read(&path).unwrap_or_default();
         let mut lines = VecDeque::new();
         let mut skipped = 0;
@@ -95,7 +108,7 @@ impl CrashGuard {
             if raw.is_empty() {
                 continue;
             }
-            match parse(raw) {
+            match parse(raw, lines.len() as u64) {
                 Some(line) => lines.push_back(line),
                 None => skipped += 1,
             }
@@ -132,6 +145,7 @@ impl CrashGuard {
             path,
             key: key.to_vec(),
             state: Mutex::new(State {
+                next_id: lines.len() as u64,
                 lines,
                 suspects,
                 doomed,
@@ -160,42 +174,57 @@ impl CrashGuard {
         }
     }
 
-    /// Lists the body as being scanned, until the entry is dropped: by the engine (a fresh
-    /// body), or by the last resort (a suspect: its line says so). A doomed body is never
-    /// scanned and needs no entry.
+    /// Lists the body as being scanned by the engine, until the entry is dropped (a plain
+    /// line; the last resort of a suspect, see [`CrashGuard::enter_last_resort`]).
     pub(crate) fn enter(&self, fingerprint: String) -> Entry<'_> {
+        if self.status(&fingerprint) == Status::Suspect {
+            return self.enter_last_resort(fingerprint);
+        }
+        self.add(fingerprint, false)
+    }
+
+    /// Lists the body as being scanned by the last resort (a `last-resort` line), until the
+    /// entry is dropped. A doomed body is never scanned and needs no entry.
+    pub(crate) fn enter_last_resort(&self, fingerprint: String) -> Entry<'_> {
+        self.add(fingerprint, true)
+    }
+
+    fn add(&self, fingerprint: String, last_resort: bool) -> Entry<'_> {
         let mut st = self.lock();
-        let last_resort = st.suspects.contains(&fingerprint);
-        let line = Line {
-            fingerprint,
-            last_resort,
-        };
-        let plain = Line {
-            last_resort: false,
-            ..line.clone()
-        };
-        match st.lines.iter().position(|l| last_resort && *l == plain) {
-            // A suspect's line from before: it now says the last resort runs.
-            Some(i) => st.lines[i].last_resort = true,
+        let id = st.next_id;
+        st.next_id += 1;
+        // A suspect's line from before: it now says the last resort runs, and goes when
+        // that ends.
+        let before = st
+            .lines
+            .iter()
+            .position(|l| last_resort && !l.ours && !l.last_resort && l.fingerprint == fingerprint);
+        match before {
+            Some(i) => {
+                let line = &mut st.lines[i];
+                line.id = id;
+                line.last_resort = true;
+                line.ours = true;
+            }
             None => {
-                st.lines.push_back(line.clone());
+                st.lines.push_back(Line {
+                    id,
+                    fingerprint,
+                    last_resort,
+                    ours: true,
+                });
                 while st.lines.len() > MAX_ENTRIES {
                     st.lines.pop_front();
                 }
             }
         }
         self.write(&mut st);
-        Entry { guard: self, line }
+        Entry { guard: self, id }
     }
 
-    fn leave(&self, line: &Line) {
+    fn leave(&self, id: u64) {
         let mut st = self.lock();
-        let at = st.lines.iter().position(|l| l == line).or_else(|| {
-            st.lines.iter().position(|l| {
-                l.fingerprint == line.fingerprint && !st.doomed.contains(&l.fingerprint)
-            })
-        });
-        if let Some(i) = at {
+        if let Some(i) = st.lines.iter().position(|l| l.ours && l.id == id) {
             st.lines.remove(i);
             self.write(&mut st);
         }
@@ -234,8 +263,29 @@ impl CrashGuard {
     }
 }
 
+/// Removes the temporary files of processes that died while writing the file.
+fn sweep_leftovers(state_dir: &Path) {
+    let own = format!(".scan-in-progress.{}.tmp", std::process::id());
+    let Ok(dir) = std::fs::read_dir(state_dir) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let leftover = name
+            .strip_prefix(".scan-in-progress.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        if leftover && name != own {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// A line of the file: 64 hex digits, then optionally a space and `last-resort`.
-fn parse(raw: &[u8]) -> Option<Line> {
+fn parse(raw: &[u8], id: u64) -> Option<Line> {
     let text = std::str::from_utf8(raw).ok()?;
     let (fingerprint, rest) = match text.split_once(' ') {
         Some((fp, rest)) => (fp, Some(rest.trim())),
@@ -250,8 +300,10 @@ fn parse(raw: &[u8]) -> Option<Line> {
         Some(_) => return None,
     };
     Some(Line {
+        id,
         fingerprint: fingerprint.to_ascii_lowercase(),
         last_resort,
+        ours: false,
     })
 }
 
@@ -338,6 +390,39 @@ mod tests {
         assert_eq!(lines[0], guard.fingerprint(b"body 6"));
         drop(entries);
         assert!(listed(&dir).is_empty());
+    }
+
+    /// The last resort of a body sent there by the deadline (or a hung engine, an engine
+    /// failure) is listed `last-resort` too, beside the engine's own line: if it takes the
+    /// process down, the body is doomed after the restart.
+    #[test]
+    fn a_last_resort_of_any_origin_is_listed_and_a_crash_in_it_dooms_the_body() {
+        let dir = scratch("origin");
+        let key = [3u8; 32];
+        let guard = CrashGuard::new(&dir, &key);
+        let fp = guard.fingerprint(b"slow body");
+        let engine = guard.enter(fp.clone());
+        let last = guard.enter_last_resort(fp.clone());
+        assert_eq!(listed(&dir), vec![fp.clone(), format!("{fp} last-resort")]);
+        drop(last);
+        assert_eq!(listed(&dir), vec![fp.clone()]);
+        // The last resort "dies" this time, the engine's scan still running.
+        std::mem::forget(guard.enter_last_resort(fp.clone()));
+        std::mem::forget(engine);
+        let after = CrashGuard::new(&dir, &key);
+        assert_eq!(after.status(&fp), Status::Doomed);
+    }
+
+    #[test]
+    fn leftover_temporary_files_are_removed_at_start() {
+        let dir = scratch("leftover");
+        let stale = dir.join(".scan-in-progress.4242.tmp");
+        let other = dir.join(".scan-in-progress.x.tmp");
+        std::fs::write(&stale, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let _guard = CrashGuard::new(&dir, &[1u8; 32]);
+        assert!(!stale.exists());
+        assert!(other.exists(), "not a pid: not ours to remove");
     }
 
     #[test]

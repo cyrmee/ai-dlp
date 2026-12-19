@@ -22,7 +22,7 @@
 //!   the last resort instead.
 //!
 //! It also keeps what the watchdog reads: how many wait, since when, and when a scan last
-//! ended.
+//! ended; the same of the last resort's own pool ([`LastResortPool`]).
 
 use aidlp_scan::pool::{PASS_LIMIT, SMALL_RESERVE};
 use std::collections::VecDeque;
@@ -231,6 +231,130 @@ impl Gate {
     pub(crate) fn declare_hung(&self) {
         self.hung.store(true, Ordering::SeqCst);
         self.hung_notify.notify_waiters();
+    }
+}
+
+/// The last resort's own pool (`threads` threads, apart from the engine's): who waits for
+/// one of its threads, since when, and when a last resort last ended, for the watchdog; and
+/// whether the watchdog found it stuck (none ended for its whole window while some
+/// waited), which ends every wait for it at once.
+pub(crate) struct LastResortPool {
+    threads: Arc<tokio::sync::Semaphore>,
+    state: Mutex<LastResortState>,
+    stuck: AtomicBool,
+    stuck_notify: Notify,
+}
+
+struct LastResortState {
+    waiting: usize,
+    waiting_since: Option<Instant>,
+    last_finish: Instant,
+}
+
+/// What the watchdog reads of the last resort's pool.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LastResortProgress {
+    pub waiting: usize,
+    pub waiting_since: Option<Instant>,
+    pub last_finish: Instant,
+}
+
+/// One request waiting for a last-resort thread, counted until dropped.
+pub(crate) struct LastResortWait<'a>(&'a LastResortPool);
+
+impl Drop for LastResortWait<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        st.waiting -= 1;
+        if st.waiting == 0 {
+            st.waiting_since = None;
+        }
+    }
+}
+
+/// A last resort running on its thread: its end is recorded when dropped (also when the
+/// request stopped waiting for it).
+pub(crate) struct LastResortRun {
+    pool: Arc<LastResortPool>,
+    _thread: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for LastResortRun {
+    fn drop(&mut self) {
+        self.pool.lock().last_finish = Instant::now();
+    }
+}
+
+impl LastResortPool {
+    pub(crate) fn new(threads: usize) -> Arc<LastResortPool> {
+        Arc::new(LastResortPool {
+            threads: Arc::new(tokio::sync::Semaphore::new(threads)),
+            state: Mutex::new(LastResortState {
+                waiting: 0,
+                waiting_since: None,
+                last_finish: Instant::now(),
+            }),
+            stuck: AtomicBool::new(false),
+            stuck_notify: Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LastResortState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits, holding no thread, for one of the pool's threads; None after `bound`, or at
+    /// once when the pool is (or is found) stuck.
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        bound: std::time::Duration,
+    ) -> Option<LastResortRun> {
+        let stuck = self.stuck_notify.notified();
+        tokio::pin!(stuck);
+        stuck.as_mut().enable();
+        if self.stuck.load(Ordering::SeqCst) {
+            return None;
+        }
+        let _waiting = {
+            let mut st = self.lock();
+            st.waiting += 1;
+            st.waiting_since.get_or_insert_with(Instant::now);
+            LastResortWait(self)
+        };
+        tokio::select! {
+            permit = self.threads.clone().acquire_owned() => Some(LastResortRun {
+                pool: self.clone(),
+                _thread: permit.expect("the pool is never closed"),
+            }),
+            () = tokio::time::sleep(bound) => None,
+            _ = &mut stuck => None,
+        }
+    }
+
+    /// Resolves once the pool is declared stuck.
+    pub(crate) async fn wait_stuck(&self) {
+        let stuck = self.stuck_notify.notified();
+        tokio::pin!(stuck);
+        stuck.as_mut().enable();
+        if self.stuck.load(Ordering::SeqCst) {
+            return;
+        }
+        stuck.await;
+    }
+
+    /// Declares the pool stuck: every wait for it, and every later one, ends at once.
+    pub(crate) fn declare_stuck(&self) {
+        self.stuck.store(true, Ordering::SeqCst);
+        self.stuck_notify.notify_waiters();
+    }
+
+    pub(crate) fn progress(&self) -> LastResortProgress {
+        let st = self.lock();
+        LastResortProgress {
+            waiting: st.waiting,
+            waiting_since: st.waiting_since,
+            last_finish: st.last_finish,
+        }
     }
 }
 

@@ -18,13 +18,15 @@
 //! - **Deadline.** A scan running past `WORKER_TIMEOUT` (360 s) is left to finish on its
 //!   own and the request gets the last resort, on a separate pool of `LAST_RESORT_THREADS`
 //!   threads, with a busy note (other scans ended meanwhile) or a hung note (none did).
-//!   The watchdog ([`crate::watchdog`]) restarts a proxy whose scans no longer end.
+//!   The last resort is bounded too (the wait for its pool, and its run), and every path to
+//!   it goes through the crash guard. The watchdog ([`crate::watchdog`]) restarts a proxy
+//!   whose scans, or last resorts, no longer end.
 //! - **Decoding limit.** A content-encoded body is decoded to at most
 //!   [`decode_limit`] bytes; past that it is replaced by the removal note.
 //!
 //! Every path records the request's event with a note saying what was done.
 
-use crate::admission::{Gate, Hung};
+use crate::admission::{Gate, Hung, LastResortPool};
 use crate::attachments::{Attachment, Tracker};
 use crate::buffers::Buffers;
 use crate::config::Config;
@@ -44,17 +46,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 /// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `sleep`,
-/// `hang`, `abort` or `abort-last-resort`. Test harness builds only.
+/// `hang`, `abort`, `abort-last-resort`, `hang-last-resort` or `hang-abort-last-resort`.
+/// Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
 /// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only),
 /// acted out where the engine is called: the engine declines or fails, the call panics,
 /// takes `SLEEP` and then scans, never ends, or takes the process down (`std::process::abort`, without a core dump).
-/// `AbortLastResort` aborts in the engine call and in the last resort too.
+/// `AbortLastResort` aborts in the engine call and in the last resort too;
+/// `HangLastResort` and `HangAbortLastResort` never end in the engine call, and in the last
+/// resort never end, or abort.
 #[cfg(feature = "test-harness")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -65,6 +69,8 @@ pub(crate) enum Fault {
     Hang,
     Abort,
     AbortLastResort,
+    HangLastResort,
+    HangAbortLastResort,
 }
 
 #[cfg(feature = "test-harness")]
@@ -79,6 +85,8 @@ impl Fault {
             b"hang" => Some(Fault::Hang),
             b"abort" => Some(Fault::Abort),
             b"abort-last-resort" => Some(Fault::AbortLastResort),
+            b"hang-last-resort" => Some(Fault::HangLastResort),
+            b"hang-abort-last-resort" => Some(Fault::HangAbortLastResort),
             _ => None,
         }
     }
@@ -92,6 +100,8 @@ impl Fault {
             Fault::Hang => "hang",
             Fault::Abort => "abort",
             Fault::AbortLastResort => "abort-last-resort",
+            Fault::HangLastResort => "hang-last-resort",
+            Fault::HangAbortLastResort => "hang-abort-last-resort",
         }
     }
 }
@@ -117,7 +127,7 @@ pub(crate) struct Scanner {
     /// gitleaks for the declined path (the engine's own runner is its own).
     gitleaks: aidlp_scan::gitleaks::Runner,
     worker_timeout: Duration,
-    last_resort_pool: Arc<Semaphore>,
+    last_resorts: Arc<LastResortPool>,
     /// Requests between their arrival here and their outcome.
     inspecting: AtomicUsize,
     marker_ids: bool,
@@ -144,16 +154,13 @@ type Scanned = (Outcome, Option<Record>);
 enum Route {
     /// By the engine (and the declined and last-resort paths when it does not).
     Engine,
-    /// By the last resort only, with these notes.
-    LastResort(Vec<Vec<u8>>),
+    /// By the last resort only, for this reason.
+    LastResort(Why),
 }
 
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
 pub(crate) const REMOVED_NOTE: &[u8] =
     b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
-
-/// The tail of every last-resort note.
-const BUILT_IN_ONLY: &str = "redacted with ai-dlp's built-in rules only";
 
 // One note per event, saying what was done, in 0.6.0's shape. Declined and failed keep
 // 0.6.0's prefixes (`Rust scan engine declined (` / `Rust scan engine failed (`), which its
@@ -161,29 +168,62 @@ const BUILT_IN_ONLY: &str = "redacted with ai-dlp's built-in rules only";
 // its RUST_BUSY_NOTE and RUST_HUNG_NOTE whole, and those say "scanned by the Python
 // engine"). tests/e2e/README.md "Differences from 0.6.0" maps every note to its kind.
 
-/// An engine error (`error`) or a panic (`panic`): the last resort.
-fn failed_notes(kind: &str) -> Vec<Vec<u8>> {
-    vec![format!("Rust scan engine failed ({kind}); {BUILT_IN_ONLY}").into_bytes()]
-}
+/// Why a body went to the last resort: its note's first part. What the last resort then
+/// did is the rest ([`Why::redacted`], [`Why::failed`], [`Why::timed_out`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Why(String);
 
-/// The deadline passed and no other scan ended meanwhile, or the watchdog found the
-/// engine hung (0.6.0's RUST_HUNG_NOTE case).
-fn hung_notes(secs: u64) -> Vec<Vec<u8>> {
-    vec![
-        format!(
-            "Rust scan engine did not answer in {secs} s and no other scan ended (hung); \
-             {BUILT_IN_ONLY}"
-        )
-        .into_bytes(),
-    ]
-}
+impl Why {
+    /// An engine error (`error`) or a panic (`panic`).
+    fn failed(kind: &str) -> Why {
+        Why(format!("Rust scan engine failed ({kind})"))
+    }
 
-/// The deadline passed while other scans ended (0.6.0's RUST_BUSY_NOTE case).
-fn busy_notes(secs: u64) -> Vec<Vec<u8>> {
-    vec![
-        format!("Rust scan engine did not answer in {secs} s while busy; {BUILT_IN_ONLY}")
-            .into_bytes(),
-    ]
+    /// The deadline passed and no other scan ended meanwhile, or the watchdog found the
+    /// engine hung (0.6.0's RUST_HUNG_NOTE case).
+    fn hung(secs: u64) -> Why {
+        Why(format!(
+            "Rust scan engine did not answer in {secs} s and no other scan ended (hung)"
+        ))
+    }
+
+    /// The deadline passed while other scans ended (0.6.0's RUST_BUSY_NOTE case).
+    fn busy(secs: u64) -> Why {
+        Why(format!(
+            "Rust scan engine did not answer in {secs} s while busy"
+        ))
+    }
+
+    /// A body the crash guard remembers (new; 0.6.0 has no crash guard).
+    fn crash() -> Why {
+        Why("Rust scan engine failed (crash on an earlier try)".into())
+    }
+
+    fn note(&self, what: &str) -> Vec<Vec<u8>> {
+        vec![format!("{}; {what}", self.0).into_bytes()]
+    }
+
+    /// The last resort redacted the body.
+    fn redacted(&self) -> Vec<Vec<u8>> {
+        self.note("redacted with ai-dlp's built-in rules only")
+    }
+
+    /// The last resort failed: the body is the "could not be scanned" note.
+    fn last_resort_failed(&self) -> Vec<Vec<u8>> {
+        self.note("the built-in rules failed too: content removed, not scanned")
+    }
+
+    /// The last resort did not answer within its bound (or the watchdog found its pool
+    /// stuck): the body is the "could not be scanned" note.
+    fn timed_out(&self) -> Vec<Vec<u8>> {
+        self.note("the built-in rules did not answer in time: content removed, not scanned")
+    }
+
+    /// No last-resort thread became free within the bound (or the watchdog found the pool
+    /// stuck): the body is the "could not be scanned" note.
+    fn no_thread(&self) -> Vec<Vec<u8>> {
+        self.note("no thread was free for the built-in rules: content removed, not scanned")
+    }
 }
 
 /// A declined body, and what was done (`what`).
@@ -191,14 +231,10 @@ fn declined_notes(reason: &str, what: &str) -> Vec<Vec<u8>> {
     vec![format!("Rust scan engine declined ({reason}); {what}").into_bytes()]
 }
 
-/// The note of a body the crash guard remembers (new; 0.6.0 has no crash guard).
-fn crash_notes() -> Vec<Vec<u8>> {
-    vec![format!("Rust scan engine failed (crash on an earlier try); {BUILT_IN_ONLY}").into_bytes()]
-}
-
-/// The note of a body whose last resort stopped the proxy too (new).
+/// The note of a body whose last resort stopped the proxy (new).
 const DOOMED_NOTE: &[u8] =
-    b"the proxy stopped twice while scanning this request body: content removed, not scanned";
+    b"the proxy stopped while this request body was in its last resort: content removed, \
+      not scanned";
 
 /// The most a content-encoded body is decoded to: the largest body whose estimated scan
 /// cost (`COST_FACTOR` times its size plus `COST_BASE`) fits in the scan memory budget, and
@@ -279,7 +315,7 @@ impl Scanner {
                 Duration::from_secs_f64(aidlp_scan::GITLEAKS_TIMEOUT),
             ),
             worker_timeout: config.worker_timeout,
-            last_resort_pool: Arc::new(Semaphore::new(LAST_RESORT_THREADS)),
+            last_resorts: LastResortPool::new(LAST_RESORT_THREADS),
             inspecting: AtomicUsize::new(0),
             marker_ids: config.marker_ids,
             inputs,
@@ -288,6 +324,10 @@ impl Scanner {
 
     pub(crate) fn gate(&self) -> &Arc<Gate> {
         &self.gate
+    }
+
+    pub(crate) fn last_resorts(&self) -> &Arc<LastResortPool> {
+        &self.last_resorts
     }
 
     pub(crate) fn buffers(&self) -> &Arc<Buffers> {
@@ -323,7 +363,7 @@ impl Scanner {
             Ok(permit) => permit,
             Err(Hung) => {
                 let secs = self.worker_timeout.as_secs();
-                return self.last_resort(req, hung_notes(secs)).await;
+                return self.last_resort(req, Why::hung(secs)).await;
             }
         };
         let finished_before = self.gate.finished();
@@ -352,7 +392,7 @@ impl Scanner {
                     "ai-dlp: {}: the scan task ended ({e}); redacting with the built-in rules",
                     req.place
                 ));
-                self.last_resort(req, failed_notes("panic")).await
+                self.last_resort(req, Why::failed("panic")).await
             }
             None if claim.swap(true, Ordering::SeqCst) => {
                 // The scan ended just now and recorded its event: its outcome stands.
@@ -370,44 +410,81 @@ impl Scanner {
                         false => "",
                     }
                 ));
-                let notes = match busy {
-                    true => busy_notes(secs),
-                    false => hung_notes(secs),
+                let why = match busy {
+                    true => Why::busy(secs),
+                    false => Why::hung(secs),
                 };
-                self.last_resort(req, notes).await
+                self.last_resort(req, why).await
             }
         }
     }
 
-    /// The last resort for a request, on its own small pool (the waiting holds no thread).
-    /// It records the request's event, also when its task fails.
-    async fn last_resort(self: &Arc<Self>, req: Inspected, notes: Vec<Vec<u8>>) -> Outcome {
-        let pool = self.last_resort_pool.clone();
-        let permit = pool
-            .acquire_owned()
-            .await
-            .expect("the pool is never closed");
+    /// The last resort for a request, on its own small pool (the waiting holds no thread),
+    /// through the crash guard ([`Scanner::last_resort_blocking`]). Bounded: a request waits
+    /// for one of the pool's threads at most twice `WORKER_TIMEOUT` (or until the watchdog
+    /// finds the pool stuck), and for its last resort at most `WORKER_TIMEOUT`; past either,
+    /// its body is the "could not be scanned" note. Its event is recorded whatever happens.
+    async fn last_resort(self: &Arc<Self>, req: Inspected, why: Why) -> Outcome {
+        let Some(run) = self.last_resorts.acquire(self.worker_timeout * 2).await else {
+            log::line(format_args!(
+                "ai-dlp: {}: no last-resort thread was free; request body replaced by a note",
+                req.place
+            ));
+            return self
+                .unscannable(&req, &AtomicBool::new(false), why.no_thread())
+                .await;
+        };
         let claim = Arc::new(AtomicBool::new(false));
-        let (this, task_req, task_claim, task_notes) =
-            (self.clone(), req.clone(), claim.clone(), notes.clone());
-        let done = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            this.scan_blocking(&task_req, &Route::LastResort(task_notes), &task_claim)
-        })
-        .await;
-        match done {
-            Ok(outcome) => outcome,
-            Err(e) => {
+        let (this, task_req, task_claim, task_why) =
+            (self.clone(), req.clone(), claim.clone(), why.clone());
+        let mut task = tokio::task::spawn_blocking(move || {
+            let _run = run;
+            this.last_resort_blocking(&task_req, task_why, &task_claim)
+        });
+        let ended = tokio::select! {
+            ended = tokio::time::timeout(self.worker_timeout, &mut task) => ended.ok(),
+            () = self.last_resorts.wait_stuck() => None,
+        };
+        match ended {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(_)) if claim.load(Ordering::SeqCst) => unscannable_outcome(req.echo),
+            Some(Err(e)) => {
                 log::line(format_args!(
                     "ai-dlp: {}: the last resort ended ({e}); request body replaced by a note",
                     req.place
                 ));
-                if !claim.swap(true, Ordering::SeqCst) {
-                    self.record_unscannable(&req, notes);
-                }
-                unscannable_outcome(req.echo)
+                self.unscannable(&req, &claim, why.last_resort_failed())
+                    .await
+            }
+            None if claim.swap(true, Ordering::SeqCst) => {
+                // The last resort ended just now and recorded its event: its outcome stands.
+                task.await.unwrap_or_else(|_| unscannable_outcome(req.echo))
+            }
+            None => {
+                log::line(format_args!(
+                    "ai-dlp: {}: the last resort did not answer in time; request body \
+                     replaced by a note",
+                    req.place
+                ));
+                self.unscannable(&req, &AtomicBool::new(false), why.timed_out())
+                    .await
             }
         }
+    }
+
+    /// The "could not be scanned" note for a request, and its event with `notes` unless
+    /// `claim` was taken (written on a blocking thread).
+    async fn unscannable(
+        self: &Arc<Self>,
+        req: &Inspected,
+        claim: &AtomicBool,
+        notes: Vec<Vec<u8>>,
+    ) -> Outcome {
+        if !claim.swap(true, Ordering::SeqCst) {
+            let (this, req) = (self.clone(), req.clone());
+            let _ = tokio::task::spawn_blocking(move || this.record_unscannable(&req, notes)).await;
+        }
+        unscannable_outcome(req.echo)
     }
 
     /// The event of a request whose body was replaced by the "could not be scanned" note.
@@ -427,22 +504,37 @@ impl Scanner {
         });
     }
 
+    /// A body whose last resort took the process down: the removal note, nothing decoded or
+    /// scanned.
+    fn doomed(&self, req: &Inspected, claim: &AtomicBool) -> Outcome {
+        log::line(format_args!(
+            "ai-dlp: {}: this body stopped the proxy in its last resort; request body replaced \
+             by a note, unscanned",
+            req.place
+        ));
+        if !claim.swap(true, Ordering::SeqCst) {
+            self.record_unscannable(req, vec![DOOMED_NOTE.to_vec()]);
+        }
+        unscannable_outcome(req.echo)
+    }
+
+    /// The last resort, through the crash guard: a doomed body gets the removal note, and
+    /// any other is listed as in its last resort while that runs.
+    fn last_resort_blocking(&self, req: &Inspected, why: Why, claim: &AtomicBool) -> Outcome {
+        let fingerprint = self.guard.fingerprint(&req.raw);
+        if self.guard.status(&fingerprint) == Status::Doomed {
+            return self.doomed(req, claim);
+        }
+        let _entry = self.guard.enter_last_resort(fingerprint);
+        self.scan_blocking(req, &Route::LastResort(why), claim)
+    }
+
     /// The crash guard, then the scan: a body a scan died on before gets the last resort,
     /// and one whose last resort died too gets the removal note, nothing scanned.
     fn inspect_blocking(&self, req: &Inspected, claim: &AtomicBool) -> Outcome {
         let fingerprint = self.guard.fingerprint(&req.raw);
         match self.guard.status(&fingerprint) {
-            Status::Doomed => {
-                log::line(format_args!(
-                    "ai-dlp: {}: this body stopped the proxy twice; request body replaced by a \
-                     note, unscanned",
-                    req.place
-                ));
-                if !claim.swap(true, Ordering::SeqCst) {
-                    self.record_unscannable(req, vec![DOOMED_NOTE.to_vec()]);
-                }
-                unscannable_outcome(req.echo)
-            }
+            Status::Doomed => self.doomed(req, claim),
             Status::Suspect => {
                 let _entry = self.guard.enter(fingerprint);
                 log::line(format_args!(
@@ -450,7 +542,7 @@ impl Scanner {
                      stopped; redacting with the built-in rules",
                     req.place
                 ));
-                self.scan_blocking(req, &Route::LastResort(crash_notes()), claim)
+                self.scan_blocking(req, &Route::LastResort(Why::crash()), claim)
             }
             Status::Fresh => {
                 let _entry = self.guard.enter(fingerprint);
@@ -475,7 +567,10 @@ impl Scanner {
                     action: "redacted",
                     size: 0,
                     counts,
-                    notes: failed_notes("panic"),
+                    notes: match route {
+                        Route::Engine => Why::failed("panic").last_resort_failed(),
+                        Route::LastResort(why) => why.last_resort_failed(),
+                    },
                     test: req.echo,
                     attachments: Vec::new(),
                 };
@@ -802,12 +897,10 @@ impl Scanner {
     /// The content, redacted: by the engine, and when it does not, by the declined path or
     /// the last resort (the module's doc). Never fails.
     fn redact(&self, content: Bytes, req: &Inspected, route: &Route) -> Redacted {
-        if let Route::LastResort(notes) = route {
+        if let Route::LastResort(why) = route {
             #[cfg(feature = "test-harness")]
-            if req.fault == Some(Fault::AbortLastResort) {
-                abort();
-            }
-            return self.last_resort_reply(&content, notes.clone());
+            last_resort_fault(req.fault);
+            return self.last_resort_reply(&content, why);
         }
         let tried = catch_unwind(AssertUnwindSafe(|| {
             self.redact_blocking(content.clone(), req)
@@ -825,7 +918,7 @@ impl Scanner {
                      built-in rules",
                     message.chars().take(200).collect::<String>()
                 ));
-                self.last_resort_reply(&content, failed_notes(kind))
+                self.last_resort_reply(&content, &Why::failed(kind))
             }
             Err(panic) => {
                 log::line(format_args!(
@@ -833,7 +926,7 @@ impl Scanner {
                      rules",
                     aidlp_scan::pool::panic_message(&*panic)
                 ));
-                self.last_resort_reply(&content, failed_notes("panic"))
+                self.last_resort_reply(&content, &Why::failed("panic"))
             }
         }
     }
@@ -848,7 +941,7 @@ impl Scanner {
 
     /// `_fallback_redact`: the last resort, with `note`; if even that fails, the removal
     /// note (and the count `unscannable`), as 0.6.0.
-    fn last_resort_reply(&self, content: &[u8], notes: Vec<Vec<u8>>) -> Redacted {
+    fn last_resort_reply(&self, content: &[u8], why: &Why) -> Redacted {
         let known = self.inputs.known();
         let labels = Labels::new(self.inputs.labels());
         let key = self.marker_key();
@@ -877,7 +970,7 @@ impl Scanner {
         Redacted {
             cleaned,
             counts,
-            notes,
+            notes: why.redacted(),
             labels,
             ..Redacted::default()
         }
@@ -1070,11 +1163,29 @@ fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
             std::thread::sleep(SLEEP);
             Ok(())
         }
-        Some(Fault::Hang) => loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        },
+        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort) => hang(),
         Some(Fault::Abort | Fault::AbortLastResort) => abort(),
         None => Ok(()),
+    }
+}
+
+/// The fault a test-harness request asked for, where the last resort runs: it never ends
+/// (`hang-last-resort`), or it takes the process down (`abort-last-resort`,
+/// `hang-abort-last-resort`).
+#[cfg(feature = "test-harness")]
+fn last_resort_fault(fault: Option<Fault>) {
+    match fault {
+        Some(Fault::HangLastResort) => hang(),
+        Some(Fault::AbortLastResort | Fault::HangAbortLastResort) => abort(),
+        _ => {}
+    }
+}
+
+/// A scan that never ends (test harness).
+#[cfg(feature = "test-harness")]
+fn hang() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
     }
 }
 
@@ -1183,9 +1294,17 @@ mod tests {
         // failures and "declined (" as declined.
         // 0.6.0's `ai-dlp stats` classifies these two by prefix; busy and hung by its own
         // exact texts, which these are not.
-        assert!(failed_notes("error")[0].starts_with(b"Rust scan engine failed (error); "));
-        assert!(crash_notes()[0].starts_with(b"Rust scan engine failed ("));
-        for note in [&hung_notes(360)[0], &busy_notes(360)[0]] {
+        assert!(
+            Why::failed("error").redacted()[0].starts_with(b"Rust scan engine failed (error); ")
+        );
+        assert!(Why::crash().redacted()[0].starts_with(b"Rust scan engine failed ("));
+        // What the last resort did, after the reason; the stats prefix stays.
+        let why = Why::failed("error");
+        for note in [why.last_resort_failed(), why.timed_out(), why.no_thread()] {
+            assert!(note[0].starts_with(b"Rust scan engine failed (error); "));
+            assert!(note[0].ends_with(b": content removed, not scanned"));
+        }
+        for note in [&Why::hung(360).redacted()[0], &Why::busy(360).redacted()[0]] {
             assert!(!note.starts_with(b"Rust scan engine failed ("));
             assert!(!note.starts_with(b"Rust scan engine declined ("));
             assert_ne!(&note[..], aidlp_scan::pypatterns::RUST_HUNG_NOTE.as_bytes());

@@ -742,10 +742,7 @@ mod paths {
                 b"[REDACTED: request content removed by ai-dlp, it could not be scanned]"
             );
             assert!(
-                events_for(&w, path)[0].contains(
-                    "the proxy stopped twice while scanning this request body: content \
-                     removed, not scanned"
-                ),
+                events_for(&w, path)[0].contains(DOOMED),
                 "{:?}",
                 events_for(&w, path)
             );
@@ -760,6 +757,165 @@ mod paths {
         assert_eq!(status, 200);
         assert_redacted(&w, "/other", &other);
         assert!(child.wait_exit(Duration::ZERO).is_none(), "{}", child.log());
+    }
+
+    /// The note of a body whose last resort took the process down.
+    const DOOMED: &str = "the proxy stopped while this request body was in its last resort: \
+                          content removed, not scanned";
+
+    /// The body nothing could scan.
+    const UNSCANNABLE: &[u8] =
+        b"[REDACTED: request content removed by ai-dlp, it could not be scanned]";
+
+    /// The bodies the upstream got at `path`.
+    fn bodies_at(w: &World, path: &str) -> Vec<Vec<u8>> {
+        w.upstream
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .map(|r| r.body)
+            .collect()
+    }
+
+    /// A body that the deadline (2 s) sends to the last resort, which then takes the
+    /// process down: the body's line says `last-resort`, so after the restart it gets the
+    /// removal note with nothing decoded or scanned, and the proxy stays up. (Before, the
+    /// deadline's last resort was not listed: the restarted proxy ran the last resort again
+    /// and went down a second time, and a third.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_in_the_last_resort_after_the_deadline_dooms_the_body() {
+        let w = World::new("deadline-abort", "");
+        let env = [("AIDLP_TEST_WORKER_TIMEOUT", "2")];
+        let key = aws_key();
+        let body = message_with(&format!("deploy with {key} today"));
+        let fault = [("x-ai-dlp-test-fault", "hang-abort-last-resort")];
+        {
+            let mut child = w.proxy(&env);
+            let sent = w.send(&child, true, "/first", &body, &fault).await;
+            assert!(sent.is_err(), "the abort answered: {sent:?}");
+            let status = child.wait_exit(Duration::from_secs(20)).expect("it exits");
+            assert!(!status.success());
+        }
+        let listed = w.in_progress();
+        assert!(
+            listed.iter().any(|l| l.ends_with(" last-resort")),
+            "{listed:?}"
+        );
+        let mut child = w.proxy(&env);
+        let (status, _) = w.send(&child, true, "/again", &body, &fault).await.unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_eq!(bodies_at(&w, "/again"), vec![UNSCANNABLE.to_vec()]);
+        let events = events_for(&w, "/again");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].contains(DOOMED), "{}", events[0]);
+        assert!(child.wait_exit(Duration::ZERO).is_none(), "{}", child.log());
+        assert!(
+            w.upstream
+                .requests()
+                .iter()
+                .all(|r| !contains(&r.body, key.as_bytes()))
+        );
+    }
+
+    /// A last resort that never ends (after the deadline, 2 s) is bounded too: the request
+    /// gets the "could not be scanned" note once the last resort has had 2 s, with one event
+    /// saying so. (Before, it waited for ever.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hung_last_resort_is_bounded() {
+        let w = World::new("lr-hang", "");
+        let child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
+        let key = aws_key();
+        let started = Instant::now();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(30),
+            w.send(
+                &child,
+                true,
+                "/lr-hang",
+                &message_with(&format!("deploy with {key} today")),
+                &[("x-ai-dlp-test-fault", "hang-last-resort")],
+            ),
+        )
+        .await
+        .expect("answered within 30 s");
+        let (status, _) = sent.unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert!(started.elapsed() >= Duration::from_secs(4));
+        assert_eq!(bodies_at(&w, "/lr-hang"), vec![UNSCANNABLE.to_vec()]);
+        let events = events_for(&w, "/lr-hang");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains(
+                "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan ended \
+                 (hung); the built-in rules did not answer in time: content removed, not \
+                 scanned\"]"
+            ),
+            "{}",
+            events[0]
+        );
+        assert!(events[0].contains("\"unscannable\": 1"), "{}", events[0]);
+    }
+
+    /// Three requests whose last resort never ends, on a pool of two threads: the third
+    /// waits for a thread. The watchdog sees it wait with no last resort ending for its
+    /// window (2 s): the pool is stuck. Each request gets the "could not be scanned" note
+    /// with one event, and the proxy exits to be restarted. (Before, the third waited for
+    /// ever, and the watchdog did not see it.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stuck_last_resort_pool_is_watched() {
+        let w = World::new("lr-stuck", "");
+        let mut child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
+        let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
+        let mut sends = Vec::new();
+        for i in 0..3 {
+            let sender = sender.clone();
+            let body = message_with(&format!("deploy with {} today", aws_key()));
+            sends.push(tokio::spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(30),
+                    sender.send(
+                        &format!("/stuck-{i}"),
+                        &body,
+                        &[("x-ai-dlp-test-fault", "hang-last-resort")],
+                    ),
+                )
+                .await
+            }));
+        }
+        for s in sends {
+            let (status, _) = s.await.unwrap().expect("answered within 30 s").unwrap();
+            assert_eq!(status, 200, "{}", child.log());
+        }
+        let mut notes = Vec::new();
+        for i in 0..3 {
+            let path = format!("/stuck-{i}");
+            assert_eq!(bodies_at(&w, &path), vec![UNSCANNABLE.to_vec()], "{path}");
+            let events = events_for(&w, &path);
+            assert_eq!(events.len(), 1, "{path}: {events:?}");
+            assert!(
+                events[0].contains("content removed, not scanned"),
+                "{}",
+                events[0]
+            );
+            notes.push(events[0].clone());
+        }
+        assert!(
+            notes
+                .iter()
+                .any(|e| e.contains("no thread was free for the built-in rules")),
+            "{notes:?}"
+        );
+        let status = child
+            .wait_exit(Duration::from_secs(30))
+            .expect("the proxy exits");
+        assert_eq!(status.code(), Some(1), "{}", child.log());
+        assert!(
+            child
+                .log()
+                .contains("the last resort did not answer in 2 s: none finished in 2 s while"),
+            "{}",
+            child.log()
+        );
     }
 
     /// A scan past the deadline (shortened to 2 s) gets the last resort; with no other
@@ -1103,6 +1259,8 @@ mod paths {
             "hang",
             "abort",
             "abort-last-resort",
+            "hang-last-resort",
+            "hang-abort-last-resort",
         ] {
             assert_eq!(proxy::test_fault(name.as_bytes()), Some(name));
         }
