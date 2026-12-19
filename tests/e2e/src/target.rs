@@ -199,20 +199,33 @@ mod tests {
         assert_eq!(in_closure(), "test_name_is_the_enclosing_function");
     }
 
-    /// Every name in rust-ready.txt is a test in tests/*.rs: a typo would skip silently.
+    /// Every name in rust-ready.txt is exactly one test in tests/*.rs: a typo would skip
+    /// silently, and the gate matches bare names, so a name in two files would be ambiguous.
     #[test]
     fn rust_ready_names_real_tests() {
         let dir = crate::checkout().join("tests/e2e/tests");
-        let mut sources = String::new();
+        let mut sources = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("tests/e2e/tests").flatten() {
             if entry.path().extension().is_some_and(|e| e == "rs") {
-                sources += &std::fs::read_to_string(entry.path()).expect("test source");
+                let text = std::fs::read_to_string(entry.path()).expect("test source");
+                sources.push((entry.file_name().to_string_lossy().into_owned(), text));
             }
         }
         for name in rust_ready_list() {
+            let defines = format!("fn {name}() {{");
+            let found: Vec<&str> = sources
+                .iter()
+                .flat_map(|(file, text)| text.matches(&defines).map(move |_| file.as_str()))
+                .collect();
             assert!(
-                sources.contains(&format!("fn {name}() {{")),
+                !found.is_empty(),
                 "rust-ready.txt names {name:?}, which is no #[test] function in tests/*.rs"
+            );
+            assert_eq!(
+                found.len(),
+                1,
+                "rust-ready.txt names {name:?}, defined more than once ({found:?}): the gate \
+                 matches bare names, so rename one"
             );
         }
     }

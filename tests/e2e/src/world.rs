@@ -4,7 +4,7 @@
 use crate::ca::{certs_from_pem, subject_cn, TestCa};
 use crate::checkout;
 use crate::client::{Client, Req};
-use crate::target::{python, which, TargetKind, RUST_NOT_READY};
+use crate::target::{python, which, TargetKind};
 use crate::upstream::{FakeUpstream, Reply};
 use std::fs;
 use std::io::Write;
@@ -311,7 +311,7 @@ impl World {
     pub fn expect_fails_without_addon(expected: &str, body: impl FnOnce(TargetKind)) {
         // The twins prove something about the python targets only.
         if TargetKind::from_env() == TargetKind::Rust {
-            crate::target::skip_expected(RUST_NOT_READY);
+            crate::target::skip_expected("no-addon twins run on the python targets only");
             return;
         }
         let outcome =

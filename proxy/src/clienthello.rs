@@ -6,6 +6,7 @@
 //! The ClientHello is assembled from as many handshake records and TCP reads as it takes,
 //! up to [`MAX_PEEK`] bytes and [`PEEK_TIMEOUT`]. Nothing is decided on a partial parse.
 
+use crate::host;
 use aidlp_scan::rules_data::ECH_EXTENSION;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -23,12 +24,14 @@ const CONTENT_HANDSHAKE: u8 = 22;
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const EXT_SERVER_NAME: u16 = 0;
 const SERVER_NAME_HOST: u8 = 0;
+const EXT_ALPN: u16 = 16;
 
 /// What the peek learned from a ClientHello.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientHello {
-    /// The first host_name of the server_name extension; None when there is none or it is
-    /// empty.
+    /// The server name as mitmproxy's `ClientHello.sni` reads it (see `client_hello`): None
+    /// unless a server_name extension holds exactly one host_name that `is_valid_host`
+    /// accepts.
     pub sni: Option<String>,
     /// Whether the encrypted_client_hello extension (ECH_EXTENSION) is offered.
     pub ech: bool,
@@ -172,64 +175,79 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The SNI and ECH of a ClientHello body (RFC 8446 4.1.2); None if it is not well formed.
+/// The SNI and ECH of a ClientHello body (after the 4-byte handshake header), parsed as
+/// mitmproxy parses it (contrib/kaitaistruct/tls_client_hello.py), since 0.6.0 decides on
+/// what mitmproxy reads; None where that parse fails (its EOFError: mitmproxy then refuses
+/// the connection as an invalid ClientHello).
+/// - The session id, cipher suite and compression lengths are not checked beyond the data
+///   (`len // 2` cipher suites are read).
+/// - The extensions' total length is read and ignored: extensions are read up to the end of
+///   the body. Likewise a server_name extension's list length: its entries are read up to
+///   the end of the extension.
+/// - The bodies of server_name (0) and ALPN (16) extensions are parsed, so a truncated one
+///   fails the whole ClientHello.
+///
+/// The SNI is mitmproxy's `ClientHello.sni`: the first server_name extension with exactly one
+/// entry, of name type 0 (host_name), whose name passes `is_valid_host`; otherwise None.
+/// ECH is any extension of type ECH_EXTENSION.
 fn client_hello(body: &[u8]) -> Option<ClientHello> {
     let mut r = Reader(body);
-    r.take(2)?; // legacy_version
+    r.take(2)?; // version
     r.take(32)?; // random
-    let session_id = r.vec8()?;
-    if session_id.len() > 32 {
-        return None;
-    }
-    let suites = r.vec16()?;
-    if suites.is_empty() || suites.len() % 2 != 0 {
-        return None;
-    }
-    if r.vec8()?.is_empty() {
-        return None; // compression methods: at least "null"
-    }
+    r.vec8()?; // session id
+    let suites = r.u16()?;
+    r.take(usize::from(suites / 2) * 2)?;
+    r.vec8()?; // compression methods
     let mut hello = ClientHello::default();
     if r.0.is_empty() {
-        return Some(hello); // no extensions (TLS 1.2 and older may omit them)
+        return Some(hello); // no extensions
     }
-    let mut exts = Reader(r.vec16()?);
-    if !r.0.is_empty() {
-        return None;
-    }
-    let mut seen_sni = false;
-    while !exts.0.is_empty() {
-        let kind = exts.u16()?;
-        let data = exts.vec16()?;
+    r.u16()?; // the extensions' length, unused
+    while !r.0.is_empty() {
+        let kind = r.u16()?;
+        let data = r.vec16()?;
+        match kind {
+            EXT_SERVER_NAME => {
+                let names = server_names(data)?;
+                if hello.sni.is_none()
+                    && let [(SERVER_NAME_HOST, name)] = names.as_slice()
+                    && host::is_valid_host(name)
+                {
+                    // is_valid_host only passes ASCII.
+                    hello.sni = Some(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+            EXT_ALPN => alpn_well_formed(data)?,
+            _ => {}
+        }
         if i64::from(kind) == ECH_EXTENSION {
             hello.ech = true;
-        } else if kind == EXT_SERVER_NAME && !seen_sni {
-            seen_sni = true;
-            hello.sni = server_name(data)?;
         }
     }
     Some(hello)
 }
 
-/// The first host_name in a server_name extension (RFC 6066 3); `Some(None)` when there is
-/// none or it is empty, None when the extension is not well formed or the name not ASCII.
-fn server_name(data: &[u8]) -> Option<Option<String>> {
+/// The (name type, name) entries of a server_name extension body: a list length (unused),
+/// then entries up to the end.
+fn server_names(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     let mut r = Reader(data);
-    let mut list = Reader(r.vec16()?);
-    if !r.0.is_empty() {
-        return None;
+    r.u16()?;
+    let mut names = Vec::new();
+    while !r.0.is_empty() {
+        let kind = r.u8()?;
+        names.push((kind, r.vec16()?));
     }
-    while !list.0.is_empty() {
-        let kind = list.u8()?;
-        let name = list.vec16()?;
-        if kind == SERVER_NAME_HOST {
-            if !name.is_ascii() {
-                return None;
-            }
-            let name = String::from_utf8(name.to_vec()).ok()?;
-            return Some((!name.is_empty()).then_some(name));
-        }
+    Some(names)
+}
+
+/// An ALPN extension body: a length (unused), then protocol names up to the end.
+fn alpn_well_formed(data: &[u8]) -> Option<()> {
+    let mut r = Reader(data);
+    r.u16()?;
+    while !r.0.is_empty() {
+        r.vec8()?;
     }
-    Some(None)
+    Some(())
 }
 
 #[cfg(test)]
@@ -320,6 +338,160 @@ pub(crate) mod tests {
             parse_all(&hello_record(Some(""), false)),
             hello(None, false)
         );
+    }
+
+    /// A ClientHello body built as the one-off mitmproxy check built it: fixed version,
+    /// random, a 32-byte session id, two cipher suites, null compression, then `exts`.
+    fn body(exts: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0x03, 0x03];
+        b.extend_from_slice(&[0x11; 32]);
+        b.push(0x20);
+        b.extend_from_slice(&[0x22; 32]);
+        b.extend_from_slice(&[0x00, 0x04, 0x13, 0x01, 0x13, 0x02, 0x01, 0x00]);
+        let all: Vec<u8> = exts.concat();
+        b.extend_from_slice(&(all.len() as u16).to_be_bytes());
+        b.extend_from_slice(&all);
+        b
+    }
+
+    fn ext(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut e = kind.to_be_bytes().to_vec();
+        e.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        e.extend_from_slice(data);
+        e
+    }
+
+    fn entry(name_type: u8, name: &[u8]) -> Vec<u8> {
+        let mut e = vec![name_type];
+        e.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        e.extend_from_slice(name);
+        e
+    }
+
+    fn sni_ext(entries: &[Vec<u8>]) -> Vec<u8> {
+        let list = entries.concat();
+        let mut data = (list.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(&list);
+        ext(EXT_SERVER_NAME, &data)
+    }
+
+    fn sni_of(exts: &[Vec<u8>]) -> Option<Option<String>> {
+        client_hello(&body(exts)).map(|h| h.sni)
+    }
+
+    /// Each case checked against mitmproxy 12.3.1's `ClientHello(body).sni` on the same bytes.
+    #[test]
+    fn sni_as_mitmproxy_reads_it() {
+        let some = |s: &str| Some(Some(s.to_string()));
+        assert_eq!(
+            sni_of(&[sni_ext(&[entry(0, b"example.org")])]),
+            some("example.org")
+        );
+        assert_eq!(
+            sni_of(&[sni_ext(&[entry(0, b"example.org.")])]),
+            some("example.org.")
+        );
+        // More than one name in one extension: none counts.
+        assert_eq!(
+            sni_of(&[sni_ext(&[entry(0, b"x.example"), entry(0, b"y.example")])]),
+            Some(None)
+        );
+        // Name type other than host_name.
+        assert_eq!(sni_of(&[sni_ext(&[entry(1, b"example.org")])]), Some(None));
+        // Invalid hosts.
+        assert_eq!(sni_of(&[sni_ext(&[entry(0, b"exa mple.org")])]), Some(None));
+        let label64 = [b"a".repeat(64), b".org".to_vec()].concat();
+        assert_eq!(sni_of(&[sni_ext(&[entry(0, &label64)])]), Some(None));
+        assert_eq!(
+            sni_of(&[sni_ext(&[entry(0, b"example.org..")])]),
+            Some(None)
+        );
+        assert_eq!(
+            sni_of(&[sni_ext(&[entry(0, "bücher.example".as_bytes())])]),
+            Some(None)
+        );
+        assert_eq!(sni_of(&[sni_ext(&[entry(0, b"")])]), Some(None));
+        assert_eq!(sni_of(&[sni_ext(&[])]), Some(None));
+        // Duplicate server_name extensions: the first that counts wins.
+        let two = sni_ext(&[entry(0, b"x.example"), entry(0, b"y.example")]);
+        assert_eq!(
+            sni_of(&[two, sni_ext(&[entry(0, b"claude.ai")])]),
+            some("claude.ai")
+        );
+        assert_eq!(
+            sni_of(&[
+                sni_ext(&[entry(0, b"bad host")]),
+                sni_ext(&[entry(0, b"claude.ai")])
+            ]),
+            some("claude.ai")
+        );
+        assert_eq!(
+            sni_of(&[
+                sni_ext(&[entry(0, b"first.example")]),
+                sni_ext(&[entry(0, b"claude.ai")])
+            ]),
+            some("first.example")
+        );
+        // An IP address is a valid host.
+        assert_eq!(sni_of(&[sni_ext(&[entry(0, b"::1")])]), some("::1"));
+    }
+
+    #[test]
+    fn lengths_mitmproxy_ignores() {
+        // The server_name list length and the extensions' total length are not checked.
+        let mut data = 999u16.to_be_bytes().to_vec();
+        data.extend_from_slice(&entry(0, b"example.org"));
+        let parsed = client_hello(&body(&[ext(EXT_SERVER_NAME, &data)])).unwrap();
+        assert_eq!(parsed.sni.as_deref(), Some("example.org"));
+        let mut b = body(&[sni_ext(&[entry(0, b"example.org")])]);
+        let at = b.len() - sni_ext(&[entry(0, b"example.org")]).len() - 2;
+        b[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(
+            client_hello(&b).unwrap().sni.as_deref(),
+            Some("example.org")
+        );
+        // A 40-byte session id and empty cipher suite and compression lists parse.
+        let mut long = vec![0x03, 0x03];
+        long.extend_from_slice(&[0x11; 32]);
+        long.push(40);
+        long.extend_from_slice(&[0x22; 40]);
+        long.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x00]);
+        long.extend_from_slice(&sni_ext(&[entry(0, b"example.org")]));
+        assert_eq!(
+            client_hello(&long).unwrap().sni.as_deref(),
+            Some("example.org")
+        );
+        let mut empty = vec![0x03, 0x03];
+        empty.extend_from_slice(&[0x11; 32]);
+        empty.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        empty.extend_from_slice(&sni_ext(&[entry(0, b"example.org")]));
+        assert_eq!(
+            client_hello(&empty).unwrap().sni.as_deref(),
+            Some("example.org")
+        );
+    }
+
+    #[test]
+    fn hellos_mitmproxy_cannot_parse() {
+        // A truncated server_name entry, a one-byte server_name body, a truncated ALPN
+        // protocol, one stray byte where the extensions would start.
+        assert_eq!(
+            client_hello(&body(&[ext(0, b"\x00\x05\x00\x00\x09abc")])),
+            None
+        );
+        assert_eq!(client_hello(&body(&[ext(0, b"\x00")])), None);
+        let bad_alpn = ext(EXT_ALPN, b"\x00\x05\x09ab");
+        assert_eq!(
+            client_hello(&body(&[sni_ext(&[entry(0, b"example.org")]), bad_alpn])),
+            None
+        );
+        let mut stray = body(&[]);
+        stray.truncate(stray.len() - 2);
+        stray.push(0);
+        assert_eq!(client_hello(&stray), None);
+        let mut none = body(&[]);
+        none.truncate(none.len() - 2);
+        assert_eq!(client_hello(&none), Some(ClientHello::default()));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod clienthello;
 pub mod config;
 pub mod decision;
 pub mod domains;
+pub mod host;
 pub mod listen;
 pub mod log;
 pub mod passthrough;
@@ -28,6 +29,8 @@ pub(crate) struct Shared {
     #[allow(dead_code)] // read from Task 3 on (the CA in the confdir, the upstream CA)
     pub config: Config,
     pub domains: DomainList,
+    /// The addresses the listeners are bound at: a destination among them is refused.
+    pub own_listeners: Vec<std::net::SocketAddr>,
 }
 
 /// Why the proxy stopped (or never started).
@@ -71,20 +74,32 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     if listeners.is_empty() {
         return Err(RunError::NoListeners);
     }
-    let shared = Arc::new(Shared {
-        domains: DomainList::new(config.domains_file.clone()),
-        config,
-    });
-    // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
-    shared.domains.current();
-    #[allow(unused_mut)]
-    let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    // Every listener is bound first: each must know all their addresses (self-connect guard).
+    #[cfg(feature = "test-harness")]
+    let mut connect = Vec::new();
     #[cfg(feature = "test-harness")]
     for addr in &listeners.connect {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| RunError::Bind(*addr, e))?;
         let local = listener.local_addr().unwrap_or(*addr);
+        connect.push((listener, local));
+    }
+    #[allow(unused_mut)]
+    let mut own_listeners = Vec::new();
+    #[cfg(feature = "test-harness")]
+    own_listeners.extend(connect.iter().map(|(_, local)| *local));
+    let shared = Arc::new(Shared {
+        domains: DomainList::new(config.domains_file.clone()),
+        config,
+        own_listeners,
+    });
+    // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
+    shared.domains.current();
+    #[allow(unused_mut)]
+    let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    #[cfg(feature = "test-harness")]
+    for (listener, local) in connect {
         // Log contract (tests/e2e/README.md): "listening at <addr>", once bound.
         log::line(format_args!(
             "ai-dlp: CONNECT proxy (test harness) listening at {local}"

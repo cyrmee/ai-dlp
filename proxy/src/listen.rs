@@ -123,12 +123,19 @@ pub(crate) async fn handle<C>(
         Ok(Peek::Closed | Peek::TimedOut) | Err(_) => return,
     };
     match decision::decide(&hello, &shared.domains.current()) {
-        Decision::PassThrough => match passthrough::splice(&mut conn, &already_read, &dest).await {
-            Ok(()) | Err(SpliceError::Copy(_)) => {}
-            Err(SpliceError::Connect(e)) => log::line(format_args!(
-                "ai-dlp: cannot pass a connection through to {dest}: {e}"
-            )),
-        },
+        Decision::PassThrough => {
+            let own = &shared.own_listeners;
+            match passthrough::splice(&mut conn, &already_read, &dest, own).await {
+                Ok(()) | Err(SpliceError::Copy(_)) => {}
+                Err(SpliceError::Connect(e)) => log::line(format_args!(
+                    "ai-dlp: cannot pass a connection through to {dest}: {e}"
+                )),
+                Err(SpliceError::SelfConnect(addr)) => log::line(format_args!(
+                    "ai-dlp: refusing a connection to {dest}: it is the proxy's own listener \
+                     at {addr}"
+                )),
+            }
+        }
         // Interception arrives in Task 3; until then a listed connection is closed, never
         // passed through unscanned.
         Decision::Inspect | Decision::Relay => log::line(format_args!(
