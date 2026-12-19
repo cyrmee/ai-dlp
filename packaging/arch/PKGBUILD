@@ -37,7 +37,7 @@ build() {
   # No bytecode: the generators import core/ai_dlp.py, which package() copies.
   # build.py runs `cargo build --locked`; offline, that is --frozen.
   PYTHONDONTWRITEBYTECODE=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$srcdir/target" \
-    /usr/bin/python3 scan/build.py --python /usr/bin/python3 --out "$srcdir/lib"
+    /usr/bin/python3 scan/build.py --features python --python /usr/bin/python3 --out "$srcdir/lib"
 }
 
 check() {

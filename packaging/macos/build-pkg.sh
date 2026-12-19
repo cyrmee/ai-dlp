@@ -78,7 +78,7 @@ rsync -a --exclude /scan/target --exclude /scan/dist --exclude __pycache__ "$ROO
 # build.py builds against the packaged Python (the module's Unicode tables are CPython 3.12's, pinned
 # in scan/src/tables.rs, as the packaged Python is) and writes no bytecode into $PREFIX.
 PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
-  "$PREFIX/venv/bin/python" "$work/src/scan/build.py" --python "$PREFIX/venv/bin/python" --out "$work/lib"
+  "$PREFIX/venv/bin/python" "$work/src/scan/build.py" --features python --python "$PREFIX/venv/bin/python" --out "$work/lib"
 so="$work/lib/aidlp_scan.abi3.so"
 strip -x "$so"   # no local symbols in the package
 codesign --force --sign - "$so"   # ad hoc again after strip (arm64 runs only signed code); signed below with an identity

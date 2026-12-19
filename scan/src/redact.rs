@@ -19,6 +19,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::checks::id_plausible;
+use crate::engine::Redacted;
 use crate::extract::{
     is_image_or_pdf, py_lower, py_prefix, readable_runs, texts_of, Notes, ScanError,
 };
@@ -65,22 +66,6 @@ pub struct Job {
     pub config_stamp: String,
     /// `MARKER_LABELS` as the caller has it.
     pub labels: Vec<String>,
-}
-
-/// What `redact()` gives back, and what Python learned on the way.
-#[derive(Debug, Default)]
-pub struct Reply {
-    pub cleaned: Vec<u8>,
-    pub counts: Counts,
-    pub notes: Vec<Vec<u8>>,
-    /// (rule, value): what the request held (`found`).
-    pub found: Vec<Hit>,
-    /// (rule, value, hint): what only the loose patterns found (`loose`).
-    pub loose: Vec<(String, Vec<u8>, Vec<u8>)>,
-    /// `MARKER_LABELS` afterwards, sorted.
-    pub labels: Vec<String>,
-    /// The warnings Python logs on the way (`log.warning`), in order.
-    pub log: Vec<String>,
 }
 
 /// What every request shares: the marker key and setting, and the gitleaks runner (its
@@ -138,7 +123,7 @@ fn audit_reads_texts_of(body: &[u8], ctype_lower: &[u8], is_json: bool) -> bool 
 }
 
 /// `redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, found, loose, pii)`.
-pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
+pub fn redact(job: &Job, eng: &EngineState) -> Result<Redacted, ScanError> {
     let key = &eng.key;
     let original: &[u8] = (*job.body).as_ref();
     let ctype = job.content_type.as_slice();
@@ -386,7 +371,7 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
             .map(|(r, _)| r.clone())
             .collect())
     };
-    let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Reply {
+    let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Redacted {
         cleaned,
         counts,
         notes: notes.into_items(),

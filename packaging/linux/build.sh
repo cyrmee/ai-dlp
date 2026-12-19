@@ -96,7 +96,7 @@ tar -C "$ROOT" --exclude=scan/target --exclude=scan/dist --exclude=__pycache__ -
 # build.py builds against the packaged Python (the module's Unicode tables are CPython 3.12's, pinned
 # in scan/src/tables.rs, as the packaged Python is) and writes no bytecode into $RUNTIME.
 PATH="$CARGO_HOME/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 \
-  "$RUNTIME/venv/bin/python" "$work/src/scan/build.py" --python "$RUNTIME/venv/bin/python" --out "$work/lib"
+  "$RUNTIME/venv/bin/python" "$work/src/scan/build.py" --features python --python "$RUNTIME/venv/bin/python" --out "$work/lib"
 so="$work/lib/aidlp_scan.abi3.so"
 strip --strip-unneeded "$so"   # as makepkg does: no symbol table in the package
 glibc=$(objdump -T "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)

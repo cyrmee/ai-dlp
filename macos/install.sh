@@ -147,7 +147,7 @@ else
     # The builder reads the result (cat) and root writes it to a file of its own in
     # $LIBDIR: root opens nothing in the builder's folder, where a link could point it anywhere.
     out='' tmp=''
-    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --python "$PY" --out "$out" \
+    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --features python --python "$PY" --out "$out" \
        && tmp=$(mktemp "$LIBDIR/.aidlp_scan.XXXXXX") && as_builder cat "$out/aidlp_scan.abi3.so" > "$tmp" \
        && chown root:wheel "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SO"; then
       echo "Installed $SO"

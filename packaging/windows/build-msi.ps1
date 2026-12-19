@@ -153,7 +153,7 @@ try {
     $env:PATH = (Join-Path $env:CARGO_HOME 'bin') + ';' + $env:PATH
     $env:PYTHONDONTWRITEBYTECODE = '1'
     try {
-        & $py (Join-Path $scanSrc 'build.py') --python $py --out (Join-Path $work 'lib')
+        & $py (Join-Path $scanSrc 'build.py') --features python --python $py --out (Join-Path $work 'lib')
         Assert-Ok 'scan\build.py'
     } finally {
         $env:PATH = $savedPath

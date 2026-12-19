@@ -42,11 +42,41 @@ fn compared(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// Whether this run rewrites the snapshot: `AIDLP_BLESS_SNAPSHOT=1` only. Unset or empty:
+/// the snapshot is compared. Any other value is a mistake, not a yes: the test fails.
+fn bless_snapshot() -> bool {
+    bless_switch(std::env::var_os("AIDLP_BLESS_SNAPSHOT").as_deref())
+}
+
+fn bless_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    match value.to_str() {
+        Some("") => false,
+        Some("1") => true,
+        _ => panic!(
+            "AIDLP_BLESS_SNAPSHOT={:?}: set it to 1 to rewrite the snapshot, or leave it unset",
+            value.to_string_lossy()
+        ),
+    }
+}
+
+#[test]
+fn only_one_blesses_the_snapshot() {
+    use std::ffi::OsStr;
+    assert!(!bless_switch(None));
+    assert!(!bless_switch(Some(OsStr::new(""))));
+    assert!(bless_switch(Some(OsStr::new("1"))));
+    for other in ["0", "true", "yes", "11", " 1"] {
+        let got = std::panic::catch_unwind(|| bless_switch(Some(OsStr::new(other))));
+        assert!(got.is_err(), "AIDLP_BLESS_SNAPSHOT={other:?} was accepted");
+    }
+}
+
 #[test]
 fn generated_rules_equal_the_snapshot() {
     assert!(!GENERATED.contains("#!["));
     let got = compared(GENERATED);
-    if std::env::var_os("AIDLP_BLESS_SNAPSHOT").is_some() {
+    if bless_snapshot() {
         let text: String = got.iter().map(|(_, l)| format!("{l}\n")).collect();
         std::fs::write(SNAPSHOT, text).unwrap_or_else(|e| panic!("{SNAPSHOT}: {e}"));
         return;

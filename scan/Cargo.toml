@@ -14,26 +14,34 @@ path = "tests/rules_codegen.rs"
 name = "tables_pinned"
 path = "tests/tables_pinned.rs"
 
+[[test]]
+name = "api"
+path = "tests/api.rs"
+
 [lib]
 name = "aidlp_scan"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# The Python extension module (aidlp_scan, which core/ai_dlp.py loads): PyO3, its build config,
+# and mimalloc as the global allocator. Without it the crate is a plain Rust library
+# (engine::Engine), with no Python at build or run time and the allocator left to the program.
+python = ["dep:pyo3", "dep:pyo3-build-config", "dep:mimalloc"]
 # Test-only entry points (aidlp_scan._parity); never part of a release build.
-parity = []
+parity = ["python"]
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py312"] }
+pyo3 = { version = "0.30", features = ["abi3-py312"], optional = true }
 sha2 = "0.10"
 hmac = "0.12"
 pcre2 = "0.2.11"
 quick_cache = "0.8.0"
 tempfile = "3.27.0"
 memchr = "2"
-mimalloc = "0.1"
+mimalloc = { version = "0.1", optional = true }
 
 [build-dependencies]
-pyo3-build-config = "0.30"
+pyo3-build-config = { version = "0.30", optional = true }
 # build.rs reads core/rules/*.json (serde_json) and writes their digest (sha2), with no Python.
 serde_json = "1"
 sha2 = "0.10"

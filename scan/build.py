@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Build the aidlp_scan extension module.
 
-    python3 scan/build.py [--out DIR] [--features parity] [--python PATH]
+    python3 scan/build.py [--out DIR] [--features python[,parity]] [--python PATH]
 
-Runs `cargo build --release --locked` and copies the library to DIR/aidlp_scan.abi3.so (Linux, macOS)
-or DIR\\aidlp_scan.pyd (Windows). The default DIR is scan/dist. --python is the interpreter
-the module is built against (default: the one running this script). The Unicode tables are
-Python 3.12's, pinned in scan/src/tables.rs, and the patterns and constants are written into the
-module by scan/build.rs from core/rules, so nothing is generated from that interpreter; the
-module refuses to load on a Python that is not 3.12. Exit code 0 means the file exists."""
+Runs `cargo build --release --locked --features python[,...]` and copies the library to
+DIR/aidlp_scan.abi3.so (Linux, macOS) or DIR\\aidlp_scan.pyd (Windows). The crate is a plain Rust
+library without its `python` feature (PyO3, the module's entry point, mimalloc), so the module
+is always built with it, whatever --features lists; `parity` adds the test-only entry points.
+The default DIR is scan/dist. --python is the interpreter the module is built against
+(default: the one running this script). The Unicode tables are Python 3.12's, pinned in
+scan/src/tables.rs, and the patterns and constants are written into the module by scan/build.rs
+from core/rules, so nothing is generated from that interpreter; the module refuses to load on a
+Python that is not 3.12. Exit code 0 means the file exists."""
 import argparse
 import os
 import shutil
@@ -22,14 +25,15 @@ HERE = Path(__file__).resolve().parent
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default=str(HERE / "dist"))
-    ap.add_argument("--features", default="")
+    ap.add_argument("--features", default="python")
     ap.add_argument("--python", default=sys.executable)
     args = ap.parse_args(argv)
 
     # --locked: the crate versions in Cargo.lock, never newer ones resolved at build time.
     cmd = ["cargo", "build", "--release", "--locked"]
-    if args.features:
-        cmd += ["--features", args.features]
+    # `python` first, always: without it there is no module to load (no PyInit_aidlp_scan).
+    features = ["python"] + [f for f in args.features.replace(",", " ").split() if f != "python"]
+    cmd += ["--features", ",".join(features)]
     # An extension module must not link libpython (manylinux, and the Python it is loaded into).
     env = dict(os.environ, PYO3_BUILD_EXTENSION_MODULE="1", PYO3_PYTHON=args.python)
     # From scan/, so that rustup picks up scan/rust-toolchain.toml (it looks at the current

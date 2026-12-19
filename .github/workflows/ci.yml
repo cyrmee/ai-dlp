@@ -59,7 +59,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - name: build the module
-        run: python scan/build.py --features parity
+        run: python scan/build.py --features python,parity
       - name: cargo test
         working-directory: scan
         run: cargo test
@@ -91,7 +91,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - name: build the scan engine module
-        run: python scan/build.py
+        run: python scan/build.py --features python
       - name: gitleaks ${{ env.GITLEAKS_VERSION }}
         run: |
           tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz

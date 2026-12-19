@@ -2,9 +2,10 @@
 # Build the scan engine module on Python 3.12 and run the parity and unit tests with it, in a
 # rootless-podman ubuntu:24.04 container, as ci.yml's scan-engine job does on its runner:
 #   scan/container/parity.sh FEATURES          (e.g. scan/container/parity.sh parity)
-#   scan/container/parity.sh ''                (no features)
+#   scan/container/parity.sh ''                (the module alone: --features python)
 # Steps, inside the container:
-#   1. python3.12 scan/build.py --features FEATURES
+#   1. python3.12 scan/build.py --features python,FEATURES (the module always has `python`;
+#      `parity` adds the aidlp_scan._parity entry points the parity tests use)
 #   2. AI_DLP_LIB_DIR=<the module> AI_DLP_REQUIRE_SCAN=1 AI_DLP_PERF=1 python3.12 -I tests/test_scan_parity.py
 #   3. the same environment, python3.12 -I tests/test_ai_dlp.py
 # Both test files always run; the exit code is non-zero when either fails. Each prints its
@@ -35,10 +36,10 @@
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
-  echo "usage: scan/container/parity.sh FEATURES   (e.g. parity; '' for none)" >&2
+  echo "usage: scan/container/parity.sh FEATURES   (e.g. parity; '' for python alone)" >&2
   exit 2
 fi
-FEATURES=$1
+FEATURES=python${1:+,$1}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCAN=$(cd "$HERE/.." && pwd)
@@ -119,7 +120,7 @@ tar -C /src --null -T /files -cf - | tar -C /tmp/work -xf -
 ln -s /out/target /tmp/work/scan/target
 cd /tmp/work
 echo "python $(python3.12 -c "import sys; print(sys.version)"), $(cargo --version)"
-python3.12 scan/build.py --out /out/dist ${FEATURES:+--features "$FEATURES"} >/dev/null
+python3.12 scan/build.py --out /out/dist --features "$FEATURES" >/dev/null
 export AI_DLP_LIB_DIR=/out/dist AI_DLP_REQUIRE_SCAN=1 AI_DLP_PERF=1
 status=0
 for t in tests/test_scan_parity.py tests/test_ai_dlp.py; do

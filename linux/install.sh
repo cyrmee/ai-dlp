@@ -137,7 +137,7 @@ else
     # The builder reads the result (cat) and root writes it: root opens nothing in the
     # builder's folder, where a link could point it anywhere.
     out=
-    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --python "$PY" --out "$out" \
+    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --features python --python "$PY" --out "$out" \
        && install -d -m 755 -o root -g root "$LIBDIR" \
        && as_builder cat "$out/aidlp_scan.abi3.so" | install -m 644 -o root -g root /dev/stdin "$SO"; then
       echo "Installed $SO"
