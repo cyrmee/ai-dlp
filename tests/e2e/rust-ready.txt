@@ -59,8 +59,9 @@ listed_request_secret_is_redacted_at_upstream
 event_line_never_contains_secret_values
 request_store_skips_unidentified_account
 # Task 9: the run-interruption test (the harness cleans up after a killed run; it needs the
-# helper test too), the reveal tests that expect markers left (the proxy never fills one, and
-# phase 3 must keep it so for an unidentified account), and the echo header test (the Rust
+# helper test too), the reveal tests that expect markers left (an unidentified account, or
+# reveal off, never gets one filled; phase 3 Task 4 fills them for the installer's account
+# only), and the echo header test (the Rust
 # proxy answers an echo request itself and never forwards it).
 interrupted_run_leaves_no_proxy_and_no_keys
 helper_world_then_wait

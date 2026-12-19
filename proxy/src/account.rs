@@ -76,6 +76,13 @@ impl Accounts {
             .await
     }
 
+    /// `uid` when it is the installer's account (`requests_uid`), else None: reveal fills
+    /// markers for that account only (0.6.0's `_reveal_vault`: `uid is None or uid !=
+    /// REQUESTS_UID` reveals nothing).
+    pub(crate) fn installer(&self, uid: Option<u32>) -> Option<u32> {
+        uid.filter(|uid| self.requests_uid == Some(*uid))
+    }
+
     /// 0.6.0's `_may_store`: stored copies, and the sending port in events, only for
     /// requests of the installer's account, and only while copies are kept at all. The
     /// account is looked up only when both are set.

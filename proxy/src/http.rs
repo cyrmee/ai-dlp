@@ -7,7 +7,8 @@
 //! buffered whole, under the scan memory budget ([`crate::buffers`]), decoded
 //! ([`crate::encoding`]), scanned ([`crate::scan`]) and re-encoded before anything of it
 //! leaves; one that cannot be scanned is answered by the proxy and
-//! never forwarded. Every other request, and every response, streams through.
+//! never forwarded. Every other request, and every response, streams through, but the
+//! answers [`crate::reveal`] fills when reveal is on.
 
 use crate::Shared;
 use crate::buffers::Reservation;
@@ -15,6 +16,7 @@ use crate::domains::Lists;
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
 use crate::log;
+use crate::reveal;
 #[cfg(feature = "test-harness")]
 use crate::scan::Fault;
 use crate::scan::{self, Outcome};
@@ -139,7 +141,7 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     // fails after IDLE_TIMEOUT without a frame.
     let activity = Arc::new(Activity::new());
     let req = to_upstream(req, conn, activity.clone());
-    send(req, conn, shared, activity).await
+    send(req, conn, shared, activity, None).await
 }
 
 /// An inspected request: its whole body is read, then decoded, scanned and re-encoded
@@ -193,6 +195,13 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         Some(peer) if store => Some(peer.port()),
         _ => None,
     };
+    // The answer may be revealed: the request is inspected, and it is the installer's
+    // account's (0.6.0's `_reveal_vault`; the option and the vault are read as it comes).
+    let reveal = shared.accounts.installer(uid).map(|uid| reveal::Ask {
+        uid,
+        host: host.clone(),
+        path: parts.uri.path().to_string(),
+    });
     let outcome = shared
         .scanner
         .inspect(scan_input(&parts, raw, place, host, port, uid, store))
@@ -234,7 +243,7 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     }
     #[cfg(feature = "test-harness")]
     up.headers_mut().remove(scan::FAULT_HEADER);
-    send(up, conn, shared, activity).await
+    send(up, conn, shared, activity, reveal).await
 }
 
 /// An inspected request's body, whole: each frame's bytes are taken from the budget
@@ -374,12 +383,15 @@ fn echo_answer(body: Bytes) -> Response<Body> {
 }
 
 /// Sends `req` upstream along the connection's route and streams the answer back; a 502
-/// from the proxy when there is none.
+/// from the proxy when there is none. The answer to an inspected request of the installer's
+/// account (`reveal`) goes through [`reveal::respond`], which fills markers in the model's
+/// tool calls when reveal is on; every other answer streams as it came.
 async fn send(
     req: Request<Body>,
     conn: &Conn,
     shared: &Shared,
     activity: Arc<Activity>,
+    reveal: Option<reveal::Ask>,
 ) -> Response<Body> {
     let route = Route {
         host: conn.dest.host.clone(),
@@ -406,8 +418,11 @@ async fn send(
             let (mut parts, body) = resp.into_parts();
             strip_hop_by_hop(&mut parts.headers);
             parts.version = Version::default();
-            let body = Watch::bounded(body, activity, IDLE_TIMEOUT);
-            Response::from_parts(parts, body.boxed())
+            let body = Watch::bounded(body, activity, IDLE_TIMEOUT).boxed();
+            match reveal {
+                Some(ask) => reveal::respond(parts, body, ask, &shared.scanner).await,
+                None => Response::from_parts(parts, body),
+            }
         }
         None => {
             log::line(format_args!(

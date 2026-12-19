@@ -386,9 +386,43 @@ impl Scanner {
     }
 
     /// The reveal vault.
-    #[cfg_attr(not(test), allow(dead_code))] // read by reveal (phase 3, Task 4)
     pub(crate) fn vault(&self) -> &Vault {
         &self.vault
+    }
+
+    /// `options.on(key)`: the option's value is `on`, `true`, `yes` or `1` (blocking: it may
+    /// read options.conf).
+    pub(crate) fn option_on(&self, key: &str) -> bool {
+        matches!(
+            self.inputs.options().get(key).map(String::as_str),
+            Some("on" | "true" | "yes" | "1")
+        )
+    }
+
+    /// `_revealed`: the log line and the `REVEAL` event of a response that had `n` markers
+    /// filled (blocking: it writes the event).
+    pub(crate) fn record_reveal(&self, host: &str, path: &str, n: usize) {
+        log::line(format_args!(
+            "ai-dlp: revealed {n} value(s) in tool calls from {host}"
+        ));
+        let notes =
+            [
+                format!("reveal: filled {n} redacted value(s) into tool calls the model wrote")
+                    .into_bytes(),
+            ];
+        self.events.record(&Event {
+            action: "allowed",
+            host,
+            method: "REVEAL",
+            path,
+            size: 0,
+            notes: &notes,
+            counts: &Counts::new(),
+            test: false,
+            attachments: &[],
+            id: None,
+            port: None,
+        });
     }
 
     /// `learned.current(uid)`, as `_scan` passes it, without the values whose rule is a

@@ -135,7 +135,6 @@ impl Vault {
     }
 
     /// `dict(vault[uid]) if vault[uid] else None`: the account's markers and values now.
-    #[cfg_attr(not(test), allow(dead_code))] // read by reveal (phase 3, Task 4)
     pub(crate) fn get(&self, uid: Option<u32>) -> Option<Snapshot> {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let markers = s.accounts.get(&account_key(uid))?;

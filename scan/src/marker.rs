@@ -134,7 +134,9 @@ impl Labels {
     }
 }
 
-fn marker_rx() -> &'static Rx {
+/// `MARKER_RX`: any marker ai-dlp writes, with or without an id (reveal finds the markers
+/// it fills with it).
+pub fn marker_rx() -> &'static Rx {
     static RX: OnceLock<Rx> = OnceLock::new();
     RX.get_or_init(|| Rx::pat(&pypatterns::MARKER_RX).expect("MARKER_RX compiles"))
 }

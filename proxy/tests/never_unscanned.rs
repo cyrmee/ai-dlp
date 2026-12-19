@@ -25,13 +25,16 @@ mod harness {
     use hyper::{Request, Response, Version};
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use std::collections::{HashMap, VecDeque};
     use std::convert::Infallible;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::pin::Pin;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -84,10 +87,58 @@ mod harness {
     }
 
     /// A TLS upstream on 127.0.0.1 that records each request's path, headers of note and
-    /// body, and answers 200.
+    /// body, and answers 200: `{"ok":true}`, or the reply set for the path.
     pub struct Upstream {
         pub addr: SocketAddr,
         recorded: Arc<Mutex<Vec<Recorded>>>,
+        replies: Replies,
+    }
+
+    /// An answer the upstream gives at a path: its content-type, content-encoding, and body
+    /// in chunks (sent with a content-length, or chunked when `streamed`).
+    #[derive(Clone, Debug)]
+    pub struct Reply {
+        pub content_type: String,
+        pub content_encoding: Option<String>,
+        pub chunks: Vec<Vec<u8>>,
+        pub streamed: bool,
+    }
+
+    type Replies = Arc<Mutex<HashMap<String, Reply>>>;
+
+    /// A body sent in the chunks it was given.
+    pub struct Chunks {
+        chunks: VecDeque<Bytes>,
+        streamed: bool,
+    }
+
+    impl hyper::body::Body for Chunks {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+            Poll::Ready(
+                self.chunks
+                    .pop_front()
+                    .map(|b| Ok(hyper::body::Frame::data(b))),
+            )
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunks.is_empty()
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            match self.streamed {
+                true => hyper::body::SizeHint::default(),
+                false => hyper::body::SizeHint::with_exact(
+                    self.chunks.iter().map(|c| c.len() as u64).sum(),
+                ),
+            }
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -112,20 +163,24 @@ mod harness {
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
             let recorded = Arc::new(Mutex::new(Vec::new()));
-            let record = recorded.clone();
+            let replies: Replies = Arc::new(Mutex::new(HashMap::new()));
+            let (record, answers) = (recorded.clone(), replies.clone());
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
                 rt.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                     while let Ok((tcp, _)) = listener.accept().await {
-                        let (acceptor, record) = (acceptor.clone(), record.clone());
+                        let (acceptor, record, answers) =
+                            (acceptor.clone(), record.clone(), answers.clone());
                         tokio::spawn(async move {
                             let Ok(tls) = acceptor.accept(tcp).await else {
                                 return;
                             };
                             let service = hyper::service::service_fn(move |req| {
-                                let record = record.clone();
-                                async move { Ok::<_, Infallible>(answer(req, record).await) }
+                                let (record, answers) = (record.clone(), answers.clone());
+                                async move {
+                                    Ok::<_, Infallible>(answer(req, record, answers).await)
+                                }
                             });
                             let _ =
                                 hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
@@ -135,19 +190,30 @@ mod harness {
                     }
                 });
             });
-            Upstream { addr, recorded }
+            Upstream {
+                addr,
+                recorded,
+                replies,
+            }
         }
 
         pub fn requests(&self) -> Vec<Recorded> {
             self.recorded.lock().unwrap().clone()
+        }
+
+        /// From now on, `path` is answered with `reply`.
+        pub fn reply(&self, path: &str, reply: Reply) {
+            self.replies.lock().unwrap().insert(path.to_string(), reply);
         }
     }
 
     async fn answer(
         req: Request<Incoming>,
         record: Arc<Mutex<Vec<Recorded>>>,
-    ) -> Response<Full<Bytes>> {
+        replies: Replies,
+    ) -> Response<Chunks> {
         let path = req.uri().path().to_string();
+        let reply = replies.lock().unwrap().get(&path).cloned();
         let content_encoding = req
             .headers()
             .get("content-encoding")
@@ -158,7 +224,22 @@ mod harness {
             content_encoding,
             body,
         });
-        Response::new(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+        let Some(reply) = reply else {
+            return Response::new(Chunks {
+                chunks: VecDeque::from([Bytes::from_static(b"{\"ok\":true}")]),
+                streamed: false,
+            });
+        };
+        let mut resp = Response::new(Chunks {
+            chunks: reply.chunks.into_iter().map(Bytes::from).collect(),
+            streamed: reply.streamed,
+        });
+        let headers = resp.headers_mut();
+        headers.insert("content-type", reply.content_type.parse().unwrap());
+        if let Some(coding) = reply.content_encoding {
+            headers.insert("content-encoding", coding.parse().unwrap());
+        }
+        resp
     }
 
     /// The scratch folder of one test: the proxy's CA, settings and state.
@@ -354,6 +435,17 @@ mod harness {
             body: Bytes,
             headers: &[(&str, &str)],
         ) -> Result<(u16, Vec<u8>), String> {
+            let (status, _, body) = self.exchange(path, body, headers).await?;
+            Ok((status, body))
+        }
+
+        /// As `send`, with the answer's headers too.
+        pub async fn exchange(
+            &self,
+            path: &str,
+            body: Bytes,
+            headers: &[(&str, &str)],
+        ) -> Result<(u16, hyper::HeaderMap, Vec<u8>), String> {
             let h2 = matches!(self, Sender::H2(_));
             let mut req = match h2 {
                 true => Request::post(format!("https://{HOST}{path}")).version(Version::HTTP_2),
@@ -375,6 +467,7 @@ mod harness {
             }
             .map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
+            let head = resp.headers().clone();
             let bytes = resp
                 .into_body()
                 .collect()
@@ -382,7 +475,7 @@ mod harness {
                 .map_err(|e| e.to_string())?
                 .to_bytes()
                 .to_vec();
-            Ok((status, bytes))
+            Ok((status, head, bytes))
         }
     }
 
@@ -2193,5 +2286,370 @@ mod account {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777 & !0o640, 0);
+    }
+
+    // ---- reveal (phase 3, Task 4) ----
+
+    use hyper::body::Bytes;
+
+    /// The first marker in `body`.
+    fn marker_in(body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(body);
+        let prefix = String::from_utf8(marker()).unwrap();
+        let start = text.find(&prefix).expect("a marker");
+        let end = start + text[start..].find(']').unwrap() + 1;
+        text[start..end].to_string()
+    }
+
+    /// A proxy for the installer (uid 4242). Copies are not kept: reveal does not need them.
+    fn reveal_proxy(w: &World) -> Child {
+        let procdir = proc_net(w);
+        w.proxy(&[
+            ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+            ("AI_DLP_REQUESTS_UID", "4242"),
+        ])
+    }
+
+    /// Sends a fresh key to `path` as `uid` (None: the table has no row for the socket);
+    /// the key and the marker the upstream got in its place.
+    async fn learn(w: &World, child: &Child, uid: Option<u32>, path: &str) -> (String, String) {
+        let key = aws_key();
+        let (sender, _) = w
+            .connect_local(child, false, |l| set_row(w, l, uid))
+            .await
+            .unwrap();
+        let (status, _) = sender
+            .send(path, &message_with(&format!("use {key} now")), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        let body = body_at(w, path);
+        assert!(!contains(&body, key.as_bytes()), "{path}: the key left");
+        (key, marker_in(&body))
+    }
+
+    /// One request to `path` as `uid`, over h2 or HTTP/1.1: (status, headers, body).
+    async fn ask(
+        w: &World,
+        child: &Child,
+        uid: Option<u32>,
+        h2: bool,
+        path: &str,
+    ) -> (u16, hyper::HeaderMap, Vec<u8>) {
+        let (sender, _) = w
+            .connect_local(child, h2, |l| set_row(w, l, uid))
+            .await
+            .unwrap();
+        sender
+            .exchange(path, Bytes::from_static(b"{\"messages\":[]}"), &[])
+            .await
+            .unwrap()
+    }
+
+    fn sse_event(name: &str, data: &str) -> Vec<u8> {
+        format!("event: {name}\ndata: {data}\n\n").into_bytes()
+    }
+
+    /// The model's streamed answer (as tests/e2e/src/sse.rs builds it): a text block that
+    /// mentions `marker`, then a tool_use block whose input holds it cut in two
+    /// `input_json_delta` fragments; one chunk per event.
+    fn model_stream(marker: &str) -> Reply {
+        let (a, b) = marker.split_at(marker.len() / 2);
+        let delta = |index: u32, kind: &str, field: &str, text: &str| {
+            let mut v = Vec::new();
+            aidlp_scan::json::write_string(&mut v, text.as_bytes(), false);
+            let text = String::from_utf8(v).unwrap();
+            sse_event(
+                "content_block_delta",
+                &format!(
+                    r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"{kind}","{field}":{text}}}}}"#
+                ),
+            )
+        };
+        Reply {
+            content_type: "text/event-stream; charset=utf-8".into(),
+            content_encoding: None,
+            chunks: vec![
+                sse_event(
+                    "message_start",
+                    r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}"#,
+                ),
+                sse_event(
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                ),
+                delta(
+                    0,
+                    "text_delta",
+                    "text",
+                    &format!("the value is {marker} ok"),
+                ),
+                sse_event(
+                    "content_block_stop",
+                    r#"{"type":"content_block_stop","index":0}"#,
+                ),
+                sse_event(
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"write","input":{}}}"#,
+                ),
+                delta(
+                    1,
+                    "input_json_delta",
+                    "partial_json",
+                    &format!("{{\"line\":\"{a}"),
+                ),
+                delta(1, "input_json_delta", "partial_json", &format!("{b}\"}}")),
+                sse_event(
+                    "content_block_stop",
+                    r#"{"type":"content_block_stop","index":1}"#,
+                ),
+                sse_event("message_stop", r#"{"type":"message_stop"}"#),
+            ],
+            streamed: true,
+        }
+    }
+
+    /// What a client reads from a stream: (the tool input joined from its deltas, the
+    /// text block's text).
+    fn tool_and_text(stream: &[u8]) -> (String, String) {
+        use aidlp_scan::json::Node;
+        let field = |pairs: &[(Vec<u8>, Node)], k: &[u8]| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        };
+        let (mut tool, mut text) = (Vec::new(), Vec::new());
+        for line in stream.split(|&b| b == b'\n') {
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let Ok(Node::Object(d)) = aidlp_scan::json::parse(data) else {
+                panic!("not JSON: {}", String::from_utf8_lossy(data));
+            };
+            let Some(Node::Object(delta)) = field(&d, b"delta") else {
+                continue;
+            };
+            if let Some(Node::Str(s)) = field(&delta, b"partial_json") {
+                tool.extend(s);
+            }
+            if let Some(Node::Str(s)) = field(&delta, b"text") {
+                text.extend(s);
+            }
+        }
+        (
+            String::from_utf8(tool).unwrap(),
+            String::from_utf8(text).unwrap(),
+        )
+    }
+
+    /// The REVEAL events so far, waiting up to 5 s for `n` of them (they are written as the
+    /// stream ends).
+    fn reveals(w: &World, n: usize) -> Vec<String> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got: Vec<String> = w
+                .events()
+                .into_iter()
+                .filter(|e| e.contains("\"method\": \"REVEAL\""))
+                .collect();
+            if got.len() >= n || std::time::Instant::now() > until {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Reveal on: a marker in a streamed tool call (cut across two deltas) is filled with
+    /// the installer's value, over HTTP/1.1 and h2, the text block keeps it, and each
+    /// response has its REVEAL event and log line. Another account's markers, and the
+    /// installer's markers in another account's stream, or an unknown account's, stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reveal_fills_the_installers_streamed_tool_calls_only() {
+        let w = World::new("reveal-sse", "reveal = on\n");
+        let child = reveal_proxy(&w);
+        let (key, m) = learn(&w, &child, Some(4242), "/learn").await;
+        w.upstream.reply("/sse", model_stream(&m));
+        for h2 in [false, true] {
+            let (status, head, body) = ask(&w, &child, Some(4242), h2, "/sse").await;
+            assert_eq!(status, 200, "{}", child.log());
+            assert!(head.get("content-length").is_none());
+            let (tool, text) = tool_and_text(&body);
+            assert_eq!(tool, format!("{{\"line\":\"{key}\"}}"), "h2 {h2}");
+            assert_eq!(
+                text,
+                format!("the value is {m} ok"),
+                "the text block was changed"
+            );
+        }
+        let events = reveals(&w, 2);
+        assert_eq!(events.len(), 2, "{events:?}");
+        for e in &events {
+            assert!(e.contains("\"action\": \"allowed\""), "{e}");
+            assert!(e.contains("\"host\": \"api.anthropic.com\""), "{e}");
+            assert!(e.contains("\"path\": \"/sse\", \"bytes\": 0, "), "{e}");
+            assert!(
+                e.ends_with(
+                    "\"notes\": [\"reveal: filled 1 redacted value(s) into tool calls the \
+                     model wrote\"]}"
+                ),
+                "{e}"
+            );
+        }
+        assert!(
+            child
+                .log()
+                .contains("ai-dlp: revealed 1 value(s) in tool calls from api.anthropic.com"),
+            "{}",
+            child.log()
+        );
+        // Another account: its own marker, and the installer's, stay markers.
+        let (_, other) = learn(&w, &child, Some(5005), "/learn-other").await;
+        w.upstream.reply("/sse-other", model_stream(&other));
+        let (_, _, body) = ask(&w, &child, Some(5005), false, "/sse-other").await;
+        assert_eq!(tool_and_text(&body).0, format!("{{\"line\":\"{other}\"}}"));
+        let (_, _, body) = ask(&w, &child, Some(5005), false, "/sse").await;
+        assert_eq!(tool_and_text(&body).0, format!("{{\"line\":\"{m}\"}}"));
+        // An unknown account (no row for the socket): nothing filled.
+        let (_, _, body) = ask(&w, &child, None, false, "/sse").await;
+        assert_eq!(tool_and_text(&body).0, format!("{{\"line\":\"{m}\"}}"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(
+            reveals(&w, 0).len(),
+            2,
+            "only the installer's streams were filled"
+        );
+    }
+
+    /// `reveal` is read as options.conf changes: off leaves the marker byte for byte, on
+    /// fills it, off again leaves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reveal_follows_the_option_as_it_changes() {
+        let w = World::new("reveal-live", "");
+        let child = reveal_proxy(&w);
+        let (key, m) = learn(&w, &child, Some(4242), "/learn").await;
+        let reply = model_stream(&m);
+        let sent = reply.chunks.concat();
+        w.upstream.reply("/sse", reply);
+        let (_, _, body) = ask(&w, &child, Some(4242), false, "/sse").await;
+        assert_eq!(body, sent, "reveal off: the stream is passed byte for byte");
+        std::fs::write(w.dir.join("options.conf"), "reveal = on\n").unwrap();
+        let (_, _, body) = ask(&w, &child, Some(4242), false, "/sse").await;
+        assert_eq!(tool_and_text(&body).0, format!("{{\"line\":\"{key}\"}}"));
+        std::fs::write(w.dir.join("options.conf"), "reveal = off # again\n").unwrap();
+        let (_, _, body) = ask(&w, &child, Some(4242), false, "/sse").await;
+        assert_eq!(body, sent);
+        assert_eq!(reveals(&w, 1).len(), 1);
+    }
+
+    /// A JSON answer: the tool_use input is filled, the text block is not, and the document
+    /// is written as 0.6.0's `_json_text` writes it; through gzip (decoded, filled, encoded
+    /// again) with a content-length that is the length sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reveal_fills_json_tool_calls_through_their_encoding() {
+        use std::io::{Read, Write};
+        let w = World::new("reveal-json", "reveal = on\n");
+        let child = reveal_proxy(&w);
+        let (key, m) = learn(&w, &child, Some(4242), "/learn").await;
+        let doc = format!(
+            r#"{{"id":"msg_1","content":[{{"type":"text","text":"the value is {m} ok"}},{{"type":"tool_use","id":"t","name":"Bash","input":{{"command":"use {m}"}}}}],"usage":{{"n":1.50}}}}"#
+        );
+        let want = format!(
+            r#"{{"id": "msg_1", "content": [{{"type": "text", "text": "the value is {m} ok"}}, {{"type": "tool_use", "id": "t", "name": "Bash", "input": {{"command": "use {key}"}}}}], "usage": {{"n": 1.5}}}}"#
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(doc.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let (a, b) = gz.split_at(gz.len() / 2);
+        w.upstream.reply(
+            "/json-gz",
+            Reply {
+                content_type: "application/json".into(),
+                content_encoding: Some("gzip".into()),
+                chunks: vec![a.to_vec(), b.to_vec()],
+                streamed: true,
+            },
+        );
+        w.upstream.reply(
+            "/json",
+            Reply {
+                content_type: "application/json".into(),
+                content_encoding: None,
+                chunks: vec![doc.clone().into_bytes()],
+                streamed: false,
+            },
+        );
+        for h2 in [false, true] {
+            let (status, head, body) = ask(&w, &child, Some(4242), h2, "/json-gz").await;
+            assert_eq!(status, 200, "{}", child.log());
+            assert_eq!(head["content-encoding"], "gzip");
+            assert_eq!(head["content-length"], body.len().to_string().as_str());
+            let mut plain = String::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_string(&mut plain)
+                .unwrap();
+            assert_eq!(plain, want, "h2 {h2}");
+            let (_, head, body) = ask(&w, &child, Some(4242), h2, "/json").await;
+            assert_eq!(head["content-length"], body.len().to_string().as_str());
+            assert_eq!(String::from_utf8(body).unwrap(), want, "h2 {h2}");
+        }
+        assert_eq!(reveals(&w, 4).len(), 4);
+    }
+
+    /// What reveal does not rewrite goes on as it came: an event stream with a
+    /// content-encoding (0.6.0 never filled one), a JSON answer over the bound (8 MiB),
+    /// another content-type.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reveal_passes_on_what_it_does_not_rewrite() {
+        use std::io::Write;
+        let w = World::new("reveal-asis", "reveal = on\n");
+        let child = reveal_proxy(&w);
+        let (_, m) = learn(&w, &child, Some(4242), "/learn").await;
+        let stream = model_stream(&m).chunks.concat();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&stream).unwrap();
+        let gz = gz.finish().unwrap();
+        w.upstream.reply(
+            "/sse-gz",
+            Reply {
+                content_type: "text/event-stream".into(),
+                content_encoding: Some("gzip".into()),
+                chunks: vec![gz.clone()],
+                streamed: true,
+            },
+        );
+        let big = format!(
+            r#"{{"content":[{{"type":"tool_use","input":{{"command":"use {m}"}}}}],"pad":"{}"}}"#,
+            "x".repeat(8 << 20)
+        )
+        .into_bytes();
+        w.upstream.reply(
+            "/big",
+            Reply {
+                content_type: "application/json".into(),
+                content_encoding: None,
+                chunks: big.chunks(1 << 20).map(<[u8]>::to_vec).collect(),
+                streamed: true,
+            },
+        );
+        w.upstream.reply(
+            "/plain",
+            Reply {
+                content_type: "text/plain".into(),
+                content_encoding: None,
+                chunks: vec![stream.clone()],
+                streamed: false,
+            },
+        );
+        let (_, head, body) = ask(&w, &child, Some(4242), false, "/sse-gz").await;
+        assert_eq!(head["content-encoding"], "gzip");
+        assert_eq!(body, gz, "the encoded stream changed");
+        let (status, _, body) = ask(&w, &child, Some(4242), false, "/big").await;
+        assert_eq!(status, 200);
+        assert!(body == big, "the JSON over the bound changed");
+        let (_, _, body) = ask(&w, &child, Some(4242), true, "/plain").await;
+        assert_eq!(body, stream);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(reveals(&w, 0).is_empty());
     }
 }

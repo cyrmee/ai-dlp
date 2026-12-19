@@ -34,6 +34,7 @@ mod looselog;
 mod lru;
 pub mod passthrough;
 mod pytext;
+mod reveal;
 mod scan;
 pub mod stats;
 mod store;

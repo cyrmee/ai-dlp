@@ -183,14 +183,14 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 - tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account, `learned_value_is_redacted_later_without_a_rule` (phase 3: learned values per account, uid None too).
 - tests/engine_cases.rs: `engine_cases_match_saved_results`, all 1,008 cases (phase 3: the learned values carried from case to case).
 - tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
-- tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (the proxy never fills a marker yet; phase 3 must keep that for an unidentified account).
+- tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (since phase 3 Task 4 the proxy fills markers for the installer's account only; these pin that an unidentified account, and reveal off, get none filled).
 
 ### Waiting tests, and the phase each waits for
 
 - Phase 3 (what the proxy still lacks):
   - WebSockets: `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned` (the proxy answers an Upgrade with 400 today);
   - refusal events: `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`;
-  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them);
+  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them; reveal itself is in since phase 3 Task 4, pinned meanwhile by proxy/tests/never_unscanned.rs `account::reveal_*` through a synthetic socket table);
   - image OCR in the scan hook: `image_with_secret_is_removed_when_tesseract_present`.
 - Phase 4 (the commands; `Cli` runs the 0.6.0 tool and `cli_or_skip!` skips on rust until then): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `domains_lists_the_inspected_names`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`.
 - Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
@@ -441,6 +441,14 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - A JSON body nested deeper than 500 levels is not stored (0.6.0 hits Python's recursion limit somewhere deeper).
   - Bounds: at most 5000 loose lines per request (0.6.0: one per hit, unbounded); a temporary file is removed when its write fails; a retention pass that cannot remove an old copy still returns the new copy's id.
   - The folder, the copies and the log are owned by the proxy's account (0.6.0's `ai-dlp` user); the installer's account reads them through the folder's ACL (linux/install.sh `setfacl`); nothing here needs root.
+
+- **Reveal (phase 3 Task 4).** With `reveal = on` (options.conf, read again as it changes), the answer to an inspected request of the installer's account (`AI_DLP_REQUESTS_UID`; `AI_DLP_KEEP_REQUESTS` is not needed) has the markers in the model's tool calls filled from that account's vault, as 0.6.0's `RevealStream` (event streams, as they stream) and `response()` (JSON, read whole) do it (proxy/src/reveal.rs): only `tool_use` and `server_tool_use` input, never text or thinking; one `REVEAL` event and one log line per response that filled something; the same bytes on the wire, checked against 0.6.0's own code on 3,160 generated streams and documents. Differences:
+  - Bounds: an event over 1 MiB is passed on as it comes (0.6.0 holds any event whole); text held back for a marker cut between deltas is at most `REVEAL_HOLD` characters (as 0.6.0) for at most 64 blocks at once (the oldest is sent on first), and at most 4096 tool blocks are tracked per stream; a JSON answer over 8 MiB, as sent or decoded, is passed on unchanged (0.6.0 reads any answer whole). Each time, what is left is the marker.
+  - An event stream with a content-encoding is passed on unchanged. 0.6.0 ran its rewriter over the encoded bytes: it filled nothing, and its CRLF and blank-line handling could corrupt them.
+  - A CRLF cut between two chunks is read as one line end (0.6.0 replaces CRLF chunk by chunk).
+  - A JSON answer is decoded and encoded again under every coding the proxy decodes, stacked ones too (mitmproxy reads `gzip, br` as one name and leaves the answer alone); bz2, compress and unknown codings are passed on unchanged (mitmproxy decodes bz2).
+  - A stream that ends early (an upstream error, the client gone) still records its `REVEAL` event when something was filled; 0.6.0 records it only at a normal end.
+  - A `partial_json` that is a list or an object is passed on as it came (0.6.0 put Python's `str()` of it in its place); an `index` that is a list or an object never names a tool block (0.6.0 raises).
 
 ## Tests that can check nothing
 
