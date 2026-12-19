@@ -79,6 +79,9 @@ pub(crate) struct Swept {
     pub removed: bool,
     /// What failed in the scan, for the request's one note (gitleaks, the loose patterns).
     pub failures: Vec<String>,
+    /// (rule, value): what the body held, as 0.6.0's `found` (rule findings and the listed
+    /// and learned values present), for learning and the reveal vault.
+    pub found: Vec<Hit>,
     /// Lines for proxy.log.
     pub log: Vec<String>,
 }
@@ -202,6 +205,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
             removed: false,
             failures,
             log,
+            found: secrets,
         });
     }
     let rules: BTreeSet<&str> = secrets
@@ -222,6 +226,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
         removed: true,
         failures,
         log,
+        found: secrets,
     })
 }
 

@@ -605,7 +605,13 @@ pub(crate) fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
     out.push(b'"');
 }
 
-fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
+/// The separators between items and between a key and its value.
+type Seps = (&'static [u8], &'static [u8]);
+
+/// `_json_text`'s compact separators.
+const COMPACT: Seps = (b",", b":");
+
+fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool, seps: Seps) {
     match node {
         Node::Null => out.extend_from_slice(b"null"),
         Node::Bool(true) => out.extend_from_slice(b"true"),
@@ -617,9 +623,9 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
             out.push(b'[');
             for (n, v) in a.iter().enumerate() {
                 if n > 0 {
-                    out.push(b',');
+                    out.extend_from_slice(seps.0);
                 }
-                write_node(out, v, ascii);
+                write_node(out, v, ascii, seps);
             }
             out.push(b']');
         }
@@ -627,11 +633,11 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
             out.push(b'{');
             for (n, (k, v)) in p.iter().enumerate() {
                 if n > 0 {
-                    out.push(b',');
+                    out.extend_from_slice(seps.0);
                 }
                 write_string(out, k, ascii);
-                out.push(b':');
-                write_node(out, v, ascii);
+                out.extend_from_slice(seps.1);
+                write_node(out, v, ascii, seps);
             }
             out.push(b'}');
         }
@@ -642,7 +648,17 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
 /// a lone surrogate; then every character outside ASCII is a `\uXXXX` escape.
 pub fn write(node: &Node) -> Vec<u8> {
     let mut out = Vec::new();
-    write_node(&mut out, node, holds_surrogate(node));
+    write_node(&mut out, node, holds_surrogate(node), COMPACT);
+    out
+}
+
+/// `json.dumps(obj)` (and `json.dump(obj, f)`) with Python's defaults: every character
+/// outside ASCII a `\uXXXX` escape (`ensure_ascii=True`), separators `", "` and `": "`,
+/// NaN and the infinities spelled as Python spells them. For files 0.6.0 writes this way
+/// (the learned values, `learned.json`).
+pub fn dumps(node: &Node) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_node(&mut out, node, true, (b", ", b": "));
     out
 }
 
@@ -670,6 +686,38 @@ mod tests {
         ] {
             assert_eq!(py_float_repr(f), want);
         }
+    }
+
+    #[test]
+    fn dumps_is_python_json_dumps() {
+        // json.dumps({"1000": [["r", "a\u00e9\U0001f600\udc80\"\n", 1.5, 2, True, None]], "-1": []})
+        let lone = [0xED, 0xB2, 0x80]; // U+DC80, surrogatepass
+        let text = [
+            b"a".as_slice(),
+            "\u{e9}\u{1F600}".as_bytes(),
+            &lone,
+            b"\"\n",
+        ]
+        .concat();
+        let node = Node::Object(vec![
+            (
+                b"1000".to_vec(),
+                Node::Array(vec![Node::Array(vec![
+                    Node::Str(b"r".to_vec()),
+                    Node::Str(text),
+                    Node::Float(1.5),
+                    Node::Int("2".into()),
+                    Node::Bool(true),
+                    Node::Null,
+                ])]),
+            ),
+            (b"-1".to_vec(), Node::Array(vec![])),
+        ]);
+        assert_eq!(
+            String::from_utf8(dumps(&node)).unwrap(),
+            r#"{"1000": [["r", "a\u00e9\ud83d\ude00\udc80\"\n", 1.5, 2, true, null]], "-1": []}"#
+        );
+        assert_eq!(parse(&dumps(&node)), Ok(node));
     }
 
     fn depth(n: usize) -> Vec<u8> {

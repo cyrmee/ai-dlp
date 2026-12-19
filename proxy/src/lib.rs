@@ -26,6 +26,7 @@ mod idle;
 pub mod inputs;
 mod intercept;
 mod lastresort;
+mod learned;
 mod limits;
 pub mod listen;
 pub mod log;
@@ -35,6 +36,7 @@ mod pytext;
 mod scan;
 pub mod stats;
 pub mod upstream;
+mod vault;
 mod watchdog;
 
 pub use config::{Config, ConfigError};
@@ -191,6 +193,10 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     tokio::spawn(addresses::resolve_loop(shared.clone()));
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).
     tokio::spawn(watchdog::run(shared.scanner.clone()));
+    // Learned values are saved every LEARN_SAVE_EVERY seconds, and when the proxy is
+    // stopped (0.6.0's `done()`).
+    tokio::spawn(learned::flush_loop(shared.scanner.learned().clone()));
+    learned::save_on_exit(shared.scanner.learned().clone());
     #[allow(unused_mut)]
     let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     for (listener, local) in transparent {

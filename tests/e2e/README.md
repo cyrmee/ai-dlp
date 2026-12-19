@@ -174,20 +174,20 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ### Rust-ready tests
 
-53 of the 68 unprivileged tests run on rust (the 54th listed name is the interrupt helper). By file:
+55 of the 68 unprivileged tests run on rust (the 56th listed name is the interrupt helper). By file:
 
 - tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
 - tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
 - tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
 - tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list.
-- tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account.
+- tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account, `learned_value_is_redacted_later_without_a_rule` (phase 3: learned values per account, uid None too).
+- tests/engine_cases.rs: `engine_cases_match_saved_results`, all 1,008 cases (phase 3: the learned values carried from case to case).
 - tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
 - tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (the proxy never fills a marker yet; phase 3 must keep that for an unidentified account).
 
 ### Waiting tests, and the phase each waits for
 
 - Phase 3 (what the proxy still lacks):
-  - learning and the per-account store: `learned_value_is_redacted_later_without_a_rule`, and `engine_cases_match_saved_results` (the echo-dependent engine cases: 797 of 1,008 cases match on rust today; the other 211, 197 of the fuzz:51 series and 14 suite cases, need learning);
   - WebSockets: `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned` (the proxy answers an Upgrade with 400 today);
   - refusal events: `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`;
   - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them);
@@ -425,6 +425,14 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
 - **Upgrade.** An `Upgrade` request (WebSocket, h2c) is served as an ordinary request: the header is dropped, and a `101` answer from the upstream is refused (502). No tunnel is opened, so no raw bytes pass unscanned; WebSockets come in phase 3.
 - **Plain HTTP.** Served by the same HTTP code as intercepted TLS and inspected by every host it names under the same strict gate; see "Non-TLS input".
 - **Non-TLS input.** Non-HTTP bytes to a listed or relay destination, or to a learned AI address, are closed, where 0.6.0 passes them raw; a request line cut by TCP is still seen as HTTP; see "Non-TLS input".
+- **Learned values (phase 3 Task 2).** `/var/lib/ai-dlp/learned.json` has 0.6.0's format byte for byte, both ways (0.6.x reads what the Rust proxy writes and the other way round), the same owner-only mode and temporary-file-and-rename write, and the same `LEARN_TTL`, `LEARN_MAX` and `LEARN_SAVE_EVERY`. Deviations:
+  - It is read again when it changes on disk (the (mtime, size, inode) rule of the other inputs), so a value removed from it is forgotten; 0.6.0 reads it only at start. Values learned since the last save are kept across such a read.
+  - What was learned is saved every `LEARN_SAVE_EVERY` seconds by a timer too, and on SIGTERM and SIGINT before the process ends by the signal; 0.6.0 saves at the next value learned and in `done()`.
+  - Bounds: `LEARN_MAX` per account is applied when the file is read too, at most 256 accounts are kept (the one that learned least recently goes), and a file over 64 MiB is not read (logged; the values stay as they were). 0.6.0 has none of these.
+  - An account key in the file that is not an integer is skipped; 0.6.0 fails to start.
+  - A learned value whose rule is a personal-data rule that options.conf now turns off is not redacted while it is off (it stays learned), so an options change reaches every body (`options_change_applies_to_a_repeated_body`); 0.6.0 redacts it until `LEARN_TTL` whatever the setting.
+  - A body the engine declines is scanned with the account's learned values and its findings are learned, as 0.6.0's Python engine does for it. The last resort learns nothing, as 0.6.0's `_fallback_redact`.
+- **Reveal vault.** As 0.6.0 (`VAULT_MAX` markers per account, oldest first out), and at most 256 accounts (the least recently used goes); 0.6.0 has no limit on accounts.
 
 ## Tests that can check nothing
 

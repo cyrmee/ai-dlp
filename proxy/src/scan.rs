@@ -35,7 +35,9 @@ use crate::events::{Event, Events};
 use crate::guard::{CrashGuard, Status};
 use crate::inputs::Inputs;
 use crate::lastresort::{self, UNSCANNABLE};
+use crate::learned::{self, Learned};
 use crate::log;
+use crate::vault::Vault;
 use aidlp_scan::engine::Job;
 use aidlp_scan::marker::{Labels, MarkerKey};
 use aidlp_scan::replace::Counts;
@@ -135,6 +137,10 @@ pub(crate) struct Scanner {
     /// Requests between their arrival here and their outcome.
     inspecting: AtomicUsize,
     marker_ids: bool,
+    /// The values learned per account (`<state>/learned.json`).
+    learned: Arc<Learned>,
+    /// Markers and their values per account, for reveal.
+    vault: Vault,
 }
 
 /// What an inspected request's event says that the scan knows (the head's part is
@@ -316,6 +322,10 @@ impl Scanner {
             }
         };
         let guard = CrashGuard::new(&config.state_dir, inputs.marker_key());
+        let vault = Vault::new(MarkerKey {
+            key: inputs.marker_key().to_vec(),
+            ids: config.marker_ids,
+        });
         Scanner {
             engine,
             limits: Mutex::new(limits),
@@ -332,7 +342,58 @@ impl Scanner {
             last_resorts: LastResortPool::new(LAST_RESORT_THREADS),
             inspecting: AtomicUsize::new(0),
             marker_ids: config.marker_ids,
+            learned: Arc::new(Learned::new(config.state_dir.join("learned.json"))),
+            vault,
             inputs,
+        }
+    }
+
+    /// The learned values, for the timer and the stop signal that save them.
+    pub(crate) fn learned(&self) -> &Arc<Learned> {
+        &self.learned
+    }
+
+    /// The reveal vault.
+    #[cfg_attr(not(test), allow(dead_code))] // read by reveal (phase 3, Task 4)
+    pub(crate) fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    /// `learned.current(uid)`, as `_scan` passes it, without the values whose rule is a
+    /// personal-data rule that options.conf now turns off (`enabled`). 0.6.0 redacts such a
+    /// value until LEARN_TTL whatever the setting; here an options change reaches every
+    /// body (KNOWN_0_6_0_BUGS, `options_change_applies_to_a_repeated_body`), the way 0.6.0
+    /// applies the allow list to learned values. The values stay learned.
+    fn learned_for(&self, uid: Option<u32>, enabled: &[String]) -> Vec<learned::Pair> {
+        let mut values = self.learned.current(uid);
+        values.retain(|(rule, _)| {
+            !aidlp_scan::pypatterns::PII_RULES.contains(&rule.as_str()) || enabled.contains(rule)
+        });
+        values
+    }
+
+    /// 0.6.0's `_remember(uid, found)`: the rule findings that are learnable become the
+    /// account's learned values (listed values, `known-secret`, are known already), and
+    /// every finding's marker maps to its value in the account's vault. Never fails the
+    /// request: a panic here is logged (without values) and the request goes on.
+    fn remember(&self, uid: Option<u32>, found: &[(String, Vec<u8>)]) {
+        if found.is_empty() {
+            return;
+        }
+        let done = catch_unwind(AssertUnwindSafe(|| {
+            let rules: Vec<learned::Pair> = found
+                .iter()
+                .filter(|(rule, value)| rule != "known-secret" && learned::learnable(value))
+                .cloned()
+                .collect();
+            self.learned.add(uid, rules);
+            self.vault.remember(uid, found);
+        }));
+        if let Err(panic) = done {
+            log::line(format_args!(
+                "ai-dlp: could not remember this request's findings ({})",
+                aidlp_scan::pool::panic_message(&*panic)
+            ));
         }
     }
 
@@ -939,9 +1000,18 @@ impl Scanner {
         let tried = catch_unwind(AssertUnwindSafe(|| {
             self.redact_blocking(content.clone(), req, queued)
         }));
+        // What the request held is remembered for its account (0.6.0's request() calls
+        // `_remember` after `_scan`); the last resort finds nothing to remember, as 0.6.0's
+        // `_fallback_redact` gives no `found`.
+        let remembered = |reply: Redacted| {
+            self.remember(req.uid, &reply.found);
+            reply
+        };
         match tried {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(ScanError::Declined(reason))) => self.declined(&content, &reason),
+            Ok(Ok(reply)) => remembered(reply),
+            Ok(Err(ScanError::Declined(reason))) => {
+                remembered(self.declined(&content, &reason, req.uid))
+            }
             Ok(Err(ScanError::Failed(message))) => {
                 let kind = match message.starts_with("engine panic") {
                     true => "panic",
@@ -1018,18 +1088,19 @@ impl Scanner {
 
     /// A body the engine declines: every readable view scanned with all the rules
     /// ([`lastresort::every_view`]), with a note naming the case.
-    fn declined(&self, content: &[u8], reason: &str) -> Redacted {
+    fn declined(&self, content: &[u8], reason: &str, uid: Option<u32>) -> Redacted {
         let reason = short(reason);
         log::line(format_args!(
             "ai-dlp: the Rust scan engine declined a request ({reason}); scanning every \
              readable form with all rules"
         ));
         let input = self.inputs.snapshot();
+        let learned = self.learned_for(uid, &input.pii_enabled);
         let labels = Labels::new(input.labels.iter().cloned());
         let key = self.marker_key();
         let settings = lastresort::Settings {
             known: &input.known,
-            learned: &[],
+            learned: &learned,
             allow: &input.allow,
             pii_enabled: &input.pii_enabled,
             email_allow: &input.email_allow,
@@ -1060,6 +1131,7 @@ impl Scanner {
                     counts: swept.counts,
                     notes,
                     log: swept.log,
+                    found: swept.found,
                     ..Redacted::default()
                 }
             }
@@ -1089,9 +1161,10 @@ impl Scanner {
         Redacted { labels, ..reply }
     }
 
-    /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, no learned
-    /// values (phase 3), the allow list, the personal-data settings, no OCR text (phase 3),
-    /// the gitleaks rules and the marker labels. The labels in the reply are kept.
+    /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, the
+    /// account's learned values ([`Scanner::learned_for`]), the allow
+    /// list, the personal-data settings, no OCR text (phase 3), the gitleaks rules and the
+    /// marker labels. The labels in the reply are kept.
     fn redact_blocking(
         &self,
         body: Bytes,
@@ -1105,6 +1178,7 @@ impl Scanner {
             .as_ref()
             .ok_or_else(|| ScanError::Failed("the scan engine could not be made".into()))?;
         let input = self.inputs.snapshot();
+        let learned = self.learned_for(req.uid, &input.pii_enabled);
         self.apply_limits(input.limits);
         // Waiting in the engine's queue until the engine starts the scan (crate::guard).
         if let Some(queued) = &queued {
@@ -1131,7 +1205,7 @@ impl Scanner {
                 body: Arc::new(body),
                 content_type: req.content_type.clone(),
                 known: input.known,
-                learned: Vec::new(),
+                learned,
                 allow: input.allow,
                 pii_enabled: input.pii_enabled,
                 email_allow: input.email_allow,
@@ -1208,6 +1282,9 @@ pub(crate) struct Inspected {
     /// The sending port, when the request is the installer's (0.6.0's `client_port`): the
     /// event names it so the widget can name the app.
     pub port: Option<u16>,
+    /// The sending account (None: unidentified), whose learned values the scan gets and
+    /// learns into.
+    pub uid: Option<u32>,
 }
 
 /// What becomes of an inspected request.
@@ -1397,5 +1474,186 @@ mod tests {
         assert_eq!(short("  a \n b  "), "a b");
         assert_eq!(short(""), "no reason given");
         assert_eq!(short(&"x".repeat(100)).len(), 80);
+    }
+
+    fn scanner_in(name: &str) -> (Arc<Scanner>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vars = {
+            let dir = dir.clone();
+            move |name: &str| match name {
+                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
+                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
+                _ => None,
+            }
+        };
+        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let scanner = Arc::new(Scanner::new(&config, &crate::ca::provider()));
+        (scanner, dir)
+    }
+
+    /// A strong password made at run time: no rule finds it bare.
+    fn password(seed: u64) -> String {
+        let mut x = (u64::from(std::process::id()) << 16) ^ (seed << 1 | 1);
+        let mut pick = |set: &[u8], n: usize| -> String {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    set[(x % set.len() as u64) as usize] as char
+                })
+                .collect()
+        };
+        [
+            pick(b"ABCDEFGHJKLMNPQRSTUVWXYZ", 3),
+            pick(b"abcdefghijkmnopqrstuvwxyz", 5),
+            pick(b"23456789", 3),
+            pick(b"!#%*+-_", 2),
+            pick(b"abcdefghijkmnopqrstuvwxyz", 3),
+        ]
+        .concat()
+    }
+
+    fn request(text: &str, uid: Option<u32>, fault: &[u8]) -> Inspected {
+        #[cfg(not(feature = "test-harness"))]
+        let _ = fault;
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"{text}"}}]}}"#);
+        Inspected {
+            raw: Bytes::from(body),
+            content_encoding: None,
+            content_type: b"application/json".to_vec(),
+            #[cfg(feature = "test-harness")]
+            fault: Fault::parse(fault),
+            echo: false,
+            place: "api.anthropic.com /v1/messages".into(),
+            host: "api.anthropic.com".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            port: None,
+            uid,
+        }
+    }
+
+    async fn sent(scanner: &Arc<Scanner>, req: Inspected) -> String {
+        match scanner.inspect(req).await {
+            Outcome::Forward { body, .. } => String::from_utf8(body.to_vec()).unwrap(),
+            _ => panic!("not forwarded"),
+        }
+    }
+
+    fn marker(body: &str) -> &str {
+        let at = body.find("[REDACTED:").expect("a marker");
+        &body[at..at + body[at..].find(']').unwrap() + 1]
+    }
+
+    /// 0.6.0's `_remember`: a value a rule found in one request of an account is redacted
+    /// in that account's later requests without a rule, with the same marker; other
+    /// accounts (and the unidentified one) have not learned it. The vault maps the marker
+    /// to the value, for that account only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn learned_per_account_and_the_vault() {
+        let (scanner, dir) = scanner_in("learn");
+        let value = password(1);
+        let first = sent(
+            &scanner,
+            request(&format!("run PGPASSWORD='{value}' psql"), Some(4242), b""),
+        )
+        .await;
+        assert!(!first.contains(&value), "the rule redacts it");
+        let bare = format!("the value is {value} ok");
+        let later = sent(&scanner, request(&bare, Some(4242), b"")).await;
+        assert!(!later.contains(&value), "learned: redacted without a rule");
+        assert_eq!(marker(&first), marker(&later), "the same marker");
+        for other in [Some(4243), None] {
+            let theirs = sent(&scanner, request(&bare, other, b"")).await;
+            assert!(theirs.contains(&value), "{other:?} has not learned it");
+        }
+        let vault = scanner.vault().get(Some(4242)).expect("a vault");
+        assert_eq!(
+            vault.get(marker(&first).as_bytes()),
+            Some(&value.as_bytes().to_vec())
+        );
+        assert!(scanner.vault().get(Some(4243)).is_none());
+        // Saved at once (the first save), under the account's uid.
+        let file = std::fs::read_to_string(dir.join("learned.json")).unwrap();
+        assert!(file.starts_with(r#"{"4242": [["#), "{}", file.len());
+        // The unidentified account learns too (as 0.6.0's -1).
+        let other = password(2);
+        sent(
+            &scanner,
+            request(&format!("run PGPASSWORD='{other}' psql"), None, b""),
+        )
+        .await;
+        let later = sent(
+            &scanner,
+            request(&format!("the value is {other} ok"), None, b""),
+        )
+        .await;
+        assert!(!later.contains(&other));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A learned value whose rule is a personal-data rule options.conf turns off is not
+    /// redacted while it is off, and again once it is back on (it stays learned).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_personal_data_rule_turned_off_stops_its_learned_values() {
+        let (scanner, dir) = scanner_in("pii-off");
+        let email = format!("dawit.tesfaye{}@abebemail.com", std::process::id());
+        let text = format!("write to {email} please");
+        let first = sent(&scanner, request(&text, Some(9), b"")).await;
+        assert!(!first.contains(&email));
+        assert_eq!(
+            scanner.learned.current(Some(9)).len(),
+            1,
+            "learned, as 0.6.0"
+        );
+        // Options are read again when they change; a stamp a second old is kept.
+        let options = dir.join("options.conf");
+        for (setting, redacted) in [("pii-email = off\n", false), ("pii-email = on\n", true)] {
+            std::fs::write(&options, setting).unwrap();
+            let got = sent(&scanner, request(&text, Some(9), b"")).await;
+            assert_eq!(!got.contains(&email), redacted, "{setting}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A body the engine declines is scanned by the declined path with the account's
+    /// learned values, and what it finds is learned (0.6.0's Python engine fills `found`).
+    #[cfg(feature = "test-harness")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_declined_path_learns_and_uses_learned_values() {
+        let (scanner, dir) = scanner_in("declined");
+        let value = password(3);
+        let first = sent(
+            &scanner,
+            request(
+                &format!("run PGPASSWORD='{value}' psql"),
+                Some(7),
+                b"decline",
+            ),
+        )
+        .await;
+        assert!(!first.contains(&value));
+        let bare = format!("the value is {value} ok");
+        let later = sent(&scanner, request(&bare, Some(7), b"")).await;
+        assert!(!later.contains(&value), "learned on the declined path");
+        let other = password(4);
+        sent(
+            &scanner,
+            request(&format!("run PGPASSWORD='{other}' psql"), Some(7), b""),
+        )
+        .await;
+        let declined = sent(
+            &scanner,
+            request(&format!("the value is {other} ok"), Some(7), b"decline"),
+        )
+        .await;
+        assert!(
+            !declined.contains(&other),
+            "the declined path redacts learned values"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

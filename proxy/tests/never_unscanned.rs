@@ -1748,4 +1748,133 @@ mod account {
             "{event}"
         );
     }
+
+    /// A strong password made at run time: no rule finds it bare.
+    fn password(seed: u64) -> String {
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            ^ (seed << 1 | 1);
+        let mut pick = |set: &[u8], n: usize| -> String {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    set[(x % set.len() as u64) as usize] as char
+                })
+                .collect()
+        };
+        [
+            pick(b"ABCDEFGHJKLMNPQRSTUVWXYZ", 3),
+            pick(b"abcdefghijkmnopqrstuvwxyz", 5),
+            pick(b"23456789", 3),
+            pick(b"!#%*+-_", 2),
+            pick(b"abcdefghijkmnopqrstuvwxyz", 3),
+        ]
+        .concat()
+    }
+
+    /// One request through `child` on a connection the table gives to `uid`.
+    async fn send(w: &World, child: &Child, uid: u32, path: &str, text: String) {
+        let (sender, _) = w
+            .connect_local(child, false, |l| set_row(w, l, Some(uid)))
+            .await
+            .unwrap();
+        let (status, _) = sender.send(path, &message_with(&text), &[]).await.unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+    }
+
+    /// The body the upstream got at `path`.
+    fn body_at(w: &World, path: &str) -> Vec<u8> {
+        let got: Vec<Vec<u8>> = w
+            .upstream
+            .requests()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(got.len(), 1, "{path}: requests at the upstream");
+        got[0].clone()
+    }
+
+    /// Learned values are per account; what was learned since the last save is saved when
+    /// the proxy is stopped (0.6.0's `done()`), owner-only, and the next proxy redacts it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn learned_values_are_per_account_and_saved_at_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let w = World::new("acct-learn", "");
+        let procdir = proc_net(&w);
+        let env = [("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap())];
+        let (first, second) = (password(1), password(2));
+        let mut child = w.proxy(&env);
+        // Learned by 5001: the first is saved at once, the second within LEARN_SAVE_EVERY
+        // of it is not, yet.
+        send(
+            &w,
+            &child,
+            5001,
+            "/learn-1",
+            format!("run PGPASSWORD='{first}' psql"),
+        )
+        .await;
+        send(
+            &w,
+            &child,
+            5001,
+            "/learn-2",
+            format!("run PGPASSWORD='{second}' psql"),
+        )
+        .await;
+        for path in ["/learn-1", "/learn-2"] {
+            let body = body_at(&w, path);
+            assert!(!contains(&body, first.as_bytes()) && !contains(&body, second.as_bytes()));
+        }
+        let saved = std::fs::read(w.dir.join("learned.json")).unwrap();
+        assert!(contains(&saved, first.as_bytes()) && !contains(&saved, second.as_bytes()));
+        // Another account has not learned them.
+        send(
+            &w,
+            &child,
+            5002,
+            "/other",
+            format!("the value is {first} ok"),
+        )
+        .await;
+        assert!(contains(&body_at(&w, "/other"), first.as_bytes()));
+        // Stopped: saved, then ended by the signal as before.
+        unsafe { libc::kill(child.proc.id() as i32, libc::SIGTERM) };
+        let status = child
+            .wait_exit(std::time::Duration::from_secs(10))
+            .expect("stopped");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{}", child.log());
+        let path = w.dir.join("learned.json");
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.starts_with(b"{\"5001\": [["), "the account's key");
+        assert!(contains(&saved, first.as_bytes()) && contains(&saved, second.as_bytes()));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // The next proxy has them, for that account only.
+        let child = w.proxy(&env);
+        send(
+            &w,
+            &child,
+            5001,
+            "/after",
+            format!("the value is {second} ok"),
+        )
+        .await;
+        assert!(!contains(&body_at(&w, "/after"), second.as_bytes()));
+        send(
+            &w,
+            &child,
+            5002,
+            "/after-other",
+            format!("the value is {second} ok"),
+        )
+        .await;
+        assert!(contains(&body_at(&w, "/after-other"), second.as_bytes()));
+    }
 }

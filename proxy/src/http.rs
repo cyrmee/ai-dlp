@@ -184,6 +184,9 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         }
     };
     held.read_whole();
+    // The sending account: its learned values are scanned for, and it learns (0.6.0's
+    // `client_uid(flow)` in request()).
+    let uid = shared.accounts.uid(conn).await;
     // 0.6.0's `_may_store`: the event names the sending port for the installer's account.
     let port = match conn.peer {
         Some(peer) if shared.accounts.may_store(conn).await => Some(peer.port()),
@@ -191,7 +194,7 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     };
     let outcome = shared
         .scanner
-        .inspect(scan_input(&parts, raw, place, host, port))
+        .inspect(scan_input(&parts, raw, place, host, port, uid))
         .await;
     // The scan has ended: its body's bytes go back to the budget.
     drop(held);
@@ -299,6 +302,7 @@ fn scan_input(
     place: String,
     host: String,
     port: Option<u16>,
+    uid: Option<u32>,
 ) -> scan::Inspected {
     scan::Inspected {
         raw,
@@ -317,6 +321,7 @@ fn scan_input(
         method: parts.method.as_str().to_string(),
         path: parts.uri.path().to_string(),
         port,
+        uid,
     }
 }
 
@@ -658,6 +663,7 @@ mod tests {
                 Bytes::from(body.clone()),
                 "api.anthropic.com /v1/messages".into(),
                 "api.anthropic.com".into(),
+                None,
                 None,
             );
             let outcome =
