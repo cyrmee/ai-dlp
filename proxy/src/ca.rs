@@ -237,19 +237,10 @@ fn san(name: &str) -> Result<rcgen::SanType, CaError> {
     Ok(rcgen::SanType::DnsName(dns))
 }
 
-/// 0.6.0's `_covered`: no constraint, or `host` is a permitted name or under one.
+/// 0.6.0's `_covered`: no constraint, or `host` is a permitted name or under one (the
+/// match of [`crate::domains::host_matches`], the one domains.txt's lists use).
 pub fn covered(host: &str, permitted: Option<&[String]>) -> bool {
-    let Some(permitted) = permitted else {
-        return true;
-    };
-    let host = host.to_lowercase();
-    let host = host.trim_end_matches('.');
-    permitted.iter().any(|n| {
-        host == n
-            || host
-                .strip_suffix(n.as_str())
-                .is_some_and(|rest| rest.ends_with('.'))
-    })
+    permitted.is_none_or(|names| crate::domains::host_matches(host, names))
 }
 
 /// 0.6.0's `ca_permitted_names`: the DNS names of the permitted subtrees, lowercased and

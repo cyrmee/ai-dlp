@@ -9,6 +9,7 @@
 
 use crate::inputs::{FileStamp, settled, stamp};
 use crate::log;
+use crate::pytext::{py_splitlines_str, py_strip};
 use aidlp_scan::pyre::Rx;
 use aidlp_scan::rules_data::{_DOMAIN_RX, DEFAULT_DOMAINS};
 use std::path::{Path, PathBuf};
@@ -58,7 +59,7 @@ impl Lists {
     /// it), like 0.6.0's `parse_domains`/`parse_relay`.
     pub fn parse(text: &str, mut warn: impl FnMut(&str)) -> Lists {
         let mut lists = Lists::default();
-        for line in py_splitlines(text) {
+        for line in py_splitlines_str(text) {
             let entry = py_strip(line.split('#').next().unwrap_or("")).to_lowercase();
             if entry.is_empty() {
                 continue;
@@ -113,40 +114,6 @@ pub fn valid_domain(entry: &str) -> bool {
     static RX: OnceLock<Rx> = OnceLock::new();
     let rx = RX.get_or_init(|| Rx::pat(&_DOMAIN_RX).expect("_DOMAIN_RX compiles"));
     matches!(rx.match_at(entry.as_bytes(), 0), Ok(Some(_)))
-}
-
-/// Python's `str.splitlines()`: lines end at \n, \r, \r\n, \v, \f, \x1c, \x1d, \x1e,
-/// \x85, U+2028 and U+2029.
-fn py_splitlines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let end = match c {
-            '\r' => {
-                if let Some((_, '\n')) = chars.peek() {
-                    chars.next();
-                    i + 2
-                } else {
-                    i + 1
-                }
-            }
-            '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}'
-            | '\u{2029}' => i + c.len_utf8(),
-            _ => continue,
-        };
-        lines.push(&text[start..i]);
-        start = end;
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
-    lines
-}
-
-/// Python's `str.strip()`: Rust's whitespace plus \x1c..\x1f, which Python also strips.
-fn py_strip(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
 /// domains.txt, read again whenever it changes, as 0.6.0's `DomainList.current` does,
@@ -362,6 +329,72 @@ mod tests {
         assert!(!host_matches(".", &d));
         // A leading dot is a subdomain of nothing but still ends in ".anthropic.com".
         assert!(host_matches(".anthropic.com", &d));
+    }
+
+    /// domains.txt's lists and the CA's coverage use one match (`host_matches`): they
+    /// agree with each other, and with 0.6.0's `DomainList.matches` and `_covered`, on the
+    /// edge cases.
+    #[test]
+    fn list_match_and_ca_coverage_agree() {
+        let names = list(&["anthropic.com", "relay.test"]);
+        let lists = Lists {
+            inspect: names.clone(),
+            relay: Vec::new(),
+            uncovered: Vec::new(),
+        };
+        for (host, want) in [
+            ("anthropic.com", true),
+            ("API.Anthropic.COM.", true),
+            ("x.relay.test", true),
+            ("relay.test..", true),
+            (".anthropic.com", true),
+            ("evilanthropic.com", false),
+            ("anthropic.com.evil.net", false),
+            ("nthropic.com", false),
+            ("com", false),
+            (".", false),
+            ("", false),
+        ] {
+            assert_eq!(lists.inspected(Some(host)), want, "list: {host:?}");
+            assert_eq!(crate::ca::covered(host, Some(&names)), want, "CA: {host:?}");
+        }
+        assert!(crate::ca::covered("anything.example", None));
+    }
+
+    /// domains.txt and options.conf strip their entries with one `str.strip()`, Python
+    /// 3.12's: they agree on the edge characters. (domains.txt had its own, Rust's
+    /// whitespace plus \x1c-\x1f, which turned out to match Python's table at every code
+    /// point.)
+    #[test]
+    fn domains_and_options_strip_alike() {
+        for (c, space) in [
+            (' ', true),
+            ('\t', true),
+            ('\x1f', true),
+            ('\u{a0}', true),
+            ('\u{1680}', true),
+            ('\u{2007}', true),
+            ('\u{202f}', true),
+            ('\u{3000}', true),
+            ('\u{180e}', false),
+            ('\u{200b}', false),
+            ('\u{2060}', false),
+            ('\u{feff}', false),
+        ] {
+            let domains = Lists::parse(&format!("{c}example.com{c}\n"), |_| {});
+            let mut options = std::collections::HashMap::new();
+            crate::inputs::parse_options(&format!("{c}scan-workers{c}={c}2{c}\n"), &mut options);
+            assert_eq!(
+                domains.inspect == ["example.com"],
+                space,
+                "domains.txt: {c:?}"
+            );
+            assert_eq!(
+                options.get("scan-workers").map(String::as_str) == Some("2"),
+                space,
+                "options.conf: {c:?}"
+            );
+        }
     }
 
     #[test]

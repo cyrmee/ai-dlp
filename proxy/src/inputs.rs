@@ -22,8 +22,9 @@
 
 use crate::config::Config;
 use crate::log;
+use crate::pytext::{first_word, py_splitlines, py_splitlines_str, py_strip};
 use aidlp_scan::pypatterns as pp;
-use aidlp_scan::text::{PyChar, decode_surrogateescape, py_chars, py_len, py_utf8};
+use aidlp_scan::text::{decode_surrogateescape, py_len, py_utf8};
 use rustls::crypto::CryptoProvider;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -213,52 +214,6 @@ fn longest_first(mut values: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     values
 }
 
-/// Python's `str.splitlines()` of a text in surrogatepass form: the lines, without their
-/// ends (\n, \r, \r\n, \v, \f, \x1c, \x1d, \x1e, \x85, U+2028, U+2029), and no empty last
-/// line after a final end.
-pub(crate) fn py_splitlines(text: &[u8]) -> Vec<&[u8]> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut chars = py_chars(text).peekable();
-    while let Some((i, c)) = chars.next() {
-        let end = match c {
-            PyChar::Char('\r') => {
-                if let Some((_, PyChar::Char('\n'))) = chars.peek() {
-                    chars.next();
-                    i + 2
-                } else {
-                    i + 1
-                }
-            }
-            PyChar::Char(
-                '\n' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}'
-                | '\u{2029}',
-            ) => i + c.len_utf8(),
-            _ => continue,
-        };
-        lines.push(&text[start..i]);
-        start = end;
-    }
-    if start < text.len() {
-        lines.push(&text[start..]);
-    }
-    lines
-}
-
-fn is_space(c: char) -> bool {
-    PyChar::Char(c).is_space()
-}
-
-/// Python's `str.strip()`.
-fn py_strip(s: &str) -> &str {
-    s.trim_matches(is_space)
-}
-
-/// The first word of Python's `str.split()`.
-fn first_word(s: &str) -> Option<&str> {
-    s.split(is_space).find(|w| !w.is_empty())
-}
-
 /// One list of values (`SecretList`): the lines of at least MIN_LEN characters, longest
 /// first, read again when the file changes. A missing file is an empty list.
 struct SecretList {
@@ -407,14 +362,7 @@ impl Options {
         let Ok(raw) = std::fs::read(path) else {
             return;
         };
-        let text = String::from_utf8_lossy(&raw);
-        for line in py_splitlines(text.as_bytes()) {
-            let line = std::str::from_utf8(line).unwrap_or_default();
-            let line = line.split('#').next().unwrap_or_default();
-            if let Some((k, v)) = line.split_once('=') {
-                values.insert(py_strip(k).to_lowercase(), py_strip(v).to_lowercase());
-            }
-        }
+        parse_options(&String::from_utf8_lossy(&raw), values);
     }
 
     fn current(&self) -> Arc<HashMap<String, String>> {
@@ -430,6 +378,17 @@ impl Options {
         let values = cached.value.clone();
         *state = Some(cached);
         values
+    }
+}
+
+/// One options.conf text into `values`: `key = value` lines, `#` comments, keys and values
+/// stripped and lowercased.
+pub(crate) fn parse_options(text: &str, values: &mut HashMap<String, String>) {
+    for line in py_splitlines_str(text) {
+        let line = line.split('#').next().unwrap_or_default();
+        if let Some((k, v)) = line.split_once('=') {
+            values.insert(py_strip(k).to_lowercase(), py_strip(v).to_lowercase());
+        }
     }
 }
 

@@ -30,6 +30,7 @@ pub mod listen;
 pub mod log;
 mod lru;
 pub mod passthrough;
+mod pytext;
 mod scan;
 pub mod stats;
 pub mod upstream;
