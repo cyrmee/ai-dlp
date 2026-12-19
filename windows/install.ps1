@@ -149,7 +149,28 @@ icacls $Conf /setowner $Admins /T /C | Out-Null   # normalise only after both ch
 New-Item -ItemType Directory -Force -Path $State, $Logs | Out-Null
 icacls $State /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
 New-Item -ItemType Directory -Force -Path $CodeDir | Out-Null
-foreach ($f in 'ai_dlp.py', 'make_ca.py', 'aidlp_tool.py') { Copy-Item -Force (Join-Path $Core $f) $CodeDir }
+# The rules first and ai_dlp.py last, each written under a temporary name and renamed into
+# place: a running proxy reloads ai_dlp.py when it changes, and a reload that cannot load
+# (rules\ missing, stale or half written) drops the addon, so traffic would pass unscanned
+# until the restart below. rules\ (next to ai_dlp.py, where it looks) holds exactly these
+# two files: ai_dlp.py's source digest covers every .json in it, and the Rust engine is
+# refused when that digest differs.
+# The swap uses File.Replace: Windows PowerShell's Move-Item -Force deletes the old file
+# first, and mitmproxy drops a script it finds missing.
+function Install-Swapped([string]$From, [string]$To) {
+    $new = Join-Path (Split-Path -Parent $To) ('.' + (Split-Path -Leaf $To) + '.new')
+    Copy-Item -Force -LiteralPath $From -Destination $new
+    if (Test-Path -LiteralPath $To) { [System.IO.File]::Replace($new, $To, $null) }
+    else { Move-Item -LiteralPath $new -Destination $To }
+}
+$Rules = @('patterns.json', 'constants.json')
+$RulesDir = Join-Path $CodeDir 'rules'
+New-Item -ItemType Directory -Force -Path $RulesDir | Out-Null
+foreach ($f in $Rules) { Install-Swapped (Join-Path $Core "rules\$f") (Join-Path $RulesDir $f) }
+Get-ChildItem -Force -LiteralPath $RulesDir | Where-Object { $Rules -notcontains $_.Name } |
+    Remove-Item -Recurse -Force
+foreach ($f in 'make_ca.py', 'aidlp_tool.py') { Copy-Item -Force (Join-Path $Core $f) $CodeDir }
+Install-Swapped (Join-Path $Core 'ai_dlp.py') (Join-Path $CodeDir 'ai_dlp.py')
 Copy-Item -Force (Join-Path $Core 'gitleaks.toml') $Conf
 if (-not (Test-Path (Join-Path $Conf 'domains.txt'))) { Copy-Item (Join-Path $Core 'domains.txt') $Conf }   # keep your edits
 $secrets = Join-Path $State 'secrets.txt'   # SYSTEM and Administrators only

@@ -162,7 +162,21 @@ fi
 step "Installing files"
 install -d -m 755 "$CONF" "$LOGS"
 install -d -m 700 "$STATE"
-for f in ai_dlp.py make_ca.py aidlp_tool.py gitleaks.toml; do install -m 644 "$CORE/$f" "$CONF/"; done
+# The rules first and ai_dlp.py last, each written under a temporary name and renamed into
+# place: a running proxy reloads ai_dlp.py when it changes, and a reload that cannot load
+# (rules/ missing, stale or half written) drops the addon, so traffic would pass unscanned
+# until the restart below. rules/ holds exactly these two files: ai_dlp.py's source digest
+# covers every .json in it, and the Rust engine is refused when that digest differs.
+RULES="patterns.json constants.json"
+install -d -m 755 "$CONF/rules"
+for f in $RULES; do
+  install -m 644 "$CORE/rules/$f" "$CONF/rules/.$f.new"
+  mv -f "$CONF/rules/.$f.new" "$CONF/rules/$f"
+done
+find "$CONF/rules" -mindepth 1 -maxdepth 1 ! -name patterns.json ! -name constants.json -exec rm -rf {} +
+for f in make_ca.py aidlp_tool.py gitleaks.toml; do install -m 644 "$CORE/$f" "$CONF/"; done
+install -m 644 "$CORE/ai_dlp.py" "$CONF/.ai_dlp.py.new"
+mv -f "$CONF/.ai_dlp.py.new" "$CONF/ai_dlp.py"
 [[ -f $CONF/domains.txt ]] || install -m 644 "$CORE/domains.txt" "$CONF/domains.txt"   # keep your edits
 [[ -f $CONF/secrets.txt ]] || install -m 600 /dev/null "$CONF/secrets.txt"
 install -d -m 755 /usr/local/bin   # missing on a Mac without Homebrew
