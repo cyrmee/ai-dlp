@@ -3213,10 +3213,6 @@ class ScanModuleTests(unittest.TestCase):
         Path.read_bytes = lambda _p: (_ for _ in ()).throw(AssertionError("read again"))
         self.assertEqual(dlp._source_digest(), before)
 
-    def test_the_digest_is_of_this_files_bytes(self):
-        import hashlib
-        self.assertEqual(dlp._source_digest(), hashlib.sha256(Path(dlp.__file__).read_bytes()).hexdigest())
-
     def test_refusals_keep_their_reason(self):
         self.fake(version="0.0.0")
         with self.assertLogs("ai-dlp", "INFO"):
@@ -3268,6 +3264,73 @@ class ScanModuleTests(unittest.TestCase):
         self.assertIsNotNone(mod)
         self.assertEqual(Path(mod.__file__).parent, folder)
         self.assertNotIn(str(folder), sys.path)
+
+
+class ScanGateTests(unittest.TestCase):
+    """The digest gate's definition: sha256 of ai_dlp.py's bytes, then, for each .json file of
+    the rules folder in byte order of their names, the name, a 0 byte and the file's bytes.
+    scan/build.rs (scan/codegen/digest.rs) builds the same digest into the module."""
+
+    def fake_tree(self) -> tuple[Path, Path]:
+        """The tree of digest_of_a_fixed_tree in scan/tests/rules_codegen.rs."""
+        root = Path(tempfile.mkdtemp(dir=TMP))
+        (root / "ai_dlp.py").write_bytes(b"VERSION = \"9.9.9\"\n")
+        rules = root / "rules"
+        rules.mkdir()
+        (rules / "b.json").write_bytes(b"{\"format\": 1, \"items\": [\"\xc3\xa9\"]}\n")
+        (rules / "a.json").write_bytes(b"{}")
+        (rules / "notes.txt").write_bytes(b"not hashed")
+        (rules / "dir.json").mkdir()
+        return root / "ai_dlp.py", rules
+
+    def test_digest_of_a_fixed_tree(self):
+        """The same hex as scan/tests/rules_codegen.rs gets for the same tree."""
+        py, rules = self.fake_tree()
+        self.assertEqual(dlp._source_digest_of(py, rules), "42f90ca86c6c18beb89ea9fdb482975ee9a70616710e6ad37e97f346e76c13a2")
+        with self.assertRaises(OSError):
+            dlp._source_digest_of(py, rules.with_name("missing"))
+
+    def test_digest_is_of_this_file_and_the_rules_in_use(self):
+        import hashlib
+        h = hashlib.sha256(Path(dlp.__file__).read_bytes())
+        for name in ("constants.json", "patterns.json"):
+            h.update(name.encode() + b"\0" + (dlp.RULES_DIR / name).read_bytes())
+        self.assertEqual(sorted(p.name for p in dlp.RULES_DIR.iterdir()), ["constants.json", "patterns.json"])
+        self.assertEqual(dlp._source_digest(), h.hexdigest())
+
+    def test_digest_covers_rules(self):
+        """One byte of one rules file changed: another digest, and a module built from the
+        unchanged rules (carrying the old digest) is refused as built from another ai_dlp.py."""
+        import shutil
+        import subprocess
+        tmp = Path(tempfile.mkdtemp(dir=TMP))
+        rules = tmp / "rules"
+        shutil.copytree(dlp.RULES_DIR, rules)
+        data = bytearray((rules / "constants.json").read_bytes())
+        self.assertEqual(data[-1:], b"\n")
+        data[-1:] = b" "                   # still valid JSON, the same rules
+        (rules / "constants.json").write_bytes(bytes(data))
+        probe = ("import sys, types; sys.path.insert(0, sys.argv[1]); import ai_dlp\n"
+                 "mod = types.ModuleType('aidlp_scan'); mod.VERSION = ai_dlp.VERSION\n"
+                 "mod.PY_VERSION = ai_dlp._PY_VERSION; import unicodedata; mod.UNIDATA_VERSION = unicodedata.unidata_version\n"
+                 "mod.SOURCE_DIGEST = sys.argv[2]; sys.modules['aidlp_scan'] = mod\n"
+                 "print(ai_dlp._read_source_digest()[0]); print(ai_dlp.scan_module()); print(ai_dlp.scan_module_refusal())")
+        env = {k: v for k, v in os.environ.items() if k != "AI_DLP_RULES_DIR"}
+        env["AI_DLP_RULES_DIR"] = str(rules)
+        r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT), dlp._source_digest()],
+                           capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        digest, module, refusal = r.stdout.splitlines()[-3:]
+        self.assertRegex(digest, "^[0-9a-f]{64}$")
+        self.assertNotEqual(digest, dlp._source_digest())
+        self.assertEqual(digest, dlp._source_digest_of(Path(dlp.__file__), rules))
+        self.assertEqual(module, "None")
+        self.assertIn("another ai_dlp.py", refusal)
+        # The same module is used with the unchanged rules: only the digest refused it.
+        r = subprocess.run([sys.executable, "-I", "-c", probe, str(ROOT), digest],
+                           capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+        self.assertEqual(r.stdout.splitlines()[-1], "None")      # no refusal
 
 
 class FakeEngineModule:
@@ -4276,6 +4339,33 @@ class RulesFileTests(unittest.TestCase):
         self.assertNotIn("VERSION", dlp.load_rules(dlp.RULES_DIR))
         msi = (HERE.parent / "packaging" / "windows" / "build-msi.ps1").read_text(encoding="utf-8")
         self.assertIn("-Pattern '^VERSION = \"(.*)\"$'", msi)   # the pattern mirrored above
+
+    def test_rules_are_what_build_rs_reads(self):
+        """scan/build.rs writes a pattern's stored flags (it cannot compile the pattern), and
+        its JSON reader takes no lone surrogate: every stored flags value is the compiled
+        pattern's .flags (inline flags included), and no str holds a surrogate."""
+        def walk(t, name):
+            [(tag, v)] = t.items()
+            if tag == "pattern":
+                p = dlp._rule_value(t)
+                self.assertEqual(p.flags, v["flags"], name)
+                walk(v["text"], name)
+            elif tag == "str":
+                self.assertFalse(any(0xD800 <= ord(c) <= 0xDFFF for c in v), name)
+            elif tag in ("tuple", "list", "set", "frozenset"):
+                for x in v:
+                    walk(x, name)
+            elif tag == "dict":
+                for k, x in v:
+                    walk(k, name)
+                    walk(x, name)
+
+        n = 0
+        for f in ("patterns.json", "constants.json"):
+            for item in json.loads((dlp.RULES_DIR / f).read_text(encoding="utf-8"))["items"]:
+                walk(item["value"], item["name"])
+                n += 1
+        self.assertGreater(n, 100)
 
     def test_every_free_name_is_defined(self):
         """Every global name ai_dlp.py reads, at any depth, is bound in it, a builtin, or a

@@ -6,7 +6,8 @@ core/ai_dlp.py itself, as the Python that builds the module imports it. (On a ma
 runs ai-dlp, text shown by tools can be redacted, so a hand copy can be silently altered.)
 Importing ai_dlp touches nothing real: every AI_DLP_* path points into a temporary folder.
 
-The Rust file (scan/src/pypatterns.rs, git-ignored) holds:
+The Rust file holds (no build uses it any more: scan/build.rs writes the same items from
+core/rules, and tests/rules_codegen.rs compares the two; scan/tests/make_reference.sh runs this):
 
 - every module-level compiled pattern as a `Pat` (pattern text, flags, and whether it is a
   bytes pattern; a bytes pattern's text is its latin-1 decoding);

@@ -481,16 +481,33 @@ def scan_module_refusal() -> str | None:
     return _scan_refusal
 
 
+def _source_digest_of(source: Path, rules_dir: Path) -> str:
+    """sha256 (hex) of source's bytes, then, for each .json file in rules_dir in byte order of
+    their names: the name, a 0 byte and the file's bytes. scan/build.rs builds the same
+    digest of core/ai_dlp.py and core/rules into the module (scan/codegen/digest.rs).
+    OSError if a file cannot be read."""
+    h = hashlib.sha256(Path(source).read_bytes())
+    folder = os.fsencode(rules_dir)
+    for name in sorted(n for n in os.listdir(folder) if n.endswith(b".json")):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                h.update(name + b"\0" + f.read())
+    return h.hexdigest()
+
+
 def _read_source_digest() -> tuple[str | None, str | None]:
-    """(sha256 hex of this file's bytes, None), or (None, the error) when it cannot be read."""
+    """(the digest of this file and the rules in use, None), or (None, the error) when one
+    cannot be read."""
     try:
-        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), None
+        return _source_digest_of(Path(__file__), RULES_DIR), None
     except OSError as e:
         return None, f"{type(e).__name__}: {e}"
 
 
-# Read once, as this file is loaded: it describes the code that is running, whatever the
-# file on disk becomes later. scan/gen_patterns.py hashes the same bytes into the module.
+# Read once, as this file is loaded: it describes the code and rules that are running,
+# whatever the files on disk become later. scan/build.rs builds the same digest into the
+# module.
 _source_hash, _source_error = _read_source_digest()
 
 
@@ -503,8 +520,8 @@ def scan_module() -> types.ModuleType | None:
     """The aidlp_scan module (SCAN_LIB_DIR is searched first), imported once, or None with
     one info line saying why not: missing, failing to load, another version, built for
     another Python version (major.minor) or another Python's Unicode tables, or built from
-    another ai_dlp.py (its SOURCE_DIGEST
-    differs from this file's: it would scan with other patterns than the Python scanner).
+    another ai_dlp.py or other rules (its SOURCE_DIGEST differs from that of this file and
+    the rules it loaded: it would scan with other patterns than the Python scanner).
     SCAN_LIB_DIR is on sys.path for the import only, so no file there can stand in for
     another module later."""
     global _scan_module, _scan_module_tried, _scan_refusal

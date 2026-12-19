@@ -6,8 +6,8 @@
 Runs `cargo build --release --locked` and copies the library to DIR/aidlp_scan.abi3.so (Linux, macOS)
 or DIR\\aidlp_scan.pyd (Windows). The default DIR is scan/dist. --python is the interpreter
 the module is for (default: the one running this script): the tables the scanner needs from
-Python (scan/gen_tables.py) and the patterns and constants of core/ai_dlp.py
-(scan/gen_patterns.py) are taken from it. Exit code 0 means the file exists."""
+Python (scan/gen_tables.py) are taken from it. (The patterns and constants come from
+core/rules, written into the module by scan/build.rs.) Exit code 0 means the file exists."""
 import argparse
 import os
 import shutil
@@ -25,8 +25,7 @@ def main(argv=None) -> int:
     ap.add_argument("--python", default=sys.executable)
     args = ap.parse_args(argv)
 
-    for gen, out in (("gen_tables.py", "pytables.rs"), ("gen_patterns.py", "pypatterns.rs")):
-        subprocess.run([args.python, str(HERE / gen), str(HERE / "src" / out)], check=True)
+    subprocess.run([args.python, str(HERE / "gen_tables.py"), str(HERE / "src" / "pytables.rs")], check=True)
 
     # --locked: the crate versions in Cargo.lock, never newer ones resolved at build time.
     cmd = ["cargo", "build", "--release", "--locked"]

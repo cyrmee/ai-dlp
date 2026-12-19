@@ -41,10 +41,14 @@ slow_perf = unittest.skipUnless(os.environ.get("AI_DLP_PERF") == "1", "slow timi
 
 class SourceDigestParity(unittest.TestCase):
     def test_module_digest_is_of_the_checkouts_ai_dlp(self):
-        """The module embeds the patterns of the ai_dlp.py it was built from; scan_module()
-        refuses it unless this digest equals the running file's."""
+        """The module embeds the rules and VERSION of the ai_dlp.py and core/rules it was
+        built from; scan_module() refuses it unless this digest equals the running file's and
+        rules': sha256 of ai_dlp.py, then each rules/*.json's name, a 0 byte and its bytes."""
         import hashlib
-        want = hashlib.sha256((Path(dlp.__file__)).read_bytes()).hexdigest()
+        h = hashlib.sha256(Path(dlp.__file__).read_bytes())
+        for f in sorted(dlp.RULES_DIR.glob("*.json")):
+            h.update(f.name.encode() + b"\0" + f.read_bytes())
+        want = h.hexdigest()
         self.assertEqual(require_module().SOURCE_DIGEST, want)
         self.assertEqual(want, dlp._source_digest())
 

@@ -1,5 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "codegen/digest.rs"]
+mod digest;
+#[path = "codegen/emit.rs"]
+mod emit;
+#[path = "codegen/rules.rs"]
+mod rules;
 
 /// Runs `python gen.py out` with the first Python found (`first`, when given, is tried
 /// before the ones on the PATH); false if none works.
@@ -38,16 +45,59 @@ fn modified(p: &Path) -> Option<std::time::SystemTime> {
 
 fn main() {
     pyo3_build_config::add_extension_module_link_args();
+    write_rules();
+    tables();
+}
 
-    // src/pytables.rs and src/pypatterns.rs are generated from Python (scan/build.py does it
-    // with the interpreter the module is for). When one is missing, as with a plain
-    // `cargo test`, or pypatterns.rs is older than core/ai_dlp.py, generate it here with
-    // whatever Python is on the PATH.
+/// OUT_DIR/rules.rs, from core/rules/*.json and core/ai_dlp.py's VERSION line, in Rust (no
+/// Python): see codegen/emit.rs. A rules file or a VERSION line that is not valid fails the
+/// build, with the file named.
+fn write_rules() {
+    let manifest =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let core = manifest.join("..").join("core");
+    let (ai_dlp, rules_dir) = (core.join("ai_dlp.py"), core.join("rules"));
+    println!("cargo:rerun-if-changed={}", ai_dlp.display());
+    println!("cargo:rerun-if-changed={}", rules_dir.display()); // a file added or removed
+    let source = std::fs::read(&ai_dlp)
+        .unwrap_or_else(|e| panic!("{}: cannot be read: {e}", ai_dlp.display()));
+    let version = emit::version_of(&source).unwrap_or_else(|e| panic!("{}: {e}", ai_dlp.display()));
+    let rules = rules::load(&rules_dir).unwrap_or_else(|e| panic!("{e}"));
+    let (digest, files) = digest::source_digest(&ai_dlp, &rules_dir).unwrap_or_else(|e| {
+        panic!(
+            "the digest of {} and {}: {e}",
+            ai_dlp.display(),
+            rules_dir.display()
+        )
+    });
+    for f in &files {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
+    let text = emit::generate(&rules, &version, &digest)
+        .unwrap_or_else(|e| panic!("{}: {e}", rules_dir.display()));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("rules.rs");
+    if std::fs::read(&out).ok().as_deref() != Some(text.as_bytes()) {
+        std::fs::write(&out, text).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    }
+
+    // tests/rules_codegen.rs compares rules.rs with gen_patterns.py's output when
+    // tests/fixtures/pypatterns-from-python.rs (git-ignored) is there; else it is ignored.
+    println!("cargo::rustc-check-cfg=cfg(aidlp_has_reference)");
+    println!("cargo:rerun-if-changed=tests");
+    if manifest
+        .join("tests/fixtures/pypatterns-from-python.rs")
+        .is_file()
+    {
+        println!("cargo:rustc-cfg=aidlp_has_reference");
+    }
+}
+
+/// src/pytables.rs is generated from Python (scan/build.py does it with the interpreter the
+/// module is for). When it is missing, as with a plain `cargo test`, generate it here with
+/// whatever Python is on the PATH. (Until the tables are pinned in the source.)
+fn tables() {
     println!("cargo:rerun-if-changed=gen_tables.py");
-    println!("cargo:rerun-if-changed=gen_patterns.py");
-    println!("cargo:rerun-if-changed=../core/ai_dlp.py");
     println!("cargo:rerun-if-changed=src/pytables.rs");
-    println!("cargo:rerun-if-changed=src/pypatterns.rs");
     let src = Path::new("src");
     let tables = src.join("pytables.rs");
     if !tables.exists() {
@@ -62,20 +112,5 @@ fn main() {
         if !generate_with(tables_python(&tables), "gen_tables.py", &tables) {
             println!("cargo:warning=src/pytables.rs is older than gen_tables.py and no Python could regenerate it");
         }
-    }
-    let patterns = src.join("pypatterns.rs");
-    let stale = match (
-        modified(&patterns),
-        modified(Path::new("../core/ai_dlp.py")),
-        modified(Path::new("gen_patterns.py")),
-    ) {
-        (Some(out), Some(a), Some(b)) => out < a || out < b,
-        _ => true,
-    };
-    if stale && !generate("gen_patterns.py", &patterns) {
-        if !patterns.exists() {
-            panic!("src/pypatterns.rs is missing and `python3 gen_patterns.py` failed; run scan/build.py");
-        }
-        println!("cargo:warning=src/pypatterns.rs may be older than core/ai_dlp.py and no Python could regenerate it");
     }
 }

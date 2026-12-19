@@ -11,8 +11,6 @@ pub mod json;
 pub mod marker;
 pub mod mime;
 pub mod pool;
-#[rustfmt::skip]
-pub mod pypatterns;
 pub mod present;
 pub mod pybin;
 pub mod pyre;
@@ -20,6 +18,14 @@ pub mod rebuild;
 pub mod redact;
 pub mod replace;
 pub mod rules;
+/// The patterns and constants of core/rules, VERSION and SOURCE_DIGEST, written by build.rs
+/// into OUT_DIR/rules.rs (see codegen/emit.rs); each item has its Python name.
+#[allow(dead_code, clippy::all)]
+pub mod rules_data {
+    include!(concat!(env!("OUT_DIR"), "/rules.rs"));
+}
+/// rules_data under the name the engine's files use.
+pub use rules_data as pypatterns;
 #[rustfmt::skip]
 pub mod pytables;
 pub mod text;
@@ -49,8 +55,8 @@ proxy scans it with Python. Any other engine error is a plain RuntimeError."
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// `ai_dlp.VERSION`, taken from core/ai_dlp.py by gen_patterns.py (Cargo.toml's version is
-/// not used): the import path refuses a module of another version.
+/// `ai_dlp.VERSION`, read from core/ai_dlp.py's VERSION line by build.rs (Cargo.toml's version
+/// is not used): the import path refuses a module of another version.
 pub const VERSION: &str = pypatterns::VERSION;
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.

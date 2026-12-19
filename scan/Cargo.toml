@@ -24,6 +24,9 @@ mimalloc = "0.1"
 
 [build-dependencies]
 pyo3-build-config = "0.30"
+# build.rs reads core/rules/*.json (serde_json) and writes their digest (sha2), with no Python.
+serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 panic = "unwind"
