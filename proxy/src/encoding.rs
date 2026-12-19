@@ -4,22 +4,25 @@
 //! (zlib, or raw deflate when the zlib header is missing), br and zstd, `identity` and
 //! `none`; and for any other name, Python's `codecs.decode`, which reaches the bytes
 //! codecs base64, bz2, hex, quopri, uu and zlib (the others give text, which mitmproxy
-//! refuses). Here:
-//! - [`Codings`]: gzip, deflate, br and zstd are decoded and, when the scan changed the body,
-//!   re-encoded. Stacked codings (`gzip, br`) are decoded last-applied first, where
-//!   mitmproxy cannot decode them (it reads the header as one name).
-//! - [`Codec`]: the Python codecs are decoded for scanning only: a body with a finding is
-//!   replaced by the removal note, one without is forwarded as sent.
-//! - [`Encoding::Bz2`]: bz2 is not decoded here (no bzip2 crate). A body that names it,
-//!   alone or in a list, is refused (415, ruling R-2.14), rather than sent unscanned.
-//! - Every byte must be decoded ([`DecodeError::Unconsumed`]): data after the end of a
-//!   stream, a zstd skippable frame, lines around a uu block. 0.6.0's decoders skip such
-//!   data and forward it unscanned (KNOWN_0_6_0_BUGS); the proxy refuses the request.
-//!   Every gzip member is decoded.
+//! refuses). Here (ruling R-2.15):
+//! - [`Codings`]: gzip (and `x-gzip`), deflate, br and zstd are decoded and, after the
+//!   scan, always re-encoded from what was scanned, never forwarded as they came: gzip as
+//!   one member without FNAME, FCOMMENT or FEXTRA, brotli without metadata. Stacked codings
+//!   (`gzip, br`) are decoded last-applied first, where mitmproxy cannot decode them (it
+//!   reads the header as one name). Empty list elements are ignored (RFC 9110 5.6.1).
+//! - [`Codec`]: the Python codecs are decoded for scanning: a body with a finding is
+//!   replaced by the removal note, one without is re-encoded with the codec.
+//! - [`Encoding::Unsupported`]: bz2 (no bzip2 crate) and compress (LZW, no crate) are not
+//!   decoded here. A body that names either, alone or in a list, is refused (415, rulings
+//!   R-2.14 and R-2.15), rather than sent unscanned.
+//! - Every byte must be decoded, and must decode cleanly ([`DecodeError`]): a checksum
+//!   that does not match, a truncated stream, data after the end of a stream, a zstd
+//!   skippable frame, base64 after its padding, lines around a uu block. 0.6.0 forwards such
+//!   bodies with what it did not decode (KNOWN_0_6_0_BUGS); the proxy refuses them (400).
 
 use aidlp_scan::text::PyChar;
 use hyper::body::Bytes;
-use std::io::{Read, Write};
+use std::io::Write;
 
 /// One content coding that is decoded and re-encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,18 +52,19 @@ pub enum Codec {
 pub enum Encoding {
     Codings(Codings),
     Codec(Codec),
-    /// bz2 (any name Python maps to it, alone or in a list): refused.
-    Bz2,
+    /// A coding that is named but cannot be decoded here (`bz2`: any name Python maps to
+    /// it; `compress`, `x-compress`), alone or in a list: refused.
+    Unsupported(&'static str),
     /// Not decodable here: 0.6.0's raw-scan path.
     Unknown,
 }
 
-/// Why a body was not decoded.
+/// Why a body was not decoded. Either way the request is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// It does not decode (0.6.0: the raw-scan path).
+    /// It does not decode, or not cleanly (a bad checksum, a truncated stream).
     Undecodable(String),
-    /// It decodes, but not every byte of it is part of what was decoded: refused.
+    /// It decodes, but not every byte of it is part of what was decoded.
     Unconsumed(String),
 }
 
@@ -73,7 +77,13 @@ pub fn classify(value: &[u8]) -> Encoding {
     if python_module(&lossy) == "bz2_codec"
         || lossy.split(',').any(|t| python_module(t) == "bz2_codec")
     {
-        return Encoding::Bz2;
+        return Encoding::Unsupported("bz2");
+    }
+    if lossy.split(',').any(|t| {
+        let t = t.trim().to_ascii_lowercase();
+        t == "compress" || t == "x-compress"
+    }) {
+        return Encoding::Unsupported("compress");
     }
     let Ok(text) = std::str::from_utf8(value) else {
         return Encoding::Unknown;
@@ -91,14 +101,12 @@ impl Codings {
     /// The codings a `content-encoding` value names. None: one of them is not one of these.
     pub fn parse(value: &str) -> Option<Codings> {
         let mut out = Vec::new();
-        // mitmproxy: an empty header means no encoding.
-        if value.is_empty() {
-            return Some(Codings(out));
-        }
         for token in value.split(',') {
             match token.trim().to_ascii_lowercase().as_str() {
-                "identity" | "none" => {}
-                "gzip" => out.push(Coding::Gzip),
+                // An empty element (`gzip,`, an empty header value): ignored (RFC 9110
+                // 5.6.1). An empty header means no encoding, as in mitmproxy.
+                "" | "identity" | "none" => {}
+                "gzip" | "x-gzip" => out.push(Coding::Gzip),
                 "deflate" | "deflateraw" => out.push(Coding::Deflate),
                 "br" => out.push(Coding::Br),
                 "zstd" => out.push(Coding::Zstd),
@@ -115,16 +123,8 @@ impl Codings {
     /// The body before these codings were applied; every byte must be decoded.
     pub fn decode(&self, raw: &Bytes) -> Result<Bytes, DecodeError> {
         let mut data = raw.clone();
-        for (i, coding) in self.0.iter().rev().enumerate() {
-            data = match decode_one(*coding, &data) {
-                Ok(out) => Bytes::from(out),
-                // A layer under the first one that does not decode: its bytes were sent
-                // inside a stream that did.
-                Err(DecodeError::Undecodable(why)) if i > 0 => {
-                    return Err(DecodeError::Unconsumed(format!("{coding:?}: {why}")));
-                }
-                Err(e) => return Err(e),
-            };
+        for coding in self.0.iter().rev() {
+            data = Bytes::from(decode_one(*coding, &data)?);
         }
         Ok(data)
     }
@@ -144,8 +144,19 @@ impl Codec {
     pub fn decode(&self, raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
         let bad = |why: &str| DecodeError::Undecodable(why.to_string());
         match self {
-            // base64.decodebytes: binascii.a2b_base64, not strict.
+            // base64.decodebytes: binascii.a2b_base64, not strict. It skips any byte outside
+            // the alphabet and stops at the first pad: only whitespace may stand outside
+            // the alphabet, and nothing but padding and whitespace after a pad.
             Codec::Base64 => {
+                let alphabet = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+                let space = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c');
+                let pad = raw.iter().position(|&b| b == b'=').unwrap_or(raw.len());
+                if raw[..pad].iter().any(|&b| !alphabet(b) && !space(b)) {
+                    return Err(bad("a byte outside base64"));
+                }
+                if raw[pad..].iter().any(|&b| b != b'=' && !space(b)) {
+                    return Err(DecodeError::Unconsumed("base64 after its padding".into()));
+                }
                 aidlp_scan::pybin::a2b_base64(raw, false).map_err(|_| bad("not base64"))
             }
             // binascii.a2b_hex: an even number of hex digits, nothing else.
@@ -165,7 +176,84 @@ impl Codec {
             Codec::Quopri => Ok(aidlp_scan::pybin::a2b_qp(raw)),
             Codec::Uu => uu_decode(raw),
             // zlib.decompress.
-            Codec::Zlib => zlib_exact(raw),
+            Codec::Zlib => inflate_exact(raw, true, "zlib"),
+        }
+    }
+
+    /// `data` encoded with this codec, as Python's `codecs.encode` writes it (quopri: any
+    /// valid quoted-printable; it decodes to the same bytes).
+    pub fn encode(&self, data: &[u8]) -> Vec<u8> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        match self {
+            // base64.encodebytes: lines of 76 characters, each ending in a newline.
+            Codec::Base64 => {
+                const B64: &[u8] =
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                let mut out = Vec::new();
+                for line in data.chunks(57) {
+                    for chunk in line.chunks(3) {
+                        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | b as u32)
+                            << (8 * (3 - chunk.len()));
+                        for i in 0..4 {
+                            out.push(match i <= chunk.len() {
+                                true => B64[(n >> (18 - 6 * i) & 63) as usize],
+                                false => b'=',
+                            });
+                        }
+                    }
+                    out.push(b'\n');
+                }
+                out
+            }
+            Codec::Hex => data
+                .iter()
+                .flat_map(|&b| [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]])
+                .collect(),
+            // Letters and digits as they are, every other byte as =XX, soft line breaks.
+            Codec::Quopri => {
+                let mut out = Vec::new();
+                let mut line = 0;
+                for &b in data {
+                    let piece: Vec<u8> = match b.is_ascii_alphanumeric() {
+                        true => vec![b],
+                        false => vec![
+                            b'=',
+                            HEX[(b >> 4) as usize].to_ascii_uppercase(),
+                            HEX[(b & 15) as usize].to_ascii_uppercase(),
+                        ],
+                    };
+                    if line + piece.len() > 72 {
+                        out.extend_from_slice(b"=\n");
+                        line = 0;
+                    }
+                    line += piece.len();
+                    out.extend(piece);
+                }
+                out
+            }
+            // uu_codec.uu_encode: mode 666, name <data>, lines of 45 bytes.
+            Codec::Uu => {
+                let mut out = b"begin 666 <data>\n".to_vec();
+                let c = |v: u32| b' ' + (v & 63) as u8;
+                for chunk in data.chunks(45) {
+                    out.push(c(chunk.len() as u32));
+                    for group in chunk.chunks(3) {
+                        let n = group.iter().fold(0u32, |n, &b| n << 8 | b as u32)
+                            << (8 * (3 - group.len()));
+                        out.extend([c(n >> 18), c(n >> 12), c(n >> 6), c(n)]);
+                    }
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(b" \nend\n");
+                out
+            }
+            // zlib.compress: level 6.
+            Codec::Zlib => {
+                let mut e =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+                let _ = e.write_all(data);
+                e.finish().unwrap_or_default()
+            }
         }
     }
 }
@@ -256,17 +344,35 @@ fn uu_decode(raw: &[u8]) -> Result<Vec<u8>, DecodeError> {
     Ok(out)
 }
 
-fn read_all(mut r: impl Read) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    r.read_to_end(&mut out)?;
-    Ok(out)
+/// One deflate stream (zlib-wrapped, with its Adler-32 checked, or raw) at the start of
+/// `data`: what it decodes to, and how many bytes it took. A stream that stops before its
+/// end, or a checksum that does not match, is an error.
+fn inflate(data: &[u8], zlib: bool) -> Result<(Vec<u8>, usize), String> {
+    use flate2::{FlushDecompress, Status};
+    let mut d = flate2::Decompress::new(zlib);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).max(1024));
+    loop {
+        let (taken, given) = (d.total_in() as usize, d.total_out());
+        if out.len() == out.capacity() {
+            out.reserve(out.len().max(64 * 1024));
+        }
+        let status = d
+            .decompress_vec(&data[taken..], &mut out, FlushDecompress::None)
+            .map_err(|e| e.to_string())?;
+        if status == Status::StreamEnd {
+            return Ok((out, d.total_in() as usize));
+        }
+        let moved = d.total_in() as usize != taken || d.total_out() != given;
+        if !moved && out.len() < out.capacity() {
+            return Err("the stream ends before its end".into());
+        }
+    }
 }
 
-/// One zlib stream that must take every byte.
-fn zlib_exact(data: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let mut d = flate2::bufread::ZlibDecoder::new(data);
-    let out = read_all(&mut d).map_err(|e| DecodeError::Undecodable(e.to_string()))?;
-    after(d.into_inner(), out, "zlib")
+/// One deflate stream that must take every byte of `data`.
+fn inflate_exact(data: &[u8], zlib: bool, what: &str) -> Result<Vec<u8>, DecodeError> {
+    let (out, used) = inflate(data, zlib).map_err(DecodeError::Undecodable)?;
+    after(&data[used..], out, what)
 }
 
 /// `out`, if nothing is left of the input.
@@ -283,43 +389,94 @@ fn after(rest: &[u8], out: Vec<u8>, what: &str) -> Result<Vec<u8>, DecodeError> 
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+/// Whether `data` starts with a zlib header (deflate, a valid check value).
+fn zlib_header(data: &[u8]) -> bool {
+    data.len() >= 2
+        && data[0] & 0x0f == 8
+        && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
+}
+
+/// One gzip member (RFC 1952) at the start of `data`: its content and length. The header's
+/// fields are skipped (they are not content and never forwarded); the CRC-32 and size in
+/// the trailer must match.
+fn gunzip_member(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let bad = |why: &str| Err(why.to_string());
+    if data.len() < 10 || data[..2] != GZIP_MAGIC || data[2] != 8 {
+        return bad("not a gzip member");
+    }
+    let flags = data[3];
+    if flags & 0xe0 != 0 {
+        return bad("reserved gzip flags");
+    }
+    let mut at = 10;
+    if flags & 4 != 0 {
+        let Some(len) = data.get(at..at + 2) else {
+            return bad("a truncated gzip header");
+        };
+        at += 2 + usize::from(u16::from_le_bytes([len[0], len[1]]));
+    }
+    for flag in [8u8, 16] {
+        if flags & flag != 0 {
+            match data.get(at..).and_then(|r| r.iter().position(|&b| b == 0)) {
+                Some(end) => at += end + 1,
+                None => return bad("a truncated gzip header"),
+            }
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    if at > data.len() {
+        return bad("a truncated gzip header");
+    }
+    let (out, used) = inflate(&data[at..], false)?;
+    at += used;
+    let Some(trailer) = data.get(at..at + 8) else {
+        return bad("a gzip member without its trailer");
+    };
+    let mut crc = flate2::Crc::new();
+    crc.update(&out);
+    let size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    if crc.sum() != u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]])
+        || size != out.len() as u32
+    {
+        return bad("a gzip checksum that does not match");
+    }
+    Ok((out, at + 8))
+}
+
 fn decode_one(coding: Coding, data: &[u8]) -> Result<Vec<u8>, DecodeError> {
     // mitmproxy: an empty body decodes to an empty body, whatever the coding.
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let undecodable = |e: std::io::Error| DecodeError::Undecodable(e.to_string());
     match coding {
         // zlib's auto-detection (wbits 47): a gzip header, else a zlib one. Every gzip
         // member is decoded, as `gzip.decompress` does (mitmproxy reads the first only).
         Coding::Gzip if data.starts_with(&GZIP_MAGIC) => {
-            let (mut out, mut rest) = (Vec::new(), data);
-            while !rest.is_empty() {
-                let first = rest.len() == data.len();
-                if !first && !rest.starts_with(&GZIP_MAGIC) {
-                    return after(rest, out, "gzip");
+            let (mut out, mut at) = (Vec::new(), 0);
+            while at < data.len() {
+                if !data[at..].starts_with(&GZIP_MAGIC) {
+                    return after(&data[at..], out, "gzip");
                 }
-                let mut d = flate2::bufread::GzDecoder::new(rest);
-                match d.read_to_end(&mut out) {
-                    Ok(_) => rest = d.into_inner(),
-                    Err(e) if first => return Err(undecodable(e)),
-                    Err(e) => {
-                        return Err(DecodeError::Unconsumed(format!("a gzip member: {e}")));
-                    }
-                }
+                let (member, used) = gunzip_member(&data[at..]).map_err(|why| match at {
+                    0 => DecodeError::Undecodable(why),
+                    _ => DecodeError::Unconsumed(format!("a gzip member: {why}")),
+                })?;
+                out.extend(member);
+                at += used;
             }
             Ok(out)
         }
-        Coding::Gzip => zlib_exact(data),
+        Coding::Gzip => inflate_exact(data, true, "zlib"),
         // zlib, else raw deflate (servers that leave out the header and checksum).
-        Coding::Deflate => match zlib_exact(data) {
-            Err(DecodeError::Undecodable(_)) => {
-                let mut d = flate2::bufread::DeflateDecoder::new(data);
-                let out = read_all(&mut d).map_err(undecodable)?;
-                after(d.into_inner(), out, "deflate")
-            }
-            other => other,
-        },
+        Coding::Deflate if zlib_header(data) => {
+            inflate_exact(data, true, "zlib").or_else(|e| match e {
+                DecodeError::Undecodable(_) => inflate_exact(data, false, "deflate").map_err(|_| e),
+                e => Err(e),
+            })
+        }
+        Coding::Deflate => inflate_exact(data, false, "deflate"),
         Coding::Br => brotli_exact(data),
         Coding::Zstd => zstd_exact(data),
     }
@@ -450,14 +607,11 @@ mod tests {
         assert_eq!(p("zstd"), Some(vec![Zstd]));
         assert_eq!(p("gzip, br"), Some(vec![Gzip, Br]));
         assert_eq!(p("gzip,identity"), Some(vec![Gzip]));
-        for unknown in [
-            "x-unknown",
-            "x-gzip",
-            "compress",
-            "base64",
-            "gzip,,br",
-            "gzip, utf8",
-        ] {
+        assert_eq!(p("x-gzip"), Some(vec![Gzip]));
+        assert_eq!(p("gzip,"), Some(vec![Gzip]));
+        assert_eq!(p("gzip,,br"), Some(vec![Gzip, Br]));
+        assert_eq!(p(", "), Some(vec![]));
+        for unknown in ["x-unknown", "compress", "base64", "gzip, utf8"] {
             assert_eq!(p(unknown), None, "{unknown}");
         }
         assert_eq!(classify(b"base64"), Encoding::Codec(Codec::Base64));
@@ -473,9 +627,16 @@ mod tests {
             b"bz2,identity",
             b"bz2\xff",
         ] {
-            assert_eq!(classify(bz2), Encoding::Bz2, "{bz2:?}");
+            assert_eq!(classify(bz2), Encoding::Unsupported("bz2"), "{bz2:?}");
         }
         assert_eq!(classify(b"bz2.codec"), Encoding::Unknown);
+        for compress in [&b"compress"[..], b"X-Compress", b"gzip, compress"] {
+            assert_eq!(
+                classify(compress),
+                Encoding::Unsupported("compress"),
+                "{compress:?}"
+            );
+        }
         assert_eq!(classify(b"\xffgzip"), Encoding::Unknown);
     }
 
@@ -567,12 +728,9 @@ mod tests {
         let c = Codings::parse("gzip, br").unwrap();
         assert_eq!(c.decode(&Bytes::from(gz_then_br.clone())).unwrap(), body);
         assert_eq!(c.encode(&body).unwrap(), gz_then_br);
-        // The inner layer that does not decode was carried by one that did.
+        // An inner layer that does not decode is an error too.
         let br_of_text = enc(Coding::Br, b"plain text, not gzip");
-        assert!(matches!(
-            c.decode(&Bytes::from(br_of_text)),
-            Err(DecodeError::Unconsumed(_))
-        ));
+        assert!(c.decode(&Bytes::from(br_of_text)).is_err());
     }
 
     #[test]
@@ -658,7 +816,124 @@ mod tests {
         }
     }
 
+    /// What does not decode whole and cleanly is an error (R-2.15): bad checksums,
+    /// truncated streams, deflate without a final block.
+    #[test]
+    fn broken_streams_are_errors() {
+        let body = br#"{"text":"a body long enough to compress into several bytes"}"#;
+        let gz = enc(Coding::Gzip, body);
+        let mut bad_crc = gz.clone();
+        let at = bad_crc.len() - 8;
+        bad_crc[at] ^= 0xff;
+        let mut bad_size = gz.clone();
+        let at = bad_size.len() - 1;
+        bad_size[at] ^= 0x01;
+        let mut bad_adler = enc(Coding::Deflate, body);
+        *bad_adler.last_mut().unwrap() ^= 1;
+        let mut flushed = Vec::with_capacity(body.len() + 64);
+        flate2::Compress::new(flate2::Compression::default(), false)
+            .compress_vec(body, &mut flushed, flate2::FlushCompress::Sync)
+            .unwrap();
+        let mut flushed_junk = flushed.clone();
+        flushed_junk.extend_from_slice(b"\xff\xfe junk");
+        let br = enc(Coding::Br, body);
+        let zs = enc(Coding::Zstd, body);
+        for (what, c, data) in [
+            ("gzip bad CRC", Coding::Gzip, bad_crc),
+            ("gzip bad size", Coding::Gzip, bad_size),
+            (
+                "gzip without trailer",
+                Coding::Gzip,
+                gz[..gz.len() - 8].to_vec(),
+            ),
+            (
+                "gzip cut in the stream",
+                Coding::Gzip,
+                gz[..gz.len() - 12].to_vec(),
+            ),
+            ("gzip cut in the header", Coding::Gzip, gz[..6].to_vec()),
+            ("zlib bad Adler-32", Coding::Deflate, bad_adler),
+            ("deflate without final block", Coding::Deflate, flushed),
+            (
+                "deflate without final block, junk",
+                Coding::Deflate,
+                flushed_junk,
+            ),
+            ("truncated br", Coding::Br, br[..br.len() - 3].to_vec()),
+            ("truncated zstd", Coding::Zstd, zs[..zs.len() - 3].to_vec()),
+        ] {
+            assert!(dec(c, &data).is_err(), "{what}");
+        }
+    }
+
+    /// gzip header fields are skipped, not content: the body decodes to the content alone
+    /// (and so is re-encoded without them).
+    #[test]
+    fn gzip_header_fields_are_not_content() {
+        let body = b"the content";
+        let mut e = flate2::GzBuilder::new()
+            .filename(&b"name-field"[..])
+            .comment(&b"comment-field"[..])
+            .extra(&b"extra-field"[..])
+            .write(Vec::new(), flate2::Compression::default());
+        e.write_all(body).unwrap();
+        let gz = e.finish().unwrap();
+        assert_eq!(dec(Coding::Gzip, &gz).unwrap(), body);
+        let again = enc(Coding::Gzip, body);
+        assert_eq!(again[3], 0, "re-encoded with no header fields");
+    }
+
+    /// The codecs' encoders: what Python's `codecs.encode` writes (base64, hex, uu), or a
+    /// valid encoding that decodes to the same bytes (quopri, zlib).
+    #[test]
+    fn python_codecs_encode() {
+        assert_eq!(Codec::Base64.encode(b"hello world"), b"aGVsbG8gd29ybGQ=\n");
+        let lines = Codec::Base64.encode(&[b'x'; 60]);
+        assert_eq!(lines.iter().filter(|&&b| b == b'\n').count(), 2);
+        assert_eq!(Codec::Base64.encode(b""), b"");
+        assert_eq!(Codec::Hex.encode(b"hello"), b"68656c6c6f");
+        assert_eq!(
+            Codec::Uu.encode(b"hello world"),
+            b"begin 666 <data>\n+:&5L;&\\@=V]R;&0 \n \nend\n"
+        );
+        let long: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+        let samples: [&[u8]; 5] = [
+            b"",
+            b"hello world",
+            b"caf\xc3\xa9 = tabs\tand\r\nnewlines\n_",
+            &[0u8, 1, 2, 255, 61, 95, 10, 13, 32, 9],
+            &long,
+        ];
+        for data in samples {
+            for codec in [
+                Codec::Base64,
+                Codec::Hex,
+                Codec::Quopri,
+                Codec::Uu,
+                Codec::Zlib,
+            ] {
+                assert_eq!(
+                    codec.decode(&codec.encode(data)).unwrap(),
+                    data,
+                    "{codec:?} {data:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn base64_must_be_consumed_whole() {
+        let d = |data: &[u8]| Codec::Base64.decode(data);
+        assert_eq!(d(b"aGk=\n\n").unwrap(), b"hi");
+        assert_eq!(d(b"aGk=").unwrap(), b"hi");
+        assert!(unconsumed(d(b"aGk=aGVsbG8=")));
+        assert!(unconsumed(d(b"aGk=\nQUJD")));
+        assert!(d(b"aGk!").is_err());
+        assert!(d(b"aG k=").is_ok());
+    }
+
     /// Recorded with /usr/bin/python3: `codecs.decode(data, name)`.
+
     #[test]
     fn python_codecs_decode() {
         let d = |c: Codec, data: &[u8]| c.decode(data);

@@ -65,3 +65,9 @@ br_trailing_data_is_refused
 zstd_skippable_frame_is_refused
 second_gzip_member_is_scanned
 base64_content_encoding_is_scanned
+# Task 4, fix round 2 (R-2.15): an encoded body is always re-encoded from what was scanned,
+# and one that does not decode whole is refused (KNOWN_0_6_0_BUGS).
+gzip_header_fields_never_reach_the_upstream
+brotli_metadata_never_reaches_the_upstream
+broken_compressed_bodies_are_refused
+base64_after_padding_is_refused

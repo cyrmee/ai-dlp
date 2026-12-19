@@ -103,59 +103,96 @@ impl Scanner {
         let decoded = match &encoding {
             Encoding::Codings(c) => c.decode(&req.raw),
             Encoding::Codec(c) => c.decode(&req.raw).map(Bytes::from),
-            Encoding::Unknown | Encoding::Bz2 => Err(DecodeError::Undecodable(String::new())),
-        };
-        if encoding == Encoding::Bz2 {
-            // 0.6.0 decodes bz2; nothing here can, so it is not sent unscanned (R-2.14).
-            log::line(format_args!(
-                "ai-dlp: {}: a bz2 content-encoding cannot be inspected; not sent",
-                req.place
-            ));
-            return Outcome::Answer(
-                415,
-                "ai-dlp: a bz2 content-encoding cannot be inspected; the request was not sent"
-                    .into(),
-            );
-        }
-        match (encoding, decoded) {
-            (Encoding::Codings(codings), Ok(content)) => self.decoded(&req, &codings, content),
-            (Encoding::Codec(codec), Ok(content)) => self.codec(&req, codec, content),
-            (_, Err(DecodeError::Unconsumed(why))) => {
+            Encoding::Unknown => return self.undecodable(&req),
+            Encoding::Unsupported(name) => {
+                // 0.6.0 decodes bz2 (and refuses compress like any unknown name); nothing
+                // here can decode either, so neither is sent unscanned (R-2.14, R-2.15).
                 log::line(format_args!(
-                    "ai-dlp: {}: the body holds data its content-encoding does not cover ({why}); \
-                     not sent",
+                    "ai-dlp: {}: a {name} content-encoding cannot be inspected; not sent",
                     req.place
                 ));
-                Outcome::Answer(
+                return Outcome::Answer(
+                    415,
+                    format!(
+                        "ai-dlp: a {name} content-encoding cannot be inspected; the request \
+                         was not sent"
+                    ),
+                );
+            }
+        };
+        let content = match decoded {
+            Ok(content) => content,
+            // A coding that is decoded here but does not decode whole and cleanly: nothing
+            // of it is sent (R-2.15).
+            Err(DecodeError::Unconsumed(why) | DecodeError::Undecodable(why)) => {
+                log::line(format_args!(
+                    "ai-dlp: {}: the body does not decode whole under its content-encoding \
+                     ({why}); not sent",
+                    req.place
+                ));
+                return Outcome::Answer(
                     400,
-                    "ai-dlp: the request body holds data outside its content-encoding; it was \
-                     not sent"
+                    "ai-dlp: the request body does not decode whole under its \
+                     content-encoding; it was not sent"
                         .into(),
-                )
+                );
             }
-            (_, Err(DecodeError::Undecodable(_))) | (Encoding::Unknown | Encoding::Bz2, Ok(_)) => {
-                self.undecodable(&req)
-            }
+        };
+        match encoding {
+            Encoding::Codings(codings) => self.decoded(&req, &codings, content),
+            Encoding::Codec(codec) => self.codec(&req, codec, content),
+            Encoding::Unknown | Encoding::Unsupported(_) => unreachable!("answered above"),
         }
     }
 
-    /// A decoded body: redacted; re-encoded when it changed, else forwarded as it came.
+    /// The raw-bytes scan of an encoded body (R-2.15, belt and braces): whether its
+    /// readable bytes, as they came, hold a finding that is not in the decoded `content`
+    /// (a gzip header field, brotli metadata, ...). A value that is in the content was
+    /// scanned there, and what leaves is re-encoded from the scanned content.
+    fn raw_finding(&self, req: &Inspected, content: &[u8]) -> Result<bool, ScanError> {
+        let found = self.raw_scan_blocking(&req.raw, req.fault)?;
+        Ok(found
+            .iter()
+            .any(|(_, value)| !content.windows(value.len().max(1)).any(|w| w == &value[..])))
+    }
+
+    /// A decoded body: redacted. Without a content-encoding it goes as it came when the
+    /// scan changed nothing; with one, it is always re-encoded from what was scanned
+    /// (R-2.15), or replaced by the removal note when its raw bytes hold a finding.
     fn decoded(&self, req: &Inspected, codings: &Codings, content: Bytes) -> Outcome {
         let reply = match self.redact_blocking(content.clone(), req) {
             Ok(reply) => reply,
             Err(e) => return not_scanned(&req.place, &e),
         };
         log_reply(&req.place, &reply);
-        if req.echo {
-            return Outcome::Echo(Bytes::from(reply.cleaned));
-        }
-        if reply.cleaned == content {
-            // Unchanged, and every byte was decoded: the body goes as it came.
+        if codings.is_identity() {
+            if req.echo {
+                return Outcome::Echo(Bytes::from(reply.cleaned));
+            }
+            let changed = reply.cleaned != content;
             return Outcome::Forward {
-                body: req.raw.clone(),
-                changed: false,
+                body: match changed {
+                    true => Bytes::from(reply.cleaned),
+                    false => req.raw.clone(),
+                },
+                changed,
                 drop_encoding: false,
             };
+        }
+        let raw_found = match self.raw_finding(req, &content) {
+            Ok(found) => found,
+            Err(e) => return not_scanned(&req.place, &e),
+        };
+        if raw_found {
+            log::line(format_args!(
+                "ai-dlp: {}: the encoded bytes hold a finding outside the content; content \
+                 removed",
+                req.place
+            ));
+            return removed(req);
+        }
+        if req.echo {
+            return Outcome::Echo(Bytes::from(reply.cleaned));
         }
         match codings.encode(&reply.cleaned) {
             Ok(encoded) => Outcome::Forward {
@@ -173,29 +210,40 @@ impl Scanner {
     }
 
     /// A body in a Python codec (base64, hex, ...): its decoded content is redacted and its
-    /// readable bytes scanned as they are. With a finding it is replaced by the removal note;
-    /// without, it goes as it came. (0.6.0 re-encodes the redacted content with the codec.)
+    /// readable bytes scanned as they came. With a finding it is replaced by the removal
+    /// note; without, the content is re-encoded with the codec. (0.6.0 re-encodes the
+    /// redacted content.)
     fn codec(&self, req: &Inspected, codec: Codec, content: Bytes) -> Outcome {
         let reply = match self.redact_blocking(content.clone(), req) {
             Ok(reply) => reply,
             Err(e) => return not_scanned(&req.place, &e),
         };
         log_reply(&req.place, &reply);
-        let raw_found = match self.raw_scan_blocking(&req.raw, req.fault) {
+        let raw_found = match self.raw_finding(req, &content) {
             Ok(found) => found,
             Err(e) => return not_scanned(&req.place, &e),
         };
-        let found = reply.cleaned != content || !raw_found.is_empty();
+        let found = reply.cleaned != content || raw_found;
         log::line(format_args!(
             "ai-dlp: {}: content-encoding {codec:?} decoded for scanning; {}",
             req.place,
             if found {
                 "content removed"
             } else {
-                "sent as it came"
+                "re-encoded"
             }
         ));
-        removed_or_raw(req, found)
+        if found {
+            return removed(req);
+        }
+        if req.echo {
+            return Outcome::Echo(content);
+        }
+        Outcome::Forward {
+            body: Bytes::from(codec.encode(&content)),
+            changed: true,
+            drop_encoding: false,
+        }
     }
 
     /// 0.6.0's path for a content-encoding it cannot decode: the readable bytes are scanned;
@@ -317,6 +365,12 @@ fn fault_error(fault: Option<Fault>) -> Result<(), ScanError> {
         Some(Fault::Fail) => Err(ScanError::Failed("test fault".into())),
         None => Ok(()),
     }
+}
+
+/// The removal note in place of the body (content-encoding dropped); for an echo request,
+/// the note as the answer.
+fn removed(req: &Inspected) -> Outcome {
+    removed_or_raw(req, true)
 }
 
 /// The removal note when something was found (content-encoding dropped), else the body as

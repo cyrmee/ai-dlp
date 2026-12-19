@@ -668,3 +668,204 @@ fn b64_decode(text: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Sends `body` as `content-encoding: <enc>` and checks that the upstream never saw `key`
+/// in the bytes it received (whatever the proxy forwarded instead).
+fn key_never_arrives(world: &World, up: &FakeUpstream, enc: &str, body: Vec<u8>, key: &str) {
+    let before = up.requests().len();
+    let resp = send_encoded(world, up, enc, body);
+    for r in &up.requests()[before..] {
+        assert!(
+            !contains(&r.body, key.as_bytes()),
+            "the upstream got the key: {enc} sent with it outside the content (status {})",
+            resp.status
+        );
+    }
+}
+
+/// gzip's FNAME, FCOMMENT and FEXTRA header fields are not content: the decoder skips them,
+/// and 0.6.0 forwards the body as it came when the content needs no redaction, with them.
+/// The Rust proxy forwards only what it decoded and scanned. KNOWN_0_6_0_BUGS.
+#[test]
+fn gzip_header_fields_never_reach_the_upstream() {
+    let kind = target_or_skip!();
+    if !rust_only(kind, "gzip header fields are forwarded unscanned") {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(23).aws_key();
+    let plain = json_with("hello");
+    let finish = |b: flate2::GzBuilder| {
+        let mut e = b.write(Vec::new(), flate2::Compression::default());
+        e.write_all(&plain).unwrap();
+        e.finish().unwrap()
+    };
+    let with_name = finish(flate2::GzBuilder::new().filename(key.as_bytes()));
+    let with_comment = finish(flate2::GzBuilder::new().comment(key.as_bytes()));
+    let with_extra = finish(flate2::GzBuilder::new().extra(key.as_bytes()));
+    // A second member whose header holds it.
+    let mut second = gzip(b"");
+    second.extend(&with_name);
+    for body in [with_name, with_comment, with_extra, second] {
+        key_never_arrives(&world, &up, "gzip", body, &key);
+    }
+}
+
+/// Writes bits least significant first, as brotli reads them.
+struct Bits {
+    out: Vec<u8>,
+    n: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u32, bits: u32) {
+        for i in 0..bits {
+            if self.n.is_multiple_of(8) {
+                self.out.push(0);
+            }
+            if value >> i & 1 == 1 {
+                *self.out.last_mut().unwrap() |= 1 << (self.n % 8);
+            }
+            self.n += 1;
+        }
+    }
+
+    fn align(&mut self) {
+        self.n = self.n.div_ceil(8) * 8;
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        assert_eq!(self.n % 8, 0);
+        self.out.extend_from_slice(data);
+        self.n += 8 * data.len() as u32;
+    }
+}
+
+/// A brotli stream (RFC 7932) of a metadata meta-block holding `metadata`, then `content`
+/// as one uncompressed meta-block, then the empty last one.
+fn brotli_with_metadata(metadata: &[u8], content: &[u8]) -> Vec<u8> {
+    assert!((1..=256).contains(&metadata.len()) && (1..=65536).contains(&content.len()));
+    let mut b = Bits {
+        out: Vec::new(),
+        n: 0,
+    };
+    b.put(0, 1); // WBITS 16
+                 // Metadata: ISLAST 0, MNIBBLES 0 (code 3), reserved 0, MSKIPBYTES 1, MSKIPLEN - 1.
+    b.put(0, 1);
+    b.put(3, 2);
+    b.put(0, 1);
+    b.put(1, 2);
+    b.put(metadata.len() as u32 - 1, 8);
+    b.align();
+    b.bytes(metadata);
+    // Uncompressed: ISLAST 0, MNIBBLES 4 (code 0), MLEN - 1, ISUNCOMPRESSED 1.
+    b.put(0, 1);
+    b.put(0, 2);
+    b.put(content.len() as u32 - 1, 16);
+    b.put(1, 1);
+    b.align();
+    b.bytes(content);
+    // ISLAST 1, ISLASTEMPTY 1.
+    b.put(1, 1);
+    b.put(1, 1);
+    b.out
+}
+
+/// A brotli metadata meta-block is not content: the decoder skips it, and 0.6.0 forwards
+/// the body as it came when the content needs no redaction, with it. KNOWN_0_6_0_BUGS.
+#[test]
+fn brotli_metadata_never_reaches_the_upstream() {
+    let kind = target_or_skip!();
+    if !rust_only(kind, "brotli metadata is forwarded unscanned") {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(24).aws_key();
+    let plain = json_with("hello");
+    let body = brotli_with_metadata(format!("key {key} here").as_bytes(), &plain);
+    assert_eq!(
+        brotli_dec(&body),
+        plain,
+        "the crafted stream decodes to the content"
+    );
+    key_never_arrives(&world, &up, "br", body, &key);
+}
+
+/// Compressed bodies that decode only in part, or with a bad checksum: 0.6.0 cannot decode
+/// them, scans their readable bytes (which cannot see compressed content) and forwards
+/// them as they came; a truncated gzip it decodes as far as it goes. The Rust proxy refuses
+/// every one (400). KNOWN_0_6_0_BUGS.
+#[test]
+fn broken_compressed_bodies_are_refused() {
+    let kind = target_or_skip!();
+    if !rust_only(
+        kind,
+        "a body that decodes in part is forwarded with what was not decoded",
+    ) {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(25).aws_key();
+    let plain = json_with(&format!("key {key} here"));
+    let gz = gzip(&plain);
+    let mut bad_crc = gz.clone();
+    let at = bad_crc.len() - 8;
+    bad_crc[at] ^= 0xff;
+    let truncated_gz = gz[..gz.len() - 8].to_vec();
+    let mut bad_adler = deflate(&plain);
+    *bad_adler.last_mut().unwrap() ^= 1;
+    let mut flushed = Vec::with_capacity(plain.len() + 64);
+    let mut c = flate2::Compress::new(flate2::Compression::default(), false);
+    c.compress_vec(&plain, &mut flushed, flate2::FlushCompress::Sync)
+        .unwrap();
+    let mut flushed_junk = flushed.clone();
+    flushed_junk.extend_from_slice(b"\xff\xfe junk");
+    let br = brotli_enc(&plain);
+    let truncated_br = br[..br.len() - 3].to_vec();
+    for (what, enc, body) in [
+        ("gzip with a bad CRC", "gzip", bad_crc),
+        ("gzip without its trailer", "gzip", truncated_gz),
+        ("zlib with a bad Adler-32", "deflate", bad_adler),
+        ("deflate with no final block", "deflate", flushed),
+        (
+            "deflate with no final block, then junk",
+            "deflate",
+            flushed_junk,
+        ),
+        ("truncated br", "br", truncated_br),
+    ] {
+        let before = up.requests().len();
+        let resp = send_encoded(&world, &up, enc, body);
+        assert_eq!(
+            up.requests().len(),
+            before,
+            "the upstream got the key: {what} was forwarded (status {})",
+            resp.status
+        );
+        assert_eq!(resp.status, 400, "{what}");
+    }
+}
+
+/// Base64 that goes on after its padding: Python's non-strict decoder stops at the pad, so
+/// 0.6.0 scans the first part only and forwards the body as it came. The Rust proxy refuses
+/// it (400). KNOWN_0_6_0_BUGS.
+#[test]
+fn base64_after_padding_is_refused() {
+    let kind = target_or_skip!();
+    if !rust_only(kind, "base64 after the first pad is forwarded unscanned") {
+        return;
+    }
+    let (world, up) = setup(kind);
+    let key = Gen::new(26).aws_key();
+    let mut body = b64_encode(b"hi");
+    body.extend(b64_encode(&json_with(&format!("key {key} here"))));
+
+    let resp = send_encoded(&world, &up, "base64", body);
+
+    assert_eq!(
+        up.requests().len(),
+        0,
+        "the upstream got the key: base64 after the pad was forwarded"
+    );
+    assert_eq!(resp.status, 400);
+}

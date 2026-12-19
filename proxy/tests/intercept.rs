@@ -1140,3 +1140,56 @@ async fn bz2_bodies_are_refused_on_inspected_requests() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(w.upstream.requests().is_empty());
 }
+
+/// R-2.15 rule 1: an encoded body is never forwarded as it came, even when the scan
+/// changes nothing. It is re-encoded from the decoded content, so what is not content (gzip
+/// header fields, a second member's header) never reaches the upstream, secret or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn encoded_bodies_are_reencoded_from_the_content() {
+    let w = world();
+    let content = message_with("nothing secret in here");
+    let gz = |b: flate2::GzBuilder, data: &[u8]| {
+        let mut e = b.write(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut e, data).unwrap();
+        e.finish().unwrap()
+    };
+    let named = gz(
+        flate2::GzBuilder::new()
+            .filename(&b"harmless-name-field"[..])
+            .comment(&b"harmless-comment-field"[..])
+            .extra(&b"harmless-extra-field"[..]),
+        &content,
+    );
+    let mut two = gz(flate2::GzBuilder::new(), &content[..10]);
+    two.extend(gz(
+        flate2::GzBuilder::new().filename(&b"harmless-name-field"[..]),
+        &content[10..],
+    ));
+    for (i, body) in [named, two].into_iter().enumerate() {
+        let got = send_with(
+            w.proxy,
+            w.upstream.addr,
+            "api.anthropic.com",
+            &[w.ca.der()],
+            i == 1,
+            "api.anthropic.com",
+            "/json",
+            &body,
+            &[("content-encoding", "gzip")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, 200);
+        let sent = &w.upstream.requests()[i].body;
+        assert_ne!(sent, &body, "the body was forwarded as it came");
+        assert!(!contains(sent, b"harmless"), "a header field was forwarded");
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::MultiGzDecoder::new(&sent[..]),
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded, content);
+        assert_eq!(sent[3], 0, "one member without header fields");
+    }
+}

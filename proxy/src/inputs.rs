@@ -566,24 +566,33 @@ impl GitleaksConfig {
     /// The rules plus the team policy's, as one file in the state folder; None (logged)
     /// when it cannot be written: gitleaks then reads the rules alone.
     fn combine(&self) -> Option<PathBuf> {
-        let write = || -> std::io::Result<PathBuf> {
+        // (the file, whether it was written now).
+        let write = || -> std::io::Result<(PathBuf, bool)> {
             let text = std::fs::read_to_string(&self.config)?
                 + "\n\n# --- team policy ---\n"
                 + &std::fs::read_to_string(&self.extra)?;
             let out = self.state_dir.join("gitleaks-effective.toml");
+            // Read again within a second of a change (FileStamp): written, and logged,
+            // only when the combined rules differ from the file already there.
+            let regular = std::fs::symlink_metadata(&out).is_ok_and(|m| m.is_file());
+            if regular && std::fs::read(&out).is_ok_and(|old| old == text.as_bytes()) {
+                return Ok((out, false));
+            }
             let tmp = self.state_dir.join(format!(
                 ".gitleaks-effective.toml.{}.tmp",
                 std::process::id()
             ));
             write_private(&tmp, text.as_bytes())?;
             std::fs::rename(&tmp, &out)?;
-            Ok(out)
+            Ok((out, true))
         };
         match write() {
-            Ok(out) => {
-                log::line(format_args!(
-                    "ai-dlp: added the team policy's gitleaks rules"
-                ));
+            Ok((out, written)) => {
+                if written {
+                    log::line(format_args!(
+                        "ai-dlp: added the team policy's gitleaks rules"
+                    ));
+                }
                 Some(out)
             }
             Err(e) => {
@@ -922,6 +931,19 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&effective).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+        // Read again within the second after the change: the same rules are not written
+        // again (the file keeps its inode); changed rules are.
+        use std::os::unix::fs::MetadataExt;
+        let ino = std::fs::metadata(&effective).unwrap().ino();
+        assert_eq!(g.current().0.as_deref(), effective.to_str());
+        assert_eq!(std::fs::metadata(&effective).unwrap().ino(), ino);
+        std::fs::write(&extra, "[[rules]]\nid = \"other\"\n").unwrap();
+        g.current();
+        assert!(
+            std::fs::read_to_string(&effective)
+                .unwrap()
+                .ends_with("\"other\"\n")
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
