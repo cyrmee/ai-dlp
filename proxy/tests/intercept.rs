@@ -693,3 +693,69 @@ async fn dead_upstream_gets_502_and_the_proxy_survives() {
         .unwrap();
     assert_eq!(got.status, 200);
 }
+
+/// TLS to the proxy for `sni` over CONNECT to `to`, offering no ALPN.
+async fn tls_without_alpn(
+    proxy: SocketAddr,
+    to: SocketAddr,
+    sni: &str,
+    roots: &[CertificateDer<'static>],
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let mut tcp = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        assert_eq!(tcp.read(&mut b).await.unwrap(), 1, "CONNECT: closed");
+        head.push(b[0]);
+    }
+    let mut store = rustls::RootCertStore::empty();
+    for r in roots {
+        store.add(r.clone()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(sni.to_string()).unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), None);
+    tls
+}
+
+/// A client that offers no ALPN speaks HTTP/1, as with mitmproxy: an h2 prior-knowledge
+/// preface is not served as h2, and an HTTP/1.1 request is (to an HTTP/1.1 upstream).
+#[tokio::test(flavor = "multi_thread")]
+async fn client_without_alpn_gets_http1_only() {
+    let w = world();
+    let roots = [w.ca.der()];
+    let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, "relay.test", &roots).await;
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut reply)).await;
+    assert!(
+        reply.is_empty() || reply.starts_with(b"HTTP/1.1 "),
+        "answered the h2 preface with {:?}",
+        &reply[..reply.len().min(16)]
+    );
+
+    let tls = tls_without_alpn(w.proxy, w.upstream.addr, "relay.test", &roots).await;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::post("/json")
+        .header("host", "relay.test")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(w.upstream.requests()[0].version, Version::HTTP_11);
+}

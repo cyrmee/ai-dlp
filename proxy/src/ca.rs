@@ -272,13 +272,11 @@ fn permitted_names(cert: &x509_parser::certificate::X509Certificate<'_>) -> Opti
     Some(names)
 }
 
-/// The crypto provider every TLS connection and leaf uses: ring (see proxy/Cargo.toml).
-/// rustls 0.23.48 deprecated it because ring has no post-quantum key exchange
-/// (X25519MLKEM768): handshakes use X25519 and the other classical groups. Changing provider
-/// is this function and the crate features.
-#[allow(deprecated)]
+/// The crypto provider every TLS connection uses: aws-lc-rs (see proxy/Cargo.toml), with
+/// X25519MLKEM768 preferred, then X25519 and the NIST curves. rcgen signs leaves with
+/// aws-lc-rs as well.
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 #[cfg(test)]
@@ -290,10 +288,13 @@ pub(crate) mod tests {
 
     /// A CA as make_ca.py makes it (critical basicConstraints pathlen 0, keyCertSign and
     /// cRLSign, a critical name constraint on `domains`, a subjectKeyIdentifier), with an
-    /// ECDSA P-256 key: ring cannot make RSA keys (the e2e suite covers make_ca.py's RSA
-    /// CA). Returns the `mitmproxy-ca.pem` contents (key, then certificate).
+    /// ECDSA P-256 key, quick to make. Returns the `mitmproxy-ca.pem` contents (key, then
+    /// certificate). [`test_ca_pem_with`] takes the key (an RSA-3072 one, as make_ca.py's).
     pub(crate) fn test_ca_pem(domains: &[&str]) -> String {
-        let key = rcgen::KeyPair::generate().unwrap();
+        test_ca_pem_with(rcgen::KeyPair::generate().unwrap(), domains)
+    }
+
+    pub(crate) fn test_ca_pem_with(key: rcgen::KeyPair, domains: &[&str]) -> String {
         let mut params = rcgen::CertificateParams::default();
         params
             .distinguished_name
@@ -365,6 +366,37 @@ pub(crate) mod tests {
             .leaf("127.0.0.4", Some("127.0.0.4".parse().unwrap()))
             .unwrap();
         verify(&ca, &leaf, "127.0.0.4").unwrap();
+    }
+
+    /// make_ca.py's key: RSA-3072 in PKCS#8. It loads, and its leaves (RSA, SHA-256) chain.
+    #[test]
+    fn rsa_3072_ca_like_make_ca_signs_leaves() {
+        let key =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_3072)
+                .unwrap();
+        let pem = test_ca_pem_with(key, &["anthropic.com"]);
+        assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+        let ca = Ca::from_pem(Path::new("rsa.pem"), pem.as_bytes(), provider()).unwrap();
+        let leaf = ca.leaf("api.anthropic.com", None).unwrap();
+        verify(&ca, &leaf, "api.anthropic.com").unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&leaf.cert[0]).unwrap();
+        assert_eq!(
+            cert.signature_algorithm.algorithm,
+            x509_parser::oid_registry::OID_PKCS1_SHA256WITHRSA
+        );
+        // rustls can sign a handshake with the key (TLS 1.3 needs RSA-PSS).
+        let signer = leaf
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::RSA_PSS_SHA256])
+            .expect("an RSA-PSS signer");
+        assert!(!signer.sign(b"handshake").unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_quantum_key_exchange_is_offered_first() {
+        let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768, "{groups:?}");
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
     }
 
     #[test]

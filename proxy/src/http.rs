@@ -9,6 +9,7 @@
 
 use crate::Shared;
 use crate::domains::Lists;
+use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
 use crate::log;
 use crate::upstream::{Body, Route};
@@ -41,10 +42,11 @@ where
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder.http2().timer(TokioTimer::new());
+    // h2 only when negotiated: a client without ALPN speaks HTTP/1, as with mitmproxy
+    // (no h2 prior knowledge).
     let builder = match conn.alpn.as_deref() {
         Some(b"h2") => builder.http2_only(),
-        Some(_) => builder.http1_only(),
-        None => builder,
+        _ => builder.http1_only(),
     };
     let service = hyper::service::service_fn(move |req| {
         let conn = conn.clone();
@@ -94,15 +96,33 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Respon
         server_name: conn.server_name.clone(),
         alpn: conn.alpn.clone(),
     };
-    let req = to_upstream(req, conn);
-    match shared.upstream.send(&route, req).await {
-        Ok(resp) => {
+    // The exchange's idle bound (crate::idle): the wait for the response head ends after
+    // IDLE_TIMEOUT with neither a request-body frame nor an answer, and the response body
+    // fails after IDLE_TIMEOUT without a frame.
+    let activity = Arc::new(Activity::new());
+    let req = to_upstream(req, conn, activity.clone());
+    let sent = idle::until_idle(shared.upstream.send(&route, req), &activity, IDLE_TIMEOUT);
+    match sent.await {
+        Some(Ok(resp)) => {
             let (mut parts, body) = resp.into_parts();
             strip_hop_by_hop(&mut parts.headers);
             parts.version = Version::default();
+            let body = Watch::bounded(body, activity, IDLE_TIMEOUT);
             Response::from_parts(parts, body.boxed())
         }
-        Err(e) => {
+        None => {
+            log::line(format_args!(
+                "ai-dlp: {} ({}): no answer in {} s",
+                conn.server_name,
+                conn.dest,
+                IDLE_TIMEOUT.as_secs()
+            ));
+            text(
+                StatusCode::BAD_GATEWAY,
+                &format!("ai-dlp: {} did not answer", conn.server_name),
+            )
+        }
+        Some(Err(e)) => {
             let why = error_chain(&e);
             log::line(format_args!(
                 "ai-dlp: {} ({}): upstream error: {why}",
@@ -163,7 +183,7 @@ pub(crate) fn request_hosts<B>(req: &Request<B>) -> Result<Vec<String>, &'static
 /// The request as it goes upstream: an absolute URI (the client's authority, else the
 /// server name), hop-by-hop headers dropped, and HTTP/1.1 as the version, so the pooled
 /// client picks the protocol from what the upstream negotiated.
-fn to_upstream(req: Request<Incoming>, conn: &Conn) -> Request<Body> {
+fn to_upstream(req: Request<Incoming>, conn: &Conn, activity: Arc<Activity>) -> Request<Body> {
     let (mut parts, body) = req.into_parts();
     let authority = if parts.version == Version::HTTP_2 {
         parts.uri.authority().map(|a| a.to_string())
@@ -202,7 +222,7 @@ fn to_upstream(req: Request<Incoming>, conn: &Conn) -> Request<Body> {
         .unwrap_or_else(|| Uri::from_static("https://invalid/"));
     parts.version = Version::HTTP_11;
     strip_hop_by_hop(&mut parts.headers);
-    Request::from_parts(parts, body.boxed())
+    Request::from_parts(parts, Watch::recording(body, activity).boxed())
 }
 
 /// Drops the headers that describe one connection, not the message (RFC 9110 7.6.1): those

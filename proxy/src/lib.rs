@@ -12,6 +12,7 @@ pub mod decision;
 pub mod domains;
 pub mod host;
 mod http;
+mod idle;
 mod intercept;
 pub mod listen;
 pub mod log;

@@ -8,6 +8,7 @@
 
 use crate::Shared;
 use crate::http::{self, Conn};
+use crate::idle::{self, Activity, IDLE_TIMEOUT, Watched};
 use crate::listen::Destination;
 use crate::log;
 use rustls::ServerConfig;
@@ -56,7 +57,9 @@ pub(crate) async fn intercept<C>(
             Err(_) => return,
         }
     };
-    let io = Prefixed::new(already_read, conn);
+    // mitmproxy's tcp_timeout: the connection closes after IDLE_TIMEOUT without a byte.
+    let activity = Arc::new(Activity::new());
+    let io = Watched::new(Prefixed::new(already_read, conn), activity.clone());
     let handshake = async {
         let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
         let config = server_config(&shared, leaf, start.client_hello())?;
@@ -74,7 +77,8 @@ pub(crate) async fn intercept<C>(
         server_name: name,
         alpn,
     });
-    http::serve(tls, conn, shared).await;
+    let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
+    let _ = served.await;
 }
 
 /// The TLS server settings for one client: its leaf, and the ALPN protocol mitmproxy picks.
