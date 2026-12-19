@@ -749,8 +749,9 @@ fn brotli_with_metadata(metadata: &[u8], content: &[u8]) -> Vec<u8> {
         out: Vec::new(),
         n: 0,
     };
-    b.put(0, 1); // WBITS 16
-                 // Metadata: ISLAST 0, MNIBBLES 0 (code 3), reserved 0, MSKIPBYTES 1, MSKIPLEN - 1.
+    // WBITS 16.
+    b.put(0, 1);
+    // Metadata: ISLAST 0, MNIBBLES 0 (code 3), reserved 0, MSKIPBYTES 1, MSKIPLEN - 1.
     b.put(0, 1);
     b.put(3, 2);
     b.put(0, 1);
@@ -846,8 +847,9 @@ fn broken_compressed_bodies_are_refused() {
     }
 }
 
-/// Base64 that goes on after its padding: Python's non-strict decoder stops at the pad, so
-/// 0.6.0 scans the first part only and forwards the body as it came. The Rust proxy refuses
+/// Base64 that goes on after its padding: Python 3.12's non-strict decoder stops at the
+/// `=` that completes a 4-character group, so 0.6.0 scans the first part only and forwards
+/// the body as it came. The Rust proxy refuses
 /// it (400). KNOWN_0_6_0_BUGS.
 #[test]
 fn base64_after_padding_is_refused() {

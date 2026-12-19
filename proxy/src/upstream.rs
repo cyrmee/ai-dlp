@@ -41,11 +41,11 @@ use tokio_rustls::TlsConnector;
 pub type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// How many routes keep a pooled client.
-const ROUTES: usize = 256;
+pub(crate) const ROUTES: usize = 256;
 /// How long an idle pooled connection is kept.
 const POOL_IDLE: Duration = Duration::from_secs(90);
 /// How many idle connections a route keeps (HTTP/1; an h2 connection is shared).
-const POOL_MAX_IDLE: usize = 32;
+pub(crate) const POOL_MAX_IDLE: usize = 32;
 
 /// Where and how an intercepted connection's requests go upstream.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

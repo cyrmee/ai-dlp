@@ -182,13 +182,17 @@ impl Config {
 /// is a whole number from 1 on.
 fn worker_timeout(var: &impl Fn(&str) -> Option<OsString>) -> Duration {
     let default = Duration::from_secs(aidlp_scan::pypatterns::WORKER_TIMEOUT as u64);
-    if !cfg!(feature = "test-harness") {
-        return default;
-    }
-    var("AIDLP_TEST_WORKER_TIMEOUT")
+    // Compiled only into test harness builds: a packaged build has no such variable.
+    #[cfg(feature = "test-harness")]
+    if let Some(secs) = var("AIDLP_TEST_WORKER_TIMEOUT")
         .and_then(|v| v.to_str()?.parse::<u64>().ok())
         .filter(|&s| s >= 1)
-        .map_or(default, Duration::from_secs)
+    {
+        return Duration::from_secs(secs);
+    }
+    #[cfg(not(feature = "test-harness"))]
+    let _ = var;
+    default
 }
 
 /// `shutil.which(name)` for a bare name: the first file `name` in a folder of `path` (as

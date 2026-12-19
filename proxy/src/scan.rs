@@ -617,7 +617,8 @@ impl Scanner {
             None => Encoding::Codings(Codings::default()),
             Some(value) => encoding::classify(value),
         };
-        let limit = decode_limit(self.current_limits().1);
+        // options.conf's limits as of now, applied before the body is decoded under them.
+        let limit = decode_limit(self.apply_limits(self.inputs.limits()).1);
         let decoded = match &encoding {
             Encoding::Codings(c) => c.decode(&req.raw, limit),
             Encoding::Codec(c) => c.decode(&req.raw, limit).map(Bytes::from),
@@ -1092,7 +1093,7 @@ impl Scanner {
             .as_ref()
             .ok_or_else(|| ScanError::Failed("the scan engine could not be made".into()))?;
         let input = self.inputs.snapshot();
-        self.configure(engine, input.limits);
+        self.apply_limits(input.limits);
         // Waiting in the engine's queue until the engine starts the scan (crate::guard).
         if let Some(queued) = &queued {
             queued.store(true, Ordering::SeqCst);
@@ -1134,15 +1135,16 @@ impl Scanner {
         Ok(reply)
     }
 
-    fn current_limits(&self) -> (usize, usize) {
-        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// New limits from options.conf, from the next scan on (only when they changed): the
-    /// engine's and the admission's.
-    fn configure(&self, engine: &Engine, limits: (usize, usize)) {
+    /// engine's, the admission's and the read bodies' budget. Returns the limits in force.
+    fn apply_limits(&self, limits: (usize, usize)) -> (usize, usize) {
         let mut current = self.limits.lock().unwrap_or_else(|e| e.into_inner());
-        if *current != limits && engine.configure(limits.0, limits.1).is_ok() {
+        if *current != limits
+            && self
+                .engine
+                .as_ref()
+                .is_none_or(|engine| engine.configure(limits.0, limits.1).is_ok())
+        {
             *current = limits;
             self.gate.configure(limits.0, limits.1);
             self.buffers.configure(limits.1);
@@ -1152,6 +1154,7 @@ impl Scanner {
                 limits.1 >> 20
             ));
         }
+        *current
     }
 
     /// 0.6.0's scan of a body whose content-encoding cannot be decoded: the built-in rules

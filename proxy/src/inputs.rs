@@ -106,6 +106,11 @@ impl Inputs {
         self.options.current()
     }
 
+    /// `rust_scan_limits(options)` as of now (blocking: it may read options.conf).
+    pub fn limits(&self) -> (usize, usize) {
+        rust_scan_limits(&self.options(), cpu_count(), total_ram())
+    }
+
     /// Everything a scan needs, as of now (blocking: it may read files).
     pub fn snapshot(&self) -> Snapshot {
         let known = self.known();

@@ -1098,6 +1098,42 @@ async fn client_without_alpn_gets_http1_only() {
     assert_eq!(w.upstream.requests()[0].version, Version::HTTP_11);
 }
 
+/// A client that sends its whole request and then shuts its write side (TLS close_notify,
+/// then FIN) is still answered, on a relayed and on an inspected request, as mitmproxy
+/// answers it. (hyper's HTTP/1 server, half-closes refused, dropped the request.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_half_closes_after_its_request_is_answered() {
+    let w = world();
+    let roots = [w.ca.der()];
+    for (sni, path) in [
+        ("relay.test", "/relayed"),
+        ("api.anthropic.com", "/inspected"),
+    ] {
+        let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, sni, &roots).await;
+        let body = br#"{"messages":[]}"#;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: {sni}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tls.write_all(body).await.unwrap();
+        tls.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut reply)).await;
+        assert!(read.is_ok(), "{sni}: no answer in 10 s");
+        assert!(
+            reply.starts_with(b"HTTP/1.1 200"),
+            "{sni}: answered {:?}",
+            String::from_utf8_lossy(&reply[..reply.len().min(40)])
+        );
+        assert!(
+            w.upstream.requests().iter().any(|r| r.path == path),
+            "{sni}: not forwarded"
+        );
+    }
+}
+
 /// A transfer-coding other than chunked (hyper undoes chunked only) on an inspected
 /// request: 501, and nothing is sent. A gzip transfer-coding would otherwise be scanned
 /// still compressed and forwarded as it came.

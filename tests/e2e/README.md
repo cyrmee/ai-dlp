@@ -127,7 +127,8 @@ The packaged `ai-dlp proxy` listens where the 0.6.0 service's mitmdump does (lin
 
 - **Original destination.** Read from conntrack: `SO_ORIGINAL_DST` (IPv4), `IP6T_SO_ORIGINAL_DST` (IPv6; an IPv6 socket is asked for both). An IPv4-mapped answer is folded to IPv4 before any address decision.
 - **Loop guard.** A connection whose destination is one of the proxy's own listeners is closed, with `refusing a connection from <peer> to <dest>: it is the proxy's own listener`. "Own": the listener's address and port; any loopback or interface address of the host at a listener's port when the listener is bound to 0.0.0.0 (a connection to the host's LAN IP at 18444 is own); a mapped IPv4 form of these. A connection nothing redirected has no original destination (or, with conntrack loaded, its own destination): the destination is the socket's local address, which is the same case. Passthrough applies the same rule to resolved names (its own check, for the CONNECT front-end).
-- **Cap (R-2.5).** `AI_DLP_MAX_CONNECTIONS` (default 4096, whole number from 1 on, an error otherwise; new, 0.6.0 has no cap) bounds the open client connections over all listeners. At the cap the accept loops stop accepting; clients wait in the kernel's backlog and are taken as connections end. No accept-and-close churn, no log flood. An `accept` error (EMFILE, ...) backs off 50 ms doubling to 1 s, logged at most once a minute.
+- **Cap (R-2.5).** `AI_DLP_MAX_CONNECTIONS` (default 4096, whole number from 1 on, an error otherwise; new, 0.6.0 has no cap) bounds the open client connections over all listeners. At the cap the accept loops stop accepting; clients wait in the kernel's backlog and are taken as connections end. The proxy puts no timeout on that wait: a client waits for as long as its own connect timeout allows (the kernel completes the handshake into the backlog, so a client may see a connected socket that is not read yet, until it is accepted). No accept-and-close churn, no log flood. An `accept` error (EMFILE, ...) backs off 50 ms doubling to 1 s, logged at most once a minute.
+- **Open files (R-2.23, proxy/src/limits.rs).** At start the soft `RLIMIT_NOFILE` is raised to the hard limit, and the cap lowered (one log line) when the limit cannot hold 3 descriptors per connection (the client's socket, the upstream socket its requests use, one more for an upstream connection opened while another is busy), the idle upstream pool's maximum (256 routes, 32 idle connections each: 8192), and 64 for the rest. Not covered: an h2 client connection whose streams go, many at once, to an upstream that speaks only HTTP/1 opens one upstream connection per stream in flight (at most 100). Past the limit a new upstream connection fails with 502 (logged); nothing is forwarded unscanned.
 
 ## Non-TLS input
 
@@ -173,12 +174,12 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ### Rust-ready tests
 
-52 of the 67 unprivileged tests run on rust (the 53rd listed name is the interrupt helper). By file:
+53 of the 68 unprivileged tests run on rust (the 54th listed name is the interrupt helper). By file:
 
 - tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
 - tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
 - tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
-- tests/config.rs: live domains, options and secrets edits, the allow list.
+- tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list.
 - tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account.
 - tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
 - tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (the proxy never fills a marker yet; phase 3 must keep that for an unidentified account).
@@ -204,7 +205,51 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ## Last run
 
-2026-12-19, the final-review fix wave, checkout at the commit of this README. Each block below has 15 lines: the unit tests, the two bin targets (empty), the 11 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
+2026-12-19, phase 2's final-review fix wave, checkout at the commit of this README, on this machine (Arch Linux: Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1, tesseract and ImageMagick present). Each block has 16 lines: the unit tests, the two bin targets (empty), the 12 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, nontls, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
+
+Rust target, `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=<ai-dlp built with --features test-harness> AIDLP_E2E_STRICT=1 cargo test --locked`. Strict mode passed: the only skips were the expected ones (tests not in rust-ready.txt, the no-addon twins, and the Python-only `cli_or_skip!` commands):
+
+```
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 2.72s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.32s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.14s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 17.36s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.19s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.99s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 2.72s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.17s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Python target, `cargo test --locked`:
+
+```
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 3.23s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.75s
+test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.23s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.31s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 175.27s
+test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 25.69s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.13s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.84s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 4.11s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+The blocks below are from the earlier final-review fix wave (phase 0), before nontls.rs existed. Each has 15 lines: the unit tests, the two bin targets (empty), the 11 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
 
 Reference stack, `AIDLP_E2E_STRICT=1 container/run-unprivileged.sh test --locked` (Python 3.12.3, mitmproxy 12.2.3, gitleaks 8.30.1 release binary, tesseract and ImageMagick present, so the OCR test ran). Under strict mode the only skips were the expected ones, the two "0.6.0 bug:" tests:
 
@@ -330,7 +375,7 @@ Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix i
 - `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs): the unknown-content-encoding path replaces the body with a note but keeps the old content-length, so a larger original makes the upstream wait and a smaller one truncates the note.
 - `options_change_applies_to_a_repeated_body` (tests/config.rs): 0.6.0 keeps its earlier result for a text it already scanned, so after `pii-email = off` the same body is still redacted (only a new text sees the change). An options change must apply to every body.
 - `domains_rewrite_in_one_mtime_tick_is_read` (tests/config.rs): 0.6.0 reads domains.txt again only when its mtime changes (core/ai_dlp.py `DomainList.current`). A read that falls between the two steps of a truncate-then-write (an editor saving in place, a shell `>`) within one mtime tick keeps an empty list until the next edit, and every listed body passes through unscanned meanwhile. The Rust proxy keys the read on the file's mtime, size and inode, and reads a file that changed less than a second ago again at every request, as it does secrets.txt and its other inputs. The test pins the tick: both writes get the same mtime.
-- An encoded body is forwarded as it came, with whatever its decoder did not decode (tests/bodies.rs: `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused`, `second_gzip_member_is_scanned`, `gzip_header_fields_never_reach_the_upstream`, `brotli_metadata_never_reaches_the_upstream`, `broken_compressed_bodies_are_refused`, `base64_after_padding_is_refused`). When the decoded content needs no redaction, mitmproxy keeps the raw bytes, so everything outside the content goes upstream unscanned: bytes after the end of a gzip, zlib, deflate or brotli stream; every gzip member after the first; gzip FNAME, FCOMMENT and FEXTRA header fields; brotli metadata meta-blocks; zstd skippable frames; base64 after its first pad (Python's decoder stops there). A body that does not decode cleanly (a bad gzip CRC or zlib Adler-32, deflate without its final block, truncated brotli) is not decoded at all, its readable bytes are scanned (which cannot see compressed content) and it is forwarded as it came. The Rust proxy follows two rules instead (ruling R-2.15):
+- An encoded body is forwarded as it came, with whatever its decoder did not decode (tests/bodies.rs: `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused`, `second_gzip_member_is_scanned`, `gzip_header_fields_never_reach_the_upstream`, `brotli_metadata_never_reaches_the_upstream`, `broken_compressed_bodies_are_refused`, `base64_after_padding_is_refused`). When the decoded content needs no redaction, mitmproxy keeps the raw bytes, so everything outside the content goes upstream unscanned: bytes after the end of a gzip, zlib, deflate or brotli stream; every gzip member after the first; gzip FNAME, FCOMMENT and FEXTRA header fields; brotli metadata meta-blocks; zstd skippable frames; base64 after the padding that completes a 4-character group (the non-strict decoder of Python 3.12, which 0.6.0's packages run, stops at that `=` and ignores the rest; a lone `=` that completes no group does not stop it). A body that does not decode cleanly (a bad gzip CRC or zlib Adler-32, deflate without its final block, truncated brotli) is not decoded at all, its readable bytes are scanned (which cannot see compressed content) and it is forwarded as it came. The Rust proxy follows two rules instead (ruling R-2.15):
   1. An inspected body with a content-encoding it decodes is never forwarded as it came. What leaves is the decoded content after the scan, re-encoded with the same codings (gzip as one member without header fields, brotli without metadata), even when the scan changed nothing. Its raw bytes are scanned too, and a finding there that is not in the content replaces the body with the removal note.
   2. Any decode error, partial decode or byte not decoded is refused (400): bad checksums, truncated streams (a truncated gzip too, which 0.6.0 decodes as far as it goes), data after the end of a stream, a second gzip member that does not decode, zstd skippable frames, base64 after its padding, lines around a uu block. Nothing of the request is sent.
 

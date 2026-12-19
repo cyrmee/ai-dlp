@@ -241,21 +241,24 @@ fn direct_connection_to_listener_is_refused_not_looped() {
 }
 
 /// R-2.23: a hard open-file limit too low for the cap lowers the cap, with one log line.
+/// Each connection counts 3 descriptors, and the idle upstream pool its maximum, 8192
+/// (final review 17).
 #[test]
 fn low_open_file_limit_lowers_the_cap() {
     let dir = scratch("nofile");
-    // `prlimit` runs the daemon with a soft and hard limit of 200: (200 - 64) / 2 = 68.
+    // `prlimit` runs the daemon with a soft and hard limit of 9000:
+    // (9000 - 64 - 8192) / 3 = 248.
     let (_daemon, _addr) = spawn_daemon(
         &dir,
         &[("AI_DLP_MAX_CONNECTIONS", "4096")],
-        &["prlimit", "--nofile=200:200"],
+        &["prlimit", "--nofile=9000:9000"],
     );
     let lines = log_lines(&dir);
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("open-file limit 200")
-                && l.contains("connection cap is 68, not 4096")),
+            .any(|l| l.contains("open-file limit 9000")
+                && l.contains("connection cap is 248, not 4096")),
         "log:\n{}",
         lines.join("\n")
     );

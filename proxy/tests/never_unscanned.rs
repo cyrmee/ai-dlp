@@ -1154,6 +1154,45 @@ mod paths {
         );
     }
 
+    /// scan-memory changes while the proxy runs: the next content-encoded body is decoded
+    /// under the new decoding limit. A gzip body that decodes to 16 MB is past the limit at
+    /// 64M (12 MiB: the removal note) and within it at 256M (51 MiB: decoded, scanned and
+    /// re-encoded). (Before, the limit came from the settings the engine last had, which a
+    /// request applied only after its body was decoded.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_scan_memory_applies_to_the_next_decoding() {
+        use std::io::{Read, Write};
+        let w = World::new("limits", "scan-memory = 64M\n");
+        let child = w.proxy(&[]);
+        let key = aws_key();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&big_body(&key, 16)).unwrap();
+        let gz = gz.finish().unwrap();
+        let gzip = [("content-encoding", "gzip")];
+        let (status, _) = w.send(&child, true, "/before", &gz, &gzip).await.unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_eq!(bodies_at(&w, "/before"), vec![UNSCANNABLE.to_vec()]);
+
+        let options = w.dir.join("options.conf");
+        std::fs::write(&options, "scan-memory = 256M\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&options)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now() + Duration::from_secs(2)))
+            .unwrap();
+        let (status, _) = w.send(&child, true, "/after", &gz, &gzip).await.unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        let got = bodies_at(&w, "/after");
+        assert_eq!(got.len(), 1);
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(&got[0][..])
+            .read_to_end(&mut decoded)
+            .expect("re-encoded as gzip, not the removal note");
+        assert!(!contains(&decoded, key.as_bytes()), "the key left");
+        assert!(contains(&decoded, &marker()), "no marker");
+        assert!(decoded.len() > 15 << 20);
+    }
+
     /// A request that waits for admission holds no thread: 600 of them queued behind one
     /// scan that fills the budget (a hang, so it never ends) leave the thread count where
     /// it was.

@@ -63,7 +63,9 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    // A client that sends its request and then shuts its write side is answered, as with
+    // mitmproxy (hyper's default closes the connection at that EOF).
+    builder.http1().timer(TokioTimer::new()).half_close(true);
     // As mitmproxy (python-h2's default): at most 100 streams at once on a connection
     // (hyper's own default is 200).
     builder
