@@ -125,12 +125,12 @@ pub(crate) async fn handle<C>(
     match decision::decide(&hello, &shared.domains.current(), known) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
         Decision::Relay => {
-            intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
+            intercept::intercept(conn, already_read, dest, hello.sni, false, shared.clone()).await
         }
         Decision::Inspect => {
             // 0.6.0 learns the destination of every connection to a listed name.
             shared.addresses.learn(&dest.host);
-            intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
+            intercept::intercept(conn, already_read, dest, hello.sni, false, shared.clone()).await
         }
         Decision::Forced { ech } => {
             // 0.6.0's journal line (core/ai_dlp.py `tls_clienthello`).
@@ -144,7 +144,7 @@ pub(crate) async fn handle<C>(
                 dest.host
             ));
             let sni = hello.sni.filter(|s| !s.is_empty());
-            intercept::intercept(conn, already_read, dest, sni, shared.clone()).await
+            intercept::intercept(conn, already_read, dest, sni, true, shared.clone()).await
         }
     }
 }

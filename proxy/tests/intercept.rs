@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const CA_CN: &str = "ai-dlp intercept test CA";
 const UPSTREAM_CN: &str = "intercept test upstream CA";
 /// What the proxy's CA may vouch for: `other.test` is relayed but not covered.
-const CA_DOMAINS: [&str; 2] = ["anthropic.com", "relay.test"];
+const CA_DOMAINS: [&str; 3] = ["anthropic.com", "relay.test", "cover.test"];
 const DOMAINS_TXT: &str = "anthropic.com\nrelay relay.test\nrelay other.test\n";
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -89,6 +89,8 @@ struct Recorded {
     host: Option<String>,
     path: String,
     body: Vec<u8>,
+    /// The request carried an Upgrade header.
+    upgrade: bool,
 }
 
 /// What the upstream answers: the response body for /json, or 5 server-sent events 400 ms
@@ -111,7 +113,13 @@ struct Upstream {
 
 impl Upstream {
     fn start(ca: &TestCa) -> Upstream {
-        let (chain, key) = ca.leaf(&["relay.test", "other.test", "api.anthropic.com", "127.0.0.1"]);
+        let (chain, key) = ca.leaf(&[
+            "relay.test",
+            "other.test",
+            "api.anthropic.com",
+            "cover.test",
+            "127.0.0.1",
+        ]);
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -173,12 +181,14 @@ async fn answer(req: Request<Incoming>, record: Arc<Mutex<Vec<Recorded>>>) -> Re
             .map(|h| h.to_str().unwrap().to_string())
     };
     let path = req.uri().path().to_string();
+    let upgrade = req.headers().contains_key("upgrade");
     let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
     record.lock().unwrap().push(Recorded {
         version,
         host,
         path: path.clone(),
         body,
+        upgrade,
     });
     if path == "/sse" {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
@@ -1192,4 +1202,175 @@ async fn encoded_bodies_are_reencoded_from_the_content() {
         assert_eq!(decoded, content);
         assert_eq!(sent[3], 0, "one member without header fields");
     }
+}
+
+/// R-2.18: a connection intercepted only because its destination is a learned AI address
+/// (no server name, or ECH with an outer name) inspects every request on it, whatever its
+/// Host.
+#[tokio::test(flavor = "multi_thread")]
+async fn address_forced_connection_inspects_every_request() {
+    let w = world();
+    let roots = [w.ca.der()];
+    // Teaches the proxy 127.0.0.1: a request with a listed server name.
+    let got = w
+        .send(
+            "api.anthropic.com",
+            false,
+            "api.anthropic.com",
+            "/json",
+            b"{}",
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.status, 200);
+
+    let key = aws_key();
+    let secret = message_with(&format!("key {key} here"));
+    for h2 in [false, true] {
+        // No server name (an address as the name), a Host that is not listed.
+        let got = send(
+            w.proxy,
+            w.upstream.addr,
+            "127.0.0.1",
+            &roots,
+            h2,
+            "unlisted.example",
+            "/json",
+            &secret,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, 200, "h2={h2}");
+        assert_eq!(got.issuer_cn, CA_CN);
+    }
+    let seen = w.upstream.requests();
+    assert_eq!(seen.len(), 3);
+    for r in &seen[1..] {
+        assert_eq!(r.host.as_deref(), Some("unlisted.example"));
+        assert!(!contains(&r.body, key.as_bytes()), "the key left");
+        assert!(contains(&r.body, b"[REDACTED:"), "{:?}", r.body);
+    }
+}
+
+/// An Upgrade request (WebSocket) never opens a tunnel: the header is dropped, the request
+/// is answered like any other, and bytes sent afterwards are parsed as HTTP, never relayed.
+/// On an inspected connection and on an address-forced one.
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrade_requests_never_open_a_tunnel() {
+    let w = world();
+    let roots = [w.ca.der()];
+    w.send(
+        "api.anthropic.com",
+        false,
+        "api.anthropic.com",
+        "/json",
+        b"{}",
+    )
+    .await
+    .unwrap();
+    let before = w.upstream.requests().len();
+    let nonce = "x".repeat(22) + "==";
+    for (sni, host) in [
+        ("api.anthropic.com", "api.anthropic.com"),
+        ("127.0.0.1", "unlisted.example"),
+    ] {
+        let mut tls = tls_without_alpn(w.proxy, w.upstream.addr, sni, &roots).await;
+        tls.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {nonce}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => reply.extend_from_slice(&buf[..n]),
+                other => panic!("no answer to the upgrade request: {other:?}"),
+            }
+        }
+        assert!(
+            !reply.starts_with(b"HTTP/1.1 101"),
+            "switched protocols: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        // What a client that thought it had a tunnel would send.
+        tls.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), tls.read_to_end(&mut rest)).await;
+    }
+    let seen = &w.upstream.requests()[before..];
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for r in seen {
+        assert!(!r.upgrade, "the Upgrade header reached the upstream");
+        assert!(!contains(&r.body, b"RAWTUNNELBYTES"));
+        assert_eq!(r.path, "/ws");
+    }
+}
+
+/// The ECH half of R-2.18: a ClientHello with an Encrypted Client Hello extension (rustls
+/// GREASE, a placeholder P-256 key) and an outer name that is not listed, to a learned
+/// address. The outer name is no reason to inspect; the address is.
+#[tokio::test(flavor = "multi_thread")]
+async fn ech_with_an_outer_name_to_a_learned_address_inspects_every_request() {
+    let w = world();
+    w.send(
+        "api.anthropic.com",
+        false,
+        "api.anthropic.com",
+        "/json",
+        b"{}",
+    )
+    .await
+    .unwrap();
+    let before = w.upstream.requests().len();
+
+    let mut store = rustls::RootCertStore::empty();
+    store.add(w.ca.der()).unwrap();
+    let suite = rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES[0];
+    let (placeholder, _private) = suite.generate_key_pair().unwrap();
+    let grease = rustls::client::EchGreaseConfig::new(suite, placeholder);
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_ech(rustls::client::EchMode::Grease(grease))
+        .unwrap()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tcp = tokio::net::TcpStream::connect(w.proxy).await.unwrap();
+    tcp.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\n", w.upstream.addr).as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        assert_eq!(tcp.read(&mut b).await.unwrap(), 1, "CONNECT: closed");
+        head.push(b[0]);
+    }
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("cover.test").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let key = aws_key();
+    let req = Request::post("/json")
+        .header("host", "unlisted.example")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(message_with(&format!(
+            "key {key} here"
+        )))))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let seen = &w.upstream.requests()[before..];
+    assert_eq!(seen.len(), 1);
+    assert!(!contains(&seen[0].body, key.as_bytes()), "the key left");
+    assert!(contains(&seen[0].body, b"[REDACTED:"));
 }

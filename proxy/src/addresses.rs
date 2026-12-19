@@ -29,8 +29,16 @@ pub struct Addresses {
 
 /// `host` as a key: an IP address in canonical form, anything else unchanged.
 fn key(host: &str) -> String {
-    host.parse::<std::net::IpAddr>()
-        .map_or_else(|_| host.to_string(), |ip| ip.to_string())
+    host.parse::<std::net::IpAddr>().map_or_else(
+        |_| host.to_string(),
+        |ip| match ip {
+            // A dual-stack listener shows an IPv4 peer as ::ffff:a.b.c.d.
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+            ip => ip.to_string(),
+        },
+    )
 }
 
 impl Addresses {
@@ -116,6 +124,12 @@ mod tests {
         assert!(a.contains("127.0.0.4"));
         assert!(a.contains("2001:db8::1"));
         assert!(!a.contains("127.0.0.5"));
+        // An IPv4-mapped IPv6 address is the IPv4 address, either way round.
+        a.learn("::ffff:192.0.2.7");
+        assert!(a.contains("192.0.2.7"));
+        a.learn("192.0.2.8");
+        assert!(a.contains("::ffff:192.0.2.8"));
+        assert!(!a.contains("::ffff:192.0.2.9"));
         a.learn("");
         assert!(!a.contains(""));
     }

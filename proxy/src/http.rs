@@ -44,6 +44,9 @@ pub(crate) struct Conn {
     /// The client sent no server name (always so for plain HTTP): the connection is
     /// inspected when its destination is a known AI address.
     pub no_sni: bool,
+    /// Intercepted only because the destination is a known AI address (no name, or ECH):
+    /// every request on it is inspected, whatever its Host (R-2.18).
+    pub forced: bool,
 }
 
 /// Serves the client's requests on `io` until the connection ends.
@@ -96,7 +99,7 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
         }
     };
     let lists = shared.domains.current();
-    let address_known = conn.no_sni && shared.addresses.contains(&conn.dest.host);
+    let address_known = conn.forced || (conn.no_sni && shared.addresses.contains(&conn.dest.host));
     if inspected(&lists, &conn.server_name, &hosts, address_known) {
         return inspect(req, conn, shared).await;
     }
@@ -280,6 +283,18 @@ async fn send(
     };
     let sent = idle::until_idle(shared.upstream.send(&route, req), &activity, IDLE_TIMEOUT);
     match sent.await {
+        // The request's Upgrade header was dropped, so a 101 is the upstream's own doing. It
+        // is refused: no tunnel is ever opened, so a client must not believe it has one.
+        Some(Ok(resp)) if resp.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            log::line(format_args!(
+                "ai-dlp: {} ({}): the upstream tried to switch protocols; refused",
+                conn.server_name, conn.dest
+            ));
+            text(
+                StatusCode::BAD_GATEWAY,
+                "ai-dlp: protocol upgrades are not supported",
+            )
+        }
         Some(Ok(resp)) => {
             let (mut parts, body) = resp.into_parts();
             strip_hop_by_hop(&mut parts.headers);

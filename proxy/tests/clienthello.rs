@@ -481,3 +481,59 @@ fn nothing_reaches_a_learned_ai_address_unscanned() {
     let got = other.received(1, Duration::from_secs(10));
     assert!(String::from_utf8_lossy(&got).contains(&key));
 }
+
+/// An Upgrade request over plain HTTP never opens a tunnel, on an inspected request and
+/// on one to a learned AI address (R-2.18): the header is dropped, and bytes sent after it
+/// never reach the upstream, even when the upstream says "101 Switching Protocols".
+#[test]
+fn plain_http_upgrade_never_opens_a_tunnel() {
+    const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                            Upgrade: websocket\r\n\r\n";
+    let _one = serial();
+    let proxy = start_proxy();
+    let listed = Upstream::start_on(Ipv4Addr::new(127, 0, 0, 2), SWITCH);
+    let learned = Upstream::start(SWITCH);
+
+    // Teach 127.0.0.1 (a listed-SNI hello is closed here, no CA, after the decision).
+    let mut c = tunnel(proxy, &learned.addr.to_string());
+    c.write_all(&hello_records_for(Some("api.anthropic.com"), false, 4096))
+        .unwrap();
+    read_until_closed(&mut c, Duration::from_secs(5));
+    drop(c);
+
+    let nonce = "x".repeat(22) + "==";
+    for (up, host) in [
+        (&listed, "api.anthropic.com"),
+        (&learned, "unlisted.example"),
+    ] {
+        let mut c = tunnel(proxy, &up.addr.to_string());
+        c.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {nonce}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let (_, back) = read_until_closed(&mut c, Duration::from_secs(2));
+        assert!(
+            !back.starts_with(b"HTTP/1.1 101"),
+            "{}",
+            String::from_utf8_lossy(&back)
+        );
+        c.write_all(b"RAWTUNNELBYTES not an http request\r\n\r\n")
+            .unwrap();
+        read_until_closed(&mut c, Duration::from_secs(1));
+        drop(c);
+        let got = String::from_utf8_lossy(&up.received(0, Duration::from_secs(1))).to_lowercase();
+        assert!(got.starts_with("get /ws http/1.1"), "{got:?}");
+        assert!(
+            !got.contains("upgrade"),
+            "the Upgrade header reached {host}: {got:?}"
+        );
+        assert!(
+            !got.contains("rawtunnelbytes"),
+            "raw bytes reached the upstream: {got:?}"
+        );
+    }
+}

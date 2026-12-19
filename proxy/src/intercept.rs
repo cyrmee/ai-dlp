@@ -29,12 +29,14 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_ALPNS: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
 /// Intercepts a connection headed for `dest` whose client asked for `sni`, and serves its
-/// requests. `already_read` holds the bytes of it read so far (the ClientHello).
+/// requests; `forced`: it is intercepted only because its destination is a known AI
+/// address, so every request on it is inspected (R-2.18). `already_read` holds the bytes of it read so far (the ClientHello).
 pub(crate) async fn intercept<C>(
     conn: C,
     already_read: Vec<u8>,
     dest: Destination,
     sni: Option<String>,
+    forced: bool,
     shared: Arc<Shared>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -80,6 +82,7 @@ pub(crate) async fn intercept<C>(
         alpn,
         tls: true,
         no_sni,
+        forced,
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
@@ -104,6 +107,7 @@ pub(crate) async fn serve_plain<C>(
         alpn: None,
         tls: false,
         no_sni: true,
+        forced: false,
     });
     let served = idle::until_idle(http::serve(io, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
