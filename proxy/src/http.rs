@@ -188,13 +188,14 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     // `client_uid(flow)` in request()).
     let uid = shared.accounts.uid(conn).await;
     // 0.6.0's `_may_store`: the event names the sending port for the installer's account.
+    let store = shared.accounts.may_store(conn).await;
     let port = match conn.peer {
-        Some(peer) if shared.accounts.may_store(conn).await => Some(peer.port()),
+        Some(peer) if store => Some(peer.port()),
         _ => None,
     };
     let outcome = shared
         .scanner
-        .inspect(scan_input(&parts, raw, place, host, port, uid))
+        .inspect(scan_input(&parts, raw, place, host, port, uid, store))
         .await;
     // The scan has ended: its body's bytes go back to the budget.
     drop(held);
@@ -303,6 +304,7 @@ fn scan_input(
     host: String,
     port: Option<u16>,
     uid: Option<u32>,
+    store: bool,
 ) -> scan::Inspected {
     scan::Inspected {
         raw,
@@ -322,7 +324,35 @@ fn scan_input(
         path: parts.uri.path().to_string(),
         port,
         uid,
+        store,
+        headers: if store {
+            header_fields(parts)
+        } else {
+            Vec::new()
+        },
+        chunked: parts.headers.contains_key(header::TRANSFER_ENCODING),
     }
+}
+
+/// The request's headers as 0.6.0's `req.headers.fields` holds them, for the stored copy
+/// (the installer's account only): in the order received, names as hyper holds them (lower
+/// case). An HTTP/2 request has no `host` header of its own; mitmproxy adds the authority
+/// as one, first, and so is it here.
+fn header_fields(parts: &Parts) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = parts
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec()))
+        .collect();
+    if !parts.headers.contains_key(header::HOST)
+        && let Some(authority) = parts.uri.authority()
+    {
+        fields.insert(
+            0,
+            (b"host".to_vec(), authority.as_str().as_bytes().to_vec()),
+        );
+    }
+    fields
 }
 
 /// The fault a request asks for (test harness builds only; see [`scan::FAULT_HEADER`]).
@@ -669,6 +699,7 @@ mod tests {
                 "api.anthropic.com".into(),
                 None,
                 None,
+                false,
             );
             let outcome =
                 tokio::time::timeout(std::time::Duration::from_secs(60), scanner.inspect(input))

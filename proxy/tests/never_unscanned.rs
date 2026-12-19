@@ -426,6 +426,8 @@ mod harness {
             .env("AI_DLP_STATE_DIR", dir)
             .env("AI_DLP_DOMAINS", dir.join("domains.txt"))
             .env("AI_DLP_EVENTS", dir.join("events.jsonl"))
+            // Copies (and the loose log) never go to the host's folder.
+            .env("AI_DLP_REQUESTS_DIR", dir.join("requests"))
             .env_remove("AIDLP_TEST_WORKER_TIMEOUT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1646,8 +1648,11 @@ mod account {
         ];
         let (port, event, _w, _c) = event_for(&env, "acct-own", Some(4242)).await;
         assert!(event.ends_with(&format!(", \"port\": {port}}}")), "{event}");
-        // No store yet in this task: no id.
-        assert!(!event.contains("\"id\""), "{event}");
+        // Stored: the id comes after `bytes`, the port stays last.
+        assert!(
+            event.contains(", \"bytes\": ") && event.contains(", \"id\": \""),
+            "{event}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1876,5 +1881,317 @@ mod account {
         )
         .await;
         assert!(contains(&body_at(&w, "/after-other"), second.as_bytes()));
+    }
+
+    /// A proxy for the installer (uid 4242), keeping `keep` copies in `<dir>/requests`.
+    fn installer_proxy(w: &World, keep: &str) -> Child {
+        let procdir = proc_net(w);
+        let requests = w.dir.join("requests");
+        w.proxy(&[
+            ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", keep),
+            ("AI_DLP_REQUESTS_DIR", requests.to_str().unwrap()),
+        ])
+    }
+
+    /// The stored copies, oldest first: (file name, text).
+    fn copies(w: &World) -> Vec<(String, String)> {
+        let mut names: Vec<String> = match std::fs::read_dir(w.dir.join("requests")) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".json"))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        names.sort();
+        names
+            .into_iter()
+            .map(|n| {
+                let text = std::fs::read_to_string(w.dir.join("requests").join(&n)).unwrap();
+                (n, text)
+            })
+            .collect()
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `text` as the inside of a JSON string.
+    fn esc(text: &str) -> String {
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    }
+
+    /// `<ms>-<8 hex>`, the id of a copy.
+    fn is_id(id: &str) -> bool {
+        let Some((ms, rand)) = id.split_once('-') else {
+            return false;
+        };
+        ms.len() == 13
+            && ms.bytes().all(|b| b.is_ascii_digit())
+            && rand.len() == 8
+            && rand.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// 0.6.0's copy of an installer's request: `<id>.json` in the requests folder, the
+    /// record's keys in its order with `", "` and `": "`, the headers masked but the known
+    /// harmless ones, the redacted body laid out with two spaces, the event naming the id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_installers_request_is_stored_as_0_6_0_stores_it() {
+        let w = World::new("store-own", "");
+        let child = installer_proxy(&w, "50");
+        let (sender, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        let key = aws_key();
+        let text = format!("use {key} now\nsecond \"line\" caf\u{e9}");
+        let (status, _) = sender
+            .send(
+                "/stored?q=1",
+                &message_with(&esc(&text)),
+                &[("authorization", "Bearer abc"), ("x-app", "cli")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        let sent = String::from_utf8(body_at(&w, "/stored")).unwrap();
+        assert!(!sent.contains(&key));
+        let copies = copies(&w);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let (name, file) = &copies[0];
+        let id = name.strip_suffix(".json").expect("<id>.json");
+        assert!(is_id(id), "{name}");
+        // Modes: the folder 0750 and the file 0640 (the umask only takes away).
+        let requests = w.dir.join("requests");
+        assert_eq!(mode_of(&requests) & !0o750, 0);
+        assert_eq!(mode_of(&requests.join(name)) & !0o640, 0);
+        // No temporary file is left.
+        assert!(
+            std::fs::read_dir(&requests)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp"))
+        );
+        // The body that left, laid out with two spaces.
+        let marker = &sent[sent.find("[REDACTED:").unwrap()..];
+        let marker = &marker[..=marker.find(']').unwrap()];
+        let shown = format!("use {marker} now\nsecond \"line\" caf\u{e9}");
+        let content = esc(&shown);
+        let body = format!(
+            "{{\n  \"messages\": [\n    {{\n      \"role\": \"user\",\n      \"content\": \"{content}\"\n    }}\n  ]\n}}"
+        );
+        let body = esc(&body);
+        let head = format!(
+            "{{\"id\": \"{id}\", \"method\": \"POST\", \"host\": \"api.anthropic.com\", \"path\": \"/stored\", \"headers\": ["
+        );
+        assert!(file.starts_with(&head), "{file}");
+        // Headers: values only for the harmless ones; the query is not in the path.
+        assert!(file.contains("[\"authorization\", \"[hidden]\"]"), "{file}");
+        assert!(file.contains("[\"x-app\", \"cli\"]"), "{file}");
+        assert!(
+            file.contains("[\"content-type\", \"application/json\"]"),
+            "{file}"
+        );
+        assert!(!file.contains("Bearer") && !file.contains(&key));
+        let tail = file
+            .split_once("], \"body\": ")
+            .expect("body after headers")
+            .1;
+        let rule = &marker["[REDACTED:".len()..marker.rfind(':').unwrap()];
+        let want = format!(
+            "\"{body}\", \"truncated\": false, \"redactions\": [{{\"rule\": \"{rule}\", \"marker\": \"{marker}\", \"fp\": \""
+        );
+        assert!(tail.starts_with(&want), "{tail}\n{want}");
+        let fp = tail[want.len()..]
+            .strip_suffix("\"}]}")
+            .expect("the record ends");
+        assert!(fp.len() == 64 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        // The event links it, after `bytes` and before the rest.
+        let event = events_for(&w, "/stored").remove(0);
+        assert!(event.contains(&format!(", \"id\": \"{id}\"")), "{event}");
+        assert!(event.find("\"bytes\"") < event.find("\"id\""), "{event}");
+        assert!(event.find("\"id\"") < event.find("\"rules\""), "{event}");
+    }
+
+    /// Never a copy for another account, an unidentified one, with copies off, or with no
+    /// installer: nothing is stored, the folder is not even made, and the event has no id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_stored_for_any_other_account() {
+        type Env<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Option<u32>, Env); 4] = [
+            ("store-other", Some(4243), &[]),
+            ("store-unknown", None, &[]),
+            ("store-off", Some(4242), &[("AI_DLP_KEEP_REQUESTS", "0")]),
+            (
+                "store-noinstaller",
+                Some(4242),
+                &[("AI_DLP_REQUESTS_UID", "")],
+            ),
+        ];
+        for (name, uid, env) in cases {
+            let w = World::new(name, "");
+            let procdir = proc_net(&w);
+            let requests = w.dir.join("requests");
+            let mut vars = vec![
+                ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+                ("AI_DLP_REQUESTS_UID", "4242"),
+                ("AI_DLP_KEEP_REQUESTS", "50"),
+                ("AI_DLP_REQUESTS_DIR", requests.to_str().unwrap()),
+            ];
+            vars.extend_from_slice(env);
+            let child = w.proxy(&vars);
+            let (sender, _) = w
+                .connect_local(&child, false, |l| set_row(&w, l, uid))
+                .await
+                .unwrap();
+            let pw = password(9);
+            let (status, _) = sender
+                .send(
+                    "/nobody",
+                    &message_with(&format!("the token is {pw} ok")),
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, 200, "{name}: {}", child.log());
+            assert!(!requests.exists(), "{name}: the folder was made");
+            let event = &events_for(&w, "/nobody")[0];
+            assert!(!event.contains("\"id\""), "{name}: {event}");
+        }
+    }
+
+    /// Only KEEP_REQUESTS copies stay, the newest; ids are strictly increasing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_oldest_copies_go_beyond_keep_requests() {
+        let w = World::new("store-keep", "");
+        let child = installer_proxy(&w, "3");
+        let (sender, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let path = format!("/keep-{i}");
+            let (status, _) = sender
+                .send(&path, &message_with("nothing here"), &[])
+                .await
+                .unwrap();
+            assert_eq!(status, 200);
+            let event = &events_for(&w, &path)[0];
+            let id = event
+                .split("\"id\": \"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            ids.push(id.to_string());
+        }
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, ids, "ids increase");
+        let left: Vec<String> = copies(&w).into_iter().map(|(n, _)| n).collect();
+        let want: Vec<String> = ids[3..].iter().map(|id| format!("{id}.json")).collect();
+        assert_eq!(left, want);
+    }
+
+    /// The loose-hits log: a line per value only the loose patterns found, naming the
+    /// copy, with the value's shape and fingerprint and the text around its marker, and
+    /// never the value; owner-only like the copies. Written for the installer's requests
+    /// only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loose_log_names_what_only_the_loose_patterns_found() {
+        let w = World::new("store-loose", "");
+        let child = installer_proxy(&w, "50");
+        let (sender, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        // Another account's loose hit is not logged (a second connection).
+        let (other, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4243)))
+            .await
+            .unwrap();
+        let pw = password(7);
+        let text = format!("the token is {pw} ok");
+        other
+            .send("/loose-other", &message_with(&text), &[])
+            .await
+            .unwrap();
+        // The installer's own: after a connection whose row is its own again.
+        let (sender2, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        drop(sender);
+        let (status, _) = sender2
+            .send("/loose-own", &message_with(&text), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        let log = std::fs::read_to_string(w.dir.join("requests/loose.jsonl")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        let line = lines[0];
+        assert!(!line.contains(&pw), "the value is in the log");
+        let id = copies(&w)[0].0.trim_end_matches(".json").to_string();
+        assert_eq!(
+            copies(&w).len(),
+            1,
+            "the other account's request was stored"
+        );
+        let sent = String::from_utf8(body_at(&w, "/loose-own")).unwrap();
+        let field = |name: &str| -> String {
+            let at = line.find(&format!("\"{name}\": \"")).expect(name) + name.len() + 5;
+            line[at..].split('"').next().unwrap().to_string()
+        };
+        assert!(line.starts_with("{\"time\": "), "{line}");
+        let keys: Vec<&str> = [
+            "host",
+            "path",
+            "request_id",
+            "rule",
+            "hint",
+            "marker",
+            "fp",
+            "shape",
+            "before",
+            "after",
+        ]
+        .to_vec();
+        let at: Vec<usize> = keys
+            .iter()
+            .map(|k| line.find(&format!("\"{k}\": ")).unwrap())
+            .collect();
+        assert!(
+            at.windows(2).all(|w| w[0] < w[1]),
+            "keys in 0.6.0's order: {line}"
+        );
+        assert_eq!(field("host"), "api.anthropic.com");
+        assert_eq!(field("path"), "/loose-own");
+        assert_eq!(field("request_id"), id);
+        assert_eq!(field("rule"), "password-like");
+        assert_eq!(field("hint"), "the token is \u{2026}");
+        assert!(line.contains("\"shape\": {\"length\": "), "{line}");
+        assert_eq!(field("fp").len(), 64);
+        // The text around the marker, when the request still holds this marker (a rule
+        // that overlaps the value may have named it otherwise).
+        if sent.contains(&field("marker")) {
+            assert_eq!(field("before"), "the token is ");
+            assert_eq!(field("after"), " ok");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(w.dir.join("requests/loose.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777 & !0o640, 0);
     }
 }

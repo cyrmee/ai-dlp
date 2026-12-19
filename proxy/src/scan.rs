@@ -37,6 +37,8 @@ use crate::inputs::Inputs;
 use crate::lastresort::{self, UNSCANNABLE};
 use crate::learned::{self, Learned};
 use crate::log;
+use crate::looselog::{Hit, LooseLog, Sent};
+use crate::store::{Copy, Requests};
 use crate::vault::Vault;
 use aidlp_scan::engine::Job;
 use aidlp_scan::marker::{Labels, MarkerKey};
@@ -124,6 +126,10 @@ pub(crate) struct Scanner {
     limits: Mutex<(usize, usize)>,
     /// events.jsonl.
     events: Events,
+    /// The stored copies of the installer's account's requests, and the loose-hits log in
+    /// the same folder.
+    requests: Requests,
+    loose: LooseLog,
     /// The attachments reported so far.
     attachments: Tracker,
     gate: Arc<Gate>,
@@ -156,6 +162,17 @@ struct Record {
     /// The event names the sending port when the request is the installer's. False for the
     /// undecodable path, whose 0.6.0 event never does.
     named: bool,
+    /// What the stored copy and the loose log are made from, for the installer's account's
+    /// requests that were scanned (0.6.0's `after_scan`).
+    kept: Option<Kept>,
+}
+
+/// What `after_scan` keeps of a scanned request.
+struct Kept {
+    /// The body as it left, decoded.
+    body: Vec<u8>,
+    found: Vec<(String, Vec<u8>)>,
+    loose: Vec<Hit>,
 }
 
 /// An outcome and the event that records it, if the request is one 0.6.0 records. A
@@ -333,6 +350,15 @@ impl Scanner {
             engine,
             limits: Mutex::new(limits),
             events: Events::new(config.events_file.clone()),
+            requests: Requests::new(
+                config.requests_dir.clone(),
+                config.keep_requests,
+                MarkerKey {
+                    key: inputs.marker_key().to_vec(),
+                    ids: config.marker_ids,
+                },
+            ),
+            loose: LooseLog::new(),
             attachments: Tracker::new(),
             gate: Gate::new(limits.0, limits.1),
             buffers: Buffers::new(limits.1),
@@ -667,6 +693,7 @@ impl Scanner {
                     test: req.echo,
                     attachments: Vec::new(),
                     named: true,
+                    kept: None,
                 };
                 (unscannable_outcome(req.echo), Some(record))
             });
@@ -674,6 +701,18 @@ impl Scanner {
         if let Some(r) = record
             && first
         {
+            // 0.6.0's `after_scan`: the stored copy, then the loose log with its id, before
+            // the event that names it.
+            let id = r.kept.as_ref().and_then(|kept| {
+                catch_unwind(AssertUnwindSafe(|| self.keep_copy(req, kept, &outcome)))
+                    .unwrap_or_else(|panic| {
+                        log::line(format_args!(
+                            "ai-dlp: could not store request details: {}",
+                            aidlp_scan::pool::panic_message(&*panic)
+                        ));
+                        None
+                    })
+            });
             self.events.record(&Event {
                 action: r.action,
                 host: &req.host,
@@ -684,11 +723,41 @@ impl Scanner {
                 counts: &r.counts,
                 test: r.test,
                 attachments: &r.attachments,
-                id: None,
+                id: id.as_deref(),
                 port: if r.named { req.port } else { None },
             });
         }
         outcome
+    }
+
+    /// The stored copy of a request of the installer's account and its loose-log lines:
+    /// 0.6.0's `after_scan` (the copy is of what left; the log needs the copy's id). The
+    /// copy's id, if it was stored.
+    fn keep_copy(&self, req: &Inspected, kept: &Kept, outcome: &Outcome) -> Option<String> {
+        let headers = copy_headers(req, outcome);
+        let known = self.inputs.known();
+        let id = self.requests.store(&Copy {
+            method: &req.method,
+            host: &req.host,
+            path: &req.path,
+            headers: &headers,
+            content_type: &req.content_type,
+            body: &kept.body,
+            found: &kept.found,
+            known: &known,
+        });
+        self.loose.record(
+            &self.requests,
+            &Sent {
+                hits: &kept.loose,
+                body: &kept.body,
+                content_type: &req.content_type,
+                host: &req.host,
+                path: &req.path,
+            },
+            id.as_deref(),
+        );
+        id
     }
 
     fn scan_request(&self, req: &Inspected, route: &Route) -> Scanned {
@@ -745,6 +814,7 @@ impl Scanner {
                     test: req.echo,
                     attachments: Vec::new(),
                     named: true,
+                    kept: None,
                 };
                 return (unscannable_outcome(req.echo), Some(record));
             }
@@ -813,6 +883,7 @@ impl Scanner {
             test: req.echo,
             attachments: self.attachments.find(content, &req.content_type),
             named: true,
+            kept: None,
         }
     }
 
@@ -829,7 +900,8 @@ impl Scanner {
         let reply = self.redact(content.clone(), req, route);
         log_reply(&req.place, &reply);
         if codings.is_identity() {
-            let record = self.record(req, &content, &reply, &[]);
+            let mut record = self.record(req, &content, &reply, &[]);
+            record.kept = keep(req, &reply.cleaned, &reply, true);
             if req.echo {
                 return (Outcome::Echo(Bytes::from(reply.cleaned)), Some(record));
             }
@@ -848,7 +920,11 @@ impl Scanner {
             Ok(rules) => rules,
             Err(e) => return self.raw_scan_failed(req, &e),
         };
-        let record = self.record(req, &content, &reply, &raw_rules);
+        let mut record = self.record(req, &content, &reply, &raw_rules);
+        record.kept = match raw_rules.is_empty() {
+            true => keep(req, &reply.cleaned, &reply, true),
+            false => keep(req, REMOVED_NOTE, &reply, false),
+        };
         if !raw_rules.is_empty() {
             log::line(format_args!(
                 "ai-dlp: {}: the encoded bytes hold a finding outside the content; content \
@@ -898,6 +974,10 @@ impl Scanner {
             }
         ));
         let mut record = self.record(req, &content, &reply, &raw_rules);
+        record.kept = match found {
+            true => keep(req, REMOVED_NOTE, &reply, false),
+            false => keep(req, &content, &reply, true),
+        };
         if found {
             // The body is replaced, so the event says so even when the findings left no
             // rule behind in the counts.
@@ -940,6 +1020,7 @@ impl Scanner {
             test: req.echo,
             attachments: Vec::new(),
             named: true,
+            kept: None,
         };
         (unscannable_outcome(req.echo), Some(record))
     }
@@ -991,6 +1072,7 @@ impl Scanner {
             test: false,
             attachments: Vec::new(),
             named: false,
+            kept: None,
         };
         (removed_or_raw(req, !found.is_empty()), Some(record))
     }
@@ -1286,6 +1368,54 @@ impl Scanner {
     }
 }
 
+/// What a copy and the loose log are made from, when the request is the installer's.
+fn keep(req: &Inspected, body: &[u8], reply: &Redacted, loose: bool) -> Option<Kept> {
+    req.store.then(|| Kept {
+        body: body.to_vec(),
+        found: reply.found.clone(),
+        loose: match loose {
+            true => reply.loose.clone(),
+            false => Vec::new(),
+        },
+    })
+}
+
+/// The copy's headers: the request's own, changed as the proxy changes them on the way out
+/// (http.rs `inspect`: mitmproxy's `set_content` in 0.6.0, which runs before the copy is
+/// made): content-encoding gone when the body is no longer encoded, content-length the
+/// length of the body sent (none when the client sent it chunked).
+fn copy_headers(req: &Inspected, outcome: &Outcome) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut headers = req.headers.clone();
+    if let Outcome::Forward {
+        body,
+        changed,
+        drop_encoding,
+    } = outcome
+    {
+        if *drop_encoding {
+            headers.retain(|(name, _)| name != b"content-encoding");
+        }
+        if req.chunked {
+            headers.retain(|(name, _)| name != b"content-length");
+        } else if *changed {
+            let length = body.len().to_string().into_bytes();
+            let mut first = true;
+            headers.retain_mut(|(name, value)| {
+                if name != b"content-length" {
+                    return true;
+                }
+                std::mem::replace(&mut first, false)
+                    .then(|| *value = length.clone())
+                    .is_some()
+            });
+            if first {
+                headers.push((b"content-length".to_vec(), length));
+            }
+        }
+    }
+    headers
+}
+
 /// An inspected request's body and what its scan needs from the head.
 #[derive(Clone)]
 pub(crate) struct Inspected {
@@ -1311,6 +1441,13 @@ pub(crate) struct Inspected {
     /// The sending account (None: unidentified), whose learned values the scan gets and
     /// learns into.
     pub uid: Option<u32>,
+    /// The request is the installer's account's (0.6.0's `_may_store`): a copy is stored
+    /// and its hits logged.
+    pub store: bool,
+    /// Its headers as received, for the copy (empty unless `store`).
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The client sent the body chunked (the framing the copy's headers follow).
+    pub chunked: bool,
 }
 
 /// What becomes of an inspected request.
@@ -1559,6 +1696,9 @@ mod tests {
             path: "/v1/messages".into(),
             port: None,
             uid,
+            store: false,
+            headers: Vec::new(),
+            chunked: false,
         }
     }
 

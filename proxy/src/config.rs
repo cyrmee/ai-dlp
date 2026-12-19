@@ -69,6 +69,9 @@ pub struct Config {
     /// requests are stored and named in events (by the sending port). None: unset, empty or
     /// negative (0.6.0's -1), so no account is.
     pub requests_uid: Option<u32>,
+    /// `AI_DLP_REQUESTS_DIR` (REQUESTS_DIR), default `<log dir>/requests`: the stored copies
+    /// of requests (`<id>.json`) and the loose-hits log (`loose.jsonl`).
+    pub requests_dir: PathBuf,
     /// `AI_DLP_KEEP_REQUESTS` (KEEP_REQUESTS), default 0: how many stored copies to keep;
     /// 0 (or less) stores none.
     pub keep_requests: u64,
@@ -180,6 +183,7 @@ impl Config {
             requests_uid: u32::try_from(requests_uid).ok(),
             keep_requests: u64::try_from(keep_requests).unwrap_or(0),
             proc_net: proc_net(&var),
+            requests_dir: path("AI_DLP_REQUESTS_DIR", log_dir.join("requests")),
             confdir,
             allow_file: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
@@ -394,6 +398,20 @@ mod tests {
         let missing = std::env::temp_dir().join("aidlp-proxy-no-such-confdir");
         let err = Config::from_vars(missing.clone(), vars(&[])).unwrap_err();
         assert!(err.to_string().contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn requests_dir_follows_the_log_dir_unless_set() {
+        let c = Config::from_vars(confdir(), vars(&[])).unwrap();
+        assert_eq!(c.requests_dir, PathBuf::from("/var/log/ai-dlp/requests"));
+        let c = Config::from_vars(confdir(), vars(&[("AI_DLP_LOG_DIR", "/x/log")])).unwrap();
+        assert_eq!(c.requests_dir, PathBuf::from("/x/log/requests"));
+        let c = Config::from_vars(
+            confdir(),
+            vars(&[("AI_DLP_LOG_DIR", "/x/log"), ("AI_DLP_REQUESTS_DIR", "/r")]),
+        )
+        .unwrap();
+        assert_eq!(c.requests_dir, PathBuf::from("/r"));
     }
 
     #[test]
