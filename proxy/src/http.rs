@@ -13,7 +13,9 @@ use crate::domains::Lists;
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
 use crate::log;
-use crate::scan::{self, Fault, Outcome};
+#[cfg(feature = "test-harness")]
+use crate::scan::Fault;
+use crate::scan::{self, Outcome};
 use crate::upstream::{Body, Route};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -154,22 +156,7 @@ async fn inspect(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
     };
     let outcome = shared
         .scanner
-        .inspect(scan::Inspected {
-            raw,
-            content_encoding: joined(&parts.headers, &header::CONTENT_ENCODING),
-            content_type: aidlp_scan::text::decode_surrogateescape(
-                &joined(&parts.headers, &header::CONTENT_TYPE).unwrap_or_default(),
-            ),
-            fault: fault_of(&parts.headers),
-            echo: parts
-                .headers
-                .get(ECHO_HEADER)
-                .is_some_and(|v| v.as_bytes() == b"1"),
-            place,
-            host,
-            method: parts.method.as_str().to_string(),
-            path: path.to_string(),
-        })
+        .inspect(scan_input(&parts, raw, place, host))
         .await;
     let (body, changed, drop_encoding) = match outcome {
         Outcome::Forward {
@@ -239,15 +226,33 @@ fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// What the scan of an inspected request is given: its body and, from its head, the
+/// content-encoding, content-type, the echo header (and in a test harness build the fault
+/// header), and what the log and the event name.
+fn scan_input(parts: &Parts, raw: Bytes, place: String, host: String) -> scan::Inspected {
+    scan::Inspected {
+        raw,
+        content_encoding: joined(&parts.headers, &header::CONTENT_ENCODING),
+        content_type: aidlp_scan::text::decode_surrogateescape(
+            &joined(&parts.headers, &header::CONTENT_TYPE).unwrap_or_default(),
+        ),
+        #[cfg(feature = "test-harness")]
+        fault: fault_of(&parts.headers),
+        echo: parts
+            .headers
+            .get(ECHO_HEADER)
+            .is_some_and(|v| v.as_bytes() == b"1"),
+        place,
+        host,
+        method: parts.method.as_str().to_string(),
+        path: parts.uri.path().to_string(),
+    }
+}
+
 /// The fault a request asks for (test harness builds only; see [`scan::FAULT_HEADER`]).
 #[cfg(feature = "test-harness")]
 fn fault_of(headers: &HeaderMap) -> Option<Fault> {
     Fault::parse(headers.get(scan::FAULT_HEADER)?.as_bytes())
-}
-
-#[cfg(not(feature = "test-harness"))]
-fn fault_of(_: &HeaderMap) -> Option<Fault> {
-    None
 }
 
 /// The answer to an echo request: the body as it would have left (0.6.0's
@@ -537,6 +542,111 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The header `x-ai-dlp-test-fault` through the request path (the head to the scan's
+    /// input, then the scan and its event): each value, sent with a key, gives `(the
+    /// outcome's body, the event lines)`.
+    async fn with_fault_header(values: &[&str]) -> (Vec<Bytes>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!(
+            "http-fault-{}-{}",
+            std::process::id(),
+            values.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vars = {
+            let dir = dir.clone();
+            move |name: &str| match name {
+                "AI_DLP_CONFIG_DIR" | "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
+                "AI_DLP_EVENTS" => Some(dir.join("events.jsonl").into_os_string()),
+                _ => None,
+            }
+        };
+        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let scanner = Arc::new(scan::Scanner::new(&config, &crate::ca::provider()));
+        let mut key = ["AK", "IA"].concat();
+        let mut x = std::process::id() as u64 | 1;
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            key.push(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[(x % 32) as usize] as char);
+        }
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"use {key} now"}}]}}"#);
+        let mut bodies = Vec::new();
+        for value in values {
+            let (parts, ()) = Request::post("/v1/messages")
+                .header("host", "api.anthropic.com")
+                .header("content-type", "application/json")
+                .header("x-ai-dlp-test-fault", *value)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let input = scan_input(
+                &parts,
+                Bytes::from(body.clone()),
+                "api.anthropic.com /v1/messages".into(),
+                "api.anthropic.com".into(),
+            );
+            let outcome =
+                tokio::time::timeout(std::time::Duration::from_secs(60), scanner.inspect(input))
+                    .await
+                    .expect("answered");
+            let Outcome::Forward { body: sent, .. } = outcome else {
+                panic!("{value}: not forwarded");
+            };
+            assert!(
+                !sent.windows(key.len()).any(|w| w == key.as_bytes()),
+                "{value}: the key left"
+            );
+            bodies.push(sent);
+        }
+        let events = std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (bodies, events)
+    }
+
+    /// Without the test harness the header has no effect on any value: each request is
+    /// scanned by the engine as usual (and `abort` or `hang` would end or stop this test).
+    #[cfg(not(feature = "test-harness"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fault_header_is_ignored_without_test_harness() {
+        let values = [
+            "decline",
+            "fail",
+            "panic",
+            "hang",
+            "abort",
+            "abort-last-resort",
+        ];
+        let (_, events) = with_fault_header(&values).await;
+        assert_eq!(events.len(), values.len());
+        for e in &events {
+            assert!(e.contains("\"action\": \"redacted\""), "{e}");
+            assert!(!e.contains("Rust scan engine"), "{e}");
+        }
+    }
+
+    /// The same path in a test harness build: the header does act (the twin of the test
+    /// above, so that one is known to look at the right place).
+    #[cfg(feature = "test-harness")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fault_header_acts_with_test_harness() {
+        let (_, events) = with_fault_header(&["decline", "fail"]).await;
+        assert!(
+            events[0].contains("Rust scan engine declined (test fault)"),
+            "{}",
+            events[0]
+        );
+        assert!(
+            events[1].contains("Rust scan engine failed (RuntimeError)"),
+            "{}",
+            events[1]
+        );
+    }
 
     fn req(version: Version, uri: &str, host: Option<&str>) -> Request<()> {
         let mut b = Request::builder().version(version).uri(uri);

@@ -91,12 +91,15 @@ impl Drop for Permit {
 }
 
 /// A request waiting: taken out of the queue (or its admission given back) if it stops
-/// waiting before its permit is made.
+/// waiting before its permit is made. It owns the receiver of its admission, so the
+/// receiver outlives `drop` below: while the waiter is in the queue, a send to it never
+/// fails, and a waiter not in the queue was admitted (its place is given back here, once).
 struct Pending {
     gate: Arc<Gate>,
     id: u64,
     cost: usize,
     armed: bool,
+    rx: oneshot::Receiver<()>,
 }
 
 impl Drop for Pending {
@@ -172,17 +175,34 @@ impl Gate {
                 id,
                 cost,
                 armed: true,
+                rx,
             }
         };
         tokio::select! {
             biased;
-            admitted = rx => {
+            admitted = &mut pending.rx => {
                 admitted.expect("the gate never drops a waiter's sender unsent");
                 pending.armed = false;
                 Ok(Permit { gate: self.clone(), cost })
             }
             _ = &mut hung => Err(Hung),
         }
+    }
+
+    /// Whether the engine was declared hung.
+    pub(crate) fn hung(&self) -> bool {
+        self.hung.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the engine is declared hung.
+    pub(crate) async fn wait_hung(&self) {
+        let hung = self.hung_notify.notified();
+        tokio::pin!(hung);
+        hung.as_mut().enable();
+        if self.hung.load(Ordering::SeqCst) {
+            return;
+        }
+        hung.await;
     }
 
     /// New limits, from the next admission on (as the engine's `configure`).
@@ -331,6 +351,51 @@ mod tests {
         let again = gate.acquire(1000).await.unwrap();
         drop(again);
         assert_eq!(gate.finished(), 2);
+    }
+
+    /// Waiters cancelled at random while permits drop on other threads: every place is
+    /// given back exactly once, and the counters return to zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn cancelled_waiters_and_dropped_permits_leave_the_counters_at_zero() {
+        let gate = Gate::new(3, 8 * MB);
+        let mut tasks = Vec::new();
+        for t in 0..64u64 {
+            let gate = gate.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut x = t.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                for _ in 0..300 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let len = match x % 3 {
+                        0 => 4 << 8,
+                        1 => MB,
+                        _ => 2 * MB,
+                    };
+                    let wait = Duration::from_micros(x % 400);
+                    if let Ok(Ok(permit)) = tokio::time::timeout(wait, gate.acquire(len)).await {
+                        if x % 2 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        drop(permit);
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let st = gate.lock();
+        assert_eq!(
+            (
+                st.in_flight,
+                st.admitted,
+                st.waiting.len(),
+                st.waiting_since
+            ),
+            (0, 0, 0, None)
+        );
+        assert!(st.finished > 0);
     }
 
     #[tokio::test]

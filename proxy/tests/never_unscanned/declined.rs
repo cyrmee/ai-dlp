@@ -521,6 +521,23 @@ async fn declined_redacts_at_least_what_python_did() {
             case.name,
             events[0]
         );
+        // In place, as Python redacted them: neither the removal note nor the declined
+        // path's removal wording.
+        assert!(
+            events[0].contains("\"Rust scan engine declined (")
+                && events[0].contains(
+                    "; scanned by the Python engine\", \"the Rust proxy has no Python engine: \
+                 scanned in every readable form with all rules\""
+                ),
+            "{}: not redacted in place: {}",
+            case.name,
+            events[0]
+        );
+        assert!(
+            !contains(&output, b"request content removed by ai-dlp"),
+            "{}: the body was replaced",
+            case.name
+        );
         let Node::Array(redacted) = field(rec, "redacted") else {
             panic!("redacted")
         };

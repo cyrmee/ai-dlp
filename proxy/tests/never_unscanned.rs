@@ -13,24 +13,10 @@
 //! once by scan/tests/declined_cases.py into tests/fixtures/declined-python.json (see
 //! [`declined`] for the inputs and how they are made).
 
-/// Without the test harness, `x-ai-dlp-test-fault` means nothing: no value of it is a
-/// fault. (Such a build has no listener a test could reach, so this checks the function the
-/// request path reads the header with.)
-#[cfg(not(feature = "test-harness"))]
-#[test]
-fn fault_header_is_ignored_without_test_harness() {
-    for value in [
-        &b"decline"[..],
-        b"fail",
-        b"panic",
-        b"hang",
-        b"abort",
-        b"",
-        b"x",
-    ] {
-        assert_eq!(proxy::test_fault(value), None, "{value:?}");
-    }
-}
+// Without the test harness the fault header means nothing: a build without the feature
+// has no listener a test could reach, so that is checked in src/http.rs
+// (`fault_header_is_ignored_without_test_harness`, through the request path from the head
+// to the scan and its event), with its test-harness twin.
 
 #[cfg(feature = "test-harness")]
 mod harness {
@@ -355,7 +341,18 @@ mod harness {
     }
 
     impl Child {
+        /// Starts the proxy; a port another test took between the probe and the bind is
+        /// tried again with another.
         fn spawn(dir: &Path, env: &[(&str, &str)]) -> Child {
+            for _ in 0..5 {
+                if let Some(child) = Child::try_spawn(dir, env) {
+                    return child;
+                }
+            }
+            panic!("no free port for the proxy");
+        }
+
+        fn try_spawn(dir: &Path, env: &[(&str, &str)]) -> Option<Child> {
             let addr = {
                 let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
                 free.local_addr().unwrap()
@@ -388,6 +385,12 @@ mod harness {
             let until = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Some(status) = proc.try_wait().unwrap() {
+                    if std::fs::read_to_string(&log)
+                        .unwrap_or_default()
+                        .contains("AddrInUse")
+                    {
+                        return None;
+                    }
                     panic!(
                         "the proxy exited at start ({status}): {}",
                         std::fs::read_to_string(&log).unwrap_or_default()
@@ -406,7 +409,7 @@ mod harness {
                 assert!(Instant::now() < until, "the proxy did not start");
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Child { proc, addr, log }
+            Some(Child { proc, addr, log })
         }
 
         pub fn log(&self) -> String {
@@ -537,9 +540,19 @@ mod paths {
     use super::harness::*;
     use std::time::{Duration, Instant};
 
-    /// A request carrying `fault` (and a key, and a password line): forwarded redacted on
-    /// h1 and h2. The event of each carries a note starting with `note`.
-    async fn faulted_requests_are_redacted(w: &World, child: &Child, fault: &str, note: &str) {
+    /// What a last-resort event says after 0.6.0's note.
+    pub const BUILT_IN_ONLY: &str =
+        "the Rust proxy has no Python engine: redacted with ai-dlp's built-in rules only";
+
+    /// A request carrying `fault` (and a key): forwarded redacted on h1 and h2. The event of
+    /// each carries `note` (0.6.0's, word for word) and then `done`.
+    async fn faulted_requests_are_redacted(
+        w: &World,
+        child: &Child,
+        fault: &str,
+        note: &str,
+        done: &str,
+    ) {
         for h2 in [false, true] {
             let key = aws_key();
             let path = format!("/{fault}-{h2}");
@@ -552,7 +565,8 @@ mod paths {
             assert_redacted(w, &path, &key);
             let events = events_for(w, &path);
             assert_eq!(events.len(), 1, "{events:?}");
-            assert!(events[0].contains(note), "{fault}: {}", events[0]);
+            let notes = format!("\"notes\": [\"{note}\", \"{done}\"]");
+            assert!(events[0].contains(&notes), "{fault}: {}", events[0]);
             assert!(
                 events[0].contains("\"action\": \"redacted\""),
                 "{}",
@@ -571,7 +585,8 @@ mod paths {
             &w,
             &child,
             "decline",
-            "Rust scan engine declined (test fault); scanned in every readable form",
+            "Rust scan engine declined (test fault); scanned by the Python engine",
+            "the Rust proxy has no Python engine: scanned in every readable form with all rules",
         )
         .await;
     }
@@ -585,7 +600,8 @@ mod paths {
             &w,
             &child,
             "fail",
-            "Rust scan engine failed (error); redacted with ai-dlp's built-in rules only",
+            "Rust scan engine failed (RuntimeError); scanned by the Python engine",
+            BUILT_IN_ONLY,
         )
         .await;
     }
@@ -599,7 +615,8 @@ mod paths {
             &w,
             &child,
             "panic",
-            "Rust scan engine failed (panic); redacted with ai-dlp's built-in rules only",
+            "Rust scan engine failed (RuntimeError); scanned by the Python engine",
+            BUILT_IN_ONLY,
         )
         .await;
         // Still serving, with the engine.
@@ -619,7 +636,8 @@ mod paths {
 
     /// A crash the process cannot catch (abort) mid-scan: the body's fingerprint is left in
     /// `scan-in-progress`; restarted on the same state folder, the proxy gives that body,
-    /// sent again, the last resort, with a note, and then forgets it.
+    /// sent again, the last resort, with a note, every time it comes while it runs; the
+    /// line goes once the last resort ends.
     #[tokio::test(flavor = "multi_thread")]
     async fn abort_mid_scan_restarts_and_resend_gets_last_resort() {
         let w = World::new("abort", "");
@@ -657,6 +675,12 @@ mod paths {
             events[0]
         );
         assert!(w.in_progress().is_empty(), "{:?}", w.in_progress());
+        // Still a suspect: never given to the engine again by this process.
+        let (status, _) = w.send(&child, true, "/third", &body, &abort).await.unwrap();
+        assert_eq!(status, 200);
+        assert_redacted(&w, "/third", &key);
+        assert!(events_for(&w, "/third")[0].contains("crash on an earlier try"));
+        assert!(w.in_progress().is_empty(), "{:?}", w.in_progress());
         // Another body is scanned by the engine as usual.
         let other = aws_key();
         let (status, _) = w
@@ -666,6 +690,61 @@ mod paths {
         assert_eq!(status, 200);
         assert_redacted(&w, "/other", &other);
         assert!(!events_for(&w, "/other")[0].contains("Rust scan engine"));
+    }
+
+    /// A body that takes the proxy down in the engine, then again in its last resort
+    /// (`abort-last-resort`): after the second restart it gets the removal note, with
+    /// nothing decoded or scanned, and the proxy stays up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abort_in_the_last_resort_too_gets_the_note_and_no_loop() {
+        let w = World::new("abort-twice", "");
+        let key = aws_key();
+        let body = message_with(&format!("deploy with {key} today"));
+        let abort = [("x-ai-dlp-test-fault", "abort-last-resort")];
+        for (i, path) in ["/first", "/second"].into_iter().enumerate() {
+            let mut child = w.proxy(&[]);
+            let sent = w.send(&child, false, path, &body, &abort).await;
+            assert!(sent.is_err(), "{path}: the abort answered: {sent:?}");
+            let status = child.wait_exit(Duration::from_secs(10)).expect("it exits");
+            assert!(!status.success());
+            let listed = w.in_progress();
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0].ends_with(" last-resort"), i == 1, "{listed:?}");
+        }
+        assert!(w.upstream.requests().is_empty());
+        let mut child = w.proxy(&[]);
+        for path in ["/third", "/fourth"] {
+            let (status, _) = w.send(&child, true, path, &body, &abort).await.unwrap();
+            assert_eq!(status, 200, "{}", child.log());
+            let got: Vec<_> = w
+                .upstream
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == path)
+                .collect();
+            assert_eq!(
+                got[0].body,
+                b"[REDACTED: request content removed by ai-dlp, it could not be scanned]"
+            );
+            assert!(
+                events_for(&w, path)[0].contains(
+                    "the proxy stopped twice while scanning this request body: content \
+                     removed, not scanned"
+                ),
+                "{:?}",
+                events_for(&w, path)
+            );
+        }
+        // The line stays, for the next start too; the proxy is up and scans other bodies.
+        assert_eq!(w.in_progress().len(), 1);
+        let other = aws_key();
+        let (status, _) = w
+            .send(&child, true, "/other", &message_with(&other), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_redacted(&w, "/other", &other);
+        assert!(child.wait_exit(Duration::ZERO).is_none(), "{}", child.log());
     }
 
     /// A scan past the deadline (shortened to 2 s) gets the last resort; with no other
@@ -694,7 +773,9 @@ mod paths {
         let events = events_for(&w, "/hang");
         assert!(
             events[0].contains(
-                "Rust scan engine failed (timeout); redacted with ai-dlp's built-in rules only"
+                "\"notes\": [\"Rust scan engine failed (TimeoutError); scanned by the Python \
+                 engine\", \"the Rust proxy has no Python engine: redacted with ai-dlp's \
+                 built-in rules only\"]"
             ),
             "{}",
             events[0]
@@ -709,6 +790,40 @@ mod paths {
             .unwrap();
         assert_eq!(status, 200);
         assert_redacted(&w, "/after", &other);
+    }
+
+    /// A scan past the deadline while other scans end: 0.6.0's busy note.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deadline_while_others_finish_is_busy() {
+        let w = World::new("busy", "");
+        let child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "3")]);
+        let key = aws_key();
+        let slow = w.connect(&child, true).await.unwrap();
+        let body = message_with(&format!("deploy with {key} today"));
+        let hang = tokio::spawn(async move {
+            slow.send("/slow", &body, &[("x-ai-dlp-test-fault", "hang")])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let other = aws_key();
+        let (status, _) = w
+            .send(&child, true, "/quick", &message_with(&other), &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let (status, _) = hang.await.unwrap().unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/slow", &key);
+        let events = events_for(&w, "/slow");
+        assert!(
+            events[0].contains(
+                "\"notes\": [\"Rust scan engine too busy (TimeoutError); scanned by the Python \
+                 engine\", \"the Rust proxy has no Python engine: redacted with ai-dlp's \
+                 built-in rules only\"]"
+            ),
+            "{}",
+            events[0]
+        );
     }
 
     /// 20 MB of JSON text holding `key` at its start, middle and end.
@@ -879,8 +994,9 @@ mod paths {
             assert_redacted(&w, &path, key);
             assert!(
                 events_for(&w, &path)[0].contains(
-                    "Rust scan engine failed (timeout); redacted with ai-dlp's built-in rules \
-                     only"
+                    "\"notes\": [\"Rust scan engine failed (TimeoutError); scanned by the \
+                     Python engine\", \"the Rust proxy has no Python engine: redacted with \
+                     ai-dlp's built-in rules only\"]"
                 ),
                 "{:?}",
                 events_for(&w, &path)
@@ -900,7 +1016,14 @@ mod paths {
     /// The fault names the test harness reads, and nothing else.
     #[test]
     fn fault_header_names() {
-        for name in ["decline", "fail", "panic", "hang", "abort"] {
+        for name in [
+            "decline",
+            "fail",
+            "panic",
+            "hang",
+            "abort",
+            "abort-last-resort",
+        ] {
             assert_eq!(proxy::test_fault(name.as_bytes()), Some(name));
         }
         for other in [&b""[..], b"x", b"Decline", b"panic "] {
