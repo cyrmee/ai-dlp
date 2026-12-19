@@ -59,8 +59,22 @@ systemd-sysusers /etc/sysusers.d/ai-dlp.conf
 
 step "Installing files"
 install -dm755 "$ETC"
-install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/aidlp_team.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
+# The rules first and ai_dlp.py last, each written under a temporary name and renamed into
+# place: a running proxy reloads ai_dlp.py when it changes, and a reload that cannot load
+# (rules/ missing, stale or half written) drops the addon, so traffic would pass unscanned
+# until the restart below. rules/ holds exactly these two files: ai_dlp.py's source digest
+# covers every .json in it, and the Rust engine is refused when that digest differs.
+RULES="patterns.json constants.json"
+install -dm755 "$ETC/rules"
+for f in $RULES; do
+  install -m644 "$CORE/rules/$f" "$ETC/rules/.$f.new"
+  mv -f "$ETC/rules/.$f.new" "$ETC/rules/$f"
+done
+find "$ETC/rules" -mindepth 1 -maxdepth 1 ! -name patterns.json ! -name constants.json -exec rm -rf {} +
+install -m644 "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/aidlp_team.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
   "$SRC/ai-dlp-guard.nft" "$SRC/ai-dlp-containers.nft" "$ETC/"
+install -m644 "$CORE/ai_dlp.py" "$ETC/.ai_dlp.py.new"
+mv -f "$ETC/.ai_dlp.py.new" "$ETC/ai_dlp.py"
 [[ -f $ETC/domains.txt ]] || install -m644 "$CORE/domains.txt" "$ETC/domains.txt"   # keep your edits
 # Upgrade from versions without relay entries: add the new default sections once.
 if ! grep -qE '^\s*relay ' "$ETC/domains.txt"; then
