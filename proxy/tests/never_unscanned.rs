@@ -907,6 +907,35 @@ mod paths {
     const UNSCANNABLE: &[u8] =
         b"[REDACTED: request content removed by ai-dlp, it could not be scanned]";
 
+    /// A request whose scan hit the deadline gets the last resort, and what that managed
+    /// depends on the machine's load (it has a 2 s bound of its own): `path` has one event
+    /// whose one note is `why` followed by "redacted with ai-dlp's built-in rules only"
+    /// (and then its body has a marker and not `key`), or by a removal note (and then its
+    /// body is exactly [`UNSCANNABLE`]). Either way `key` never leaves.
+    fn assert_deadline_outcome(w: &World, path: &str, key: &str, why: &str) {
+        let events = events_for(w, path);
+        assert_eq!(events.len(), 1, "{path}: {events:?}");
+        let note = |what: &str| format!("\"notes\": [\"{why}; {what}\"]");
+        let redacted = events[0].contains(&note("redacted with ai-dlp's built-in rules only"));
+        let removed = [
+            "the built-in rules did not answer in time: content removed, not scanned",
+            "no thread was free for the built-in rules: content removed, not scanned",
+        ]
+        .iter()
+        .any(|what| events[0].contains(&note(what)));
+        assert!(redacted || removed, "{path}: {}", events[0]);
+        match redacted {
+            true => assert_redacted(w, path, key),
+            false => assert_eq!(bodies_at(w, path), vec![UNSCANNABLE.to_vec()], "{path}"),
+        }
+        assert!(
+            bodies_at(w, path)
+                .iter()
+                .all(|b| !contains(b, key.as_bytes())),
+            "{path}: the key left"
+        );
+    }
+
     /// The bodies the upstream got at `path`.
     fn bodies_at(w: &World, path: &str) -> Vec<Vec<u8>> {
         w.upstream
@@ -1080,15 +1109,11 @@ mod paths {
         assert_eq!(status, 200, "{}", child.log());
         assert!(took >= Duration::from_secs(2), "{took:?}");
         assert!(took < Duration::from_secs(20), "{took:?}");
-        assert_redacted(&w, "/hang", &key);
-        let events = events_for(&w, "/hang");
-        assert!(
-            events[0].contains(
-                "\"notes\": [\"Rust scan engine did not answer in 2 s and no other scan ended \
-                 (hung); redacted with ai-dlp's built-in rules only\"]"
-            ),
-            "{}",
-            events[0]
+        assert_deadline_outcome(
+            &w,
+            "/hang",
+            &key,
+            "Rust scan engine did not answer in 2 s and no other scan ended (hung)",
         );
         // Nothing waits behind the hung scan: the proxy goes on, and scans.
         std::thread::sleep(Duration::from_secs(5));
@@ -1123,15 +1148,11 @@ mod paths {
         assert_eq!(status, 200);
         let (status, _) = hang.await.unwrap().unwrap();
         assert_eq!(status, 200, "{}", child.log());
-        assert_redacted(&w, "/slow", &key);
-        let events = events_for(&w, "/slow");
-        assert!(
-            events[0].contains(
-                "\"notes\": [\"Rust scan engine did not answer in 3 s while busy; redacted \
-                 with ai-dlp's built-in rules only\"]"
-            ),
-            "{}",
-            events[0]
+        assert_deadline_outcome(
+            &w,
+            "/slow",
+            &key,
+            "Rust scan engine did not answer in 3 s while busy",
         );
     }
 
@@ -1562,17 +1583,39 @@ mod paths {
                     events[0]
                 )
             };
-            let bodies = bodies_at(&w, path);
-            assert!(bodies.len() <= 1, "{path}: {} requests", bodies.len());
+            // What the upstream got, decoded (the queued body is gzip, and what a
+            // redaction leaves of it is compressed again).
+            let got: Vec<_> = w
+                .upstream
+                .requests()
+                .into_iter()
+                .filter(|r| r.path == path)
+                .map(|r| match r.content_encoding.as_deref() {
+                    Some("gzip") => {
+                        let mut out = Vec::new();
+                        std::io::Read::read_to_end(
+                            &mut flate2::read::GzDecoder::new(&r.body[..]),
+                            &mut out,
+                        )
+                        .unwrap_or_else(|e| panic!("{path}: not gzip: {e}"));
+                        out
+                    }
+                    _ => r.body,
+                })
+                .collect();
+            assert!(got.len() <= 1, "{path}: {} requests", got.len());
             if outcome == "removed" {
                 // The note stands in for the body: nothing of it leaves.
-                assert_eq!(bodies, vec![UNSCANNABLE.to_vec()], "{path}");
-            } else if let Some(key) = key {
-                assert_redacted(&w, path, key);
+                assert_eq!(got, vec![UNSCANNABLE.to_vec()], "{path}");
+            } else {
+                assert!(
+                    got.iter().all(|b| contains(b, &marker())),
+                    "{path}: redacted, with no marker"
+                );
             }
             if let Some(key) = key {
                 assert!(
-                    bodies.iter().all(|b| !contains(b, key.as_bytes())),
+                    got.iter().all(|b| !contains(b, key.as_bytes())),
                     "{path}: the key left"
                 );
             }
