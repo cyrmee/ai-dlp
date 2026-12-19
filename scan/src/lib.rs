@@ -36,4 +36,7 @@ pub mod tables;
 pub mod text;
 
 pub use engine::{admission, COST_BASE, COST_FACTOR, GITLEAKS_TIMEOUT, SMALL_BODY, VERSION};
+/// The API a program calls, as `aidlp_scan::Engine` and so on. (The Python module's own class,
+/// `python::Engine`, stays in its module.)
+pub use engine::{Engine, EngineConfig, Redacted, ScanError, ScanInput};
 pub use tables::{PY_VERSION, UNIDATA_VERSION};

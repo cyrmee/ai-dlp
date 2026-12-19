@@ -143,8 +143,10 @@ if [ "${AIDLP_E2E_BUILD_SCAN:-0}" = 1 ]; then
   echo "==> scan/build.py --features python, for this Python, into /out/scan-lib"
   # (Offline with the mounted crate cache, as cargo is below.)
   net=false; [ -n "$OFFLINE" ] && net=true
+  # A module that did not build stops the run here: the tests would otherwise run without it.
   CARGO_TARGET_DIR=/out/scan-build CARGO_NET_OFFLINE=$net \
-    python3 -I /src/scan/build.py --features python --python "$(command -v python3)" --out /out/scan-lib >/dev/null
+    python3 -I /src/scan/build.py --features python --python "$(command -v python3)" --out /out/scan-lib >/dev/null \
+    || { echo "==> scan/build.py failed: AIDLP_E2E_BUILD_SCAN=1 needs the module" >&2; exit 1; }
   export AIDLP_E2E_LIB_DIR=/out/scan-lib
 fi
 exec "$@"' bash "${cmd[@]}"

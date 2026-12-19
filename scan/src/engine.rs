@@ -27,6 +27,20 @@ pub const COST_BASE: usize = 1 << 20;
 /// `SMALL_BODY` in ai_dlp.py: smaller requests may pass waiting larger ones.
 pub const SMALL_BODY: usize = pypatterns::SMALL_BODY as usize;
 
+/// The shortest marker key the engine takes, in bytes: ai_dlp.py's `marker_key()` is 32 random
+/// bytes (a shorter key file is replaced). Markers and fingerprints are signed with it, and
+/// under a short or empty key anyone could compute them.
+pub const MIN_MARKER_KEY: usize = 32;
+
+/// Why a marker key of `len` bytes is refused, or None.
+pub fn marker_key_problem(len: usize) -> Option<String> {
+    (len < MIN_MARKER_KEY).then(|| {
+        format!(
+            "the marker key is {len} bytes; it must be at least {MIN_MARKER_KEY} (random) bytes"
+        )
+    })
+}
+
 /// How a job on a body of `len` bytes is admitted: (its estimated cost, whether it is small).
 pub fn admission(len: usize) -> (usize, bool) {
     (
@@ -38,7 +52,8 @@ pub fn admission(len: usize) -> (usize, bool) {
 /// How an engine is made: the arguments of the Python module's `Engine(...)`, as Rust values.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// The machine's marker key (`marker_key()`): it fixes the ids in the markers.
+    /// The machine's marker key (`marker_key()`): it fixes the ids in the markers. At least
+    /// `MIN_MARKER_KEY` bytes; the default (empty) must be replaced.
     pub marker_key: Vec<u8>,
     /// Ids in the markers (`MARKER_IDS`).
     pub marker_ids: bool,
@@ -60,7 +75,8 @@ impl Default for EngineConfig {
     /// The Python signature's defaults: `gitleaks_timeout` `GITLEAKS_TIMEOUT`,
     /// `int_max_str_digits` Python's default (4300) and `idle_exit` `pool::IDLE_EXIT`. The
     /// other arguments have none there (ai_dlp.py always passes them); here they are
-    /// ai_dlp.py's own defaults: no marker key (set one), marker ids on (`MARKER_IDS`),
+    /// ai_dlp.py's own defaults: no marker key (set one: `Engine::new` refuses a key shorter
+    /// than `MIN_MARKER_KEY`), marker ids on (`MARKER_IDS`),
     /// `gitleaks` from PATH (`GITLEAKS_CMD`'s last resort), and the `auto` limits: one thread
     /// per core up to `MAX_THREADS_CAP`, and `SCAN_MEMORY_AUTO_MIN` bytes (the machine's
     /// memory is not read here, so the floor of `scan-memory = auto`).
@@ -182,8 +198,12 @@ pub struct Engine {
 impl Engine {
     /// Up to `max_threads` engine threads (16 MiB stacks), started as the load needs them,
     /// scans admitted while their estimated memory fits in `memory_budget` bytes (see
-    /// pool.rs); idle threads exit after `idle_exit`. Failed when no thread can start.
+    /// pool.rs); idle threads exit after `idle_exit`. Failed when the marker key is shorter
+    /// than `MIN_MARKER_KEY`, or when no thread can start.
     pub fn new(cfg: EngineConfig) -> Result<Engine, ScanError> {
+        if let Some(why) = marker_key_problem(cfg.marker_key.len()) {
+            return Err(ScanError::Failed(why));
+        }
         let pool =
             pool::Pool::new(cfg.max_threads, cfg.memory_budget)?.with_idle_exit(cfg.idle_exit);
         Ok(Engine {

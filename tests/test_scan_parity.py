@@ -111,6 +111,12 @@ class MarkerParity(unittest.TestCase):
     def test_engine_constructor(self):
         self.mod.Engine(self.key, True, ["gitleaks"], 2, 1 << 30)
         self.mod.Engine(self.key, False, ["gitleaks"], 1, 1 << 20, 5.0)
+        # A marker key under 32 bytes is a bad argument, as a bad timeout is: ValueError.
+        for key in (b"", self.key[:31]):
+            with self.assertRaisesRegex(ValueError, "marker key"):
+                self.mod.Engine(key, True, ["gitleaks"], 1, 1 << 20)
+        with self.assertRaises(ValueError):
+            self.mod.Engine(self.key, True, ["gitleaks"], 1, 1 << 20, -1.0)
 
 
 def byte_offsets(text: str) -> list[int]:

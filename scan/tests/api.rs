@@ -3,7 +3,8 @@
 
 use std::collections::HashSet;
 
-use aidlp_scan::engine::{Engine, EngineConfig, ScanError, ScanInput};
+// From the crate root, as the proxy imports them.
+use aidlp_scan::{Engine, EngineConfig, Redacted, ScanError, ScanInput};
 
 /// The start of every marker the engine writes (split, so that this file holds no marker).
 const MARKER: &str = concat!("[", "REDACTED", ":");
@@ -99,7 +100,7 @@ fn redacts_a_generated_aws_key() {
     assert_eq!(key.len(), 20);
     let body = format!("{{\"note\":\"deploy with {key} today\"}}");
     let owned = Owned::new();
-    let out = engine()
+    let out: Redacted = engine()
         .redact(&owned.input(body.as_bytes(), b"application/json"))
         .unwrap_or_else(|e| panic!("redact: {e:?}"));
     assert!(
@@ -119,13 +120,46 @@ fn redacts_a_generated_aws_key() {
 
 #[test]
 fn declines_json_deeper_than_500() {
-    let body = format!("{}{}", "[".repeat(501), "]".repeat(501));
+    let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     let owned = Owned::new();
-    match engine().redact(&owned.input(body.as_bytes(), b"application/json")) {
-        Err(ScanError::Declined(_)) => {}
+    let e = engine();
+    let body = nested(501);
+    match e.redact(&owned.input(body.as_bytes(), b"application/json")) {
+        Err(ScanError::Declined(m)) => assert!(
+            m.contains("JSON") && m.contains("deep"),
+            "declined, but not for its depth: {m}"
+        ),
         Err(e) => panic!("expected Declined, got {e:?}"),
         Ok(_) => panic!("expected Declined, got a reply"),
     }
+    // 500 deep is still scanned (Python's json.loads reads it too), and passes unchanged.
+    let body = nested(500);
+    let out = e
+        .redact(&owned.input(body.as_bytes(), b"application/json"))
+        .unwrap_or_else(|e| panic!("500 deep: {e:?}"));
+    assert_eq!(out.cleaned, body.into_bytes());
+}
+
+#[test]
+fn short_marker_key_is_refused() {
+    for len in [0, 1, 31] {
+        let got = Engine::new(EngineConfig {
+            marker_key: vec![7; len],
+            max_threads: 1,
+            ..EngineConfig::default()
+        });
+        match got {
+            Err(ScanError::Failed(m)) => assert!(m.contains("marker key"), "{len} bytes: {m}"),
+            Err(e) => panic!("{len} bytes: expected Failed, got {e:?}"),
+            Ok(_) => panic!("a marker key of {len} bytes was accepted"),
+        }
+    }
+    let ok = Engine::new(EngineConfig {
+        marker_key: vec![7; 32],
+        max_threads: 1,
+        ..EngineConfig::default()
+    });
+    assert!(ok.is_ok(), "a 32-byte key was refused");
 }
 
 #[test]

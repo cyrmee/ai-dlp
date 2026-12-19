@@ -93,6 +93,10 @@ impl Engine {
             }
             let idle_exit = Duration::try_from_secs_f64(idle_exit_secs)
                 .map_err(|_| PyValueError::new_err("idle_exit_secs must be a number of seconds"))?;
+            // A bad argument, as the two above: ValueError (engine::Engine::new refuses it too).
+            if let Some(why) = engine::marker_key_problem(marker_key.len()) {
+                return Err(PyValueError::new_err(why));
+            }
             let engine = engine::Engine::new(EngineConfig {
                 marker_key,
                 marker_ids,

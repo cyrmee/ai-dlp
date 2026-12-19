@@ -96,7 +96,7 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
     let reloads: Vec<&str> = reloads.iter().map(String::as_str).collect();
     let mut problems = Vec::new();
     if engine.as_deref() == Some("rust") {
-        problems.extend(rust_engine_problems(&world));
+        problems.extend(rust_engine_problems(&world, cases.len()));
     }
     if !differ.is_empty() || !failed.is_empty() {
         problems.push(format!(
@@ -137,8 +137,10 @@ fn scan_engine() -> Option<String> {
 /// `rust_fallback_kind`: "declined (", "failed (" (hung too), "too busy (").
 const RUST_FALLBACK_NOTE: &str = "Rust scan engine ";
 
-/// With scan-engine = rust: what shows that the Rust engine did not scan every case.
-fn rust_engine_problems(world: &World) -> Vec<String> {
+/// With scan-engine = rust: what shows that the Rust engine did not scan every case. Every
+/// case writes an event, so fewer events than `replayed` cases means the notes were not all
+/// seen (and "none left to Python" would prove nothing).
+fn rust_engine_problems(world: &World, replayed: usize) -> Vec<String> {
     let mut problems = Vec::new();
     let log = std::fs::read_to_string(world.paths().log.join("proxy.log")).unwrap_or_default();
     let started = log
@@ -172,6 +174,13 @@ fn rust_engine_problems(world: &World) -> Vec<String> {
         left_total,
         left
     );
+    if events.len() < replayed {
+        problems.push(format!(
+            "events.jsonl holds {} events for {replayed} cases replayed: the Rust engine's \
+             notes cannot be checked for every case",
+            events.len()
+        ));
+    }
     if left_total > 0 {
         problems.push(format!(
             "{left_total} requests were left to Python by the Rust engine: {left:?}"
