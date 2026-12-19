@@ -260,7 +260,38 @@ impl Engine {
         job: Job,
         started: impl FnOnce() + Send + 'static,
     ) -> Result<Redacted, ScanError> {
-        let (cost, small) = admission((*job.body).as_ref().len());
+        let len = (*job.body).as_ref().len();
+        self.redact_job_len(job, len, started)
+    }
+
+    /// What `redact_job_admitted` admits a job by: its body and its OCR text (`media_text`,
+    /// keys and texts), which the scan holds and reads as it holds and reads the body.
+    pub fn job_len(job: &Job) -> usize {
+        job.media_text
+            .iter()
+            .fold((*job.body).as_ref().len(), |n, (k, t)| {
+                n.saturating_add(k.len()).saturating_add(t.len())
+            })
+    }
+
+    /// `redact_job_started`, admitted to the pool by [`Engine::job_len`] (the body and its
+    /// OCR text) rather than by the body alone.
+    pub fn redact_job_admitted(
+        &self,
+        job: Job,
+        started: impl FnOnce() + Send + 'static,
+    ) -> Result<Redacted, ScanError> {
+        let len = Engine::job_len(&job);
+        self.redact_job_len(job, len, started)
+    }
+
+    fn redact_job_len(
+        &self,
+        job: Job,
+        len: usize,
+        started: impl FnOnce() + Send + 'static,
+    ) -> Result<Redacted, ScanError> {
+        let (cost, small) = admission(len);
         let state = self.state.clone();
         let int_max = self.int_max_str_digits;
         self.pool

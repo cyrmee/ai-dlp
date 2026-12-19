@@ -1,8 +1,10 @@
 //! OCR: the text inside the images and PDFs of an inspected request, for the engine's
 //! `media_text` and `ocr_notes` (0.6.0's `OCR` class, `_limit_resources` and `ocr_media`,
 //! core/ai_dlp.py:1343-1467 and :2838-2867). The engine finds the images and PDFs
-//! (`Engine::media_of`), this module reads them with the tools 0.6.0 runs, with the same
-//! arguments, and the engine then removes one that holds a secret.
+//! (`Engine::media_of`; for a body it declines, [`crate::lastresort::media_blobs`]), this
+//! module reads them with the tools 0.6.0 runs, with the same arguments, and the scan then
+//! removes one that holds a secret. It runs on the runtime, between two admissions of the
+//! request under `scan-memory` (crate::scan), never holding one.
 //!
 //! - **Tools.** tesseract for images and for PDF pages without a text layer or with an
 //!   image; poppler's pdftotext, pdfimages, pdfinfo and pdftoppm for PDFs. Each is found on
@@ -18,15 +20,23 @@
 //! - **Never refused.** A limit or a tool failure is a note in the request's event, and the
 //!   file goes on with the readable-text scan only: 0.6.0's rule ("Limits and tool failures
 //!   are noted, never refused").
-//! - **Bounded here too** (0.6.0 has none of these): at most [`concurrency`] tool runs at
-//!   once in the whole proxy, a tool's standard output read up to `OCR_FILE_SIZE` bytes (the
-//!   largest file it may write; past that it is killed and the file noted as unread), its
-//!   error output up to [`STDERR_KEPT`] bytes (the rest read and dropped), and the cache at
-//!   `OCR_CACHE` entries and [`CACHE_BYTES`] bytes of text.
+//! - **Bounded here too** (0.6.0 has none of these), ruling R-3.13:
+//!   - at most [`concurrency`] tool runs at once in the whole proxy;
+//!   - the OCR text of one request at most `text_limit` bytes (the decoding limit of
+//!     `scan-memory`, the most a decoded body may take): pdftotext's output is read up to
+//!     what is left of it, a file whose text would pass it is noted as unread;
+//!   - tesseract's output, and the listings, at most [`TOOL_OUTPUT`] bytes (8 MiB); a tool
+//!     writing more is killed and the file noted;
+//!   - a tool's error output kept up to [`STDERR_KEPT`] bytes (the rest read and dropped);
+//!   - the cache at `OCR_CACHE` entries and [`CACHE_BYTES`] bytes of text.
+//!
+//!   Images on disk (pages rendered, images extracted from a PDF) are given to tesseract as
+//!   files, never read back into memory.
 //! - **Cache.** The text of each file by its sha256 digest, least recently used first out,
 //!   so the history an agent sends again every turn is not read again.
 
 use crate::config::OcrTools;
+use crate::log;
 use crate::lru::Ordered;
 use crate::pytext::{py_splitlines_str, py_strip};
 use aidlp_scan::extract::Notes;
@@ -37,18 +47,37 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 /// Bytes of a tool's error output kept for its note (the note shows 160 characters).
 pub(crate) const STDERR_KEPT: usize = 64 << 10;
+/// The most bytes tesseract (and pdfimages' and pdfinfo's listings) may write to its
+/// standard output: the text of one image.
+pub(crate) const TOOL_OUTPUT: usize = 8 << 20;
 /// Bytes of OCR text the cache holds at most, besides `OCR_CACHE` entries: a text larger
 /// than this is not cached.
 pub(crate) const CACHE_BYTES: usize = 64 << 20;
+/// A tool waiting this long for a free run, or running this long, is logged.
+const SLOW: Duration = Duration::from_secs(5);
 
 /// OCR text by the sha256 digest of each file, in the order read (`Job::media_text`).
 pub(crate) type MediaText = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// What a request's OCR gives: the text of its files, and the notes written on the way.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Read {
+    pub media_text: MediaText,
+    pub notes: Vec<Vec<u8>>,
+}
+
+impl Read {
+    /// Bytes of OCR text (keys and texts), as the engine admits them.
+    pub(crate) fn len(&self) -> usize {
+        self.media_text.iter().map(|(k, t)| k.len() + t.len()).sum()
+    }
+}
 
 /// Tool runs at once in the whole proxy: half the CPUs the process may use, at least 1 and
 /// at most 4. tesseract runs several threads of its own (OpenMP), and each run may take
@@ -65,10 +94,10 @@ pub(crate) struct Ocr {
     timeout: Duration,
     /// `OCR_REQUEST_DEADLINE`, for all of a request's OCR.
     deadline: Duration,
-    /// The most bytes a tool may write to its standard output.
-    output_limit: usize,
     runs: Semaphore,
     cache: Mutex<Cache>,
+    /// Where the PDF folders are made (the system's temporary folder).
+    tmp: PathBuf,
 }
 
 #[derive(Default)]
@@ -80,6 +109,68 @@ struct Cache {
 /// Why a file goes without OCR: 0.6.0's `ScanError` message.
 type Unread = String;
 
+/// What a file read now may still add to the request's OCR text, and the request's limit
+/// (for the note).
+#[derive(Clone, Copy)]
+struct Room {
+    left: usize,
+    limit: usize,
+}
+
+impl Room {
+    /// The note for a file whose text would pass the request's limit.
+    fn passed(&self) -> Unread {
+        format!(
+            "the request's OCR text passed {} MiB (the decoding limit)",
+            self.limit >> 20
+        )
+    }
+
+    fn less(self, used: usize) -> Room {
+        Room {
+            left: self.left.saturating_sub(used),
+            ..self
+        }
+    }
+}
+
+/// How much of a tool's standard output is read, and the note when it writes more.
+struct Cap {
+    bytes: usize,
+    /// None: "<tool> could not read an image or PDF: output larger than <bytes> bytes".
+    over: Option<Unread>,
+}
+
+impl Cap {
+    /// At most `tool` bytes, and no more than the room left.
+    fn of(tool: usize, room: Room) -> Cap {
+        match room.left < tool {
+            true => Cap {
+                bytes: room.left,
+                over: Some(room.passed()),
+            },
+            false => Cap {
+                bytes: tool,
+                over: None,
+            },
+        }
+    }
+}
+
+/// What a tool reads on its standard input.
+enum Input<'a> {
+    Nothing,
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+/// An image for tesseract: in memory (from the request), or a file (from a PDF).
+#[derive(Clone, Copy)]
+enum Image<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
 impl Ocr {
     /// OCR with 0.6.0's limits, with the tools found.
     pub(crate) fn new(tools: OcrTools) -> Ocr {
@@ -87,25 +178,26 @@ impl Ocr {
             tools,
             Duration::from_secs(pp::OCR_TIMEOUT as u64),
             Duration::from_secs(pp::OCR_REQUEST_DEADLINE as u64),
-            pp::OCR_FILE_SIZE as usize,
         )
     }
 
-    /// OCR with a tool timeout, a request deadline and an output limit of its own (tests).
-    pub(crate) fn with_limits(
-        tools: OcrTools,
-        timeout: Duration,
-        deadline: Duration,
-        output_limit: usize,
-    ) -> Ocr {
+    /// OCR with a tool timeout and a request deadline of its own (tests).
+    pub(crate) fn with_limits(tools: OcrTools, timeout: Duration, deadline: Duration) -> Ocr {
         Ocr {
             tools,
             timeout,
             deadline,
-            output_limit,
             runs: Semaphore::new(concurrency()),
             cache: Mutex::new(Cache::default()),
+            tmp: std::env::temp_dir(),
         }
+    }
+
+    /// The same, its PDF folders made in `tmp` (tests).
+    #[cfg(test)]
+    pub(crate) fn in_folder(mut self, tmp: PathBuf) -> Ocr {
+        self.tmp = tmp;
+        self
     }
 
     /// `OCR.available`: tesseract is installed.
@@ -113,10 +205,22 @@ impl Ocr {
         self.tools.tesseract.is_some()
     }
 
+    /// `OCR_REQUEST_DEADLINE`.
+    pub(crate) fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
     /// `ocr_media`: the text of each image and PDF (`media`, as the engine found them) by
     /// its digest, and the notes written on the way. Files already read come first, then at
-    /// most `OCR_MAX_ITEMS` new ones, all within the request deadline.
-    pub(crate) async fn media(&self, media: &[Vec<u8>]) -> (MediaText, Vec<Vec<u8>>) {
+    /// most `OCR_MAX_ITEMS` new ones, all within `deadline` (`OCR_REQUEST_DEADLINE`, or
+    /// less when the request's own deadline is nearer), and at most `text_limit` bytes of
+    /// text in all.
+    pub(crate) async fn media(
+        &self,
+        media: &[Vec<u8>],
+        text_limit: usize,
+        deadline: Duration,
+    ) -> Read {
         let mut notes = Notes::new();
         let mut texts: MediaText = Vec::new();
         if self.available() && !media.is_empty() {
@@ -133,39 +237,64 @@ impl Ocr {
                 );
                 new.truncate(max);
             }
+            let room = Room {
+                left: text_limit,
+                limit: text_limit,
+            };
+            let mut used = 0usize;
             let read_all = async {
                 for raw in todo.iter().chain(new.iter()) {
-                    match self.text_of(raw).await {
+                    let key = aidlp_scan::redact::digest(raw).to_vec();
+                    if texts.iter().any(|(k, _)| *k == key) {
+                        continue; // the same file again: read once
+                    }
+                    match self.text_of(raw, room.less(used)).await {
                         Err(why) => {
                             notes.add(format!("image/PDF sent without OCR: {why}").as_bytes())
                         }
                         Ok(text) if !text.is_empty() => {
-                            let key = aidlp_scan::redact::digest(raw).to_vec();
-                            match texts.iter_mut().find(|(k, _)| *k == key) {
-                                Some((_, t)) => *t = text,
-                                None => texts.push((key, text)),
-                            }
+                            used += text.len();
+                            texts.push((key, text));
                         }
                         Ok(_) => {}
                     }
                 }
             };
-            let ended = tokio::time::timeout(self.deadline, read_all).await;
+            let ended = tokio::time::timeout(deadline, read_all).await;
             if ended.is_err() {
+                log::line(format_args!(
+                    "ai-dlp: OCR stopped at the request deadline ({} s)",
+                    deadline.as_secs()
+                ));
                 notes.add(
                     format!(
                         "OCR stopped after {} s; remaining images/PDFs sent without OCR",
-                        self.deadline.as_secs()
+                        deadline.as_secs()
                     )
                     .as_bytes(),
                 );
             }
         }
-        (texts, notes.into_items())
+        Read {
+            media_text: texts,
+            notes: notes.into_items(),
+        }
+    }
+
+    /// `media` with a 64 MiB text limit and the OCR deadline (tests).
+    #[cfg(test)]
+    pub(crate) async fn media_all(&self, media: &[Vec<u8>]) -> (MediaText, Vec<Vec<u8>>) {
+        let read = self.media(media, 64 << 20, self.deadline).await;
+        (read.media_text, read.notes)
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The text cached for the file of this digest, if any.
+    pub(crate) fn cached_text(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
+        self.cache().texts.get(digest).cloned()
     }
 
     /// `OCR.cached`.
@@ -174,14 +303,18 @@ impl Ocr {
         self.cache().texts.get(&key).is_some()
     }
 
-    /// `OCR.text_of`: from the cache (moved to its end), or read and cached.
-    async fn text_of(&self, raw: &[u8]) -> Result<Vec<u8>, Unread> {
+    /// `OCR.text_of`: from the cache (moved to its end), or read and cached; at most
+    /// `room` bytes of it.
+    async fn text_of(&self, raw: &[u8], room: Room) -> Result<Vec<u8>, Unread> {
         let key = aidlp_scan::redact::digest(raw);
         {
             let mut cache = self.cache();
             if let Some(text) = cache.texts.remove(&key) {
                 cache.texts.set_last(key, text.clone());
-                return Ok(text);
+                return match text.len() > room.left {
+                    true => Err(room.passed()),
+                    false => Ok(text),
+                };
             }
         }
         if raw.len() > pp::OCR_MAX_BYTES as usize {
@@ -191,8 +324,8 @@ impl Ocr {
             ));
         }
         let text = match raw.starts_with(b"%PDF-") {
-            true => self.pdf(raw).await?,
-            false => self.image(raw).await?,
+            true => self.pdf(raw, room).await?,
+            false => self.image(Image::Bytes(raw), room).await?,
         }
         .into_bytes();
         let mut cache = self.cache();
@@ -212,8 +345,21 @@ impl Ocr {
     }
 
     /// `OCR._image`: tesseract over the image, unless its header says it is too large.
-    async fn image(&self, raw: &[u8]) -> Result<String, Unread> {
-        if let Some((w, h)) = image_size(raw)
+    async fn image(&self, image: Image<'_>, room: Room) -> Result<String, Unread> {
+        // A file here is always a PNG (pdftoppm -png, pdfimages -png): its size is in the
+        // first 24 bytes.
+        let mut head = [0u8; 64];
+        let (header, input): (&[u8], Input) = match image {
+            Image::Bytes(raw) => (raw, Input::Bytes(raw)),
+            Image::File(path) => {
+                use std::io::Read as _;
+                let n = std::fs::File::open(path)
+                    .and_then(|mut f| f.read(&mut head))
+                    .map_err(|e| format!("tesseract could not read an image or PDF: {e}"))?;
+                (&head[..n], Input::File(path))
+            }
+        };
+        if let Some((w, h)) = image_size(header)
             && u128::from(w) * u128::from(h) > pp::OCR_MAX_PIXELS as u128
         {
             return Err(format!(
@@ -222,13 +368,15 @@ impl Ocr {
         }
         let tesseract = self.tools.tesseract.as_deref().ok_or_else(no_tesseract)?;
         let args: [&OsStr; 4] = ["stdin", "stdout", "-l", "eng"].map(OsStr::new);
-        let out = self.run(tesseract, &args, Some(raw)).await?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        let out = self
+            .run(tesseract, &args, input, Cap::of(TOOL_OUTPUT, room))
+            .await?;
+        Ok(text(out))
     }
 
     /// `OCR._pdf`: the text layer, then tesseract over every page without text or with an
     /// image (rendered at `OCR_DPI`) and over every embedded image at its own resolution.
-    async fn pdf(&self, raw: &[u8]) -> Result<String, Unread> {
+    async fn pdf(&self, raw: &[u8], room: Room) -> Result<String, Unread> {
         let t = &self.tools;
         let (Some(pdftotext), Some(pdftoppm), Some(pdfimages), Some(pdfinfo)) = (
             t.pdftotext.as_deref(),
@@ -242,22 +390,32 @@ impl Ocr {
                     .into(),
             );
         };
-        let tmp = TempDir::new().map_err(|e| format!("PDF text cannot be checked: {e}"))?;
+        let tmp =
+            TempDir::new(&self.tmp).map_err(|e| format!("PDF text cannot be checked: {e}"))?;
         let src = tmp.0.join("in.pdf");
         std::fs::write(&src, raw).map_err(|e| format!("PDF text cannot be checked: {e}"))?;
         let s = src.as_os_str();
         let o = OsStr::new;
-        let text = lossy(
-            self.run(pdftotext, &[o("-layout"), s, o("-")], None)
-                .await?,
-        );
-        let mut pages: Vec<&str> = text.split('\x0c').collect();
-        if pages.last().is_some_and(|p| py_strip(p).is_empty()) {
-            pages.pop();
-        }
+        let listing_cap = || Cap {
+            bytes: TOOL_OUTPUT,
+            over: None,
+        };
+        // The text layer: as much as the request's OCR text may still take.
+        let layer = self
+            .run(
+                pdftotext,
+                &[o("-layout"), s, o("-")],
+                Input::Nothing,
+                Cap::of(usize::MAX, room),
+            )
+            .await?;
+        let mut out = text(layer);
         // OCR every page without a text layer (scans) AND every page that embeds an image
         // (a screenshot inside a text document), whatever its text layer says.
-        let listing = lossy(self.run(pdfimages, &[o("-list"), s], None).await?);
+        let listing = text(
+            self.run(pdfimages, &[o("-list"), s], Input::Nothing, listing_cap())
+                .await?,
+        );
         let embedded = image_listing(&listing);
         // Refused before anything is extracted: too many images, or any image too large.
         let max_images = pp::OCR_MAX_PDF_IMAGES as usize;
@@ -274,12 +432,18 @@ impl Ocr {
                 ));
             }
         }
-        let mut need: BTreeSet<u128> = pages
-            .iter()
-            .enumerate()
-            .filter(|(_, page)| py_strip(page).chars().count() < 20)
-            .map(|(n, _)| n as u128 + 1)
-            .collect();
+        let mut need: BTreeSet<u128> = {
+            let mut pages: Vec<&str> = out.split('\x0c').collect();
+            if pages.last().is_some_and(|p| py_strip(p).is_empty()) {
+                pages.pop();
+            }
+            pages
+                .iter()
+                .enumerate()
+                .filter(|(_, page)| py_strip(page).chars().count() < 20)
+                .map(|(n, _)| n as u128 + 1)
+                .collect()
+        };
         need.extend(embedded.iter().map(|&(page, _, _)| page));
         if need.len() > pp::OCR_MAX_PAGES as usize {
             return Err(format!(
@@ -288,7 +452,6 @@ impl Ocr {
                 pp::OCR_MAX_PAGES
             ));
         }
-        let mut parts = vec![text.clone()];
         let mut sizes = HashMap::new();
         if let Some(last) = need.last() {
             let last = last.to_string();
@@ -296,10 +459,11 @@ impl Ocr {
                 .run(
                     pdfinfo,
                     &[o("-box"), o("-f"), o("1"), o("-l"), o(&last), s],
-                    None,
+                    Input::Nothing,
+                    listing_cap(),
                 )
                 .await?;
-            sizes = page_sizes(&lossy(info));
+            sizes = page_sizes(&text(info));
         }
         for &n in &need {
             // Rendered at a fixed resolution (never shrunk, which could make small text
@@ -313,9 +477,10 @@ impl Ocr {
                     pp::OCR_DPI
                 ));
             }
-            let out = tmp.0.join(format!("p{n}"));
+            let page = tmp.0.join(format!("p{n}"));
             // The full page (MediaBox), so content outside the CropBox is read too; -W/-H
-            // cap the output at the size just checked (the larger box).
+            // cap the output at the size just checked (the larger box). Both are whole,
+            // positive and at most OCR_MAX_PIXELS here, so `as u64` is exact.
             let (n, dpi, wpx, hpx) = (
                 n.to_string(),
                 pp::OCR_DPI.to_string(),
@@ -340,20 +505,29 @@ impl Ocr {
                 o("-png"),
                 o("-singlefile"),
                 s,
-                out.as_os_str(),
+                page.as_os_str(),
             ];
-            self.run(pdftoppm, &args, None).await?;
-            let png = std::fs::read(out.with_extension("png"))
-                .map_err(|e| format!("pdftoppm could not read an image or PDF: {e}"))?;
-            parts.push(self.image(&png).await?);
+            self.run(pdftoppm, &args, Input::Nothing, listing_cap())
+                .await?;
+            let png = page.with_extension("png");
+            let read = self
+                .image(Image::File(&png), room.less(out.len() + 1))
+                .await?;
+            out.push('\n');
+            out.push_str(&read);
         }
         // Embedded images at their native resolution too, so a high-resolution screenshot
         // is read in full detail rather than as it appears on the page.
         let images = tmp.0.join("images");
         std::fs::create_dir(&images).map_err(|e| format!("PDF text cannot be checked: {e}"))?;
         let prefix = images.join("img");
-        self.run(pdfimages, &[o("-png"), s, prefix.as_os_str()], None)
-            .await?;
+        self.run(
+            pdfimages,
+            &[o("-png"), s, prefix.as_os_str()],
+            Input::Nothing,
+            listing_cap(),
+        )
+        .await?;
         let mut extracted: Vec<PathBuf> = std::fs::read_dir(&images)
             .map_err(|e| format!("pdfimages could not read an image or PDF: {e}"))?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -376,22 +550,25 @@ impl Ocr {
                     "PDF embeds an image ({suffix}) that cannot be checked for secrets"
                 ));
             }
-            let png = std::fs::read(&f)
-                .map_err(|e| format!("pdfimages could not read an image or PDF: {e}"))?;
-            parts.push(self.image(&png).await?);
+            let read = self
+                .image(Image::File(&f), room.less(out.len() + 1))
+                .await?;
+            out.push('\n');
+            out.push_str(&read);
         }
-        Ok(parts.join("\n"))
+        Ok(out)
     }
 
-    /// `OCR._run`: the tool with `args`, `data` on its standard input, its standard output
-    /// returned. It runs under the OCR limits ([`limit_resources`]) and is killed at the
-    /// timeout, when its output passes the limit, and when the request's OCR is dropped
-    /// (the deadline).
+    /// `OCR._run`: the tool with `args`, `input` on its standard input, its standard output
+    /// returned (at most `cap` bytes). It runs under the OCR limits ([`limit_resources`])
+    /// and is killed at the timeout, when its output passes the cap, and when the request's
+    /// OCR is dropped (the deadline), and then waited for, so it writes nothing more.
     async fn run(
         &self,
         program: &Path,
         args: &[&OsStr],
-        data: Option<&[u8]>,
+        input: Input<'_>,
+        cap: Cap,
     ) -> Result<Vec<u8>, Unread> {
         let name = program
             .file_name()
@@ -399,13 +576,20 @@ impl Ocr {
             .unwrap_or_default();
         let failed =
             |why: &dyn std::fmt::Display| format!("{name} could not read an image or PDF: {why}");
+        let asked = Instant::now();
         let _run = self.runs.acquire().await.map_err(|e| failed(&e))?;
+        let waited = asked.elapsed();
         let mut cmd = tokio::process::Command::new(program);
+        let (stdin, data) = match input {
+            Input::Nothing => (Stdio::null(), None),
+            Input::Bytes(data) => (Stdio::piped(), Some(data)),
+            Input::File(path) => (
+                Stdio::from(std::fs::File::open(path).map_err(|e| failed(&e))?),
+                None,
+            ),
+        };
         cmd.args(args)
-            .stdin(match data {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
-            })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -414,10 +598,17 @@ impl Ocr {
         unsafe {
             cmd.pre_exec(limit_resources);
         }
-        let mut child = cmd.spawn().map_err(|e| failed(&e))?;
+        let began = Instant::now();
+        let mut tool = Running {
+            child: cmd.spawn().map_err(|e| failed(&e))?,
+            name: &name,
+            waited,
+            began,
+        };
+        let child = &mut tool.child;
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let limit = self.output_limit;
+        let limit = cap.bytes;
         let ran = tokio::time::timeout(self.timeout, async {
             let write = async move {
                 if let (Some(mut stdin), Some(data)) = (stdin, data) {
@@ -432,6 +623,21 @@ impl Ocr {
             Ok::<_, Overflow>((out, err, child.wait().await))
         })
         .await;
+        let ran_for = began.elapsed();
+        if waited >= SLOW || ran_for >= SLOW || !matches!(ran, Ok(Ok(_))) {
+            log::line(format_args!(
+                "ai-dlp: OCR: {name} waited {:.1} s for a free run (at most {} at once), \
+                 then ran {:.1} s{}",
+                waited.as_secs_f64(),
+                concurrency(),
+                ran_for.as_secs_f64(),
+                match &ran {
+                    Ok(Ok(_)) => "",
+                    Ok(Err(Overflow)) => ": output past its limit, stopped",
+                    Err(_) => ": timed out, stopped",
+                }
+            ));
+        }
         match ran {
             Ok(Ok((out, err, Ok(status)))) => match status.success() {
                 true => Ok(out),
@@ -443,11 +649,13 @@ impl Ocr {
             },
             Ok(Ok((_, _, Err(e)))) => Err(failed(&e)),
             Ok(Err(Overflow)) => {
-                kill(&mut child).await;
-                Err(failed(&format!("output larger than {limit} bytes")))
+                tool.stop().await;
+                Err(cap
+                    .over
+                    .unwrap_or_else(|| failed(&format!("output larger than {limit} bytes"))))
             }
             Err(_) => {
-                kill(&mut child).await;
+                tool.stop().await;
                 Err(format!("{name} timed out reading an image or PDF"))
             }
         }
@@ -458,12 +666,64 @@ fn no_tesseract() -> Unread {
     "tesseract is not installed".into()
 }
 
-fn lossy(bytes: Vec<u8>) -> String {
-    String::from_utf8_lossy(&bytes).into_owned()
+/// A tool's output as text: as it is when it is UTF-8 (no copy), else with U+FFFD for
+/// what is not (`decode("utf-8", "replace")`).
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// A tool wrote more than its output limit.
 struct Overflow;
+
+/// A running tool. Dropped before it was waited for (the request's OCR dropped at its
+/// deadline), it is killed and waited for there and then, without being reaped (tokio's
+/// `kill_on_drop` reaps it), so it writes nothing more in a folder about to be removed.
+struct Running<'a> {
+    child: tokio::process::Child,
+    name: &'a str,
+    waited: Duration,
+    began: Instant,
+}
+
+impl Running<'_> {
+    /// `_kill` and `proc.wait()`: a tool that has just ended is not an error.
+    async fn stop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // None once tokio has reaped it: nothing to do, and the pid may be another's.
+        let Some(pid) = self.child.id() else {
+            return;
+        };
+        log::line(format_args!(
+            "ai-dlp: OCR: {} waited {:.1} s for a free run, then ran {:.1} s: stopped at the \
+             request deadline",
+            self.name,
+            self.waited.as_secs_f64(),
+            self.began.elapsed().as_secs_f64()
+        ));
+        let pid = pid as libc::pid_t;
+        // SAFETY: the child is ours and not yet reaped, so `pid` is still it; waitid with
+        // WNOWAIT only waits for it to end and leaves it to be reaped.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            ) != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        }
+    }
+}
 
 /// All of `pipe`, or `Overflow` once it passes `limit` bytes.
 async fn read_capped(
@@ -503,12 +763,6 @@ async fn read_kept(pipe: Option<impl AsyncRead + Unpin>, keep: usize) -> Vec<u8>
     }
 }
 
-/// `_kill` and `proc.wait()`: a tool that has just ended is not an error.
-async fn kill(child: &mut tokio::process::Child) {
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-}
-
 /// `_limit_resources`, in the tool's process between fork and exec: its address space at
 /// most `OCR_MEMORY`, and no file it writes over `OCR_FILE_SIZE`. Only setrlimit, which is
 /// async-signal-safe; on failure the tool does not run.
@@ -530,15 +784,14 @@ fn limit_resources() -> std::io::Result<()> {
 }
 
 /// `tempfile.TemporaryDirectory(prefix="ai-dlp-ocr-")`: a new folder of the process's own
-/// (0700, made where nothing was: an existing name is never reused), removed with all it
-/// holds when dropped.
+/// in `base` (0700, made where nothing was: an existing name is never reused), removed
+/// with all it holds when dropped.
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> std::io::Result<TempDir> {
+    fn new(base: &Path) -> std::io::Result<TempDir> {
         use std::os::unix::fs::DirBuilderExt;
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
         let mut tries = 0;
         loop {
             let nanos = std::time::SystemTime::now()
@@ -744,6 +997,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("ocr-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::create_dir_all(dir.join("tmp")).unwrap();
             std::fs::write(dir.join("runs"), "").unwrap();
             Scratch { dir }
         }
@@ -772,7 +1026,20 @@ mod tests {
         }
 
         fn ocr(&self) -> Ocr {
-            Ocr::new(self.tools())
+            Ocr::new(self.tools()).in_folder(self.tmp())
+        }
+
+        /// Where this scratch's OCR makes its PDF folders.
+        fn tmp(&self) -> PathBuf {
+            self.dir.join("tmp")
+        }
+
+        /// The PDF folders left behind (none, ever).
+        fn left(&self) -> Vec<String> {
+            std::fs::read_dir(self.tmp())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
         }
 
         /// The runs logged, the scratch paths written as their last component.
@@ -831,19 +1098,12 @@ mod tests {
             .collect()
     }
 
-    /// Whether process `pid` is gone, or only waits to be reaped: polled up to 5 s.
+    /// Whether process `pid` is gone, reaped too (no zombie): polled up to 5 s.
     fn ended(pid: &str) -> bool {
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Err(_) => return true,
-                Ok(stat)
-                    if stat
-                        .rsplit_once(')')
-                        .is_some_and(|(_, s)| s.trim_start().starts_with('Z')) =>
-                {
-                    return true;
-                }
                 Ok(_) if Instant::now() > until => return false,
                 Ok(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -913,10 +1173,16 @@ mod tests {
         assert_eq!(tools.pdfinfo, Some(s.dir.join("bin").join("pdfinfo")));
         assert_eq!(tools.pdftotext, None);
         assert!(s.ocr().available());
-        // The test helper gives no PATH: no tools.
-        let vars = crate::test_support::vars(&s.dir, &[]);
+        // PATH empty: no tools; unset: the system's default path.
+        let vars = crate::test_support::vars(&s.dir, &[("PATH", Some(String::new()))]);
         let config = crate::Config::from_vars(s.dir.clone(), vars).unwrap();
         assert_eq!(config.ocr_tools, OcrTools::default());
+        let vars = crate::test_support::vars(&s.dir, &[]);
+        let config = crate::Config::from_vars(s.dir.clone(), vars).unwrap();
+        assert_eq!(
+            config.ocr_tools,
+            OcrTools::find(Some("/bin:/usr/bin".into()))
+        );
     }
 
     /// An image whose header claims more than `OCR_MAX_PIXELS` is not given to tesseract.
@@ -924,7 +1190,7 @@ mod tests {
     async fn image_over_the_pixel_limit_is_not_read() {
         let s = Scratch::new("pixels");
         s.tool("tesseract", "cat >/dev/null; echo text");
-        let (media, got) = s.ocr().media(&[png(7000, 7000, 1)]).await;
+        let (media, got) = s.ocr().media_all(&[png(7000, 7000, 1)]).await;
         assert!(media.is_empty());
         assert_eq!(
             notes(&got),
@@ -934,7 +1200,7 @@ mod tests {
         );
         assert!(s.runs().is_empty(), "tesseract ran: {:?}", s.runs());
         // At the limit it is read.
-        let (media, got) = s.ocr().media(&[png(8000, 5000, 2)]).await;
+        let (media, got) = s.ocr().media_all(&[png(8000, 5000, 2)]).await;
         assert_eq!(texts(&media), ["text\n"]);
         assert!(got.is_empty());
     }
@@ -945,14 +1211,10 @@ mod tests {
         let s = Scratch::new("hang");
         let pid = s.path("pid");
         s.tool("tesseract", &format!("echo $$ > '{pid}'\nexec sleep 30"));
-        let ocr = Ocr::with_limits(
-            s.tools(),
-            Duration::from_secs(1),
-            Duration::from_secs(60),
-            1 << 20,
-        );
+        let ocr = Ocr::with_limits(s.tools(), Duration::from_secs(1), Duration::from_secs(60))
+            .in_folder(s.tmp());
         let started = Instant::now();
-        let (media, got) = ocr.media(&[png(10, 10, 1), png(10, 10, 2)]).await;
+        let (media, got) = ocr.media_all(&[png(10, 10, 1), png(10, 10, 2)]).await;
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -974,14 +1236,10 @@ mod tests {
         let s = Scratch::new("deadline");
         let pid = s.path("pid");
         s.tool("tesseract", &format!("echo $$ > '{pid}'\nexec sleep 30"));
-        let ocr = Ocr::with_limits(
-            s.tools(),
-            Duration::from_secs(60),
-            Duration::from_secs(1),
-            1 << 20,
-        );
+        let ocr = Ocr::with_limits(s.tools(), Duration::from_secs(60), Duration::from_secs(1))
+            .in_folder(s.tmp());
         let started = Instant::now();
-        let (media, got) = ocr.media(&[png(10, 10, 1), png(10, 10, 2)]).await;
+        let (media, got) = ocr.media_all(&[png(10, 10, 1), png(10, 10, 2)]).await;
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -1009,7 +1267,7 @@ mod tests {
             .tool("pdfimages", "printf 'page num\\n----\\n'")
             .tool("pdfinfo", "")
             .tool("pdftoppm", "");
-        let (media, got) = s.ocr().media(&[b"%PDF-1.7 many pages".to_vec()]).await;
+        let (media, got) = s.ocr().media_all(&[b"%PDF-1.7 many pages".to_vec()]).await;
         assert!(media.is_empty());
         assert_eq!(
             notes(&got),
@@ -1022,6 +1280,7 @@ mod tests {
             s.runs(),
             ["pdftotext -layout in.pdf -", "pdfimages -list in.pdf"]
         );
+        assert!(s.left().is_empty(), "left behind: {:?}", s.left());
     }
 
     /// A PDF within the limits: the tools 0.6.0 runs, with its arguments, in its order.
@@ -1043,7 +1302,7 @@ mod tests {
                 "pdftoppm",
                 "for a; do last=$a; done; printf x > \"$last.png\"",
             );
-        let (media, got) = s.ocr().media(&[b"%PDF-1.7 one page".to_vec()]).await;
+        let (media, got) = s.ocr().media_all(&[b"%PDF-1.7 one page".to_vec()]).await;
         assert!(got.is_empty(), "{:?}", notes(&got));
         assert_eq!(texts(&media), ["short\u{c}\nseen\n\nseen\n"]);
         assert_eq!(
@@ -1067,7 +1326,7 @@ mod tests {
         let s = Scratch::new("items");
         s.tool("tesseract", "cat >/dev/null; echo text");
         let media: Vec<Vec<u8>> = (0..22).map(|n| png(10, 10, n)).collect();
-        let (read, got) = s.ocr().media(&media).await;
+        let (read, got) = s.ocr().media_all(&media).await;
         assert_eq!(read.len(), 20);
         assert_eq!(
             notes(&got),
@@ -1087,10 +1346,13 @@ mod tests {
         let s = Scratch::new("missing");
         let ocr = s.ocr();
         assert!(!ocr.available());
-        let (media, got) = ocr.media(&[png(10, 10, 1), b"%PDF-1.4".to_vec()]).await;
+        let (media, got) = ocr.media_all(&[png(10, 10, 1), b"%PDF-1.4".to_vec()]).await;
         assert!(media.is_empty() && got.is_empty());
         s.tool("tesseract", "cat >/dev/null; echo text");
-        let (media, got) = s.ocr().media(&[png(10, 10, 1), b"%PDF-1.4".to_vec()]).await;
+        let (media, got) = s
+            .ocr()
+            .media_all(&[png(10, 10, 1), b"%PDF-1.4".to_vec()])
+            .await;
         assert_eq!(texts(&media), ["text\n"]);
         assert_eq!(
             notes(&got),
@@ -1108,9 +1370,11 @@ mod tests {
         s.tool("tesseract", "cat >/dev/null; echo text");
         let ocr = s.ocr();
         let (one, two) = (png(10, 10, 1), png(10, 10, 2));
-        let (first, _) = ocr.media(std::slice::from_ref(&one)).await;
+        let (first, _) = ocr.media_all(std::slice::from_ref(&one)).await;
         assert_eq!(s.runs().len(), 1);
-        let (again, got) = ocr.media(&[two.clone(), one.clone(), one.clone()]).await;
+        let (again, got) = ocr
+            .media_all(&[two.clone(), one.clone(), one.clone()])
+            .await;
         assert!(got.is_empty());
         assert_eq!(s.runs().len(), 2, "only the new image was read");
         assert_eq!(again[0], first[0], "the cached one first");
@@ -1129,7 +1393,7 @@ mod tests {
                 "x".repeat(300)
             ),
         );
-        let (media, got) = s.ocr().media(&[png(10, 10, 1)]).await;
+        let (media, got) = s.ocr().media_all(&[png(10, 10, 1)]).await;
         assert!(media.is_empty());
         let got = notes(&got);
         let expected = format!(
@@ -1149,21 +1413,17 @@ mod tests {
             "tesseract",
             &format!("echo $$ > '{pid}'\ncat >/dev/null; exec yes"),
         );
-        let ocr = Ocr::with_limits(
-            s.tools(),
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-            1 << 20,
-        );
+        let ocr = Ocr::with_limits(s.tools(), Duration::from_secs(30), Duration::from_secs(60))
+            .in_folder(s.tmp());
         let started = Instant::now();
-        let (media, got) = ocr.media(&[png(10, 10, 1)]).await;
+        let (media, got) = ocr.media_all(&[png(10, 10, 1)]).await;
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(media.is_empty());
         assert_eq!(
             notes(&got),
             [
                 "image/PDF sent without OCR: tesseract could not read an image or PDF: output \
-              larger than 1048576 bytes"
+              larger than 8388608 bytes"
             ]
         );
         let pid = std::fs::read_to_string(&pid).unwrap();
@@ -1176,7 +1436,7 @@ mod tests {
     async fn tools_run_under_the_resource_limits() {
         let s = Scratch::new("limits");
         s.tool("tesseract", "cat >/dev/null; cat /proc/self/limits");
-        let (media, _) = s.ocr().media(&[png(10, 10, 1)]).await;
+        let (media, _) = s.ocr().media_all(&[png(10, 10, 1)]).await;
         let limits = texts(&media).remove(0);
         let line = |name: &str| {
             limits
@@ -1249,7 +1509,7 @@ mod tests {
         );
         let ocr = Ocr::new(tools);
         let (media, got) = ocr
-            .media(&[std::fs::read(&png).unwrap(), std::fs::read(&pdf).unwrap()])
+            .media_all(&[std::fs::read(&png).unwrap(), std::fs::read(&pdf).unwrap()])
             .await;
         assert!(got.is_empty(), "{:?}", notes(&got));
         let read = texts(&media);
@@ -1282,7 +1542,7 @@ mod tests {
         let ocr = Ocr::new(tools);
         let started = Instant::now();
         let (media, got) = ocr
-            .media(&[std::fs::read(&pages).unwrap(), std::fs::read(&big).unwrap()])
+            .media_all(&[std::fs::read(&pages).unwrap(), std::fs::read(&big).unwrap()])
             .await;
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(media.is_empty(), "{:?}", texts(&media));
@@ -1295,5 +1555,114 @@ mod tests {
                  200 dpi",
             ]
         );
+    }
+    /// The request's OCR text is at most its limit: a file whose text would pass it is
+    /// noted (its tool stopped at what was left), and tesseract's output alone is at most
+    /// 8 MiB.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_text_is_capped() {
+        let s = Scratch::new("textcap");
+        s.tool(
+            "tesseract",
+            "cat >/dev/null; head -c 716800 /dev/zero | tr '\\0' a",
+        );
+        let ocr = s.ocr();
+        let read = ocr
+            .media(&[png(10, 10, 1), png(10, 10, 2)], 1 << 20, ocr.deadline())
+            .await;
+        assert_eq!(read.media_text.len(), 1);
+        assert_eq!(read.media_text[0].1.len(), 716800);
+        assert_eq!(
+            notes(&read.notes),
+            [
+                "image/PDF sent without OCR: the request's OCR text passed 1 MiB (the decoding \
+              limit)"
+            ]
+        );
+        // The cached text counts too.
+        let read = ocr.media(&[png(10, 10, 1)], 1000, ocr.deadline()).await;
+        assert!(read.media_text.is_empty());
+        assert_eq!(read.notes.len(), 1);
+    }
+
+    /// pdftotext's output is read up to what is left of the request's limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pdftotext_output_is_capped() {
+        let s = Scratch::new("pdfcap");
+        let pid = s.path("pid");
+        s.tool("tesseract", "cat >/dev/null; echo text")
+            .tool(
+                "pdftotext",
+                &format!("echo $$ > '{pid}'\nexec head -c 3000000 /dev/zero"),
+            )
+            .tool("pdfimages", "printf 'page num\\n----\\n'")
+            .tool("pdfinfo", "")
+            .tool("pdftoppm", "");
+        let ocr = s.ocr();
+        let read = ocr
+            .media(&[b"%PDF-1.7 big text".to_vec()], 1 << 20, ocr.deadline())
+            .await;
+        assert!(read.media_text.is_empty());
+        assert_eq!(
+            notes(&read.notes),
+            [
+                "image/PDF sent without OCR: the request's OCR text passed 1 MiB (the decoding \
+              limit)"
+            ]
+        );
+        assert_eq!(s.runs(), ["pdftotext -layout in.pdf -"]);
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        assert!(ended(pid.trim()), "the tool still runs");
+        assert!(s.left().is_empty(), "left behind: {:?}", s.left());
+    }
+
+    /// A tool that writes a lot before it reads its input does not deadlock with the
+    /// writing of a large image to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_pipe_deadlock() {
+        let s = Scratch::new("pipes");
+        s.tool(
+            "tesseract",
+            "head -c 1048576 /dev/zero | tr '\\0' a; cat >/dev/null; echo",
+        );
+        let mut big = png(10, 10, 1);
+        big.resize(24_000_000, 0);
+        let started = Instant::now();
+        let (media, got) = s.ocr().media_all(&[big]).await;
+        assert!(got.is_empty(), "{:?}", notes(&got));
+        assert_eq!(media[0].1.len(), 1048577);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// The PDF's folder is removed after the request deadline and after a tool timeout,
+    /// even while the tool was writing into it: the tool is stopped and waited for first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_folder_is_left_behind() {
+        let s = Scratch::new("folders");
+        // Files written into the PDF's folder until it is killed.
+        s.tool(
+            "pdftotext",
+            "d=$(dirname \"$2\"); i=0\nwhile :; do : > \"$d/f$i\"; i=$((i+1)); sleep 0.01; done",
+        )
+        .tool("tesseract", "cat >/dev/null; echo text")
+        .tool("pdfimages", "")
+        .tool("pdfinfo", "")
+        .tool("pdftoppm", "");
+        let deadline = Ocr::with_limits(s.tools(), Duration::from_secs(60), Duration::from_secs(1))
+            .in_folder(s.tmp());
+        let (_, got) = deadline.media_all(&[b"%PDF-1.7 a".to_vec()]).await;
+        assert_eq!(
+            notes(&got),
+            ["OCR stopped after 1 s; remaining images/PDFs sent without OCR"]
+        );
+        assert!(s.left().is_empty(), "left behind: {:?}", s.left());
+        let timeout = Ocr::with_limits(s.tools(), Duration::from_secs(1), Duration::from_secs(60))
+            .in_folder(s.tmp());
+        let (_, got) = timeout.media_all(&[b"%PDF-1.7 b".to_vec()]).await;
+        assert_eq!(
+            notes(&got),
+            ["image/PDF sent without OCR: pdftotext timed out reading an image or PDF"]
+        );
+        assert!(s.left().is_empty(), "left behind: {:?}", s.left());
     }
 }

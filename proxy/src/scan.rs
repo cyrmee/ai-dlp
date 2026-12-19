@@ -23,6 +23,10 @@
 //!   whose scans, or last resorts, no longer end.
 //! - **Decoding limit.** A content-encoded body is decoded to at most
 //!   [`decode_limit`] bytes; past that it is replaced by the removal note.
+//! - **OCR** ([`crate::ocr`]). With tesseract installed, a first pass under the request's
+//!   admission finds its images and PDFs (`media_of`, or for a declined body
+//!   [`lastresort::media_blobs`]); the admission is given back while they are read on the
+//!   runtime, and the scan is admitted again for the body and the OCR text together.
 //!
 //! Every path records the request's event with a note saying what was done.
 
@@ -187,10 +191,49 @@ type Scanned = (Outcome, Option<Record>);
 #[derive(Clone, Debug)]
 enum Route {
     /// By the engine (and the declined and last-resort paths when it does not); with the
-    /// crash guard's flag that says the scan waits in the engine's queue.
-    Engine(Option<Arc<AtomicBool>>),
+    /// crash guard's flag that says the scan waits in the engine's queue, and what OCR read
+    /// of its images and PDFs before ([`Scanner::read_media`]).
+    Engine(Option<Arc<AtomicBool>>, Arc<OcrRead>),
     /// By the last resort only, for this reason.
     LastResort(Why),
+}
+
+/// What OCR read of a request's images and PDFs before its scan, handed to the scan once:
+/// to the engine (`media_text`, `ocr_notes`), or, for a body the engine declined, to the
+/// declined path with the files found in its readable forms.
+#[derive(Default)]
+pub(crate) struct OcrRead {
+    /// What OCR read, and for a declined body the files found in its readable forms
+    /// ([`lastresort::media_blobs`]); taken by whichever path uses it.
+    handoff: Mutex<Option<(crate::ocr::Read, Vec<lastresort::Blob>)>>,
+    /// The body was declined when its images and PDFs were looked for.
+    declined: bool,
+}
+
+impl std::fmt::Debug for OcrRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OcrRead")
+    }
+}
+
+impl OcrRead {
+    fn take(&self) -> Option<(crate::ocr::Read, Vec<lastresort::Blob>)> {
+        self.handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+/// What the first pass found in a body (crate::ocr).
+enum Found {
+    /// Nothing to read (no image or PDF, no OCR, or the body cannot be read here: its scan
+    /// will say so).
+    Nothing,
+    /// The images and PDFs `media_of` found.
+    Media(Vec<Vec<u8>>),
+    /// The body is declined: the images and PDFs in its readable forms.
+    Declined(Vec<lastresort::Blob>),
 }
 
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
@@ -565,18 +608,30 @@ impl Scanner {
             }
         };
         let finished_before = self.gate.finished();
+        // `WORKER_TIMEOUT` bounds the request's time admitted: the first pass, its OCR and
+        // its scan, as 0.6.0's bounds `media_of`, OCR and the scan together (waiting for
+        // admission again after OCR, holding no thread, is not counted).
+        let mut spent = Duration::ZERO;
+        let (permit, ocr) = match self.ocr.available() {
+            false => (permit, Arc::new(OcrRead::default())),
+            true => match self.media_first(&req, permit, &mut spent).await {
+                Ok(done) => done,
+                Err(why) => return self.last_resort(req, why).await,
+            },
+        };
         // Whoever takes it first records the event: the scan, or the last resort that
         // stands in for it here.
         let claim = Arc::new(AtomicBool::new(false));
         let (this, task_req, task_claim) = (self.clone(), req.clone(), claim.clone());
         let mut task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            this.inspect_blocking(&task_req, &task_claim)
+            this.inspect_blocking(&task_req, &task_claim, ocr)
         });
         // The deadline, or the watchdog declaring the engine hung (a scan still waiting in
         // the engine's own queue is answered then too).
+        let left = self.worker_timeout.saturating_sub(spent);
         let ended = tokio::select! {
-            ended = tokio::time::timeout(self.worker_timeout, &mut task) => ended.ok(),
+            ended = tokio::time::timeout(left, &mut task) => ended.ok(),
             () = self.gate.wait_hung() => None,
         };
         match ended {
@@ -614,6 +669,145 @@ impl Scanner {
                 };
                 self.last_resort(req, why).await
             }
+        }
+    }
+
+    /// The first pass, for OCR (0.6.0's `media_of`, then `ocr_media`): under the request's
+    /// admission, on a blocking thread, the images and PDFs of its decoded body
+    /// ([`Scanner::find_media`]); then, the admission given back, OCR on the runtime
+    /// ([`crate::ocr::Ocr::media`]), at most `OCR_REQUEST_DEADLINE` and no longer than the
+    /// request's deadline allows; then admission again, charged for the body and the OCR
+    /// text, for the scan. With nothing to read, the first admission goes on to the scan.
+    /// `spent` gains the time admitted so far. Err: the request's deadline passed, or the
+    /// engine was declared hung, before the scan could start (the reason for the last
+    /// resort).
+    async fn media_first(
+        self: &Arc<Self>,
+        req: &Inspected,
+        permit: crate::admission::Permit,
+        spent: &mut Duration,
+    ) -> Result<(crate::admission::Permit, Arc<OcrRead>), Why> {
+        let finished_before = self.gate.finished();
+        let began = std::time::Instant::now();
+        let (this, task_req) = (self.clone(), req.clone());
+        let mut task = tokio::task::spawn_blocking(move || {
+            let found = catch_unwind(AssertUnwindSafe(|| this.find_media(&task_req)))
+                .unwrap_or(Found::Nothing);
+            (permit, found)
+        });
+        let ended = tokio::select! {
+            ended = tokio::time::timeout(self.worker_timeout, &mut task) => ended.ok(),
+            () = self.gate.wait_hung() => None,
+        };
+        *spent += began.elapsed();
+        let secs = self.worker_timeout.as_secs();
+        let (permit, found) = match ended {
+            Some(Ok(done)) => done,
+            // Cannot happen (caught above); the scan goes on without OCR.
+            Some(Err(_)) => (self.admit_again(req.raw.len()).await?, Found::Nothing),
+            None => {
+                let busy = !self.gate.hung() && self.gate.finished() > finished_before;
+                log::line(format_args!(
+                    "ai-dlp: {}: the Rust scan engine did not answer in {secs} s{}; this \
+                     request is redacted with the built-in rules",
+                    req.place,
+                    match busy {
+                        true => " while busy",
+                        false => "",
+                    }
+                ));
+                return Err(match busy {
+                    true => Why::busy(secs),
+                    false => Why::hung(secs),
+                });
+            }
+        };
+        let (media, blobs, declined) = match found {
+            Found::Nothing => return Ok((permit, Arc::new(OcrRead::default()))),
+            Found::Media(media) => (media, Vec::new(), false),
+            Found::Declined(mut blobs) => {
+                let media = blobs
+                    .iter_mut()
+                    .map(|b| std::mem::take(&mut b.raw))
+                    .collect();
+                (media, blobs, true)
+            }
+        };
+        // Neither a thread nor admission is held while the tools run.
+        drop(permit);
+        let text_limit = decode_limit(self.inputs.limits().1);
+        let deadline = self
+            .ocr
+            .deadline()
+            .min(self.worker_timeout.saturating_sub(*spent));
+        let began = std::time::Instant::now();
+        let read = self.ocr.media(&media, text_limit, deadline).await;
+        drop(media);
+        *spent += began.elapsed();
+        let permit = self
+            .admit_again(req.raw.len().saturating_add(read.len()))
+            .await?;
+        Ok((
+            permit,
+            Arc::new(OcrRead {
+                handoff: Mutex::new(Some((read, blobs))),
+                declined,
+            }),
+        ))
+    }
+
+    /// Admission for the scan after OCR, charged `len` bytes; Err when the engine was
+    /// declared hung meanwhile.
+    async fn admit_again(&self, len: usize) -> Result<crate::admission::Permit, Why> {
+        self.gate
+            .acquire(len)
+            .await
+            .map_err(|Hung| Why::hung(self.worker_timeout.as_secs()))
+    }
+
+    /// The images and PDFs of a request's decoded body, as the engine finds them
+    /// (`media_of`), or for a body it declines, in its readable forms. Under the crash
+    /// guard, as the scan (a body the guard remembers gets no OCR: its scan is the last
+    /// resort).
+    fn find_media(&self, req: &Inspected) -> Found {
+        let Some(engine) = &self.engine else {
+            return Found::Nothing;
+        };
+        let fingerprint = self.guard.fingerprint(&req.raw);
+        if !matches!(self.guard.status(&fingerprint), Status::Fresh) {
+            return Found::Nothing;
+        }
+        let entry = self.guard.enter(fingerprint);
+        let limit = decode_limit(self.apply_limits(self.inputs.limits()).1);
+        let encoding = match &req.content_encoding {
+            None => Encoding::Codings(Codings::default()),
+            Some(value) => encoding::classify(value),
+        };
+        let content = match &encoding {
+            Encoding::Codings(c) => c.decode(&req.raw, limit).ok(),
+            Encoding::Codec(c) => c.decode(&req.raw, limit).ok().map(Bytes::from),
+            Encoding::Unknown | Encoding::Unsupported(_) => None,
+        };
+        let Some(content) = content else {
+            return Found::Nothing;
+        };
+        let queued = entry.engine_queue();
+        queued.store(true, Ordering::SeqCst);
+        let started = queued.clone();
+        let media = engine.media_of_started(
+            Arc::new(content.clone()),
+            req.content_type.clone(),
+            move || started.store(false, Ordering::SeqCst),
+        );
+        queued.store(false, Ordering::SeqCst);
+        match media {
+            Ok(media) if media.is_empty() => Found::Nothing,
+            Ok(media) => Found::Media(media),
+            Err(ScanError::Declined(_)) => match lastresort::media_blobs(&content) {
+                Ok(blobs) if !blobs.is_empty() => Found::Declined(blobs),
+                _ => Found::Nothing,
+            },
+            Err(_) => Found::Nothing,
         }
     }
 
@@ -809,7 +1003,7 @@ impl Scanner {
 
     /// The crash guard, then the scan: a body a scan died on before gets the last resort,
     /// and one whose last resort died too gets the removal note, nothing scanned.
-    fn inspect_blocking(&self, req: &Inspected, claim: &AtomicBool) -> Outcome {
+    fn inspect_blocking(&self, req: &Inspected, claim: &AtomicBool, ocr: Arc<OcrRead>) -> Outcome {
         let fingerprint = self.guard.fingerprint(&req.raw);
         match self.guard.status(&fingerprint) {
             Status::Doomed => self.doomed(req, claim),
@@ -824,7 +1018,7 @@ impl Scanner {
             }
             Status::Fresh => {
                 let entry = self.guard.enter(fingerprint);
-                self.scan_blocking(req, &Route::Engine(Some(entry.engine_queue())), claim)
+                self.scan_blocking(req, &Route::Engine(Some(entry.engine_queue()), ocr), claim)
             }
         }
     }
@@ -846,7 +1040,7 @@ impl Scanner {
                     size: 0,
                     counts,
                     notes: match route {
-                        Route::Engine(_) => Why::failed("panic").removed(),
+                        Route::Engine(..) => Why::failed("panic").removed(),
                         Route::LastResort(why) => why.removed(),
                     },
                     test: req.echo,
@@ -1213,7 +1407,7 @@ impl Scanner {
         #[cfg(not(feature = "test-harness"))]
         let _ = route;
         #[cfg(feature = "test-harness")]
-        if let Route::Engine(_) = route
+        if let Route::Engine(..) = route
             && let Err(e) = raw_fault(req.fault)
         {
             return self.raw_scan_failed(req, &e);
@@ -1265,12 +1459,12 @@ impl Scanner {
             last_resort_fault(req.fault);
             return self.last_resort_reply(&content, why, req);
         }
-        let queued = match route {
-            Route::Engine(queued) => queued.clone(),
-            Route::LastResort(_) => None,
+        let (queued, ocr) = match route {
+            Route::Engine(queued, ocr) => (queued.clone(), ocr.clone()),
+            Route::LastResort(_) => (None, Arc::new(OcrRead::default())),
         };
         let tried = catch_unwind(AssertUnwindSafe(|| {
-            self.redact_blocking(content.clone(), req, queued)
+            self.redact_blocking(content.clone(), req, queued, &ocr)
         }));
         // What the request held is remembered for its account (0.6.0's request() calls
         // `_remember` after `_scan`); the last resort finds nothing to remember, as 0.6.0's
@@ -1282,7 +1476,7 @@ impl Scanner {
         match tried {
             Ok(Ok(reply)) => remembered(reply),
             Ok(Err(ScanError::Declined(reason))) => {
-                remembered(self.declined(&content, &reason, req.uid))
+                remembered(self.declined(&content, &reason, req.uid, &ocr))
             }
             Ok(Err(ScanError::Failed(message))) => {
                 let kind = match message.starts_with("engine panic") {
@@ -1376,7 +1570,7 @@ impl Scanner {
 
     /// A body the engine declines: every readable view scanned with all the rules
     /// ([`lastresort::every_view`]), with a note naming the case.
-    fn declined(&self, content: &[u8], reason: &str, uid: Option<u32>) -> Redacted {
+    fn declined(&self, content: &[u8], reason: &str, uid: Option<u32>, ocr: &OcrRead) -> Redacted {
         let reason = short(reason);
         log::line(format_args!(
             "ai-dlp: the Rust scan engine declined a request ({reason}); scanning every \
@@ -1386,6 +1580,7 @@ impl Scanner {
         let learned = self.learned_for(uid, &input.pii_enabled);
         let labels = Labels::new(input.labels.iter().cloned());
         let key = self.marker_key();
+        let (media, ocr_notes) = self.declined_media(content, ocr);
         let settings = lastresort::Settings {
             known: &input.known,
             learned: &learned,
@@ -1397,6 +1592,7 @@ impl Scanner {
             config_stamp: &input.config_stamp,
             key: &key,
             labels: &labels,
+            media: &media,
         };
         let swept = catch_unwind(AssertUnwindSafe(|| {
             lastresort::every_view(content, &settings)
@@ -1446,19 +1642,58 @@ impl Scanner {
         };
         let labels: Vec<String> = labels.snapshot().into_iter().collect();
         self.inputs.add_labels(&labels);
+        let mut reply = reply;
+        for note in ocr_notes {
+            if !reply.notes.contains(&note) {
+                reply.notes.push(note);
+            }
+        }
         Redacted { labels, ..reply }
+    }
+
+    /// The images and PDFs of a declined body with their OCR text, for the declined path,
+    /// and the notes of their OCR: those the first pass found in its readable forms and
+    /// read; or, for a body only its scan declined, those found now whose text OCR has
+    /// cached (no tool runs here).
+    fn declined_media(
+        &self,
+        content: &[u8],
+        ocr: &OcrRead,
+    ) -> (Vec<lastresort::BlobText>, Vec<Vec<u8>>) {
+        let (read, blobs) = match ocr.declined {
+            true => ocr.take().unwrap_or_default(),
+            false if self.ocr.available() => (
+                crate::ocr::Read::default(),
+                lastresort::media_blobs(content).unwrap_or_default(),
+            ),
+            false => return Default::default(),
+        };
+        let mut texts: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            read.media_text.into_iter().collect();
+        let media = blobs
+            .into_iter()
+            .filter_map(|blob| {
+                let text = texts
+                    .remove(&blob.digest[..])
+                    .or_else(|| self.ocr.cached_text(&blob.digest))?;
+                Some((blob, text))
+            })
+            .collect();
+        (media, read.notes)
     }
 
     /// `redact()` of a decoded body, as 0.6.0's `RustEngine.redact`: the listed values, the
     /// account's learned values ([`Scanner::learned_for`]), the allow list, the
     /// personal-data settings, the text of its images and PDFs and the notes of their OCR
-    /// ([`Scanner::ocr_media`]), the gitleaks rules and the marker labels. The labels in the
+    /// (read before, [`Scanner::media_first`]), the gitleaks rules and the marker labels;
+    /// admitted to the engine by the body and the OCR text together. The labels in the
     /// reply are kept.
     fn redact_blocking(
         &self,
         body: Bytes,
         req: &Inspected,
         queued: Option<Arc<AtomicBool>>,
+        ocr: &OcrRead,
     ) -> Result<Redacted, ScanError> {
         #[cfg(feature = "test-harness")]
         act_out(req.fault)?;
@@ -1471,8 +1706,12 @@ impl Scanner {
         self.apply_limits(input.limits);
         // The body is shared with the engine, not copied (ruling R-4b).
         let body: aidlp_scan::redact::Body = Arc::new(body);
-        let (media_text, ocr_notes) =
-            self.ocr_media(engine, &body, &req.content_type, queued.as_ref())?;
+        // Moved into the job, not copied; a body found declined keeps them for the declined
+        // path.
+        let read = match ocr.declined {
+            false => ocr.take().map(|(read, _)| read).unwrap_or_default(),
+            true => crate::ocr::Read::default(),
+        };
         // Waiting in the engine's queue until the engine starts the scan (crate::guard).
         if let Some(queued) = &queued {
             queued.store(true, Ordering::SeqCst);
@@ -1492,7 +1731,7 @@ impl Scanner {
                 hang();
             }
         };
-        let reply = engine.redact_job_started(
+        let reply = engine.redact_job_admitted(
             Job {
                 body,
                 content_type: req.content_type.clone(),
@@ -1501,8 +1740,8 @@ impl Scanner {
                 allow: input.allow,
                 pii_enabled: input.pii_enabled,
                 email_allow: input.email_allow,
-                media_text,
-                ocr_notes,
+                media_text: read.media_text,
+                ocr_notes: read.notes,
                 gitleaks_config: input.gitleaks_config,
                 config_stamp: input.config_stamp,
                 labels: input.labels,
@@ -1511,50 +1750,6 @@ impl Scanner {
         )?;
         self.inputs.add_labels(&reply.labels);
         Ok(reply)
-    }
-
-    /// 0.6.0's first pass (`RustEngine.redact`): the images and PDFs the engine finds in the
-    /// body (`media_of`), read by OCR ([`crate::ocr::Ocr::media`]) before the scan, on this
-    /// blocking thread (the tools' processes and timers are driven by the runtime); their
-    /// text by digest and the notes of the OCR. Nothing when tesseract is not installed, as
-    /// 0.6.0. A body `media_of` declines is declined by the scan too. While the parse
-    /// waits in the engine's queue, `queued` says so (crate::guard), as for the scan.
-    fn ocr_media(
-        &self,
-        engine: &Engine,
-        body: &aidlp_scan::redact::Body,
-        content_type: &[u8],
-        queued: Option<&Arc<AtomicBool>>,
-    ) -> Result<(crate::ocr::MediaText, Vec<Vec<u8>>), ScanError> {
-        if !self.ocr.available() {
-            return Ok(Default::default());
-        }
-        if let Some(queued) = queued {
-            queued.store(true, Ordering::SeqCst);
-        }
-        let started = queued.cloned();
-        let media = engine.media_of_started(body.clone(), content_type.to_vec(), move || {
-            if let Some(queued) = started {
-                queued.store(false, Ordering::SeqCst);
-            }
-        });
-        if let Some(queued) = queued {
-            queued.store(false, Ordering::SeqCst);
-        }
-        let media = media?;
-        if media.is_empty() {
-            return Ok(Default::default());
-        }
-        let read = self.ocr.media(&media);
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => Ok(handle.block_on(read)),
-            // Outside the runtime (a test): a runtime of its own for this OCR.
-            Err(_) => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map(|rt| rt.block_on(read))
-                .map_err(|e| ScanError::Failed(format!("OCR could not start: {e}"))),
-        }
     }
 
     /// New limits from options.conf, from the next scan on (only when they changed): the
@@ -2142,17 +2337,28 @@ mod tests {
         script: &str,
         timeout: Duration,
     ) -> (Arc<Scanner>, std::path::PathBuf) {
+        scanner_with_tools(name, &[("tesseract", script)], timeout, "")
+    }
+
+    /// A scanner whose OCR runs fake tools (name, sh script), with `options` as its
+    /// options.conf.
+    fn scanner_with_tools(
+        name: &str,
+        tools: &[(&str, &str)],
+        timeout: Duration,
+        options: &str,
+    ) -> (Arc<Scanner>, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("tesseract"), format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(
-            bin.join("tesseract"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::write(dir.join("options.conf"), options).unwrap();
+        for (tool, script) in tools {
+            std::fs::write(bin.join(tool), format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
         let path = bin.into_os_string().into_string().unwrap();
         let vars = crate::test_support::vars(&dir, &[("PATH", Some(path))]);
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
@@ -2161,7 +2367,6 @@ mod tests {
             config.ocr_tools.clone(),
             timeout,
             Duration::from_secs(60),
-            1 << 20,
         );
         (Arc::new(scanner), dir)
     }
@@ -2253,6 +2458,80 @@ mod tests {
             !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
             "the tool still runs"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// OCR holds no admission: while a PDF's tools run, a text-only request is scanned at
+    /// once, though the engine admits one scan at a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_ocr_does_not_hold_up_other_requests() {
+        let (scanner, dir) = scanner_with_tools(
+            "ocr-slow",
+            &[
+                ("tesseract", "cat >/dev/null; echo text"),
+                ("pdftotext", "exec sleep 4"),
+                ("pdfimages", "printf 'page num\\n----\\n'"),
+                ("pdfinfo", ""),
+                ("pdftoppm", ""),
+            ],
+            Duration::from_secs(30),
+            "scan-workers = 1\n",
+        );
+        let data = base64(format!("%PDF-1.7 {}", std::process::id()).as_bytes());
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{data}"}}}}]}}]}}"#
+        );
+        let pdf = Inspected {
+            raw: Bytes::from(body),
+            ..request("", None, b"")
+        };
+        let started = std::time::Instant::now();
+        let slow = tokio::spawn({
+            let scanner = scanner.clone();
+            async move { sent(&scanner, pdf).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let text_started = std::time::Instant::now();
+        let body = sent(&scanner, request("nothing to see here", None, b"")).await;
+        assert!(body.contains("nothing to see here"));
+        assert!(
+            text_started.elapsed() < Duration::from_secs(2),
+            "the text request waited {:?}",
+            text_started.elapsed()
+        );
+        assert!(!slow.is_finished(), "the PDF's OCR ended early");
+        slow.await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A body the engine declines (JSON deeper than it reads) is OCR'd all the same: an
+    /// image whose text holds a secret is removed from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declined_body_image_with_a_secret_is_removed() {
+        let value = password(12);
+        let (scanner, dir) = scanner_with_tesseract(
+            "ocr-declined",
+            &format!("cat >/dev/null\necho \"run PGPASSWORD='{value}' psql\""),
+            Duration::from_secs(30),
+        );
+        let (req, data) = image_request();
+        let raw = String::from_utf8(req.raw.to_vec()).unwrap();
+        let deep = format!("{}1{}", "[".repeat(600), "]".repeat(600));
+        let body = format!(r#"{{"deep":{deep},{}"#, &raw[1..]);
+        let req = Inspected {
+            raw: Bytes::from(body),
+            ..req
+        };
+        let sent = sent(&scanner, req).await;
+        assert!(!sent.contains(&data), "the image was sent");
+        assert!(!sent.contains(&value));
+        assert!(
+            sent.contains("[REDACTED: image removed by ai-dlp, it contained "),
+            "{}",
+            &sent[sent.len().saturating_sub(300)..]
+        );
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(events.contains("Rust scan engine declined ("), "{events}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

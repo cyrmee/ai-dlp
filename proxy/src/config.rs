@@ -283,9 +283,14 @@ fn worker_timeout(var: &impl Fn(&str) -> Option<OsString>) -> Duration {
 
 /// `shutil.which(name)` for a bare name: the first file `name` in a folder of `path` (as
 /// PATH) that is executable and not a folder. An empty PATH entry is the current folder.
+/// PATH unset is the system's default (`os.confstr("CS_PATH")`, else `os.defpath`); PATH
+/// set but empty finds nothing.
 fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let path = path?;
+    let path = path.unwrap_or_else(default_path);
+    if path.is_empty() {
+        return None;
+    }
     std::env::split_paths(&path)
         .map(|dir| {
             if dir.as_os_str().is_empty() {
@@ -298,6 +303,21 @@ fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
             std::fs::metadata(file)
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+/// `os.confstr("CS_PATH")` (glibc: `/bin:/usr/bin`), else `os.defpath` (`/bin:/usr/bin`).
+fn default_path() -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; 256];
+    // SAFETY: confstr writes at most buf.len() bytes, NUL included, into buf.
+    let n = unsafe { libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), buf.len()) };
+    match n {
+        n if n > 1 && n <= buf.len() => {
+            buf.truncate(n - 1);
+            OsString::from_vec(buf)
+        }
+        _ => OsString::from("/bin:/usr/bin"),
+    }
 }
 
 #[cfg(test)]
@@ -385,7 +405,10 @@ mod tests {
         assert_eq!(c.policy_dir, PathBuf::from("/x/etc/policy"));
         assert!(c.marker_ids);
         assert_eq!(c.events_file, PathBuf::from("/var/log/ai-dlp/events.jsonl"));
-        assert_eq!(c.gitleaks_cmd, "gitleaks", "no PATH: the bare name");
+        // No PATH: found in the system's default path (shutil.which), else the bare name.
+        let default =
+            which("gitleaks", None).map_or("gitleaks".into(), |p| p.display().to_string());
+        assert_eq!(c.gitleaks_cmd, default);
         let c = Config::from_vars(
             confdir(),
             vars(&[
@@ -437,6 +460,15 @@ mod tests {
             .unwrap();
         assert_eq!(c.gitleaks_cmd, exec.join("gitleaks").display().to_string());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// As `shutil.which`: PATH unset is the system's default path, PATH empty finds nothing.
+    #[test]
+    fn which_without_path_is_shutil_which() {
+        assert_eq!(super::default_path(), OsString::from("/bin:/usr/bin"));
+        let sh = super::which("sh", None).expect("sh in /bin or /usr/bin");
+        assert!(sh == std::path::Path::new("/bin/sh") || sh == std::path::Path::new("/usr/bin/sh"));
+        assert_eq!(super::which("sh", Some(OsString::new())), None);
     }
 
     #[test]

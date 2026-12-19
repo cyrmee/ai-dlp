@@ -73,7 +73,14 @@ pub(crate) struct Settings<'a> {
     pub config_stamp: &'a str,
     pub key: &'a MarkerKey,
     pub labels: &'a Labels,
+    /// The images and PDFs found in the body's readable forms ([`media_blobs`]) with their
+    /// OCR text: the text is scanned with the rest, and a file whose text holds a secret is
+    /// removed wherever it appears, as 0.6.0's Python engine removes it.
+    pub media: &'a [BlobText],
 }
+
+/// An image or PDF of a declined body and its OCR text.
+pub(crate) type BlobText = (Blob, Vec<u8>);
 
 /// A declined body, scanned.
 pub(crate) struct Swept {
@@ -92,7 +99,14 @@ pub(crate) struct Swept {
 
 /// Every readable view of a declined body, scanned with all the rules (the module's doc).
 pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> {
-    let views = views_of(body)?;
+    let mut views = views_of(body)?;
+    // The OCR text of its images and PDFs: scanned as views.
+    for (_, text) in s.media {
+        let text = safe(text);
+        if !text.is_empty() && !views.contains(&text) {
+            views.push(text);
+        }
+    }
     let mut failures = Vec::new();
     let mut log = Vec::new();
     let mut hits: BTreeSet<Hit> = BTreeSet::new();
@@ -197,12 +211,52 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
     }
 
     let mut counts = Counts::new();
-    let cleaned = replace_batched(body, &secrets, &mut counts, s.labels, s.key)?;
+    let mut cleaned = replace_batched(body, &secrets, &mut counts, s.labels, s.key)?;
+    // An image or PDF whose OCR text holds a secret: each form of it in the body replaced by
+    // 0.6.0's note (`_rebuild_json`'s), counted under its rules.
+    let mut gone = Vec::new();
+    for (blob, text) in s.media {
+        let there = present(
+            std::slice::from_ref(&safe(text)),
+            secrets.iter().map(|(_, v)| v.as_slice()),
+            s.labels,
+        )?;
+        let rules: BTreeSet<&str> = secrets
+            .iter()
+            .filter(|(_, v)| there.contains(v.as_slice()))
+            .map(|(r, _)| r.as_str())
+            .collect();
+        if rules.is_empty() {
+            continue;
+        }
+        let kind = match blob.pdf {
+            true => "document",
+            false => "image",
+        };
+        let note = format!(
+            "[REDACTED: {kind} removed by ai-dlp, it contained {}]",
+            rules.iter().copied().collect::<Vec<_>>().join(", ")
+        );
+        for rule in &rules {
+            *counts.entry(rule.to_string()).or_insert(0) += 1;
+        }
+        for form in &blob.forms {
+            cleaned = replaced(&cleaned, form, note.as_bytes());
+            gone.push((form.as_slice(), rules.clone()));
+        }
+    }
     // Nothing found may be left readable, in any view of what would be sent.
     let mut after = views_of(&cleaned)?;
     after.push(cleaned.clone());
     let left = present(&after, secrets.iter().map(|(_, v)| v.as_slice()), s.labels)?;
-    if left.is_empty() {
+    // A form not found as it is in the body (escaped there, say): still readable.
+    let mut rules: BTreeSet<&str> = BTreeSet::new();
+    for (form, form_rules) in gone {
+        if after.iter().any(|view| find(view, form, 0).is_some()) {
+            rules.extend(form_rules);
+        }
+    }
+    if left.is_empty() && rules.is_empty() {
         return Ok(Swept {
             cleaned,
             counts,
@@ -212,11 +266,12 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
             found: secrets,
         });
     }
-    let rules: BTreeSet<&str> = secrets
-        .iter()
-        .filter(|(_, v)| left.contains(v.as_slice()))
-        .map(|(r, _)| r.as_str())
-        .collect();
+    rules.extend(
+        secrets
+            .iter()
+            .filter(|(_, v)| left.contains(v.as_slice()))
+            .map(|(r, _)| r.as_str()),
+    );
     for rule in &rules {
         *counts.entry(rule.to_string()).or_insert(0) += 1;
     }
@@ -449,6 +504,132 @@ fn replace_batched(
             Ok(out)
         }
     }
+}
+
+/// `hay` with every `needle` replaced by `with`.
+fn replaced(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut at = 0;
+    while let Some(i) = find(hay, needle, at) {
+        out.extend_from_slice(&hay[at..i]);
+        out.extend_from_slice(with);
+        at = i + needle.len();
+    }
+    out.extend_from_slice(&hay[at..]);
+    out
+}
+
+/// Where `needle` (not empty) is in `hay` from `from` on.
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let mut i = from;
+    while i + needle.len() <= hay.len() {
+        let at = i + hay[i..=hay.len() - needle.len()]
+            .iter()
+            .position(|&b| b == first)?;
+        if hay[at + 1..at + needle.len()] == *rest {
+            return Some(at);
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// An image or PDF in a declined body's readable forms: its bytes and digest, and each
+/// form it takes there (a base64 run, or its bytes as they are).
+#[derive(Clone, Debug)]
+pub(crate) struct Blob {
+    pub raw: Vec<u8>,
+    pub digest: [u8; 32],
+    /// A PDF (its note says "document"), not an image.
+    pub pdf: bool,
+    pub forms: Vec<Vec<u8>>,
+}
+
+/// Base64 runs shorter than this are not looked at (a PNG header alone is 44 characters).
+const MIN_RUN: usize = 16;
+
+/// Whether `head` starts like an image or PDF (`_is_image_or_pdf`).
+fn is_media(head: &[u8]) -> bool {
+    pp::_MAGIC.iter().any(|m| head.starts_with(m))
+        || (head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+}
+
+/// The images and PDFs in a body the engine declines, for OCR (0.6.0's Python engine finds
+/// them by parsing it): every base64 run in any readable form of it ([`views_of`]: a JSON
+/// string at any depth, a data URI, a form field) that decodes to one, and the files in it
+/// as they are where a file starts (the start of the body, or of a multipart part's
+/// content), to the end of their part. In the order found, without repeats.
+pub(crate) fn media_blobs(body: &[u8]) -> Result<Vec<Blob>, ScanError> {
+    let mut blobs: Vec<Blob> = Vec::new();
+    let mut add = |raw: Vec<u8>, form: Vec<u8>| {
+        let digest = aidlp_scan::redact::digest(&raw);
+        match blobs.iter_mut().find(|b| b.digest == digest) {
+            Some(b) if !b.forms.contains(&form) => b.forms.push(form),
+            Some(_) => {}
+            None => blobs.push(Blob {
+                pdf: raw.starts_with(b"%PDF-"),
+                raw,
+                digest,
+                forms: vec![form],
+            }),
+        }
+    };
+    let mut views = views_of(body)?;
+    views.push(body.to_vec());
+    for view in &views {
+        let mut i = 0;
+        while i < view.len() {
+            if !is_b64(view[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < view.len() && is_b64(view[i]) {
+                i += 1;
+            }
+            let mut pad = 0;
+            while pad < 2 && i < view.len() && view[i] == b'=' {
+                i += 1;
+                pad += 1;
+            }
+            let run = &view[start..i];
+            if run.len() < MIN_RUN {
+                continue;
+            }
+            // Its first characters decode to the file's first 12 bytes.
+            let head = aidlp_scan::pybin::a2b_base64(&run[..MIN_RUN], false).unwrap_or_default();
+            if !is_media(&head) {
+                continue;
+            }
+            let whole = run.len() - run.len() % 4;
+            if let Ok(raw) = aidlp_scan::pybin::a2b_base64(&run[..whole], false)
+                && is_media(&raw)
+            {
+                add(raw, run.to_vec());
+            }
+        }
+    }
+    // Files as they are: where the body starts, and after a part's headers.
+    let mut starts = vec![0];
+    let mut at = 0;
+    while let Some(i) = find(body, b"\r\n\r\n", at) {
+        starts.push(i + 4);
+        at = i + 4;
+    }
+    for start in starts {
+        let rest = &body[start..];
+        if !is_media(rest) {
+            continue;
+        }
+        let end = find(rest, b"\r\n--", 0).unwrap_or(rest.len());
+        add(rest[..end].to_vec(), rest[..end].to_vec());
+    }
+    Ok(blobs)
+}
+
+fn is_b64(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'+' || b == b'/'
 }
 
 #[cfg(test)]
