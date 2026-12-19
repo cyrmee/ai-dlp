@@ -524,10 +524,13 @@ fn walk<'a>(
 }
 
 /// The VERSION of ai_dlp.py's text: its one line `VERSION = "x.y.z"` (the line the release
-/// scripts read with sed -n 's/^VERSION = "\(.*\)"$/\1/p').
+/// scripts read with sed -n 's/^VERSION = "\(.*\)"$/\1/p'). One `\r` before a line's `\n` is
+/// part of its line ending: a Windows checkout with autocrlf has CRLF lines (.gitattributes
+/// keeps core/ LF, but a checkout made before it, or with other settings, may not).
 pub fn version_of(source: &[u8]) -> Result<String, String> {
     let found: Vec<&[u8]> = source
         .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .filter_map(|line| line.strip_prefix(b"VERSION = \"")?.strip_suffix(b"\""))
         .collect();
     let [version] = found[..] else {

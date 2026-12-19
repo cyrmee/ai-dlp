@@ -600,15 +600,24 @@ fn version_is_the_one_version_line() {
     let v = |s: &str| emit::version_of(s.as_bytes());
     assert_eq!(v("x = 1\nVERSION = \"0.6.0\"\ny = 2\n").unwrap(), "0.6.0");
     assert_eq!(v("VERSION = \"1.2.3-rc1\"").unwrap(), "1.2.3-rc1"); // no newline at the end
+
+    // CRLF (a Windows checkout with autocrlf): one \r before the \n is the line ending, as
+    // for build-msi.ps1's Select-String.
+    assert_eq!(
+        v("x = 1\r\nVERSION = \"1.2.3\"\r\ny = 2\r\n").unwrap(),
+        "1.2.3"
+    );
+    assert_eq!(v("VERSION = \"1.2.3\"\r").unwrap(), "1.2.3");
     for bad in [
-        "",                                           // none
-        "VERSION = '0.6.0'\n",                        // not the line the scripts read
-        " VERSION = \"0.6.0\"\n",                     // not at the start of the line
-        "VERSION = \"0.6.0\"\r\n",                    // sed sees the \r too
-        "VERSION = \"0.6.0\"\nVERSION = \"0.7.0\"\n", // two
-        "VERSION = \"\"\n",                           // empty
-        "VERSION = \"a\" + \"b\"\n",                  // not one literal
-        "VERSION = \"0.6\\x2e0\"\n",                  // an escape: Python's value would differ
+        "",                                             // none
+        "VERSION = '0.6.0'\n",                          // not the line the scripts read
+        " VERSION = \"0.6.0\"\n",                       // not at the start of the line
+        "VERSION = \"0.6.0\"\r\r\n",                    // only one \r is a line ending
+        "VERSION = \"0.6.0\" \r\n",                     // text after the literal
+        "VERSION = \"0.6.0\"\nVERSION = \"0.7.0\"\r\n", // two
+        "VERSION = \"\"\n",                             // empty
+        "VERSION = \"a\" + \"b\"\n",                    // not one literal
+        "VERSION = \"0.6\\x2e0\"\n",                    // an escape: Python's value would differ
     ] {
         assert!(v(bad).is_err(), "{bad:?}");
     }
