@@ -1,5 +1,6 @@
 //! Interception: TLS with the client, served with a leaf certificate from the CA
-//! ([`crate::ca`]), then HTTP ([`crate::http`]).
+//! ([`crate::ca`]), then HTTP ([`crate::http`]). Plain HTTP is served the same way without
+//! TLS ([`serve_plain`]).
 //!
 //! The bytes the ClientHello peek read are replayed to the TLS server first. ALPN follows
 //! mitmproxy's `alpn_select_callback` before any upstream exists: the client's first offer
@@ -76,8 +77,32 @@ pub(crate) async fn intercept<C>(
         dest,
         server_name: name,
         alpn,
+        tls: true,
     });
     let served = idle::until_idle(http::serve(tls, conn, shared), &activity, IDLE_TIMEOUT);
+    let _ = served.await;
+}
+
+/// Serves a plain-HTTP connection headed for `dest` (its first bytes, already read, are
+/// `already_read`): HTTP/1.1, each request inspected by its host as on TLS (0.6.0 inspects
+/// plain HTTP by Host), forwarded upstream as plain HTTP to `dest`.
+pub(crate) async fn serve_plain<C>(
+    conn: C,
+    already_read: Vec<u8>,
+    dest: Destination,
+    shared: Arc<Shared>,
+) where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let activity = Arc::new(Activity::new());
+    let io = Watched::new(Prefixed::new(already_read, conn), activity.clone());
+    let conn = Arc::new(Conn {
+        server_name: dest.host.clone(),
+        dest,
+        alpn: None,
+        tls: false,
+    });
+    let served = idle::until_idle(http::serve(io, conn, shared), &activity, IDLE_TIMEOUT);
     let _ = served.await;
 }
 

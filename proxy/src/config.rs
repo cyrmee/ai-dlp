@@ -4,7 +4,7 @@
 //!
 //! Each setting is one field, read in [`Config::from_vars`] with the variable 0.6.0 reads
 //! and its default. A later task adds the fields it needs there (AI_DLP_CA,
-//! AI_DLP_EVENTS, AI_DLP_SECRETS, ...); nothing else reads the environment.
+//! AI_DLP_EVENTS, ...); nothing else reads the environment.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -27,6 +27,28 @@ pub struct Config {
     /// `AI_DLP_DOMAINS` (DOMAINS_FILE), default `<config dir>/domains.txt`: the inspected
     /// domains, and the relayed ones on `relay <domain>` lines.
     pub domains_file: PathBuf,
+    /// `AI_DLP_STATE_DIR` (STATE_DIR), default /var/lib/ai-dlp: `marker.key`, and the
+    /// gitleaks rules combined with a team policy's.
+    pub state_dir: PathBuf,
+    /// `AI_DLP_SECRETS` (SECRETS_FILE), default `<config dir>/secrets.txt`: listed values.
+    pub secrets_file: PathBuf,
+    /// `AI_DLP_HARVESTED` (HARVESTED_FILE), default `harvested.txt` beside the secrets file.
+    pub harvested_file: PathBuf,
+    /// `AI_DLP_ALLOW` (ALLOW_FILE), default `<config dir>/allow.txt`: fingerprints of values
+    /// marked as not secret.
+    pub allow_file: PathBuf,
+    /// `AI_DLP_OPTIONS` (OPTIONS_FILE), default `<config dir>/options.conf`.
+    pub options_file: PathBuf,
+    /// `AI_DLP_GITLEAKS_CONFIG` (GITLEAKS_CONFIG), default `<config dir>/gitleaks.toml`.
+    pub gitleaks_config: PathBuf,
+    /// `AI_DLP_POLICY_DIR` (POLICY_DIR), default `<config dir>/policy`: a team policy's
+    /// options.conf, allow-values.txt and rules.toml.
+    pub policy_dir: PathBuf,
+    /// The gitleaks command (GITLEAKS_CMD): `AI_DLP_GITLEAKS` when set and not empty, else
+    /// `gitleaks` found on PATH, else `gitleaks`.
+    pub gitleaks_cmd: String,
+    /// `AI_DLP_MARKER_IDS` (MARKER_IDS): ids in the markers unless it is `0`.
+    pub marker_ids: bool,
     /// An extra CA the upstream connections trust (`--trust-upstream-ca`): the e2e fake
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
@@ -91,14 +113,54 @@ impl Config {
         let path = |name: &str, default: PathBuf| var(name).map(PathBuf::from).unwrap_or(default);
         let config_dir = path("AI_DLP_CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
         let domains_file = path("AI_DLP_DOMAINS", config_dir.join("domains.txt"));
+        let state_dir = path("AI_DLP_STATE_DIR", PathBuf::from(DEFAULT_STATE_DIR));
+        let secrets_file = path("AI_DLP_SECRETS", config_dir.join("secrets.txt"));
+        let harvested_file = path(
+            "AI_DLP_HARVESTED",
+            secrets_file.with_file_name("harvested.txt"),
+        );
+        let gitleaks_cmd = match var("AI_DLP_GITLEAKS") {
+            Some(cmd) if !cmd.is_empty() => cmd.to_string_lossy().into_owned(),
+            _ => which("gitleaks", var("PATH"))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "gitleaks".to_string()),
+        };
         Ok(Config {
             confdir,
+            allow_file: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
+            options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
+            gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
+            policy_dir: path("AI_DLP_POLICY_DIR", config_dir.join("policy")),
+            marker_ids: var("AI_DLP_MARKER_IDS").is_none_or(|v| v != "0"),
+            state_dir,
+            secrets_file,
+            harvested_file,
+            gitleaks_cmd,
             config_dir,
             domains_file,
             #[cfg(feature = "test-harness")]
             extra_upstream_ca: None,
         })
     }
+}
+
+/// `shutil.which(name)` for a bare name: the first file `name` in a folder of `path` (as
+/// PATH) that is executable and not a folder. An empty PATH entry is the current folder.
+fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = path?;
+    std::env::split_paths(&path)
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                PathBuf::from(".").join(name)
+            } else {
+                dir.join(name)
+            }
+        })
+        .find(|file| {
+            std::fs::metadata(file)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 #[cfg(test)]
@@ -143,6 +205,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.domains_file, PathBuf::from("/y/d.txt"));
+    }
+
+    #[test]
+    fn scan_inputs_follow_0_6_0() {
+        let c = Config::from_vars(confdir(), vars(&[("AI_DLP_CONFIG_DIR", "/x/etc")])).unwrap();
+        assert_eq!(c.state_dir, PathBuf::from("/var/lib/ai-dlp"));
+        assert_eq!(c.secrets_file, PathBuf::from("/x/etc/secrets.txt"));
+        assert_eq!(c.harvested_file, PathBuf::from("/x/etc/harvested.txt"));
+        assert_eq!(c.allow_file, PathBuf::from("/x/etc/allow.txt"));
+        assert_eq!(c.options_file, PathBuf::from("/x/etc/options.conf"));
+        assert_eq!(c.gitleaks_config, PathBuf::from("/x/etc/gitleaks.toml"));
+        assert_eq!(c.policy_dir, PathBuf::from("/x/etc/policy"));
+        assert!(c.marker_ids);
+        assert_eq!(c.gitleaks_cmd, "gitleaks", "no PATH: the bare name");
+        let c = Config::from_vars(
+            confdir(),
+            vars(&[
+                ("AI_DLP_SECRETS", "/s/list.txt"),
+                ("AI_DLP_STATE_DIR", "/st"),
+                ("AI_DLP_MARKER_IDS", "0"),
+                ("AI_DLP_GITLEAKS", "/opt/gl"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.harvested_file, PathBuf::from("/s/harvested.txt"));
+        assert_eq!(c.state_dir, PathBuf::from("/st"));
+        assert!(!c.marker_ids);
+        assert_eq!(c.gitleaks_cmd, "/opt/gl");
+    }
+
+    #[test]
+    fn gitleaks_is_looked_up_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aidlp-which-{}", std::process::id()));
+        let (plain, exec) = (dir.join("plain"), dir.join("exec"));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&exec).unwrap();
+        std::fs::write(plain.join("gitleaks"), "").unwrap();
+        std::fs::write(exec.join("gitleaks"), "").unwrap();
+        std::fs::set_permissions(
+            exec.join("gitleaks"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let path = std::env::join_paths([&plain, &exec]).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        let c = Config::from_vars(confdir(), vars(&[("PATH", &path), ("AI_DLP_GITLEAKS", "")]))
+            .unwrap();
+        assert_eq!(c.gitleaks_cmd, exec.join("gitleaks").display().to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

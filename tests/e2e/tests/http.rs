@@ -470,3 +470,71 @@ fn large_body_is_forwarded_redacted_fails_without_addon() {
         large_body_is_forwarded_redacted_run,
     );
 }
+
+/// The entry gate for h2 (README, "Not covered"): 16 requests as concurrent streams of ONE
+/// h2 connection, each with its own key and `x-id`. Each reaches the upstream once, with
+/// its own body and no key: no stream's body is mixed up with another's.
+fn h2_streams_on_one_connection_each_get_their_own_redacted_body_run(kind: TargetKind) {
+    const N: usize = 16;
+    let (world, up) = setup(kind, ok_reply());
+    let keys = (0..N)
+        .map(|i| Gen::new(500 + i as u64).aws_key())
+        .collect::<Vec<_>>();
+    let reqs = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let text = format!("stream {i} carries key {key} here");
+            Req::post_json(HOST, "/v1/messages", json_with(&text))
+                .with_header("x-id", &i.to_string())
+                .with_version(Version::HTTP_2)
+        })
+        .collect();
+
+    let resps = world.client().send_h2_streams(Some(HOST), up.addr(), reqs);
+
+    assert_eq!(resps.len(), N);
+    for (i, resp) in resps.iter().enumerate() {
+        assert_eq!(resp.status, 200, "status of stream {i}");
+        assert_eq!(resp.version, Version::HTTP_2);
+        assert_eq!(resp.body, br#"{"ok":true}"#, "the answer to stream {i}");
+    }
+    let got = up.requests();
+    assert_eq!(got.len(), N);
+    let mut seen = [false; N];
+    for r in &got {
+        let id: usize = header(r, "x-id")
+            .expect("the x-id header arrives")
+            .parse()
+            .expect("x-id is a number");
+        assert!(!seen[id], "stream {id} arrived twice");
+        seen[id] = true;
+        let own = format!("stream {id} carries key ");
+        assert!(
+            contains(&r.body, own.as_bytes()),
+            "stream {id} arrived with another stream's body"
+        );
+        for key in &keys {
+            assert!(
+                !contains(&r.body, key.as_bytes()),
+                "the upstream got the key: stream {id} still holds a key"
+            );
+        }
+        assert!(contains(&r.body, b"[REDACTED:"), "no marker in stream {id}");
+        serde_json::from_slice::<serde_json::Value>(&r.body).expect("the body is still JSON");
+    }
+    assert!(seen.iter().all(|&s| s), "every stream arrived");
+}
+
+#[test]
+fn h2_streams_on_one_connection_each_get_their_own_redacted_body() {
+    h2_streams_on_one_connection_each_get_their_own_redacted_body_run(target_or_skip!());
+}
+#[test]
+#[ignore = "no-addon proof: run with --ignored"]
+fn h2_streams_on_one_connection_each_get_their_own_redacted_body_fails_without_addon() {
+    World::expect_fails_without_addon(
+        "the upstream got the key",
+        h2_streams_on_one_connection_each_get_their_own_redacted_body_run,
+    );
+}

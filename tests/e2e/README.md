@@ -48,7 +48,7 @@ Every behaviour in the design's "What it covers" (docs/superpowers/specs/2026-12
   - U tests/decisions.rs: `subdomain_of_listed_domain_is_inspected`; tests/redaction.rs: `listed_request_secret_is_redacted_at_upstream`.
 - Relay domains: U tests/decisions.rs `relay_domain_is_intercepted_but_not_scanned`.
 - Forced inspection: U tests/decisions.rs `no_sni_to_known_ai_address_is_inspected`. ECH is not covered, see "Not covered".
-- HTTP/1.1 and h2: U tests/http.rs `h1_and_h2_both_redact`, `h2_body_split_across_frames_is_redacted`, `concurrent_requests_each_get_their_own_redacted_body`, `large_body_is_forwarded_redacted`, `response_body_is_not_modified`, `upstream_down_fails_fast_and_proxy_survives`.
+- HTTP/1.1 and h2: U tests/http.rs `h1_and_h2_both_redact`, `h2_body_split_across_frames_is_redacted`, `concurrent_requests_each_get_their_own_redacted_body`, `h2_streams_on_one_connection_each_get_their_own_redacted_body` (16 streams multiplexed on one h2 connection), `large_body_is_forwarded_redacted`, `response_body_is_not_modified`, `upstream_down_fails_fast_and_proxy_survives`.
 - Chunked bodies: U tests/http.rs `chunked_h1_body_split_is_redacted`.
 - Compressed bodies: U tests/bodies.rs `gzip_body_is_decoded_and_redacted`, `deflate_...`, `br_...`, `zstd_...`, `unknown_content_encoding_with_secret_is_replaced_by_note`, and the Rust-only `unknown_content_encoding_note_has_correct_framing`.
 - Other body types and rules: U tests/bodies.rs `form_body_is_redacted`, `multipart_part_with_secret_is_redacted`, `listed_secret_value_is_redacted`, `echo_header_is_answered_locally`, `fayda_number_is_redacted_and_order_number_is_not`; tests/config.rs `image_with_secret_is_removed_when_tesseract_present` (OCR, see "Tests that can check nothing").
@@ -128,7 +128,7 @@ tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshak
 - An HTTP request line (a space, then a newline, in the first chunk): mitmproxy's HTTP layer, and the addon inspects it by Host. Pinned by `plain_http_in_the_tunnel_is_inspected_by_host` and `plain_http_to_unlisted_host_arrives`.
 - TLS magic but a ClientHello its parser rejects: closed with "Cannot parse ClientHello" before the addon is asked. Pinned by `malformed_client_hello_never_reaches_the_upstream`.
 
-0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy deviates deliberately until it inspects plain HTTP: it closes plain HTTP (the two plain-HTTP tests are not in rust-ready.txt), and it closes any non-TLS stream whose CONNECT destination is a listed or relay name, where 0.6.0 passes non-HTTP bytes raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
+0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy does the same (both plain-HTTP tests are in rust-ready.txt): a stream that looks like HTTP, on any listener, is served as plain HTTP/1.1 by the same HTTP code as intercepted TLS, without TLS. Each request is inspected when the destination's name or any host it names (Host, an absolute-form URI) is listed, under the same strict host grammar and per-request gate as on TLS; an unlisted one is forwarded as plain HTTP to the destination. One deliberate difference remains: a non-TLS stream that is not HTTP and whose CONNECT destination is a listed or relay name is closed, where 0.6.0 passes it raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
 
 The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when any of these holds, and HTTP otherwise:
 - it has fewer than 3 bytes;
@@ -136,8 +136,8 @@ The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when
 - its first 3 bytes are not all alphabetic;
 - it starts with `SSH`.
 
-Differences on the rust side, all in the closing direction:
-- mitmproxy classifies the first chunk that arrives. Rust waits for the first line, 1 KiB or 1 s (whichever comes first) before applying the rule, so a request line cut by TCP is still seen as HTTP and closed.
+Differences on the rust side, all in the direction of inspecting:
+- mitmproxy classifies the first chunk that arrives. Rust waits for the first line, 1 KiB or 1 s (whichever comes first) before applying the rule, so a request line cut by TCP is still seen as HTTP and inspected.
 - Under 3 first bytes: mitmproxy calls that non-TLS at once, whereas the TLS check on rust waits for the third byte before deciding.
 
 ## Rust-only tests
@@ -168,11 +168,10 @@ The harness was written around mitmdump and Python. These are the places that as
 - **The full tier.** container/run.sh has two mitmproxy-specific steps, and both need a Rust equivalent:
   - it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp to trust the fake service's CA (container/run.sh:117-118);
   - `AIDLP_E2E_NO_SCAN=1` patches the installed /etc/ai-dlp/ai_dlp.py (container/run.sh:123-131).
-- **An entry gate.** A test that multiplexes several h2 streams on one connection must be added before the Rust proxy counts as covered (see "Not covered").
+- **An entry gate.** A test that multiplexes several h2 streams on one connection: tests/http.rs `h2_streams_on_one_connection_each_get_their_own_redacted_body` (16 concurrent streams on one connection, `Client::send_h2_streams`), on every target.
 
 ## Not covered
 
-- Several h2 streams multiplexed on ONE connection. The client opens one connection per request, so h2 is pinned per request and for a body split across frames, not for interleaved streams. To be added in phase 2.
 - `target_or_skip!` skips (tests not yet in `rust-ready.txt` on the rust target, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart, or set `AIDLP_E2E_STRICT=1` (as CI does): then a skip fails, except the expected ones.
 - ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
 - Subcommands not run anywhere: `log`, `harvest`, `containers`, `team policy|report|sync`, and the root helpers `team-set`, `renew-ca` and `merge-secrets`; `test` (selftest) runs only as `doctor`'s live test. Reasons are in the subcommand list above.

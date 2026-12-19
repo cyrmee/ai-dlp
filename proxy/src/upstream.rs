@@ -10,7 +10,11 @@
 //!   only one offered (none when the client offered none). An upstream that ignores ALPN
 //!   is spoken to in HTTP/1.1, and hyper translates.
 //!
-//! One pooled client per [`Route`] (address, port, server name, ALPN), kept in a bounded LRU.
+//! Plain HTTP (a non-TLS stream that starts with an HTTP request line) goes upstream as
+//! plain HTTP/1.1 to the same destination ([`Route::tls`] false).
+//!
+//! One pooled client per [`Route`] (address, port, server name, ALPN, TLS or not), kept in
+//! a bounded LRU.
 
 use crate::lru::Lru;
 use crate::passthrough::{CONNECT_TIMEOUT, is_own_listener};
@@ -53,6 +57,8 @@ pub struct Route {
     pub server_name: String,
     /// The ALPN protocol the client chose, offered alone; None: no ALPN.
     pub alpn: Option<Vec<u8>>,
+    /// TLS to the upstream; false for plain HTTP.
+    pub tls: bool,
 }
 
 pub struct Upstream {
@@ -166,22 +172,43 @@ impl Connector {
             .await
             .map_err(|_| timed_out())??;
         let _ = tcp.set_nodelay(true);
+        if !route.tls {
+            return Ok(UpstreamIo {
+                io: Io::Plain(TokioIo::new(tcp)),
+                h2: false,
+            });
+        }
         let name = ServerName::try_from(route.server_name.clone())?;
         let tls = tokio::time::timeout_at(deadline, self.tls.connect(name, tcp))
             .await
             .map_err(|_| timed_out())??;
         let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok(UpstreamIo {
-            io: TokioIo::new(tls),
+            io: Io::Tls(Box::new(TokioIo::new(tls))),
             h2,
         })
     }
 }
 
-/// An upstream TLS connection, telling hyper-util whether h2 was negotiated.
+/// An upstream connection, telling hyper-util whether h2 was negotiated.
 pub struct UpstreamIo {
-    io: TokioIo<tokio_rustls::client::TlsStream<TcpStream>>,
+    io: Io,
     h2: bool,
+}
+
+enum Io {
+    Tls(Box<TokioIo<tokio_rustls::client::TlsStream<TcpStream>>>),
+    Plain(TokioIo<TcpStream>),
+}
+
+/// `$io.$method($args)` on whichever connection it is.
+macro_rules! on_io {
+    ($io:expr, $method:ident($($arg:expr),*)) => {
+        match $io {
+            Io::Tls(io) => Pin::new(io.as_mut()).$method($($arg),*),
+            Io::Plain(io) => Pin::new(io).$method($($arg),*),
+        }
+    };
 }
 
 impl Connection for UpstreamIo {
@@ -201,7 +228,7 @@ impl hyper::rt::Read for UpstreamIo {
         cx: &mut Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+        on_io!(&mut self.get_mut().io, poll_read(cx, buf))
     }
 }
 
@@ -211,19 +238,22 @@ impl hyper::rt::Write for UpstreamIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+        on_io!(&mut self.get_mut().io, poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        on_io!(&mut self.get_mut().io, poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        on_io!(&mut self.get_mut().io, poll_shutdown(cx))
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
+        match &self.io {
+            Io::Tls(io) => io.is_write_vectored(),
+            Io::Plain(io) => io.is_write_vectored(),
+        }
     }
 
     fn poll_write_vectored(
@@ -231,6 +261,6 @@ impl hyper::rt::Write for UpstreamIo {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+        on_io!(&mut self.get_mut().io, poll_write_vectored(cx, bufs))
     }
 }

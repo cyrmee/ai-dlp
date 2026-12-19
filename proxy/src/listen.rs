@@ -1,5 +1,6 @@
 //! Listeners, and what happens on each accepted connection: the ClientHello peek, the
-//! decision, then passthrough or interception.
+//! decision, then passthrough or interception (and inspection), or for a stream that is not
+//! TLS, plain HTTP or passthrough.
 //!
 //! The only listener in this task is the explicit-proxy CONNECT front-end, which exists only
 //! with the `test-harness` feature (the e2e harness's way in). A CONNECT tunnel is handled
@@ -122,15 +123,11 @@ pub(crate) async fn handle<C>(
     };
     match decision::decide(&hello, &shared.domains.current()) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
-        Decision::Relay => {
+        // Both are intercepted; each request is then inspected or relayed by its own hosts
+        // and the server name (http::inspected).
+        Decision::Relay | Decision::Inspect => {
             intercept::intercept(conn, already_read, dest, hello.sni, shared.clone()).await
         }
-        // The scan hook arrives in Task 4; until then a listed connection is closed, never
-        // forwarded unscanned.
-        Decision::Inspect => log::line(format_args!(
-            "ai-dlp: closing a connection to {} ({dest}): inspection is not implemented yet",
-            hello.sni.as_deref().unwrap_or("")
-        )),
     }
 }
 
@@ -142,12 +139,14 @@ const CLASSIFY_BYTES: usize = 1024;
 /// A connection whose first bytes are not TLS. 0.6.0 (mitmproxy's NextLayer, before the
 /// addon runs) sends it to its HTTP layer, whose requests the addon inspects by Host, or
 /// to a raw TCP relay when it does not look like an HTTP request line. Here:
-/// - a destination named in the lists is closed: nothing for it passes uninspected;
-/// - HTTP is closed until plain-HTTP inspection exists (its Host may be a listed name);
+/// - HTTP is served as plain HTTP: each request is inspected when its host or the
+///   destination is listed, as on TLS (ruling R-2.4), and forwarded to the destination;
+/// - other bytes to a destination named in the lists are closed: nothing for it passes
+///   uninspected;
 /// - anything else is passed through as raw bytes, as 0.6.0 does.
-async fn not_tls<C>(mut conn: C, mut seen: Vec<u8>, dest: Destination, shared: &Shared)
+async fn not_tls<C>(mut conn: C, mut seen: Vec<u8>, dest: Destination, shared: &Arc<Shared>)
 where
-    C: AsyncRead + AsyncWrite + Unpin,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use tokio::io::AsyncReadExt;
     // Let the first line arrive, so a request line cut by TCP is still seen as one.
@@ -164,17 +163,18 @@ where
     if tokio::time::timeout(CLASSIFY_WAIT, more).await == Ok(false) && seen.is_empty() {
         return;
     }
+    if !clienthello::is_raw_tcp(&seen) {
+        return intercept::serve_plain(conn, seen, dest, shared.clone()).await;
+    }
     let lists = shared.domains.current();
-    let why = if lists.inspected(Some(&dest.host)) || lists.relayed(Some(&dest.host)) {
-        "it does not start with TLS, and the destination is listed"
-    } else if !clienthello::is_raw_tcp(&seen) {
-        "it is plain HTTP, which is not inspected yet"
-    } else {
-        return splice_or_log(conn, seen, dest, shared).await;
-    };
-    log::line(format_args!(
-        "ai-dlp: closing a connection to {dest}: {why}"
-    ));
+    if lists.inspected(Some(&dest.host)) || lists.relayed(Some(&dest.host)) {
+        log::line(format_args!(
+            "ai-dlp: closing a connection to {dest}: it does not start with TLS, and the \
+             destination is listed"
+        ));
+        return;
+    }
+    splice_or_log(conn, seen, dest, shared).await
 }
 
 async fn splice_or_log<C>(mut conn: C, already_read: Vec<u8>, dest: Destination, shared: &Shared)

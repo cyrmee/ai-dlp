@@ -1,7 +1,8 @@
 //! ai-dlp's proxy daemon (`ai-dlp proxy`): listeners, the per-connection decision from the
-//! TLS ClientHello, passthrough of everything that is not inspected, and interception (the
-//! CA's leaf certificates, upstream TLS, HTTP) of relayed domains. The scan hook and events
-//! come in later phase-2 tasks (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
+//! TLS ClientHello, passthrough of everything that is not inspected, interception (the CA's
+//! leaf certificates, upstream TLS, HTTP) of listed and relayed domains, and the scan hook
+//! that redacts inspected request bodies. Events and the rest come in later phase-2 tasks
+//! (docs/superpowers/plans/2026-12-19-phase2-proxy-core.md).
 //!
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
@@ -10,14 +11,17 @@ pub mod clienthello;
 pub mod config;
 pub mod decision;
 pub mod domains;
+pub mod encoding;
 pub mod host;
 mod http;
 mod idle;
+pub mod inputs;
 mod intercept;
 pub mod listen;
 pub mod log;
 mod lru;
 pub mod passthrough;
+mod scan;
 pub mod stats;
 pub mod upstream;
 
@@ -46,6 +50,8 @@ pub(crate) struct Shared {
     pub ca: Option<Arc<Ca>>,
     pub provider: Arc<CryptoProvider>,
     pub upstream: Upstream,
+    /// The scan engine and its inputs.
+    pub scanner: Arc<scan::Scanner>,
 }
 
 /// Why the proxy stopped (or never started).
@@ -131,12 +137,14 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     let upstream = Upstream::new(provider.clone(), extra_roots, own_listeners.clone())
         .map_err(|e| RunError::UpstreamTls(e.to_string()))?;
     let permitted = ca.as_ref().and_then(|ca| ca.permitted()).map(<[_]>::to_vec);
+    let scanner = Arc::new(scan::Scanner::new(&config, &provider));
     let shared = Arc::new(Shared {
         domains: DomainList::new(config.domains_file.clone(), permitted),
         own_listeners,
         ca,
         provider,
         upstream,
+        scanner,
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current();

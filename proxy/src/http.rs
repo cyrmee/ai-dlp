@@ -1,21 +1,26 @@
-//! HTTP on an intercepted connection: hyper serves the client (HTTP/1.1 or h2, as the TLS
-//! handshake negotiated; either when no ALPN was), and each request is forwarded upstream
-//! ([`crate::upstream`]) with its body and the response streamed through.
+//! HTTP on an intercepted connection, or on a plain-HTTP one: hyper serves the client
+//! (HTTP/1.1 or h2, as the TLS handshake negotiated; HTTP/1.1 without ALPN or TLS), and each
+//! request goes upstream ([`crate::upstream`]) with the response streamed back.
 //!
-//! Only relayed connections reach this module in this task, and only their requests that
-//! 0.6.0 would not inspect: a request is inspected when the connection's server name or the
-//! request's host is a listed domain (0.6.0's `_inspected`), and until the scan hook exists
-//! such a request is refused here, never forwarded ([`inspected`]).
+//! A request is inspected when the connection's server name or any host the request names
+//! is a listed domain (0.6.0's `_inspected`; [`inspected`]). An inspected request's body is
+//! buffered whole, decoded ([`crate::encoding`]), scanned ([`crate::scan`]) and re-encoded
+//! before anything of it leaves; one that cannot be scanned is answered by the proxy and
+//! never forwarded. Every other request, and every response, streams through.
 
 use crate::Shared;
 use crate::domains::Lists;
+use crate::encoding::Codings;
 use crate::idle::{self, Activity, IDLE_TIMEOUT, Watch};
 use crate::listen::Destination;
 use crate::log;
+use crate::scan::{self, Fault, REMOVED_NOTE};
 use crate::upstream::{Body, Route};
+use aidlp_scan::ScanError;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
 use hyper::{Request, Response, StatusCode, Uri, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
@@ -23,15 +28,21 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// One intercepted connection, as its requests need it.
+/// The header that asks the proxy to answer with the redacted body itself, instead of
+/// forwarding the request (0.6.0's ECHO_HEADER, value `1`).
+const ECHO_HEADER: &str = aidlp_scan::pypatterns::ECHO_HEADER;
+
+/// One intercepted (or plain-HTTP) connection, as its requests need it.
 #[derive(Debug)]
 pub(crate) struct Conn {
     /// Where its requests go.
     pub dest: Destination,
-    /// The client's server name (else the destination address): the upstream's too.
+    /// The client's server name (else the destination): the upstream's too.
     pub server_name: String,
     /// The protocol negotiated with the client, if any.
     pub alpn: Option<Vec<u8>>,
+    /// TLS on both sides; false for plain HTTP.
+    pub tls: bool,
 }
 
 /// Serves the client's requests on `io` until the connection ends.
@@ -64,7 +75,7 @@ pub(crate) fn inspected(lists: &Lists, server_name: &str, hosts: &[String]) -> b
     lists.inspected(Some(server_name)) || hosts.iter().any(|h| lists.inspected(Some(h)))
 }
 
-async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Response<Body> {
+async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> Response<Body> {
     let hosts = match request_hosts(&req) {
         Ok(hosts) => hosts,
         Err(why) => {
@@ -77,30 +88,241 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Respon
     };
     let lists = shared.domains.current();
     if inspected(&lists, &conn.server_name, &hosts) {
-        // Fail closed: scanning comes with the scan hook (Task 4); until then a request
-        // that must be inspected is answered here and never leaves.
-        log::line(format_args!(
-            "ai-dlp: not forwarding a request for {} on a connection to {}: it must be \
-             inspected, and inspection is not implemented yet",
-            hosts.join(", "),
-            conn.server_name
-        ));
-        return text(
-            StatusCode::BAD_GATEWAY,
-            "ai-dlp: this request must be inspected; it was not sent",
-        );
+        return inspect(req, conn, shared, &hosts).await;
     }
-    let route = Route {
-        host: conn.dest.host.clone(),
-        port: conn.dest.port,
-        server_name: conn.server_name.clone(),
-        alpn: conn.alpn.clone(),
-    };
     // The exchange's idle bound (crate::idle): the wait for the response head ends after
     // IDLE_TIMEOUT with neither a request-body frame nor an answer, and the response body
     // fails after IDLE_TIMEOUT without a frame.
     let activity = Arc::new(Activity::new());
     let req = to_upstream(req, conn, activity.clone());
+    send(req, conn, shared, activity).await
+}
+
+/// An inspected request: its whole body is read, decoded, scanned and re-encoded first.
+/// The upstream sees nothing of it before the scan has answered, and nothing at all when
+/// the scan does not answer.
+async fn inspect(
+    req: Request<Incoming>,
+    conn: &Conn,
+    shared: &Arc<Shared>,
+    hosts: &[String],
+) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    // 0.6.0's `where`: the request's host and its path without the query.
+    let path = parts.uri.path();
+    let place = format!(
+        "{} {}",
+        hosts
+            .first()
+            .map_or(conn.server_name.as_str(), String::as_str),
+        if path.is_empty() { "/" } else { path }
+    );
+    // On h2 a silent stream must not wait forever while others keep the connection busy:
+    // the body fails after IDLE_TIMEOUT without a frame, as a response body does.
+    let body = Watch::bounded(body, Arc::new(Activity::new()), IDLE_TIMEOUT);
+    let raw = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(e) => {
+            log::line(format_args!(
+                "ai-dlp: {place}: the request body did not arrive whole ({e}); not sent"
+            ));
+            return text(
+                StatusCode::BAD_REQUEST,
+                "ai-dlp: the request body did not arrive whole; it was not sent",
+            );
+        }
+    };
+    let fault = fault_of(&parts.headers);
+    let echo = parts
+        .headers
+        .get(ECHO_HEADER)
+        .is_some_and(|v| v.as_bytes() == b"1");
+    let codings = match joined(&parts.headers, &header::CONTENT_ENCODING) {
+        None => Some(Codings::default()),
+        Some(value) => std::str::from_utf8(&value).ok().and_then(Codings::parse),
+    };
+    let decoded = codings.and_then(|c| match c.is_identity() {
+        // Shared, not copied: the engine reads the body where it is.
+        true => Some((c, raw.clone())),
+        false => c.decode(&raw).ok().map(|content| (c, Bytes::from(content))),
+    });
+    let (body, changed, drop_encoding) = match decoded {
+        Some((codings, content)) => {
+            let content_type = aidlp_scan::text::decode_surrogateescape(
+                &joined(&parts.headers, &header::CONTENT_TYPE).unwrap_or_default(),
+            );
+            let scanned = shared
+                .scanner
+                .redact(content.clone(), content_type, fault)
+                .await;
+            let reply = match scanned {
+                Ok(reply) => reply,
+                Err(e) => return not_scanned(&place, &e),
+            };
+            if !reply.counts.is_empty() {
+                log::line(format_args!(
+                    "ai-dlp: redacted {} in {place}",
+                    scan::summary(&reply.counts)
+                ));
+            }
+            for line in &reply.log {
+                log::line(format_args!("{line}"));
+            }
+            for note in &reply.notes {
+                log::line(format_args!(
+                    "ai-dlp: {place}: {}",
+                    String::from_utf8_lossy(note)
+                ));
+            }
+            if echo {
+                return echo_answer(reply.cleaned);
+            }
+            if reply.cleaned == content {
+                // Unchanged: the body goes as it came, still encoded as the client sent it.
+                (raw, false, false)
+            } else {
+                match codings.encode(&reply.cleaned) {
+                    Ok(encoded) => (Bytes::from(encoded), true, false),
+                    // mitmproxy: an encoding that fails drops content-encoding.
+                    Err(_) => (Bytes::from(reply.cleaned), true, true),
+                }
+            }
+        }
+        // 0.6.0: a content-encoding that cannot be decoded. The readable bytes are scanned;
+        // when they hold a secret the body is replaced by a note.
+        None => {
+            let found = match shared.scanner.raw_scan(raw.clone(), fault).await {
+                Ok(found) => found,
+                Err(e) => return not_scanned(&place, &e),
+            };
+            log::line(format_args!(
+                "ai-dlp: {place}: undecodable content-encoding; {}",
+                if found.is_empty() {
+                    "sent after a raw scan"
+                } else {
+                    "content removed"
+                }
+            ));
+            let out = if found.is_empty() {
+                (raw, false, false)
+            } else {
+                (Bytes::from_static(REMOVED_NOTE), true, true)
+            };
+            if echo {
+                return echo_answer(out.0.to_vec());
+            }
+            out
+        }
+    };
+    let chunked = parts.headers.contains_key(header::TRANSFER_ENCODING);
+    let activity = Arc::new(Activity::new());
+    let len = body.len();
+    let body = Full::new(body).map_err(|never| match never {});
+    let mut up = to_upstream(Request::from_parts(parts, body), conn, activity.clone());
+    let headers = up.headers_mut();
+    if drop_encoding {
+        headers.remove(header::CONTENT_ENCODING);
+    }
+    // Framing as 0.6.0 (mitmproxy's set_content): chunked when the client sent chunked,
+    // else a content-length that is the length of what is sent (the note's too: that is
+    // the KNOWN_0_6_0_BUGS fix).
+    if chunked {
+        headers.remove(header::CONTENT_LENGTH);
+        headers.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    } else if changed {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    #[cfg(feature = "test-harness")]
+    up.headers_mut().remove(scan::FAULT_HEADER);
+    send(up, conn, shared, activity).await
+}
+
+/// Every value of a header, joined with ", " as mitmproxy's `headers.get` joins them; None
+/// when there is none.
+fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<u8>> {
+    let mut values = headers.get_all(name).iter();
+    let mut out = values.next()?.as_bytes().to_vec();
+    for v in values {
+        out.extend_from_slice(b", ");
+        out.extend_from_slice(v.as_bytes());
+    }
+    Some(out)
+}
+
+/// The fault a request asks for (test harness builds only; see [`scan::FAULT_HEADER`]).
+#[cfg(feature = "test-harness")]
+fn fault_of(headers: &HeaderMap) -> Option<Fault> {
+    match headers.get(scan::FAULT_HEADER)?.as_bytes() {
+        b"decline" => Some(Fault::Decline),
+        b"fail" => Some(Fault::Fail),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "test-harness"))]
+fn fault_of(_: &HeaderMap) -> Option<Fault> {
+    None
+}
+
+/// The answer to an echo request: the body as it would have left (0.6.0's
+/// `Response.make(200, cleaned, {"content-type": "application/octet-stream"})`). The request
+/// is never forwarded.
+fn echo_answer(body: Vec<u8>) -> Response<Body> {
+    let mut resp = Response::new(
+        Full::new(Bytes::from(body))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp
+}
+
+/// A request the engine declined or failed on. 0.6.0 scans it with its Python engine; here
+/// (until Task 7's declined and last-resort paths) it is answered by the proxy and never
+/// forwarded.
+fn not_scanned(place: &str, e: &ScanError) -> Response<Body> {
+    let reason: String = e
+        .message()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect();
+    let (kind, reason) = match e {
+        ScanError::Declined(_) => ("declined", reason),
+        ScanError::Failed(_) => ("failed", reason),
+    };
+    log::line(format_args!(
+        "ai-dlp: {place}: the scan engine {kind} this request ({reason}); it was not sent"
+    ));
+    text(
+        StatusCode::BAD_GATEWAY,
+        &format!("ai-dlp: this request could not be scanned (engine {kind}); it was not sent"),
+    )
+}
+
+/// Sends `req` upstream along the connection's route and streams the answer back; a 502
+/// from the proxy when there is none.
+async fn send(
+    req: Request<Body>,
+    conn: &Conn,
+    shared: &Shared,
+    activity: Arc<Activity>,
+) -> Response<Body> {
+    let route = Route {
+        host: conn.dest.host.clone(),
+        port: conn.dest.port,
+        server_name: conn.server_name.clone(),
+        alpn: conn.alpn.clone(),
+        tls: conn.tls,
+    };
     let sent = idle::until_idle(shared.upstream.send(&route, req), &activity, IDLE_TIMEOUT);
     match sent.await {
         Some(Ok(resp)) => {
@@ -218,10 +440,22 @@ pub(crate) fn plain_authority(text: &str) -> Result<&str, &'static str> {
 }
 
 /// The request as it goes upstream: an absolute URI (the client's authority, else the
-/// server name), hop-by-hop headers dropped, and HTTP/1.1 as the version, so the pooled
-/// client picks the protocol from what the upstream negotiated.
-fn to_upstream(req: Request<Incoming>, conn: &Conn, activity: Arc<Activity>) -> Request<Body> {
+/// server name; `http` for plain HTTP), hop-by-hop headers dropped, and HTTP/1.1 as the
+/// version, so the pooled client picks the protocol from what the upstream negotiated.
+fn to_upstream<B>(req: Request<B>, conn: &Conn, activity: Arc<Activity>) -> Request<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+    B::Error: Into<idle::BoxError>,
+{
     let (mut parts, body) = req.into_parts();
+    set_upstream_uri(&mut parts, conn);
+    parts.version = Version::HTTP_11;
+    strip_hop_by_hop(&mut parts.headers);
+    strip_expect_continue(&mut parts.headers);
+    Request::from_parts(parts, Watch::recording(body, activity).boxed())
+}
+
+fn set_upstream_uri(parts: &mut Parts, conn: &Conn) {
     let authority = if parts.version == Version::HTTP_2 {
         parts.uri.authority().map(|a| a.to_string())
     } else {
@@ -241,14 +475,19 @@ fn to_upstream(req: Request<Incoming>, conn: &Conn, activity: Arc<Activity>) -> 
         .map(|p| p.as_str())
         .unwrap_or("/")
         .to_string();
+    let (scheme, default_port) = if conn.tls {
+        ("https", 443)
+    } else {
+        ("http", 80)
+    };
     let build = |authority: &str| {
         Uri::builder()
-            .scheme("https")
+            .scheme(scheme)
             .authority(authority)
             .path_and_query(path.as_str())
             .build()
     };
-    let fallback = if conn.dest.port == 443 {
+    let fallback = if conn.dest.port == default_port {
         conn.server_name.clone()
     } else {
         format!("{}:{}", conn.server_name, conn.dest.port)
@@ -257,9 +496,6 @@ fn to_upstream(req: Request<Incoming>, conn: &Conn, activity: Arc<Activity>) -> 
         .and_then(|a| build(&a).ok())
         .or_else(|| build(&fallback).ok())
         .unwrap_or_else(|| Uri::from_static("https://invalid/"));
-    parts.version = Version::HTTP_11;
-    strip_hop_by_hop(&mut parts.headers);
-    Request::from_parts(parts, Watch::recording(body, activity).boxed())
 }
 
 /// Drops the headers that describe one connection, not the message (RFC 9110 7.6.1): those
@@ -291,6 +527,17 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         .all(|v| v.as_bytes().eq_ignore_ascii_case(b"trailers"));
     if !te_trailers {
         headers.remove(header::TE);
+    }
+}
+
+/// mitmproxy answers `expect: 100-continue` itself and drops the header (hyper's server
+/// sends the 100 when the body is first read), so the upstream never sees it.
+fn strip_expect_continue(headers: &mut HeaderMap) {
+    if headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+    {
+        headers.remove(header::EXPECT);
     }
 }
 
@@ -447,5 +694,16 @@ mod tests {
         h.insert("te", HeaderValue::from_static("trailers"));
         strip_hop_by_hop(&mut h);
         assert!(h.contains_key("te"));
+    }
+
+    #[test]
+    fn expect_continue_is_answered_not_forwarded() {
+        let mut h = HeaderMap::new();
+        h.insert("expect", HeaderValue::from_static("100-Continue"));
+        strip_expect_continue(&mut h);
+        assert!(!h.contains_key("expect"));
+        h.insert("expect", HeaderValue::from_static("something-else"));
+        strip_expect_continue(&mut h);
+        assert!(h.contains_key("expect"));
     }
 }

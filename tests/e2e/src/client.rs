@@ -201,6 +201,25 @@ impl Client {
         self.exchange(timeout, roots, sni, to, req)
     }
 
+    /// `CONNECT to`, TLS with `sni` and h2, then every request of `reqs` at once as its own
+    /// stream of that ONE h2 connection (each `Req` must ask for h2). The responses come
+    /// back in `reqs` order. Panics on any error.
+    pub fn send_h2_streams(&self, sni: Option<&str>, to: SocketAddr, reqs: Vec<Req>) -> Vec<Resp> {
+        assert!(
+            reqs.iter().all(|r| r.version == Version::HTTP_2),
+            "send_h2_streams sends h2 requests only"
+        );
+        let config = tls_config(&self.roots, sni.is_some(), Version::HTTP_2)
+            .unwrap_or_else(|e| panic!("h2 TLS config: {e}"));
+        let fut = exchange_h2_streams(self.proxy, config, sni.map(str::to_string), to, reqs);
+        rt().block_on(async {
+            tokio::time::timeout(REQUEST_TIMEOUT, fut)
+                .await
+                .map_err(|_| format!("timed out after {REQUEST_TIMEOUT:?}"))?
+        })
+        .unwrap_or_else(|e| panic!("h2 streams through the proxy failed: {e}"))
+    }
+
     /// `CONNECT to`, TLS with `sni` (HTTP/1.1 only), then a WebSocket upgrade of `path` on
     /// host `sni`. Panics on any error.
     pub fn websocket(&self, sni: &str, to: SocketAddr, path: &str) -> WsConn {
@@ -266,6 +285,85 @@ async fn exchange(
     to: SocketAddr,
     req: Req,
 ) -> Result<Resp, String> {
+    let version = req.version;
+    let conn = open(proxy, config, sni, to, version).await?;
+    let request = build_request(&conn, req)?;
+    let io = TokioIo::new(conn.tls);
+    let response = if conn.h2 {
+        let (mut sender, c) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+            .await
+            .map_err(|e| format!("h2 handshake: {e}"))?;
+        tokio::spawn(c);
+        sender.send_request(request).await
+    } else {
+        let (mut sender, c) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("http/1.1 handshake: {e}"))?;
+        tokio::spawn(c);
+        sender.send_request(request).await
+    }
+    .map_err(|e| format!("send request: {e}"))?;
+    read_response(response, &conn.issuer, conn.local_port).await
+}
+
+/// `reqs` (all h2) as concurrent streams of ONE h2 connection: CONNECT, TLS, one h2
+/// handshake, then every request sent at once. The responses come back in `reqs` order.
+async fn exchange_h2_streams(
+    proxy: Option<SocketAddr>,
+    config: ClientConfig,
+    sni: Option<String>,
+    to: SocketAddr,
+    reqs: Vec<Req>,
+) -> Result<Vec<Resp>, String> {
+    let conn = open(proxy, config, sni, to, Version::HTTP_2).await?;
+    let requests = reqs
+        .into_iter()
+        .map(|req| build_request(&conn, req))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (sender, c) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(conn.tls))
+            .await
+            .map_err(|e| format!("h2 handshake: {e}"))?;
+    tokio::spawn(c);
+    let (issuer, local_port) = (conn.issuer, conn.local_port);
+    let streams = requests.into_iter().enumerate().map(|(i, request)| {
+        let mut sender = sender.clone();
+        let issuer = issuer.clone();
+        async move {
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|e| format!("stream {i}: send request: {e}"))?;
+            read_response(response, &issuer, local_port)
+                .await
+                .map_err(|e| format!("stream {i}: {e}"))
+        }
+    });
+    futures_util::future::join_all(streams)
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// A TLS connection to `to` through the proxy (or straight to it).
+struct Open {
+    tls: tokio_rustls::client::TlsStream<TcpStream>,
+    h2: bool,
+    issuer: String,
+    local_port: u16,
+    sni: Option<String>,
+    to: SocketAddr,
+}
+
+/// `CONNECT to` (when there is a proxy), then TLS with `sni`; checks that the server chose
+/// the protocol `version` asks for.
+async fn open(
+    proxy: Option<SocketAddr>,
+    config: ClientConfig,
+    sni: Option<String>,
+    to: SocketAddr,
+    version: Version,
+) -> Result<Open, String> {
     let tcp = match proxy {
         Some(proxy) => {
             let mut tcp = TcpStream::connect(proxy)
@@ -309,19 +407,31 @@ async fn exchange(
         .and_then(|cert| issuer_cn(cert))
         .unwrap_or_default();
     let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-    if h2 != (req.version == Version::HTTP_2) {
+    if h2 != (version == Version::HTTP_2) {
         return Err(format!(
             "asked for {:?}, the server chose {}",
-            req.version,
+            version,
             if h2 { "h2" } else { "http/1.1" }
         ));
     }
+    Ok(Open {
+        tls,
+        h2,
+        issuer,
+        local_port,
+        sni,
+        to,
+    })
+}
 
+/// `req` as hyper sends it on `conn`.
+fn build_request(conn: &Open, req: Req) -> Result<Request<BoxBody<Bytes, Infallible>>, String> {
+    let h2 = conn.h2;
     let authority = req
         .host()
         .map(str::to_string)
-        .or(sni)
-        .unwrap_or_else(|| to.to_string());
+        .or(conn.sni.clone())
+        .unwrap_or_else(|| conn.to.to_string());
     let mut builder = Request::builder()
         .method(req.method.as_str())
         .version(req.version);
@@ -357,25 +467,17 @@ async fn exchange(
         );
         BodyExt::boxed(StreamBody::new(frames))
     };
-    let request = builder
+    builder
         .body(body)
-        .map_err(|e| format!("build request: {e}"))?;
+        .map_err(|e| format!("build request: {e}"))
+}
 
-    let io = TokioIo::new(tls);
-    let response = if h2 {
-        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
-            .await
-            .map_err(|e| format!("h2 handshake: {e}"))?;
-        tokio::spawn(conn);
-        sender.send_request(request).await
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("http/1.1 handshake: {e}"))?;
-        tokio::spawn(conn);
-        sender.send_request(request).await
-    }
-    .map_err(|e| format!("send request: {e}"))?;
+/// The response head and its whole body, with when each body piece arrived.
+async fn read_response(
+    response: hyper::Response<hyper::body::Incoming>,
+    issuer: &str,
+    local_port: u16,
+) -> Result<Resp, String> {
     let (parts, mut incoming) = response.into_parts();
     let head_at = Instant::now();
     let (mut body, mut body_frames) = (Vec::new(), Vec::new());
@@ -392,7 +494,7 @@ async fn exchange(
         status: parts.status.as_u16(),
         headers: parts.headers,
         body,
-        peer_cert_issuer_cn: issuer,
+        peer_cert_issuer_cn: issuer.to_string(),
         version: parts.version,
         body_frames,
         local_port,

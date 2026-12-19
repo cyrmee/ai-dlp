@@ -8,9 +8,8 @@ unlisted_sni_is_passed_through_untouched
 lookalike_domain_is_not_inspected
 no_sni_to_unknown_address_is_passed_through
 
-# Task 2: non-TLS and malformed first bytes (tests/nontls.rs). The two plain-HTTP tests are
-# not listed: the Rust proxy closes plain HTTP until it inspects it (see README, "Non-TLS
-# input").
+# Task 2: non-TLS and malformed first bytes (tests/nontls.rs). The two plain-HTTP tests
+# follow in Task 4, with plain-HTTP inspection.
 non_tls_bytes_to_unlisted_destination_are_passed_through
 malformed_client_hello_never_reaches_the_upstream
 
@@ -18,6 +17,43 @@ malformed_client_hello_never_reaches_the_upstream
 # the CA's name constraint (an uncovered domain is passed through, "NOT inspecting").
 relay_domain_is_intercepted_but_not_scanned
 domains_edit_adding_an_uncovered_domain_is_skipped
-# Task 4: response_body_is_not_modified and sse_response_is_streamed send to a listed host,
-# which stays closed until the scan hook exists (nothing inspected is forwarded unscanned).
-# proxy/tests/intercept.rs pins the same response streaming on the relay path meanwhile.
+# Task 4: the scan hook. Inspected requests (listed name, or a listed host on any connection)
+# are buffered, decoded, redacted by the aidlp_scan engine, re-encoded and forwarded; plain
+# HTTP is served and inspected by Host (README, "Non-TLS input").
+subdomain_of_listed_domain_is_inspected
+h1_and_h2_both_redact
+h2_body_split_across_frames_is_redacted
+chunked_h1_body_split_is_redacted
+sse_response_is_streamed
+response_body_is_not_modified
+upstream_down_fails_fast_and_proxy_survives
+concurrent_requests_each_get_their_own_redacted_body
+large_body_is_forwarded_redacted
+h2_streams_on_one_connection_each_get_their_own_redacted_body
+gzip_body_is_decoded_and_redacted
+deflate_body_is_decoded_and_redacted
+br_body_is_decoded_and_redacted
+zstd_body_is_decoded_and_redacted
+unknown_content_encoding_with_secret_is_replaced_by_note
+unknown_content_encoding_note_has_correct_framing
+form_body_is_redacted
+multipart_part_with_secret_is_redacted
+listed_secret_value_is_redacted
+fayda_number_is_redacted_and_order_number_is_not
+plain_http_in_the_tunnel_is_inspected_by_host
+plain_http_to_unlisted_host_arrives
+# Task 4 too: secrets.txt, harvested.txt, allow.txt and options.conf are read again when
+# their modification time changes, as in 0.6.0 (listed_secret_value_is_redacted edits
+# secrets.txt under a running proxy), so these live-configuration tests pass as well.
+domains_edit_removing_a_domain_stops_inspection
+options_edit_takes_effect_without_restart
+secrets_file_edit_takes_effect
+options_change_applies_to_a_repeated_body
+# Task 4 too: the allow list (allow.txt fingerprints, keyed with marker.key).
+allow_listed_value_is_not_redacted
+# Task 5: listed_request_secret_is_redacted_at_upstream (tests/redaction.rs) also checks the
+# request's event (world.events()).
+# Phase 3: learned_value_is_redacted_later_without_a_rule (per-account learning; the engine
+# gets no learned values yet).
+# Phase 3: echo_header_is_answered_locally (the echo header). The Rust proxy already answers
+# an echo request itself and never forwards it, but the test stays out until phase 3.

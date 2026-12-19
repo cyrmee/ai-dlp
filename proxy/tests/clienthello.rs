@@ -38,6 +38,8 @@ fn start_proxy() -> SocketAddr {
         let dir = dir.clone();
         move |name: &str| match name {
             "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
+            // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
+            "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
             "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
             _ => None,
         }
@@ -313,6 +315,25 @@ fn idle_connections_time_out() {
     }
 }
 
+/// An AWS-style access key made at run time (the prefix split, so no scanner reads this
+/// file as holding one).
+fn aws_key() -> String {
+    const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        | 1;
+    let mut key = ["AK", "IA"].concat();
+    for _ in 0..16 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        key.push(BASE32[(x % 32) as usize] as char);
+    }
+    key
+}
+
 #[test]
 fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
     let _one = serial();
@@ -338,12 +359,27 @@ fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
     let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
     assert!(closed && back.is_empty());
 
-    // Plain HTTP (0.6.0 inspects it by Host): closed until the proxy does too.
+    // Plain HTTP is served, and inspected by Host as 0.6.0 does: a listed Host's body
+    // reaches the destination redacted.
+    let key = aws_key();
+    let body = format!(r#"{{"text":"key {key} here"}}"#);
     let mut c = tunnel(proxy, &dest);
-    c.write_all(b"POST /x HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 1\r\n\r\nx")
-        .unwrap();
-    let (closed, back) = read_until_closed(&mut c, Duration::from_secs(5));
-    assert!(closed && back.is_empty());
+    c.write_all(
+        format!(
+            "POST /x HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let got = up.received(before + 1, Duration::from_secs(10));
+    let got = String::from_utf8_lossy(&got[before..]).into_owned();
+    assert!(got.starts_with("POST /x HTTP/1.1\r\n"), "{got:?}");
+    assert!(!got.contains(&key), "the plain-HTTP body left with the key");
+    assert!(got.contains("[REDACTED:"), "{got:?}");
+    drop(c);
+    let before = up.received(0, Duration::ZERO).len();
 
     // A ClientHello mitmproxy cannot parse: closed, whatever the destination.
     let mut c = tunnel(proxy, &dest);

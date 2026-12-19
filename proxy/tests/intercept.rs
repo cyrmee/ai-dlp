@@ -1,6 +1,6 @@
 //! Interception through a running proxy (the CONNECT front-end, so test-harness only): the
-//! CA's leaf certificates, upstream TLS, the relay path, and the rule that a connection or
-//! request that must be inspected is never forwarded while there is no scan hook.
+//! CA's leaf certificates, upstream TLS, the relay path, and the scan hook: what must be
+//! inspected leaves only redacted, and never when it cannot be scanned.
 //!
 //! Each test has its own proxy, CA (ECDSA, quick to make; ca.rs's unit tests and the e2e
 //! suite cover make_ca.py's RSA-3072 CA), upstream CA and TLS upstream, all on 127.0.0.1.
@@ -160,7 +160,8 @@ impl Upstream {
     }
 }
 
-type TestBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type TestBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
 async fn answer(req: Request<Incoming>, record: Arc<Mutex<Vec<Recorded>>>) -> Response<TestBody> {
     let version = req.version();
@@ -186,7 +187,11 @@ async fn answer(req: Request<Incoming>, record: Arc<Mutex<Vec<Recorded>>>) -> Re
                 if i > 0 {
                     tokio::time::sleep(SSE_GAP).await;
                 }
-                if tx.send(Bytes::from(sse_event(i))).await.is_err() {
+                if tx
+                    .send(Ok(Frame::data(Bytes::from(sse_event(i)))))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -196,27 +201,49 @@ async fn answer(req: Request<Incoming>, record: Arc<Mutex<Vec<Recorded>>>) -> Re
             .insert("content-type", "text/event-stream".parse().unwrap());
         return resp;
     }
-    let mut resp = Response::new(Full::new(Bytes::from_static(JSON_REPLY)).boxed());
+    // h2 stream ends: /reset fails after its first piece (the stream is reset), /trailers
+    // ends with trailers.
+    if path == "/reset" || path == "/trailers" {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let reset = path == "/reset";
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(b"first piece "))))
+                .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let last = if reset {
+                Err("the upstream gives up mid-body".to_string())
+            } else {
+                let mut trailers = hyper::HeaderMap::new();
+                trailers.insert("x-checksum", "1234".parse().unwrap());
+                Ok(Frame::trailers(trailers))
+            };
+            let _ = tx.send(last).await;
+        });
+        return Response::new(ChannelBody(rx).boxed());
+    }
+    let full = Full::new(Bytes::from_static(JSON_REPLY)).map_err(|never| match never {});
+    let mut resp = Response::new(full.boxed());
     resp.headers_mut()
         .insert("content-type", "application/json".parse().unwrap());
     resp
 }
 
-/// A response body fed by a channel, one frame per message.
-struct ChannelBody(tokio::sync::mpsc::Receiver<Bytes>);
+/// A response body fed by a channel, one frame (or error) per message.
+struct ChannelBody(tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, String>>);
 
 impl hyper::body::Body for ChannelBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = BoxError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.get_mut()
             .0
             .poll_recv(cx)
-            .map(|b| b.map(|b| Ok(Frame::data(b))))
+            .map(|b| b.map(|b| b.map_err(Into::into)))
     }
 }
 
@@ -248,6 +275,8 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
         let dir = dir.clone();
         move |name: &str| match name {
             "AI_DLP_CONFIG_DIR" => Some(dir.clone().into_os_string()),
+            // The marker key and the rest of the state: never the host's /var/lib/ai-dlp.
+            "AI_DLP_STATE_DIR" => Some(dir.clone().into_os_string()),
             "AI_DLP_DOMAINS" => Some(domains.clone().into_os_string()),
             _ => None,
         }
@@ -292,6 +321,7 @@ struct Got {
     body: Vec<u8>,
     /// When each body frame arrived.
     frames: Vec<Instant>,
+    content_type: Option<String>,
 }
 
 /// One request through the proxy: CONNECT to `to`, TLS with `sni` trusting `roots`, then
@@ -406,6 +436,10 @@ async fn send_with(
     .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let version = resp.version();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string());
     let mut body = resp.into_body();
     let (mut bytes, mut frames) = (Vec::new(), Vec::new());
     while let Some(frame) = body.frame().await {
@@ -420,6 +454,7 @@ async fn send_with(
         issuer_cn,
         body: bytes,
         frames,
+        content_type,
     })
 }
 
@@ -529,30 +564,59 @@ async fn relayed_event_streams_are_streamed() {
     }
 }
 
-/// The fail-closed rule of this task: what must be inspected is never forwarded, since
-/// there is no scan hook yet. A listed server name is closed before any upstream exists;
-/// on a relayed connection, a request naming a listed host is answered by the proxy.
+/// An AWS-style access key made at run time (the prefix is split so no scanner reads this
+/// file as holding one): every scan rule set redacts it.
+fn aws_key() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
+        ^ u64::from(std::process::id());
+    let mut key = ["AK", "IA"].concat();
+    for _ in 0..16 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        key.push(BASE32[(x % 32) as usize] as char);
+    }
+    key
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn message_with(text: &str) -> Vec<u8> {
+    format!(r#"{{"messages":[{{"role":"user","content":"{text}"}}]}}"#).into_bytes()
+}
+
+/// What must be inspected leaves only redacted: a listed server name, and on a relayed
+/// connection a request naming a listed host (every host candidate gates it). A relayed
+/// request is not changed. Requests whose host is ambiguous or malformed are refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn inspected_names_are_never_forwarded() {
+async fn inspected_requests_leave_only_redacted() {
     let w = world();
-    let secret = b"{\"messages\":[{\"role\":\"user\",\"content\":\"must not leave\"}]}";
+    let key = aws_key();
+    let secret = message_with(&format!("key {key} here"));
     for h2 in [false, true] {
+        for (sni, host) in [
+            ("api.anthropic.com", "api.anthropic.com"),
+            ("relay.test", "api.anthropic.com"),
+        ] {
+            let got = w.send(sni, h2, host, "/json", &secret).await.unwrap();
+            assert_eq!(got.status, 200, "h2={h2} {sni} {host}");
+            assert_eq!(got.issuer_cn, CA_CN);
+            assert_eq!(got.body, JSON_REPLY);
+        }
+        // Relayed: forwarded as it is.
         let got = w
-            .send(
-                "api.anthropic.com",
-                h2,
-                "api.anthropic.com",
-                "/json",
-                secret,
-            )
-            .await;
-        assert!(got.is_err(), "a listed name was served: {got:?}");
-        let got = w
-            .send("relay.test", h2, "api.anthropic.com", "/json", secret)
+            .send("relay.test", h2, "relay.test", "/relayed", &secret)
             .await
             .unwrap();
-        assert_eq!(got.status, 502, "h2={h2}");
-        assert!(String::from_utf8_lossy(&got.body).contains("must be inspected"));
+        assert_eq!(got.status, 200);
     }
     // Every host a request names gates it, and a request whose host is ambiguous or
     // malformed is refused: 0.6.0 joins repeated Host values (so `relay.test,
@@ -613,7 +677,8 @@ async fn inspected_names_are_never_forwarded() {
         ),
     ];
     for (what, h2, host, path, extra) in cases {
-        // An error (refused before an answer) is fine too: what counts is that nothing left.
+        // An error (refused before an answer) is fine too: what counts is that nothing
+        // left unredacted (checked below).
         if let Ok(got) = send_with(
             w.proxy,
             to,
@@ -622,14 +687,14 @@ async fn inspected_names_are_never_forwarded() {
             h2,
             host,
             path,
-            secret,
+            &secret,
             extra,
         )
         .await
         {
             assert!(
-                got.status == 400 || got.status == 502,
-                "{what}: answered {} by the upstream?",
+                got.status == 400 || got.status == 200,
+                "{what}: answered {}",
                 got.status
             );
         }
@@ -675,7 +740,7 @@ async fn inspected_names_are_never_forwarded() {
                 h2,
                 host,
                 path,
-                secret,
+                &secret,
                 extra,
             )
             .await;
@@ -686,10 +751,214 @@ async fn inspected_names_are_never_forwarded() {
             }
         }
     }
-    // Nothing reached the upstream: not a connection, not a request.
+    // The key left only in the relayed requests; every other request that reached the
+    // upstream was redacted.
+    let got = w.upstream.requests();
+    let (relayed, inspected): (Vec<_>, Vec<_>) = got.iter().partition(|r| r.path == "/relayed");
+    assert_eq!(relayed.len(), 2);
+    assert!(relayed.iter().all(|r| r.body == secret));
+    // 2 per protocol, and the listed absolute-form URI.
+    assert_eq!(inspected.len(), 5, "{inspected:?}");
+    for r in inspected {
+        assert!(
+            !contains(&r.body, key.as_bytes()),
+            "an inspected request left with the key: {:?}",
+            r.host
+        );
+        assert!(contains(&r.body, b"[REDACTED:"), "no marker");
+        assert!(contains(&r.body, b"key "), "the rest of the body is kept");
+    }
+}
+
+/// A request the engine declines or fails on is answered by the proxy (502) and never
+/// forwarded, on h1 and h2, decoded or not (an unknown content-encoding takes the raw scan).
+#[tokio::test(flavor = "multi_thread")]
+async fn unscannable_requests_are_never_forwarded() {
+    let w = world();
+    let secret = message_with(&format!("key {} here", aws_key()));
+    for h2 in [false, true] {
+        for fault in ["decline", "fail"] {
+            for encoding in ["identity", "x-unknown"] {
+                let headers = [
+                    ("x-ai-dlp-test-fault", fault),
+                    ("content-encoding", encoding),
+                ];
+                let got = send_with(
+                    w.proxy,
+                    w.upstream.addr,
+                    "api.anthropic.com",
+                    &[w.ca.der()],
+                    h2,
+                    "api.anthropic.com",
+                    "/json",
+                    &secret,
+                    &headers,
+                )
+                .await
+                .unwrap();
+                assert_eq!(got.status, 502, "h2={h2} {fault} {encoding}");
+                assert!(
+                    String::from_utf8_lossy(&got.body).contains("could not be scanned"),
+                    "{:?}",
+                    String::from_utf8_lossy(&got.body)
+                );
+            }
+        }
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(w.upstream.connections.load(Ordering::SeqCst), 0);
     assert!(w.upstream.requests().is_empty());
+}
+
+/// `x-ai-dlp-echo: 1`: the proxy answers with the body as it would have left, and forwards
+/// nothing (also when the content-encoding cannot be decoded, which 0.6.0 forwards).
+#[tokio::test(flavor = "multi_thread")]
+async fn echo_requests_are_answered_and_never_forwarded() {
+    let w = world();
+    let key = aws_key();
+    let secret = message_with(&format!("key {key} here"));
+    for h2 in [false, true] {
+        let echo = [("x-ai-dlp-echo", "1")];
+        let got = send_with(
+            w.proxy,
+            w.upstream.addr,
+            "api.anthropic.com",
+            &[w.ca.der()],
+            h2,
+            "api.anthropic.com",
+            "/json",
+            &secret,
+            &echo,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(
+            got.content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        assert!(!contains(&got.body, key.as_bytes()));
+        assert!(contains(&got.body, b"[REDACTED:"));
+        let unknown = [("x-ai-dlp-echo", "1"), ("content-encoding", "x-unknown")];
+        let got = send_with(
+            w.proxy,
+            w.upstream.addr,
+            "api.anthropic.com",
+            &[w.ca.der()],
+            h2,
+            "api.anthropic.com",
+            "/json",
+            &secret,
+            &unknown,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(
+            got.body,
+            b"[REDACTED: request content removed by ai-dlp, it contained a secret]"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.upstream.connections.load(Ordering::SeqCst), 0);
+    assert!(w.upstream.requests().is_empty());
+}
+
+/// One stream's answer on a shared h2 connection: (status, body, trailers), or the error.
+type StreamResult = Result<(u16, Vec<u8>, Option<hyper::HeaderMap>), String>;
+
+/// `paths` as concurrent streams of one h2 connection to a listed name.
+async fn h2_streams(
+    sender: &hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    paths: &[&str],
+    body: &[u8],
+) -> Vec<StreamResult> {
+    let streams = paths.iter().map(|path| {
+        let mut sender = sender.clone();
+        let req = Request::post(format!("https://api.anthropic.com{path}"))
+            .version(Version::HTTP_2)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::copy_from_slice(body)))
+            .unwrap();
+        async move {
+            let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let mut body = resp.into_body();
+            let (mut bytes, mut trailers) = (Vec::new(), None);
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| format!("body: {e}"))?;
+                match frame.into_data() {
+                    Ok(data) => bytes.extend_from_slice(&data),
+                    Err(frame) => trailers = frame.into_trailers().ok(),
+                }
+            }
+            Ok((status, bytes, trailers))
+        }
+    });
+    let mut out = Vec::new();
+    for s in streams.collect::<Vec<_>>() {
+        out.push(s);
+    }
+    let mut results = Vec::new();
+    let handles: Vec<_> = out.into_iter().map(tokio::spawn).collect();
+    for h in handles {
+        results.push(h.await.unwrap());
+    }
+    results
+}
+
+/// On one h2 connection to a listed name: an upstream that resets a stream mid-body fails
+/// that stream only, trailers come through, and the other streams (and a later one on the
+/// same connection) are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_reset_and_trailers_leave_other_streams_alone() {
+    let w = world();
+    let mut tcp = tokio::net::TcpStream::connect(w.proxy).await.unwrap();
+    tcp.write_all(format!("CONNECT {} HTTP/1.1\r\n\r\n", w.upstream.addr).as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        assert_eq!(tcp.read(&mut b).await.unwrap(), 1, "CONNECT: closed");
+        head.push(b[0]);
+    }
+    let mut store = rustls::RootCertStore::empty();
+    store.add(w.ca.der()).unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("api.anthropic.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let body = message_with("hello");
+    let got = h2_streams(&sender, &["/reset", "/trailers", "/json", "/json"], &body).await;
+    assert!(got[0].is_err(), "the reset stream: {:?}", got[0]);
+    let (status, bytes, trailers) = got[1].clone().unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(bytes, b"first piece ");
+    assert_eq!(
+        trailers.and_then(|t| t.get("x-checksum").cloned()),
+        Some("1234".parse().unwrap()),
+        "the trailers came through"
+    );
+    for other in &got[2..] {
+        let (status, bytes, _) = other.clone().unwrap();
+        assert_eq!((status, bytes.as_slice()), (200, JSON_REPLY));
+    }
+    // The connection still serves.
+    let later = h2_streams(&sender, &["/json"], &body).await;
+    assert_eq!(later[0].clone().unwrap().0, 200);
+    assert_eq!(w.upstream.requests().len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
