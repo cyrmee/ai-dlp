@@ -21,6 +21,7 @@ Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
   - `--exec COMMAND...` runs a command instead.
   - It runs as your uid, with the checkout read-only and the build in target/reference.
   - `AIDLP_E2E_BLESS=1` makes golden/ and fixtures/ writable.
+  - `AIDLP_E2E_BUILD_SCAN=1` first builds the scan engine module (`scan/build.py --features python`) with the stack's Python into target/reference/scan-lib, and sets `AIDLP_E2E_LIB_DIR` to it. With `AIDLP_E2E_SCAN_ENGINE=rust`, `engine_cases` then replays every case through the Rust engine: `AIDLP_E2E_BUILD_SCAN=1 AIDLP_E2E_SCAN_ENGINE=rust container/run-unprivileged.sh test --locked --test engine_cases -- --nocapture`.
   - The first run builds the image `localhost/aidlp-e2e-reference-ubuntu-24.04:<hash>` (apt and pip downloads). Later runs reuse it.
   - The fixture and the goldens hold on this stack. If it and your machine's stack disagree, the reference stack wins.
 - Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
@@ -29,6 +30,8 @@ Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
   - `rust`: skips every test with "rust target arrives in phase 2". From phase 2 it runs the Rust proxy.
   - `python-no-addon`: mitmdump with no addon. Run it as `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`: each `*_fails_without_addon` twin must pass, and it passes by failing inside (it proves the test would notice a proxy that scans nothing). The full tier's equivalent is `AIDLP_E2E_NO_SCAN=1`.
 - `AIDLP_E2E_KEEP=1` keeps a test's folder (config, logs, proxy.log) for a look. `AIDLP_E2E_BLESS=1` rewrites the goldens.
+- `AIDLP_E2E_LIB_DIR=DIR`: the proxy's `AI_DLP_LIB_DIR` (where it looks for the scan engine module). Default: an empty folder in the world, so no module is loaded.
+- `AIDLP_E2E_SCAN_ENGINE=rust|python|auto` (tests/engine_cases.rs only): `scan-engine` in that world's options.conf. With `rust` the test also fails unless proxy.log shows the Rust engine started and no request was left to Python (no "Rust scan engine declined/failed/too busy" note in events.jsonl). The module must load: set `AIDLP_E2E_LIB_DIR`, or use `AIDLP_E2E_BUILD_SCAN=1` on the reference stack.
 - `AIDLP_E2E_STRICT=1`: a test that would skip fails instead. CI's `e2e` job sets it. Every skip prints a line that starts with `skipped:` (src/target.rs, `skip`). Two kinds are exempt, because they are the expected outcome (`skip_expected`):
   - the Rust-only "0.6.0 bug:" tests on the python targets;
   - the full tier outside its container. It runs in container/run.sh, CI's `e2e-system` job.

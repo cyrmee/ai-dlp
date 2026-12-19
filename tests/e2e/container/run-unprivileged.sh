@@ -23,7 +23,13 @@
 # Rust 1.100.0 (tests/e2e/rust-toolchain.toml) comes from this machine's rustup with its crate
 # cache, read-only (no download); else rustup-init at the pinned version and checksum
 # (packaging/runtime.env) is downloaded inside, and kept in /out.
-# Passed in: AIDLP_E2E_TARGET, AIDLP_E2E_BLESS, AIDLP_E2E_KEEP, AIDLP_E2E_STRICT, RUST_BACKTRACE.
+# Passed in: AIDLP_E2E_TARGET, AIDLP_E2E_BLESS, AIDLP_E2E_KEEP, AIDLP_E2E_STRICT,
+# AIDLP_E2E_SCAN_ENGINE, RUST_BACKTRACE.
+# AIDLP_E2E_BUILD_SCAN=1 first builds the scan engine module (scan/build.py --features python)
+# with this stack's Python into /out/scan-lib (cargo's build in /out/scan-build), and sets
+# AIDLP_E2E_LIB_DIR to it, so worlds load it; e.g. one engine_cases replay through it:
+#   AIDLP_E2E_BUILD_SCAN=1 AIDLP_E2E_SCAN_ENGINE=rust tests/e2e/container/run-unprivileged.sh \
+#     test --locked --test engine_cases -- --nocapture
 # AIDLP_E2E_ENGINE=podman|docker chooses the container engine (default: podman if present).
 # The container is removed afterwards, whatever happens; the image is kept as
 # localhost/aidlp-e2e-reference-ubuntu-24.04:<hash of its recipe>.
@@ -113,7 +119,8 @@ else
   user=(--user "$(id -u):$(id -g)")
 fi
 envs=()
-for v in AIDLP_E2E_TARGET AIDLP_E2E_BLESS AIDLP_E2E_KEEP AIDLP_E2E_STRICT RUST_BACKTRACE; do
+for v in AIDLP_E2E_TARGET AIDLP_E2E_BLESS AIDLP_E2E_KEEP AIDLP_E2E_STRICT AIDLP_E2E_SCAN_ENGINE \
+         AIDLP_E2E_BUILD_SCAN RUST_BACKTRACE; do
   [[ -n ${!v:-} ]] && envs+=(-e "$v=${!v}")
 done
 
@@ -132,4 +139,12 @@ echo "==> on $img: ${cmd[*]}"
   bash -c "$setup"'
 mkdir -p "$HOME"
 echo "python $(python3 -c "import sys; print(sys.version.split()[0])"), $(mitmdump --version | sed -n "s/^Mitmproxy: */mitmproxy /p"), gitleaks $(gitleaks version)"
+if [ "${AIDLP_E2E_BUILD_SCAN:-0}" = 1 ]; then
+  echo "==> scan/build.py --features python, for this Python, into /out/scan-lib"
+  # (Offline with the mounted crate cache, as cargo is below.)
+  net=false; [ -n "$OFFLINE" ] && net=true
+  CARGO_TARGET_DIR=/out/scan-build CARGO_NET_OFFLINE=$net \
+    python3 -I /src/scan/build.py --features python --python "$(command -v python3)" --out /out/scan-lib >/dev/null
+  export AIDLP_E2E_LIB_DIR=/out/scan-lib
+fi
 exec "$@"' bash "${cmd[@]}"

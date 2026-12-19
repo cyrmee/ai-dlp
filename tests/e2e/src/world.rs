@@ -477,13 +477,32 @@ fn proxy_env(root: &Path, paths: &WorldPaths, cfg: &WorldConfig) -> Vec<(String,
         ("AI_DLP_REQUESTS_UID".into(), own_uid().to_string()),
         ("AI_DLP_SCAN_WORKERS".into(), "2".into()),
         // An empty folder: the host's compiled scan engine (/usr/lib/ai-dlp) is never loaded.
-        ("AI_DLP_LIB_DIR".into(), p(&root.join("lib"))),
+        // AIDLP_E2E_LIB_DIR names another folder instead: one holding a scan engine module
+        // built for the Python that runs the proxy (run-unprivileged.sh's AIDLP_E2E_BUILD_SCAN=1).
+        ("AI_DLP_LIB_DIR".into(), lib_dir(root)),
         // Nothing read from or written to the real home (mitmproxy's ~/.mitmproxy).
         ("HOME".into(), p(&root.join("home"))),
         ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
         // proxy.log is written as it happens (readiness reads it; failures show it).
         ("PYTHONUNBUFFERED".into(), "1".into()),
     ]
+}
+
+/// The proxy's AI_DLP_LIB_DIR: AIDLP_E2E_LIB_DIR when it is set and not empty, else the
+/// world's own empty `lib` folder.
+fn lib_dir(root: &Path) -> String {
+    match std::env::var_os("AIDLP_E2E_LIB_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let dir = PathBuf::from(dir);
+            assert!(
+                dir.is_dir(),
+                "AIDLP_E2E_LIB_DIR={}: not a folder",
+                dir.display()
+            );
+            dir.display().to_string()
+        }
+        _ => root.join("lib").display().to_string(),
+    }
 }
 
 fn own_uid() -> u32 {
