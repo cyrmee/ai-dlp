@@ -149,6 +149,8 @@ pub(crate) struct Scanner {
     learned: Arc<Learned>,
     /// Markers and their values per account, for reveal.
     vault: Vault,
+    /// The images and PDFs of a request read before its scan (crate::ocr).
+    ocr: crate::ocr::Ocr,
 }
 
 /// What an inspected request's event says that the scan knows (the head's part is
@@ -376,6 +378,11 @@ impl Scanner {
             }
         };
         let guard = CrashGuard::new(&config.state_dir, inputs.marker_key());
+        if config.ocr_tools.tesseract.is_none() {
+            log::line(format_args!(
+                "ai-dlp: tesseract not found; images and PDFs get the readable-text scan only"
+            ));
+        }
         let vault = Vault::new(
             MarkerKey {
                 key: inputs.marker_key().to_vec(),
@@ -415,6 +422,7 @@ impl Scanner {
             )),
             vault,
             inputs,
+            ocr: crate::ocr::Ocr::new(config.ocr_tools.clone()),
         }
     }
 
@@ -1441,10 +1449,11 @@ impl Scanner {
         Redacted { labels, ..reply }
     }
 
-    /// `redact()` of a decoded body, as 0.6.0's `_rust_scan`: the listed values, the
-    /// account's learned values ([`Scanner::learned_for`]), the allow
-    /// list, the personal-data settings, no OCR text (phase 3), the gitleaks rules and the
-    /// marker labels. The labels in the reply are kept.
+    /// `redact()` of a decoded body, as 0.6.0's `RustEngine.redact`: the listed values, the
+    /// account's learned values ([`Scanner::learned_for`]), the allow list, the
+    /// personal-data settings, the text of its images and PDFs and the notes of their OCR
+    /// ([`Scanner::ocr_media`]), the gitleaks rules and the marker labels. The labels in the
+    /// reply are kept.
     fn redact_blocking(
         &self,
         body: Bytes,
@@ -1460,6 +1469,10 @@ impl Scanner {
         let input = self.inputs.snapshot();
         let learned = self.learned_for(req.uid, &input.pii_enabled);
         self.apply_limits(input.limits);
+        // The body is shared with the engine, not copied (ruling R-4b).
+        let body: aidlp_scan::redact::Body = Arc::new(body);
+        let (media_text, ocr_notes) =
+            self.ocr_media(engine, &body, &req.content_type, queued.as_ref())?;
         // Waiting in the engine's queue until the engine starts the scan (crate::guard).
         if let Some(queued) = &queued {
             queued.store(true, Ordering::SeqCst);
@@ -1479,18 +1492,17 @@ impl Scanner {
                 hang();
             }
         };
-        // The body is shared with the engine, not copied (ruling R-4b).
         let reply = engine.redact_job_started(
             Job {
-                body: Arc::new(body),
+                body,
                 content_type: req.content_type.clone(),
                 known: input.known,
                 learned,
                 allow: input.allow,
                 pii_enabled: input.pii_enabled,
                 email_allow: input.email_allow,
-                media_text: Vec::new(),
-                ocr_notes: Vec::new(),
+                media_text,
+                ocr_notes,
                 gitleaks_config: input.gitleaks_config,
                 config_stamp: input.config_stamp,
                 labels: input.labels,
@@ -1499,6 +1511,50 @@ impl Scanner {
         )?;
         self.inputs.add_labels(&reply.labels);
         Ok(reply)
+    }
+
+    /// 0.6.0's first pass (`RustEngine.redact`): the images and PDFs the engine finds in the
+    /// body (`media_of`), read by OCR ([`crate::ocr::Ocr::media`]) before the scan, on this
+    /// blocking thread (the tools' processes and timers are driven by the runtime); their
+    /// text by digest and the notes of the OCR. Nothing when tesseract is not installed, as
+    /// 0.6.0. A body `media_of` declines is declined by the scan too. While the parse
+    /// waits in the engine's queue, `queued` says so (crate::guard), as for the scan.
+    fn ocr_media(
+        &self,
+        engine: &Engine,
+        body: &aidlp_scan::redact::Body,
+        content_type: &[u8],
+        queued: Option<&Arc<AtomicBool>>,
+    ) -> Result<(crate::ocr::MediaText, Vec<Vec<u8>>), ScanError> {
+        if !self.ocr.available() {
+            return Ok(Default::default());
+        }
+        if let Some(queued) = queued {
+            queued.store(true, Ordering::SeqCst);
+        }
+        let started = queued.cloned();
+        let media = engine.media_of_started(body.clone(), content_type.to_vec(), move || {
+            if let Some(queued) = started {
+                queued.store(false, Ordering::SeqCst);
+            }
+        });
+        if let Some(queued) = queued {
+            queued.store(false, Ordering::SeqCst);
+        }
+        let media = media?;
+        if media.is_empty() {
+            return Ok(Default::default());
+        }
+        let read = self.ocr.media(&media);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Ok(handle.block_on(read)),
+            // Outside the runtime (a test): a runtime of its own for this OCR.
+            Err(_) => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map(|rt| rt.block_on(read))
+                .map_err(|e| ScanError::Failed(format!("OCR could not start: {e}"))),
+        }
     }
 
     /// New limits from options.conf, from the next scan on (only when they changed): the
@@ -2075,6 +2131,127 @@ mod tests {
         assert!(
             !declined.contains(&other),
             "the declined path redacts learned values"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scanner whose OCR runs a fake tesseract (`script`, sh) with a tool timeout of
+    /// `timeout`; the folder's `bin/` is its PATH.
+    fn scanner_with_tesseract(
+        name: &str,
+        script: &str,
+        timeout: Duration,
+    ) -> (Arc<Scanner>, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tesseract"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(
+            bin.join("tesseract"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let path = bin.into_os_string().into_string().unwrap();
+        let vars = crate::test_support::vars(&dir, &[("PATH", Some(path))]);
+        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let mut scanner = Scanner::new(&config, &crate::ca::provider());
+        scanner.ocr = crate::ocr::Ocr::with_limits(
+            config.ocr_tools.clone(),
+            timeout,
+            Duration::from_secs(60),
+            1 << 20,
+        );
+        (Arc::new(scanner), dir)
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                match i <= chunk.len() {
+                    true => out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char),
+                    false => out.push('='),
+                }
+            }
+        }
+        out
+    }
+
+    /// A request with a text block and a (header-only) PNG image block, and the image's
+    /// base64.
+    fn image_request() -> (Inspected, String) {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10".to_vec();
+        png.extend_from_slice(&std::process::id().to_be_bytes());
+        let data = base64(&png);
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"what is in this picture?"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}]}}]}}"#
+        );
+        let req = Inspected {
+            raw: Bytes::from(body),
+            ..request("", None, b"")
+        };
+        (req, data)
+    }
+
+    /// The image's text is read before the scan (`media_text`), and an image whose text
+    /// holds a secret is replaced by the removal note.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn image_whose_text_holds_a_secret_is_removed() {
+        let value = password(11);
+        let (scanner, dir) = scanner_with_tesseract(
+            "ocr-secret",
+            &format!("cat >/dev/null\necho \"run PGPASSWORD='{value}' psql\""),
+            Duration::from_secs(30),
+        );
+        let (req, data) = image_request();
+        let body = sent(&scanner, req).await;
+        assert!(!body.contains(&data), "the image was sent: {body}");
+        assert!(!body.contains(&value));
+        assert!(
+            body.contains("\"[REDACTED: image removed by ai-dlp, it contained "),
+            "{body}"
+        );
+        assert!(body.contains("what is in this picture?"));
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(events.contains("\"action\": \"redacted\""), "{events}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tesseract that hangs is killed at the tool timeout; the request is answered, its
+    /// image sent with the readable-text scan only and the note 0.6.0 writes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hanging_tesseract_leaves_the_request_answered() {
+        let (scanner, dir) = scanner_with_tesseract(
+            "ocr-hang",
+            "echo $$ > \"$(dirname \"$0\")/pid\"\nexec sleep 30",
+            Duration::from_secs(1),
+        );
+        let (req, data) = image_request();
+        let raw = req.raw.clone();
+        let started = std::time::Instant::now();
+        let body = sent(&scanner, req).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(body.as_bytes(), &raw[..], "sent as it came");
+        assert!(body.contains(&data));
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(
+            events.contains(
+                "\"notes\": [\"image/PDF sent without OCR: tesseract timed out reading an \
+                 image or PDF\"]"
+            ),
+            "{events}"
+        );
+        let pid = std::fs::read_to_string(dir.join("bin").join("pid")).unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
+            "the tool still runs"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

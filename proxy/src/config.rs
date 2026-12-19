@@ -83,6 +83,34 @@ pub struct Config {
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
     pub extra_upstream_ca: Option<PathBuf>,
+    /// The OCR tools (0.6.0's `OCR.__init__`): each found on PATH as `shutil.which` finds
+    /// it, never from a request.
+    pub ocr_tools: OcrTools,
+}
+
+/// The tools OCR runs, as 0.6.0's `OCR` finds them (`shutil.which(name)`); None when not
+/// installed. Without tesseract there is no OCR; without poppler's four, no PDF OCR.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OcrTools {
+    pub tesseract: Option<PathBuf>,
+    pub pdftotext: Option<PathBuf>,
+    pub pdftoppm: Option<PathBuf>,
+    pub pdfimages: Option<PathBuf>,
+    pub pdfinfo: Option<PathBuf>,
+}
+
+impl OcrTools {
+    /// Each tool found in the folders of `path` (as PATH).
+    pub fn find(path: Option<OsString>) -> OcrTools {
+        let find = |name: &str| which(name, path.clone());
+        OcrTools {
+            tesseract: find("tesseract"),
+            pdftotext: find("pdftotext"),
+            pdftoppm: find("pdftoppm"),
+            pdfimages: find("pdfimages"),
+            pdfinfo: find("pdfinfo"),
+        }
+    }
 }
 
 /// A setting the proxy cannot run with.
@@ -200,6 +228,7 @@ impl Config {
             domains_file,
             #[cfg(feature = "test-harness")]
             extra_upstream_ca: None,
+            ocr_tools: OcrTools::find(var("PATH")),
         })
     }
 }

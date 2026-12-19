@@ -75,7 +75,9 @@ pub struct EngineState {
     pub gitleaks: Runner,
 }
 
-fn digest(data: &[u8]) -> [u8; 32] {
+/// The sha256 digest of an image or PDF: its key in `Job::media_text` (0.6.0's
+/// `hashlib.sha256(raw).digest()`), for a caller that reads their OCR text.
+pub fn digest(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 

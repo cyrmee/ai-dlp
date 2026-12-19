@@ -279,9 +279,21 @@ impl Engine {
     /// takes tens of MB, and charged a flat `COST_BASE` twenty of them ran at once past the
     /// budget. The body is read in place, never copied (as in `redact_job`).
     pub fn media_of(&self, body: Body, content_type: Vec<u8>) -> Result<Vec<Vec<u8>>, ScanError> {
+        self.media_of_started(body, content_type, || {})
+    }
+
+    /// `media_of`, with `started` called on the engine's thread once the pool has admitted
+    /// the job, before its parse begins (as `redact_job_started`).
+    pub fn media_of_started(
+        &self,
+        body: Body,
+        content_type: Vec<u8>,
+        started: impl FnOnce() + Send + 'static,
+    ) -> Result<Vec<Vec<u8>>, ScanError> {
         let int_max = self.int_max_str_digits;
         let (cost, small) = admission((*body).as_ref().len());
         let out = self.pool.submit(cost, small, move || {
+            started();
             json::with_int_max_str_digits(int_max, || {
                 let mut media = Vec::new();
                 let mut notes = extract::Notes::new();

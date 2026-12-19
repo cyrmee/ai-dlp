@@ -174,12 +174,13 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ### Rust-ready tests
 
-59 of the 68 unprivileged tests run on rust (the 60th listed name is the interrupt helper). By file:
+62 of the 68 unprivileged tests run on rust (the 63rd listed name is the interrupt helper). By file:
 
 - tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
 - tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
 - tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
-- tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list.
+- tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list, `image_with_secret_is_removed_when_tesseract_present` (phase 3 Task 7: OCR).
+- tests/records.rs: `refused_certificate_is_recorded_and_nothing_sent` and `three_hangups_in_two_minutes_count_as_refusal` (phase 3 Task 6: certificate refusals).
 - tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account, `learned_value_is_redacted_later_without_a_rule` (phase 3: learned values per account, uid None too).
 - tests/engine_cases.rs: `engine_cases_match_saved_results`, all 1,008 cases (phase 3: the learned values carried from case to case).
 - tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
@@ -188,9 +189,7 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 ### Waiting tests, and the phase each waits for
 
 - Phase 3 (what the proxy still lacks):
-  - refusal events: `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`;
-  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them; reveal itself is in since phase 3 Task 4, pinned meanwhile by proxy/tests/never_unscanned.rs `account::reveal_*` through a synthetic socket table);
-  - image OCR in the scan hook: `image_with_secret_is_removed_when_tesseract_present`.
+  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them; reveal itself is in since phase 3 Task 4, pinned meanwhile by proxy/tests/never_unscanned.rs `account::reveal_*` through a synthetic socket table).
 - Phase 4 (the commands; `Cli` runs the 0.6.0 tool and `cli_or_skip!` skips on rust until then): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `domains_lists_the_inspected_names`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`.
 - Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
 
@@ -459,6 +458,12 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - A stream that ends early (an upstream error, the client gone) still records its `REVEAL` event when something was filled; 0.6.0 records it only at a normal end.
   - A reused index: a `content_block_start` of another type ends that index's tool block, so the new block's deltas are not filled; 0.6.0 keeps the index a tool block for the rest of the stream.
   - A `partial_json` that is a list or an object is passed on as it came (0.6.0 put Python's `str()` of it in its place); an `index` that is a list or an object never names a tool block (0.6.0 raises).
+- **OCR (phase 3 Task 7).** The images and PDFs of an inspected request are read as 0.6.0's `OCR` reads them (proxy/src/ocr.rs): tesseract, pdftotext, pdfimages, pdfinfo and pdftoppm found on PATH at start (`shutil.which`), with 0.6.0's arguments, its `OCR_*` limits, its notes and its per-file cache (sha256, least recently used out), and `RLIMIT_AS` = `OCR_MEMORY` and `RLIMIT_FSIZE` = `OCR_FILE_SIZE` set in each tool before exec. As in 0.6.0, a limit or a tool failure is a note, never a refusal, and the file goes on with the readable-text scan only; without tesseract there is no OCR and no note (a line in the proxy log at start). Deviations:
+  - `OCR_REQUEST_DEADLINE` bounds all of a request's OCR: at the deadline the running tool is killed, the files left are not read, and the note is `OCR stopped after 180 s; remaining images/PDFs sent without OCR`. In 0.6.0 the cancellation lands in the running tool's `_run`, which turns it into that file's `timed out` note, and the files left are then read with no deadline (Python's `wait_for` sees the cancellation swallowed).
+  - At most `min(4, max(1, CPUs / 2))` tool runs at once in the whole proxy (tesseract runs threads of its own, and each run may take 2 GiB of address space); 0.6.0 starts every request's tools at once.
+  - A tool's standard output is read up to `OCR_FILE_SIZE` bytes; past that the tool is killed and the file noted (`<tool> could not read an image or PDF: output larger than 536870912 bytes`). Its error output is kept up to 64 KiB (the note shows 160 characters). The cache holds at most `OCR_CACHE` texts and 64 MiB of text (a larger text is not cached). 0.6.0 reads and caches without a byte limit.
+  - A tool that cannot be started, a temporary folder that cannot be made, or a page image pdftoppm did not write is noted as the file not read (`<tool> could not read an image or PDF: <error>`, `PDF text cannot be checked: <error>`); 0.6.0 lets these errors escape its OCR, and its scan falls back.
+  - A body the engine declines gets no OCR (the declined path scans its readable forms, the images' readable text included); 0.6.0's Python engine OCRs it.
 
 ## Tests that can check nothing
 

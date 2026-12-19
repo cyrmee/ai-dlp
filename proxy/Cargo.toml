@@ -17,7 +17,7 @@ test-harness = []
 # The rules 0.6.0 decides with (DEFAULT_DOMAINS, ECH_EXTENSION, _DOMAIN_RX through its
 # Python-regex translation), and from Task 4 the scan engine. No Python.
 aidlp-scan = { path = "../scan", default-features = false }
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }  # macros: select! in passthrough
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }  # macros: select! in passthrough; process: the OCR tools (src/ocr.rs)
 # TLS on both sides of an intercepted connection. Crypto provider: aws-lc-rs, rustls's
 # default (ring's provider is deprecated). It offers and prefers X25519MLKEM768, as
 # mitmproxy does on OpenSSL 3.5+, and rcgen signs leaves with it too, so ring is not built.
