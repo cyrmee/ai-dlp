@@ -33,7 +33,12 @@
 //!   (its markers left in). Only the end of a delta that may be the start of a marker is
 //!   held past its event: at most REVEAL_HOLD characters per block, for at most
 //!   [`PENDING_MAX`] blocks at once (the oldest is sent on first), and at most
-//!   [`TOOL_BLOCKS_MAX`] tool blocks are tracked per stream.
+//!   [`TOOL_BLOCKS_MAX`] tool blocks are tracked per stream, each by an index key of at most
+//!   [`INDEX_KEY_MAX`] bytes (a longer index is never a tool block). So a stream holds at
+//!   most EVENT_MAX plus a chunk, 4096 x 64 bytes of keys and 64 x (2 x 64 + 4 x HOLD)
+//!   bytes of held text, whatever it sends.
+//! - A `content_block_start` of any other type ends its index's tool block (0.6.0 keeps a
+//!   reused index a tool block; this fills less).
 //! - A JSON response over [`JSON_MAX`] (as sent, or decoded) is passed on unchanged.
 //! - A server-sent event stream with a content-encoding is passed on unchanged: 0.6.0's
 //!   stream rewriter was given the encoded bytes, so it never filled one either (and could
@@ -69,6 +74,10 @@ pub(crate) const JSON_MAX: usize = 8 << 20;
 pub(crate) const PENDING_MAX: usize = 64;
 /// The most tool blocks tracked in one stream.
 pub(crate) const TOOL_BLOCKS_MAX: usize = 4096;
+/// The longest index key (`index_key`) tracked: real indices are small integers. A block
+/// whose index is longer is never a tool block here (its input is not filled), so what a
+/// stream can make the rewriter keep is TOOL_BLOCKS_MAX and PENDING_MAX keys of this size.
+pub(crate) const INDEX_KEY_MAX: usize = 64;
 
 /// What every marker starts with. Written in pieces so no marker-shaped text sits here.
 const PREFIX: &[u8] = concat!("[", "REDACTED", ":").as_bytes();
@@ -148,9 +157,15 @@ fn is_str(node: Option<&Node>, want: &[u8]) -> bool {
 }
 
 /// An `index` as a set key with Python's equality (`1 == 1.0 == True`); None for one that
-/// is never equal to another (NaN) or cannot be a key (a list or an object: 0.6.0 raises).
+/// is never equal to another (NaN), cannot be a key (a list or an object: 0.6.0 raises), or
+/// whose key is over INDEX_KEY_MAX bytes (not tracked: never filled).
 fn index_key(index: &Node) -> Option<Vec<u8>> {
-    Some(match index {
+    match index {
+        Node::Str(s) if s.len() >= INDEX_KEY_MAX => return None,
+        Node::Int(s) if s.len() >= INDEX_KEY_MAX => return None,
+        _ => {}
+    }
+    let key = match index {
         Node::Null => b"n".to_vec(),
         Node::Bool(b) => format!("i{}", u8::from(*b)).into_bytes(),
         Node::Int(s) => format!("i{s}").into_bytes(),
@@ -160,7 +175,8 @@ fn index_key(index: &Node) -> Option<Vec<u8>> {
         Node::Float(f) => format!("f{f}").into_bytes(),
         Node::Str(s) => [b"s".as_slice(), s].concat(),
         Node::Array(_) | Node::Object(_) => return None,
-    })
+    };
+    (key.len() <= INDEX_KEY_MAX).then_some(key)
 }
 
 /// Python's `str()` of a `partial_json` that is not a string; None for a list or an object
@@ -362,11 +378,17 @@ impl Rewriter {
         let in_tool = key.as_ref().is_some_and(|k| self.tool_blocks.contains(k));
         let json_delta = matches!(get(&data, b"delta"), Some(Node::Object(delta))
             if is_str(get(delta, b"type"), b"input_json_delta"));
-        if is_str(kind, b"content_block_start") && tool_start {
-            if let Some(key) = key
-                && self.tool_blocks.len() < TOOL_BLOCKS_MAX
-            {
-                self.tool_blocks.insert(key);
+        if is_str(kind, b"content_block_start") {
+            // A start that is not a tool's ends what its index was: a reused index stops
+            // being a tool's (0.6.0 keeps it one; filling less is the safe side).
+            match (key, tool_start) {
+                (Some(key), true) if self.tool_blocks.len() < TOOL_BLOCKS_MAX => {
+                    self.tool_blocks.insert(key);
+                }
+                (Some(key), false) => {
+                    self.tool_blocks.remove(&key);
+                }
+                _ => {}
             }
         } else if is_str(kind, b"content_block_delta")
             && in_tool
@@ -474,6 +496,10 @@ pub(crate) fn fill_json(vault: &Snapshot, body: &[u8]) -> Option<(Vec<u8>, usize
             Node::Object(pairs) => pairs.iter_mut().for_each(|(_, v)| walk(vault, v, count)),
             _ => {}
         }
+    }
+    // No marker, nothing to fill: not parsed at all.
+    if !body.windows(PREFIX.len()).any(|w| w == PREFIX) {
+        return None;
     }
     let mut doc = json::parse(body).ok()?.collapse_dups();
     let Node::Object(pairs) = &mut doc else {
@@ -1230,6 +1256,112 @@ mod tests {
         // The cut marker went out unfilled (safe), the whole one after was filled.
         assert_eq!(rw.revealed(), 1);
         assert_eq!(read(&out).0, [m.as_slice(), b"v"].concat());
+    }
+
+    /// Long indices are never tracked: a stream of tool starts with 100 KiB string (and
+    /// integer) indices leaves nothing behind, and its deltas are passed on unfilled; the
+    /// keys kept stay within TOOL_BLOCKS_MAX x INDEX_KEY_MAX bytes whatever is sent.
+    #[test]
+    fn long_indices_are_never_tracked() {
+        let m = marker("password-like", "3f9a");
+        let vault = vault_of(&[(&m, b"v")]);
+        let mut rw = Rewriter::new(vault.clone());
+        let tracked = |rw: &Rewriter| -> usize {
+            rw.tool_blocks.iter().map(Vec::len).sum::<usize>()
+                + rw.pending
+                    .iter()
+                    .map(|h| h.key.len() + h.text.len())
+                    .sum::<usize>()
+        };
+        for i in 0..200 {
+            let long = format!("{i}-{}", "x".repeat(100 << 10));
+            let digits = format!("{i}{}", "7".repeat(100 << 10));
+            for index in [jstr(long.as_bytes()), digits.into_bytes()] {
+                let index = String::from_utf8(index).unwrap();
+                let start = format!(
+                    r#"{{"type":"content_block_start","index":{index},"content_block":{{"type":"tool_use"}}}}"#
+                );
+                let d = [
+                    format!(
+                        r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"input_json_delta","partial_json":"#
+                    )
+                    .into_bytes(),
+                    jstr(&m[..5]),
+                    b"}}".to_vec(),
+                ]
+                .concat();
+                let events = [
+                    ev("content_block_start", start.as_bytes()),
+                    ev("content_block_delta", &d),
+                ]
+                .concat();
+                let out = rw.feed(&events);
+                assert_eq!(
+                    out, events,
+                    "a long index's events are passed on as they came"
+                );
+            }
+        }
+        assert_eq!(tracked(&rw), 0);
+        // Short ones are tracked, up to the bound, a key at most INDEX_KEY_MAX bytes.
+        let short = "s".repeat(INDEX_KEY_MAX - 1);
+        let start = format!(
+            r#"{{"type":"content_block_start","index":"{short}","content_block":{{"type":"tool_use"}}}}"#
+        );
+        rw.feed(&ev("content_block_start", start.as_bytes()));
+        assert_eq!(rw.tool_blocks.len(), 1);
+        assert!(rw.tool_blocks.iter().all(|k| k.len() <= INDEX_KEY_MAX));
+        for i in 0..TOOL_BLOCKS_MAX + 100 {
+            rw.feed(&start_n(i));
+        }
+        assert_eq!(rw.tool_blocks.len(), TOOL_BLOCKS_MAX);
+        assert!(tracked(&rw) <= TOOL_BLOCKS_MAX * INDEX_KEY_MAX);
+        // A 1e300 float index (an integral float, 301 digits as a key): not tracked.
+        let mut rw = Rewriter::new(vault);
+        let s = [
+            ev(
+                "content_block_start",
+                br#"{"type":"content_block_start","index":1e300,"content_block":{"type":"tool_use"}}"#,
+            ),
+            ev(
+                "content_block_delta",
+                &[
+                    br#"{"type":"content_block_delta","index":1e300,"delta":{"type":"input_json_delta","partial_json":"#.as_slice(),
+                    &jstr(&m),
+                    b"}}",
+                ]
+                .concat(),
+            ),
+        ]
+        .concat();
+        assert_eq!(rw.feed(&s), s);
+        assert_eq!(rw.revealed(), 0);
+    }
+
+    fn start_n(i: usize) -> Vec<u8> {
+        start(i, r#"{"type":"tool_use","id":"t","name":"x","input":{}}"#)
+    }
+
+    /// A reused index: a later start of another type ends its tool block, so deltas of the
+    /// new block are never filled (0.6.0 keeps the index a tool block).
+    #[test]
+    fn a_reused_index_stops_being_a_tools() {
+        let m = marker("password-like", "3f9a");
+        let vault = vault_of(&[(&m, b"v")]);
+        let s = [
+            start_n(0),
+            delta(0, "input_json_delta", "partial_json", &m),
+            stop(0),
+            start(0, r#"{"type":"text","text":""}"#),
+            delta(0, "input_json_delta", "partial_json", &m),
+            stop(0),
+            start_n(0),
+            delta(0, "input_json_delta", "partial_json", &m),
+        ]
+        .concat();
+        let (out, n) = run(&vault, &s, &[]);
+        assert_eq!(n, 2);
+        assert_eq!(read(&out).0, [b"v".as_slice(), &m, b"v"].concat());
     }
 
     /// Held text is bounded by PENDING_MAX blocks: the oldest goes out first.

@@ -2652,4 +2652,35 @@ mod account {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(reveals(&w, 0).is_empty());
     }
+
+    /// A relayed host (intercepted, not inspected) never has its answer revealed, even for
+    /// the installer's account with reveal on and the marker in its vault.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reveal_never_touches_a_relayed_hosts_answer() {
+        let w = World::new("reveal-relay", "reveal = on\n");
+        let child = reveal_proxy(&w);
+        let (key, m) = learn(&w, &child, Some(4242), "/learn").await;
+        let reply = model_stream(&m);
+        let sent = reply.chunks.concat();
+        w.upstream.reply("/sse", reply);
+        // Control: inspected, filled.
+        let (_, _, body) = ask(&w, &child, Some(4242), false, "/sse").await;
+        assert_eq!(tool_and_text(&body).0, format!("{{\"line\":\"{key}\"}}"));
+        assert_eq!(reveals(&w, 1).len(), 1);
+        // The same host, now relayed (domains.txt is read again as it changes).
+        std::fs::write(w.dir.join("domains.txt"), "relay anthropic.com\n").unwrap();
+        for h2 in [false, true] {
+            let (status, _, body) = ask(&w, &child, Some(4242), h2, "/sse").await;
+            assert_eq!(status, 200, "{}", child.log());
+            assert_eq!(body, sent, "a relayed answer changed (h2 {h2})");
+        }
+        // Not inspected: one request event for /sse (the control's), one REVEAL.
+        let requests = events_for(&w, "/sse")
+            .into_iter()
+            .filter(|e| !e.contains("\"method\": \"REVEAL\""))
+            .count();
+        assert_eq!(requests, 1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(reveals(&w, 0).len(), 1);
+    }
 }
