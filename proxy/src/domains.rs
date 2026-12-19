@@ -7,12 +7,12 @@
 //! the others are logged as `NOT inspecting ...` and passed through, so a client is never
 //! served a certificate it must refuse.
 
+use crate::inputs::{FileStamp, settled, stamp};
 use crate::log;
 use aidlp_scan::pyre::Rx;
 use aidlp_scan::rules_data::{_DOMAIN_RX, DEFAULT_DOMAINS};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 /// The inspected and relayed domains of one domains.txt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,21 +149,40 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
-/// domains.txt, read again whenever its modification time changes (as 0.6.0's
-/// `DomainList.current` does). A missing file means [`Lists::defaults`]. Only the domains
-/// the CA covers are kept ([`Lists::restricted`]).
+/// domains.txt, read again whenever it changes, as 0.6.0's `DomainList.current` does,
+/// but keyed on the file's modification time, size and inode ([`FileStamp`]) rather than
+/// the time alone, and read again at every call while it changed less than a second ago
+/// ([`settled`]): a truncate-then-write that lands in one coarse mtime tick is never kept
+/// as an empty list (0.6.0 keeps it until the next edit; KNOWN_0_6_0_BUGS). A missing
+/// file means [`Lists::defaults`]. Only the domains the CA covers are kept
+/// ([`Lists::restricted`]).
+///
+/// [`DomainList::current`] runs on the runtime: it takes one `stat` there and a short lock;
+/// a read of the file runs on a blocking thread, one at a time.
 pub struct DomainList {
     path: PathBuf,
     /// The CA's permitted names (`Ca::permitted`); None: no constraint, or no CA.
     permitted: Option<Vec<String>>,
     state: Mutex<Loaded>,
+    /// Held while the file is read, so one read serves the calls that wait for it.
+    reading: tokio::sync::Mutex<()>,
 }
 
 struct Loaded {
-    /// The mtime the lists were read at; `Some(None)`: read while the file was missing;
-    /// `None`: never read.
-    stamp: Option<Option<SystemTime>>,
+    /// The stamp the lists were read at (None inside: the file was missing) and whether
+    /// that read may be kept; None: never read.
+    read: Option<(Option<FileStamp>, bool)>,
     lists: Arc<Lists>,
+}
+
+impl Loaded {
+    /// The lists, if they were read at `stamp` and may be kept.
+    fn hit(&self, stamp: &Option<FileStamp>) -> Option<Arc<Lists>> {
+        match &self.read {
+            Some((read, true)) if read == stamp => Some(self.lists.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl DomainList {
@@ -172,9 +191,10 @@ impl DomainList {
             path,
             permitted,
             state: Mutex::new(Loaded {
-                stamp: None,
+                read: None,
                 lists: Arc::new(Lists::defaults()),
             }),
+            reading: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -182,17 +202,32 @@ impl DomainList {
         &self.path
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, Loaded> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The current lists, read again first if the file changed. If it cannot be read, the
     /// previous lists stay (logged), and the next call tries again.
-    pub fn current(&self) -> Arc<Lists> {
-        let mtime = std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stamp == Some(mtime) {
-            return state.lists.clone();
+    pub async fn current(self: &Arc<Self>) -> Arc<Lists> {
+        if let Some(lists) = self.lock().hit(&stamp(&self.path)) {
+            return lists;
         }
-        let lists = match mtime {
+        let _reading = self.reading.lock().await;
+        // Read by the call this one waited for?
+        let now = stamp(&self.path);
+        if let Some(lists) = self.lock().hit(&now) {
+            return lists;
+        }
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.read(now)).await {
+            Ok(lists) => lists,
+            Err(_) => self.lock().lists.clone(),
+        }
+    }
+
+    /// Reads the file (blocking), as of `stamp`.
+    fn read(&self, stamp: Option<FileStamp>) -> Arc<Lists> {
+        let lists = match stamp {
             None => Lists::defaults(),
             Some(_) => match std::fs::read(&self.path) {
                 Ok(bytes) => {
@@ -209,26 +244,34 @@ impl DomainList {
                         "ai-dlp: cannot read {}: {e}; keeping the domains read before",
                         self.path.display()
                     ));
-                    return state.lists.clone();
+                    return self.lock().lists.clone();
                 }
             },
         };
         let lists = lists.restricted(self.permitted.as_deref());
-        log::line(format_args!(
-            "ai-dlp: inspecting {} domain(s): {}",
-            lists.inspect.len(),
-            lists.inspect.join(", ")
-        ));
-        // Log contract (tests/e2e/README.md), 0.6.0's text: on every read that leaves any out.
-        if !lists.uncovered.is_empty() {
+        let mut state = self.lock();
+        // A file read again only because it changed recently, and found the same, is not
+        // logged again.
+        let same =
+            state.read.as_ref().is_some_and(|(read, _)| *read == stamp) && *state.lists == lists;
+        state.read = Some((stamp, settled(&stamp)));
+        if !same {
+            state.lists = Arc::new(lists);
             log::line(format_args!(
-                "ai-dlp: NOT inspecting {}: the CA does not cover them yet; \
-                 run the ai-dlp installer again to issue a matching CA",
-                lists.uncovered.join(", ")
+                "ai-dlp: inspecting {} domain(s): {}",
+                state.lists.inspect.len(),
+                state.lists.inspect.join(", ")
             ));
+            // Log contract (tests/e2e/README.md), 0.6.0's text: on every read that leaves
+            // any out.
+            if !state.lists.uncovered.is_empty() {
+                log::line(format_args!(
+                    "ai-dlp: NOT inspecting {}: the CA does not cover them yet; \
+                     run the ai-dlp installer again to issue a matching CA",
+                    state.lists.uncovered.join(", ")
+                ));
+            }
         }
-        state.stamp = Some(mtime);
-        state.lists = Arc::new(lists);
         state.lists.clone()
     }
 }
@@ -236,6 +279,7 @@ impl DomainList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     fn parse(text: &str) -> (Lists, Vec<String>) {
         let mut warned = Vec::new();
@@ -329,17 +373,17 @@ mod tests {
         assert!(!lists.relayed(Some("claude.ai")));
     }
 
-    #[test]
-    fn missing_file_means_default_domains_and_edits_are_reread() {
+    #[tokio::test]
+    async fn missing_file_means_default_domains_and_edits_are_reread() {
         let dir = std::env::temp_dir().join(format!("aidlp-proxy-domains-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domains.txt");
         let _ = std::fs::remove_file(&path);
-        let list = DomainList::new(path.clone(), None);
-        assert_eq!(*list.current(), Lists::defaults());
+        let list = Arc::new(DomainList::new(path.clone(), None));
+        assert_eq!(*list.current().await, Lists::defaults());
 
         std::fs::write(&path, "example.org\nrelay relay.test\n").unwrap();
-        let lists = list.current();
+        let lists = list.current().await;
         assert_eq!(lists.inspect, ["example.org"]);
         assert_eq!(lists.relay, ["relay.test"]);
 
@@ -347,7 +391,7 @@ mod tests {
         let f = std::fs::File::options().write(true).open(&path).unwrap();
         f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
-        assert_eq!(list.current().inspect, ["example.net"]);
+        assert_eq!(list.current().await.inspect, ["example.net"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -371,5 +415,46 @@ mod tests {
         let all = Lists::parse("newai.test\n", |_| {}).restricted(None);
         assert_eq!(all.inspect, ["newai.test"]);
         assert!(all.uncovered.is_empty());
+    }
+
+    /// Sets `path`'s modification time.
+    fn set_mtime(path: &Path, when: SystemTime) {
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_modified(when).unwrap();
+    }
+
+    /// A truncate-then-write inside one mtime tick: the read that saw the empty file must
+    /// not be kept, or every listed body passes unscanned until the next edit.
+    #[tokio::test]
+    async fn a_write_in_the_same_mtime_tick_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("aidlp-proxy-tick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("domains.txt");
+        let list = Arc::new(DomainList::new(path.clone(), None));
+        // Settled: the tick is well in the past.
+        let tick = SystemTime::now() - std::time::Duration::from_secs(10);
+        std::fs::write(&path, "").unwrap();
+        set_mtime(&path, tick);
+        assert!(list.current().await.inspect.is_empty());
+        std::fs::write(&path, "example.org\n").unwrap();
+        set_mtime(&path, tick);
+        assert_eq!(
+            list.current().await.inspect,
+            ["example.org"],
+            "size changed, same mtime"
+        );
+        // Same size and mtime, but the change is recent: read again at every call.
+        let now = SystemTime::now();
+        std::fs::write(&path, "example.org\n").unwrap();
+        set_mtime(&path, now);
+        assert_eq!(list.current().await.inspect, ["example.org"]);
+        std::fs::write(&path, "example.net\n").unwrap();
+        set_mtime(&path, now);
+        assert_eq!(
+            list.current().await.inspect,
+            ["example.net"],
+            "unsettled: read again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

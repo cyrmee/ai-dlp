@@ -100,7 +100,7 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Arc<Shared>) -> R
             return text(StatusCode::BAD_REQUEST, &format!("ai-dlp: refused: {why}"));
         }
     };
-    let lists = shared.domains.current();
+    let lists = shared.domains.current().await;
     let address_known = conn.forced || (conn.no_sni && shared.addresses.contains(&conn.dest.host));
     if inspected(&lists, &conn.server_name, &hosts, address_known) {
         return inspect(req, conn, shared).await;

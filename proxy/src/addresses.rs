@@ -104,7 +104,7 @@ async fn system_lookup(name: String) -> std::io::Result<Vec<std::net::IpAddr>> {
 /// Refreshes the set now and then every `RESOLVE_EVERY` seconds, for as long as the proxy runs.
 pub(crate) async fn resolve_loop(shared: Arc<Shared>) {
     loop {
-        let listed = shared.domains.current().inspect.clone();
+        let listed = shared.domains.current().await.inspect.clone();
         resolve_once(&shared.addresses, &listed, system_lookup).await;
         tokio::time::sleep(Duration::from_secs(RESOLVE_EVERY as u64)).await;
     }

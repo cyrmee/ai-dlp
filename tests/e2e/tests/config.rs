@@ -470,3 +470,75 @@ fn options_change_applies_to_a_repeated_body() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+// ---- 0.6.0 bug: domains.txt read in the middle of a write is kept ----
+
+/// A domains.txt write that lands within the file system's timestamp granularity of the
+/// read before it must still be read. 0.6.0 keys its re-read on the mtime alone, so a
+/// truncate-then-write (an editor saving in place, `>`) caught between the two steps in one
+/// tick leaves it with no domains until the next edit, and every listed body passes
+/// unscanned. Here the tick is pinned: both writes get the same mtime.
+#[test]
+fn domains_rewrite_in_one_mtime_tick_is_read() {
+    let kind = target_or_skip!();
+    if kind != TargetKind::Rust {
+        aidlp_e2e::target::skip_expected(
+            "0.6.0 bug: a domains.txt rewrite within one mtime tick is not read again",
+        );
+        return;
+    }
+    let world = World::start(kind, WorldConfig::default());
+    let up = upstream(&world, HOST);
+    let file = world.paths().etc.join("domains.txt");
+    let listed = fs::read_to_string(&file).unwrap();
+    assert!(listed.lines().any(|l| l.trim() == "anthropic.com"));
+    let tick = SystemTime::now() - Duration::from_secs(30);
+    let pin = |path: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(tick))
+            .unwrap()
+    };
+    let trusting = [
+        world.ca_pem().to_string(),
+        world.upstream_ca().pem().to_string(),
+    ];
+    let request = |body: Vec<u8>| {
+        world
+            .client()
+            .try_send_trusting(
+                &trusting,
+                Some(HOST),
+                up.addr(),
+                Req::post_json(HOST, "/v1/messages", body),
+            )
+            .expect("an answer")
+    };
+
+    // The truncated file, as the proxy would see it mid-write: nothing listed.
+    fs::write(&file, "").unwrap();
+    pin(&file);
+    let resp = request(json_body("nothing secret"));
+    assert_eq!(
+        resp.peer_cert_issuer_cn,
+        world.upstream_ca().cn(),
+        "with nothing listed the connection is passed through"
+    );
+
+    // The rest of the write, in the same tick.
+    fs::write(&file, &listed).unwrap();
+    pin(&file);
+    let key = Gen::new(24).aws_key();
+    let resp = request(json_body(&format!("key {key} here")));
+    assert_eq!(
+        resp.peer_cert_issuer_cn,
+        world.ca_cn(),
+        "the rewritten domains.txt was not read: the listed host was passed through"
+    );
+    let got = up.requests();
+    assert!(
+        !contains(&got.last().unwrap().body, key.as_bytes()),
+        "the key reached the upstream"
+    );
+}

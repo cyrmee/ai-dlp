@@ -50,7 +50,7 @@ use upstream::Upstream;
 
 /// What every connection's task shares.
 pub(crate) struct Shared {
-    pub domains: DomainList,
+    pub domains: Arc<DomainList>,
     /// The addresses known to serve a listed domain.
     pub addresses: addresses::Addresses,
     /// The addresses the listeners are bound at: a destination among them is refused.
@@ -169,7 +169,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     let permitted = ca.as_ref().and_then(|ca| ca.permitted()).map(<[_]>::to_vec);
     let scanner = Arc::new(scan::Scanner::new(&config, &provider));
     let shared = Arc::new(Shared {
-        domains: DomainList::new(config.domains_file.clone(), permitted),
+        domains: Arc::new(DomainList::new(config.domains_file.clone(), permitted)),
         addresses: addresses::Addresses::new(),
         own_listeners,
         ca,
@@ -179,7 +179,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
-    shared.domains.current();
+    shared.domains.current().await;
     // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
     tokio::spawn(addresses::resolve_loop(shared.clone()));
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).

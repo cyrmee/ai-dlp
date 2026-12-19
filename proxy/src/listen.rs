@@ -376,7 +376,8 @@ pub(crate) async fn handle<C>(
         Ok(Peek::Closed | Peek::TimedOut) | Err(_) => return,
     };
     let known = shared.addresses.contains(&dest.host);
-    match decision::decide(&hello, &shared.domains.current(), known) {
+    let lists = shared.domains.current().await;
+    match decision::decide(&hello, &lists, known) {
         Decision::PassThrough => splice_or_log(conn, already_read, dest, shared).await,
         Decision::Relay => {
             intercept::intercept(conn, already_read, dest, hello.sni, false, shared.clone()).await
@@ -438,7 +439,7 @@ where
     if !clienthello::is_raw_tcp(&seen) {
         return intercept::serve_plain(conn, seen, dest, shared.clone()).await;
     }
-    let lists = shared.domains.current();
+    let lists = shared.domains.current().await;
     if lists.inspected(Some(&dest.host)) || lists.relayed(Some(&dest.host)) {
         log::line(format_args!(
             "ai-dlp: closing a connection to {dest}: it does not start with TLS, and the \

@@ -146,7 +146,7 @@ impl Inputs {
 
 /// What a read of a file is keyed on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     mtime: SystemTime,
     len: u64,
     dev: u64,
@@ -154,7 +154,7 @@ struct FileStamp {
 }
 
 /// A file's stamp, or None when it cannot be read (missing or not reachable).
-fn stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn stamp(path: &Path) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     Some(FileStamp {
@@ -171,7 +171,7 @@ const UNSETTLED: std::time::Duration = std::time::Duration::from_secs(1);
 /// Whether a read of a file with this stamp may be kept: it last changed more than
 /// UNSETTLED ago (or it is missing). A later write in the same mtime tick could otherwise
 /// leave a stale read in place.
-fn settled(stamp: &Option<FileStamp>) -> bool {
+pub(crate) fn settled(stamp: &Option<FileStamp>) -> bool {
     stamp.is_none_or(|s| {
         SystemTime::now()
             .duration_since(s.mtime)

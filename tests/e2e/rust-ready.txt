@@ -51,6 +51,7 @@ domains_edit_removing_a_domain_stops_inspection
 options_edit_takes_effect_without_restart
 secrets_file_edit_takes_effect
 options_change_applies_to_a_repeated_body
+domains_rewrite_in_one_mtime_tick_is_read
 # Task 4 too: the allow list (allow.txt fingerprints, keyed with marker.key).
 allow_listed_value_is_not_redacted
 # Task 5: request events (events.jsonl in 0.6.0's format).
