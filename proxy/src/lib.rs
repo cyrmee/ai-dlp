@@ -41,7 +41,6 @@ use domains::DomainList;
 use rustls::crypto::CryptoProvider;
 use std::fmt;
 use std::io;
-#[cfg(feature = "test-harness")]
 use std::net::SocketAddr;
 #[cfg(feature = "test-harness")]
 use std::path::PathBuf;
@@ -62,6 +61,9 @@ pub(crate) struct Shared {
     pub upstream: Upstream,
     /// The scan engine and its inputs.
     pub scanner: Arc<scan::Scanner>,
+    /// Places under the connection cap (`AI_DLP_MAX_CONNECTIONS`): an accept loop takes
+    /// one before it accepts, and the connection holds it until its task ends.
+    pub places: Arc<tokio::sync::Semaphore>,
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
@@ -78,7 +80,6 @@ pub enum RunError {
     /// Nothing to listen on.
     NoListeners,
     /// A listener could not be bound.
-    #[cfg(feature = "test-harness")]
     Bind(SocketAddr, io::Error),
     /// The runtime could not be made.
     Runtime(io::Error),
@@ -93,7 +94,6 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RunError::NoListeners => write!(f, "no listener to run"),
-            #[cfg(feature = "test-harness")]
             RunError::Bind(addr, e) => write!(f, "cannot listen at {addr}: {e}"),
             RunError::Runtime(e) => write!(f, "cannot start the runtime: {e}"),
             RunError::UpstreamTls(e) => write!(f, "upstream TLS: {e}"),
@@ -122,6 +122,14 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         return Err(RunError::NoListeners);
     }
     // Every listener is bound first: each must know all their addresses (self-connect guard).
+    let mut transparent = Vec::new();
+    for addr in &listeners.transparent {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| RunError::Bind(*addr, e))?;
+        let local = listener.local_addr().unwrap_or(*addr);
+        transparent.push((listener, local));
+    }
     #[cfg(feature = "test-harness")]
     let mut connect = Vec::new();
     #[cfg(feature = "test-harness")]
@@ -134,6 +142,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     }
     #[allow(unused_mut)]
     let mut own_listeners = Vec::new();
+    own_listeners.extend(transparent.iter().map(|(_, local)| *local));
     #[cfg(feature = "test-harness")]
     own_listeners.extend(connect.iter().map(|(_, local)| *local));
     let provider = ca::provider();
@@ -164,6 +173,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         provider,
         upstream,
         scanner,
+        places: Arc::new(tokio::sync::Semaphore::new(config.max_connections)),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current();
@@ -173,6 +183,13 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     tokio::spawn(watchdog::run(shared.scanner.clone()));
     #[allow(unused_mut)]
     let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    for (listener, local) in transparent {
+        // Log contract (tests/e2e/README.md): "listening at <addr>", once bound.
+        log::line(format_args!(
+            "ai-dlp: transparent proxy listening at {local}"
+        ));
+        serving.spawn(listen::transparent::accept_loop(listener, shared.clone()));
+    }
     #[cfg(feature = "test-harness")]
     for (listener, local) in connect {
         // Log contract (tests/e2e/README.md): "listening at <addr>", once bound.

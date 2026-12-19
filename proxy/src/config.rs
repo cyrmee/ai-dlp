@@ -19,6 +19,9 @@ pub const DEFAULT_LOG_DIR: &str = "/var/log/ai-dlp";
 /// its confdir (`--set confdir=/var/lib/ai-dlp` in linux/ai-dlp-proxy.service).
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/ai-dlp";
 
+/// The default of `AI_DLP_MAX_CONNECTIONS`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+
 /// What the proxy runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -59,6 +62,9 @@ pub struct Config {
     /// watchdog's window. Test harness builds read `AIDLP_TEST_WORKER_TIMEOUT` (whole
     /// seconds, at least 1) to shorten it.
     pub worker_timeout: Duration,
+    /// `AI_DLP_MAX_CONNECTIONS` (new in the Rust proxy; mitmproxy has no cap), default 4096:
+    /// the most client connections open at once, over all listeners.
+    pub max_connections: usize,
     /// An extra CA the upstream connections trust (`--trust-upstream-ca`): the e2e fake
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
@@ -70,6 +76,8 @@ pub struct Config {
 pub enum ConfigError {
     /// The confdir is not an existing folder.
     Confdir { path: PathBuf, why: String },
+    /// `AI_DLP_MAX_CONNECTIONS` is not a whole number from 1 on.
+    MaxConnections(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -78,6 +86,10 @@ impl fmt::Display for ConfigError {
             ConfigError::Confdir { path, why } => {
                 write!(f, "confdir {}: {why}", path.display())
             }
+            ConfigError::MaxConnections(v) => write!(
+                f,
+                "AI_DLP_MAX_CONNECTIONS={v}: expected a whole number from 1 on"
+            ),
         }
     }
 }
@@ -136,7 +148,16 @@ impl Config {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "gitleaks".to_string()),
         };
+        let max_connections = match var("AI_DLP_MAX_CONNECTIONS") {
+            None => DEFAULT_MAX_CONNECTIONS,
+            Some(v) => v
+                .to_str()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| ConfigError::MaxConnections(v.to_string_lossy().into_owned()))?,
+        };
         Ok(Config {
+            max_connections,
             confdir,
             allow_file: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
@@ -297,6 +318,18 @@ mod tests {
             .unwrap();
         assert_eq!(c.gitleaks_cmd, exec.join("gitleaks").display().to_string());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn max_connections() {
+        let max = |v: &[(&str, &str)]| Config::from_vars(confdir(), vars(v));
+        assert_eq!(max(&[]).unwrap().max_connections, 4096);
+        let set = max(&[("AI_DLP_MAX_CONNECTIONS", "4")]).unwrap();
+        assert_eq!(set.max_connections, 4);
+        for bad in ["0", "", "-1", "many", "1.5"] {
+            let err = max(&[("AI_DLP_MAX_CONNECTIONS", bad)]).unwrap_err();
+            assert!(err.to_string().contains("AI_DLP_MAX_CONNECTIONS"), "{bad}");
+        }
     }
 
     #[test]

@@ -52,6 +52,7 @@ fn start_proxy() -> SocketAddr {
     };
     let listeners = Listeners {
         connect: vec![addr],
+        transparent: vec![],
     };
     std::thread::spawn(move || {
         let _ = proxy::run_blocking(config, listeners);

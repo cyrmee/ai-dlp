@@ -55,3 +55,41 @@ fn packaged_build_has_no_test_flags() {
         );
     }
 }
+
+#[test]
+fn packaged_build_takes_transparent_listeners() {
+    let bin = packaged_binary();
+    let help = Command::new(&bin)
+        .args(["proxy", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--listen=HOST:PORT"), "{help}");
+    assert!(help.contains("127.0.0.1:18443"), "{help}");
+    assert!(help.contains("0.0.0.0:18444"), "{help}");
+    assert!(help.contains("AI_DLP_MAX_CONNECTIONS"), "{help}");
+    assert!(!help.contains("connect-listen"), "{help}");
+    // A listen address that is not HOST:PORT is a usage error; a port in use is not "no
+    // listener to run" any more, it is a bind failure.
+    let out = Command::new(&bin)
+        .args(["proxy", "--listen=localhost:1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--listen=localhost:1"));
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let out = Command::new(&bin)
+        .arg("proxy")
+        .arg(format!("--confdir={}", std::env::temp_dir().display()))
+        .arg(format!("--listen={addr}"))
+        .env("AI_DLP_CONFIG_DIR", std::env::temp_dir())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cannot listen at {addr}")),
+        "{stderr}"
+    );
+}

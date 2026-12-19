@@ -121,6 +121,14 @@ The normaliser (`cmd::normalize`) masks the ai-dlp version as `<AIDLP-VERSION>`,
 - `doctor_reports_the_world_without_systemd` in tests/commands.rs checks the doctor's first line;
 - `system_commands` in tests/system.rs checks `status` and `doctor`.
 
+## Listeners and the connection cap
+
+The packaged `ai-dlp proxy` listens where the 0.6.0 service's mitmdump does (linux/ai-dlp-proxy.service): `127.0.0.1:18443` (the host's nftables redirect, linux/ai-dlp.nft) and `0.0.0.0:18444` (container networks). 0.6.0 sets them in the unit's arguments, so the Rust daemon does too: `--listen=HOST:PORT`, repeatable, replaces both defaults. The e2e harness never uses it (it passes only `--connect-listen`, and a test-harness build given only CONNECT listeners keeps only those, so the suite cannot bind the host's own ports); proxy/tests/transparent.rs uses free loopback ports.
+
+- **Original destination.** Read from conntrack: `SO_ORIGINAL_DST` (IPv4), `IP6T_SO_ORIGINAL_DST` (IPv6; an IPv6 socket is asked for both). An IPv4-mapped answer is folded to IPv4 before any address decision.
+- **Loop guard.** A connection whose destination is one of the proxy's own listeners is closed, with `refusing a connection from <peer> to <dest>: it is the proxy's own listener`. "Own": the listener's address and port; any loopback or interface address of the host at a listener's port when the listener is bound to 0.0.0.0 (a connection to the host's LAN IP at 18444 is own); a mapped IPv4 form of these. A connection nothing redirected has no original destination (or, with conntrack loaded, its own destination): the destination is the socket's local address, which is the same case. Passthrough applies the same rule to resolved names (its own check, for the CONNECT front-end).
+- **Cap (R-2.5).** `AI_DLP_MAX_CONNECTIONS` (default 4096, whole number from 1 on, an error otherwise; new, 0.6.0 has no cap) bounds the open client connections over all listeners. At the cap the accept loops stop accepting; clients wait in the kernel's backlog and are taken as connections end. No accept-and-close churn, no log flood. An `accept` error (EMFILE, ...) backs off 50 ms doubling to 1 s, logged at most once a minute.
+
 ## Non-TLS input
 
 tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshake, through the world's CONNECT tunnel to a plain TCP upstream. The decision is mitmproxy's, taken from the first bytes before the addon's `tls_clienthello` runs (the same code serves `--mode regular` and `--mode transparent`):

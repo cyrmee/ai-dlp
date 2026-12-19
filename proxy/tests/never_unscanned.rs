@@ -465,6 +465,7 @@ mod harness {
         config.extra_upstream_ca = std::env::var_os("AIDLP_CHILD_UPSTREAM_CA").map(PathBuf::from);
         let listeners = proxy::Listeners {
             connect: vec![listen.to_str().unwrap().parse().unwrap()],
+            transparent: vec![],
         };
         let e = proxy::run_blocking(config, listeners);
         panic!("the proxy stopped: {e:?}");

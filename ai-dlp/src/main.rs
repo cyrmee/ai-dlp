@@ -11,10 +11,10 @@ use std::process::ExitCode;
 const USAGE_EXIT: u8 = 2;
 
 #[cfg(not(feature = "test-harness"))]
-const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR]";
+const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR] [--listen=HOST:PORT]...";
 #[cfg(feature = "test-harness")]
-const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR] [--connect-listen=HOST:PORT]... \
-                           [--trust-upstream-ca=PEM]";
+const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR] [--listen=HOST:PORT]... \
+                           [--connect-listen=HOST:PORT]... [--trust-upstream-ca=PEM]";
 
 fn usage() -> String {
     format!(
@@ -22,7 +22,10 @@ fn usage() -> String {
          ai-dlp {}: redacts secrets from requests to AI services.\n\n\
          proxy    run the proxy daemon\n\
          \x20 --confdir=DIR   the folder holding mitmproxy-ca.pem (default: $AI_DLP_STATE_DIR \
-         or /var/lib/ai-dlp)\n",
+         or /var/lib/ai-dlp)\n\
+         \x20 --listen=HOST:PORT  a transparent listener, for traffic the nftables redirect sends \
+         (repeatable; default: 127.0.0.1:18443 and 0.0.0.0:18444, as the 0.6.0 service)\n\
+         \x20 AI_DLP_MAX_CONNECTIONS  the most client connections open at once (default 4096)\n",
         aidlp_scan::VERSION
     ) + HARNESS_USAGE
 }
@@ -38,6 +41,7 @@ const HARNESS_USAGE: &str = "  test harness build only:\n\
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ProxyArgs {
     confdir: Option<PathBuf>,
+    listen: Vec<std::net::SocketAddr>,
     #[cfg(feature = "test-harness")]
     connect_listen: Vec<std::net::SocketAddr>,
     #[cfg(feature = "test-harness")]
@@ -89,6 +93,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             parsed.confdir = Some(PathBuf::from(value));
             continue;
         }
+        if let Some(value) = flag_value(&arg, "--listen", &mut args) {
+            let value = value?;
+            let addr = value
+                .parse()
+                .map_err(|_| format!("--listen={value}: expected HOST:PORT (an IP address)"))?;
+            parsed.listen.push(addr);
+            continue;
+        }
         #[cfg(feature = "test-harness")]
         {
             if let Some(value) = flag_value(&arg, "--connect-listen", &mut args) {
@@ -123,12 +135,21 @@ fn run_proxy(args: ProxyArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    #[allow(unused_mut)]
-    let mut listeners = Listeners::default();
+    #[allow(unused_mut, clippy::needless_update)]
+    let mut listeners = Listeners {
+        transparent: args.listen,
+        ..Listeners::default()
+    };
     #[cfg(feature = "test-harness")]
     {
         config.extra_upstream_ca = args.trust_upstream_ca;
         listeners.connect = args.connect_listen;
+    }
+    // As the 0.6.0 service: 18443 and 18444 unless told otherwise. A test harness build
+    // given only CONNECT listeners keeps only those (the e2e suite must never bind the
+    // host's own ports).
+    if listeners.is_empty() {
+        listeners = Listeners::packaged_default();
     }
     match proxy::run_blocking(config, listeners) {
         Ok(()) => ExitCode::SUCCESS,
@@ -197,6 +218,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listen_flag() {
+        let got = parse_strs(&["proxy", "--listen=127.0.0.1:9", "--listen", "[::]:10"]);
+        let want = Command::Proxy(ProxyArgs {
+            listen: vec!["127.0.0.1:9".parse().unwrap(), "[::]:10".parse().unwrap()],
+            ..ProxyArgs::default()
+        });
+        assert_eq!(got, Ok(want));
+        assert!(parse_strs(&["proxy", "--listen=localhost:9"]).is_err());
+        assert!(parse_strs(&["proxy", "--listen"]).is_err());
+    }
+
     #[cfg(not(feature = "test-harness"))]
     #[test]
     fn harness_flags_are_unknown_without_the_feature() {
@@ -221,6 +254,7 @@ mod tests {
         ]);
         let want = Command::Proxy(ProxyArgs {
             confdir: Some(PathBuf::from("/s")),
+            listen: vec![],
             connect_listen: vec![
                 "127.0.0.1:8080".parse().unwrap(),
                 "[::1]:8081".parse().unwrap(),

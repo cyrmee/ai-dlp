@@ -8,7 +8,7 @@
 
 use crate::listen::Destination;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,14 +33,67 @@ pub enum SpliceError {
 
 /// Whether connecting to `addr` reaches one of the listeners bound at `own`: the same
 /// address and port, or the same port when the listener is bound to the unspecified address
-/// and `addr` is a loopback or unspecified one.
+/// and `addr` is a loopback or unspecified one, or any address of this host's interfaces
+/// (a listener on 0.0.0.0 answers on all of them). An IPv4-mapped IPv6 `addr` counts as its
+/// IPv4 address.
 pub fn is_own_listener(addr: SocketAddr, own: &[SocketAddr]) -> bool {
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        ip => ip,
+    };
+    let mut interfaces: Option<Vec<IpAddr>> = None;
     own.iter().any(|l| {
-        l.port() == addr.port()
-            && (l.ip() == addr.ip()
-                || (l.ip().is_unspecified()
-                    && (addr.ip().is_loopback() || addr.ip().is_unspecified())))
+        if l.port() != addr.port() {
+            return false;
+        }
+        if l.ip() == ip {
+            return true;
+        }
+        if !l.ip().is_unspecified() {
+            return false;
+        }
+        ip.is_loopback()
+            || ip.is_unspecified()
+            || interfaces
+                .get_or_insert_with(interface_addresses)
+                .contains(&ip)
     })
+}
+
+/// The addresses of this host's network interfaces (`getifaddrs`); empty if it fails.
+fn interface_addresses() -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is filled by getifaddrs and freed below; every node is read only
+    // while the list is alive, and `ifa_addr` is checked for null and its family before it
+    // is read as a sockaddr_in or sockaddr_in6.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut node = list;
+        while !node.is_null() {
+            let addr = (*node).ifa_addr;
+            if !addr.is_null() {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let a = &*addr.cast::<libc::sockaddr_in>();
+                        found.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            a.sin_addr.s_addr,
+                        ))));
+                    }
+                    libc::AF_INET6 => {
+                        let a = &*addr.cast::<libc::sockaddr_in6>();
+                        found.push(IpAddr::V6(std::net::Ipv6Addr::from(a.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            node = (*node).ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    found
 }
 
 /// Resolves `dest`, refuses it if it is one of `own` (the proxy's listeners), connects,

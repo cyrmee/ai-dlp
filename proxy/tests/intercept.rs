@@ -299,6 +299,7 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> SocketAddr {
     };
     let listeners = Listeners {
         connect: vec![addr],
+        transparent: vec![],
     };
     std::thread::spawn(move || {
         let _ = proxy::run_blocking(config, listeners);
