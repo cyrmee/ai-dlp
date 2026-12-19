@@ -307,6 +307,23 @@ async fn send(
     path: &str,
     body: &[u8],
 ) -> Result<Got, String> {
+    send_with(proxy, to, sni, roots, h2, host, path, body, &[]).await
+}
+
+/// [`send`], with `extra` headers after the others (a second Host, say). A `path` that is
+/// an absolute URL is sent as it is (HTTP/1.1 absolute-form; h2 :authority from it).
+#[allow(clippy::too_many_arguments)]
+async fn send_with(
+    proxy: SocketAddr,
+    to: SocketAddr,
+    sni: &str,
+    roots: &[CertificateDer<'static>],
+    h2: bool,
+    host: &str,
+    path: &str,
+    body: &[u8],
+    extra: &[(&str, &str)],
+) -> Result<Got, String> {
     let mut tcp = tokio::net::TcpStream::connect(proxy)
         .await
         .map_err(|e| e.to_string())?;
@@ -361,23 +378,30 @@ async fn send(
             .await
             .map_err(|e| e.to_string())?;
         tokio::spawn(conn);
-        let req = Request::post(format!("https://{host}{path}"))
+        let uri = if path.starts_with('/') {
+            format!("https://{host}{path}")
+        } else {
+            path.to_string()
+        };
+        let mut req = Request::post(uri)
             .version(Version::HTTP_2)
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap();
-        sender.send_request(req).await
+            .header("content-type", "application/json");
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        sender.send_request(req.body(body).unwrap()).await
     } else {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .map_err(|e| e.to_string())?;
         tokio::spawn(conn);
-        let req = Request::post(path)
+        let mut req = Request::post(path)
             .header("host", host)
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap();
-        sender.send_request(req).await
+            .header("content-type", "application/json");
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        sender.send_request(req.body(body).unwrap()).await
     }
     .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
@@ -529,6 +553,86 @@ async fn inspected_names_are_never_forwarded() {
             .unwrap();
         assert_eq!(got.status, 502, "h2={h2}");
         assert!(String::from_utf8_lossy(&got.body).contains("must be inspected"));
+    }
+    // Every host a request names gates it, and a request whose host is ambiguous or
+    // malformed is refused: 0.6.0 joins repeated Host values (so `relay.test,
+    // api.anthropic.com` is inspected), and refuses an h2 :authority/host mismatch.
+    let roots = [w.ca.der()];
+    let to = w.upstream.addr;
+    // (what, h2, host or :authority, path, extra headers)
+    type Case<'a> = (&'a str, bool, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let cases: [Case; 7] = [
+        (
+            "h1, a second Host",
+            false,
+            "relay.test",
+            "/json",
+            &[("host", "api.anthropic.com")],
+        ),
+        (
+            "h1, a Host that does not parse",
+            false,
+            "api.anthropic.com/",
+            "/json",
+            &[],
+        ),
+        (
+            "h1, a listed absolute-form URI",
+            false,
+            "relay.test",
+            "https://api.anthropic.com/json",
+            &[],
+        ),
+        (
+            "h2, a host header unlike :authority",
+            true,
+            "relay.test",
+            "/json",
+            &[("host", "api.anthropic.com")],
+        ),
+        (
+            "h2, two host headers",
+            true,
+            "relay.test",
+            "/json",
+            &[("host", "relay.test"), ("host", "api.anthropic.com")],
+        ),
+        (
+            "h2, two host headers, both the relay name",
+            true,
+            "relay.test",
+            "/json",
+            &[("host", "relay.test"), ("host", "relay.test")],
+        ),
+        (
+            "h2, a listed :authority with a relay host",
+            true,
+            "api.anthropic.com",
+            "/json",
+            &[("host", "relay.test")],
+        ),
+    ];
+    for (what, h2, host, path, extra) in cases {
+        // An error (refused before an answer) is fine too: what counts is that nothing left.
+        if let Ok(got) = send_with(
+            w.proxy,
+            to,
+            "relay.test",
+            &roots,
+            h2,
+            host,
+            path,
+            secret,
+            extra,
+        )
+        .await
+        {
+            assert!(
+                got.status == 400 || got.status == 502,
+                "{what}: answered {} by the upstream?",
+                got.status
+            );
+        }
     }
     // Nothing reached the upstream: not a connection, not a request.
     tokio::time::sleep(Duration::from_millis(200)).await;

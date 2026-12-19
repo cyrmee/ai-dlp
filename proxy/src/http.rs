@@ -55,21 +55,32 @@ where
 }
 
 /// 0.6.0's `_inspected` (without the AI-address rule, Task 6): the connection's server name
-/// or the request's host is a listed domain, so a mismatched Host cannot skip the scan.
-pub(crate) fn inspected(lists: &Lists, server_name: &str, host: Option<&str>) -> bool {
-    lists.inspected(Some(server_name)) || lists.inspected(host)
+/// or a host the request names is a listed domain, so a mismatched Host cannot skip the
+/// scan. Every candidate counts ([`request_hosts`]), not only the one mitmproxy's
+/// `pretty_host` would pick, so a parser difference cannot let a listed host through.
+pub(crate) fn inspected(lists: &Lists, server_name: &str, hosts: &[String]) -> bool {
+    lists.inspected(Some(server_name)) || hosts.iter().any(|h| lists.inspected(Some(h)))
 }
 
 async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Response<Body> {
-    let host = request_host(&req);
+    let hosts = match request_hosts(&req) {
+        Ok(hosts) => hosts,
+        Err(why) => {
+            log::line(format_args!(
+                "ai-dlp: refusing a request on a connection to {}: {why}",
+                conn.server_name
+            ));
+            return text(StatusCode::BAD_REQUEST, &format!("ai-dlp: refused: {why}"));
+        }
+    };
     let lists = shared.domains.current();
-    if inspected(&lists, &conn.server_name, host.as_deref()) {
+    if inspected(&lists, &conn.server_name, &hosts) {
         // Fail closed: scanning comes with the scan hook (Task 4); until then a request
         // that must be inspected is answered here and never leaves.
         log::line(format_args!(
             "ai-dlp: not forwarding a request for {} on a connection to {}: it must be \
              inspected, and inspection is not implemented yet",
-            host.as_deref().unwrap_or(&conn.server_name),
+            hosts.join(", "),
             conn.server_name
         ));
         return text(
@@ -105,24 +116,48 @@ async fn forward(req: Request<Incoming>, conn: &Conn, shared: &Shared) -> Respon
     }
 }
 
-/// The request's host as mitmproxy's `pretty_host` reads it: h2's :authority (else Host),
-/// HTTP/1's Host header (else the URI's host); without the port, lowercased.
-pub(crate) fn request_host<B>(req: &Request<B>) -> Option<String> {
-    let from_header = || {
-        req.headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<hyper::http::uri::Authority>().ok())
-            .map(|a| a.host().to_string())
+/// Every host a request names: the URI's (h2 :authority, or an HTTP/1 absolute-form URI)
+/// and its Host header's, lowercased, without port or brackets. A request whose host is
+/// ambiguous or malformed is refused (the reason is the error):
+/// - more than one Host header (mitmproxy joins them, so 0.6.0 matched the joined text);
+/// - a Host header that is not a valid authority;
+/// - over h2, a host header unlike :authority (mitmproxy's h2 validation refuses it).
+pub(crate) fn request_hosts<B>(req: &Request<B>) -> Result<Vec<String>, &'static str> {
+    let values: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
+    if values.len() > 1 {
+        return Err("more than one Host header");
+    }
+    let mut hosts = Vec::new();
+    let mut add = |host: &str| {
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
     };
-    let from_uri = || req.uri().host().map(str::to_string);
-    let host = if req.version() == Version::HTTP_2 {
-        from_uri().or_else(from_header)
-    } else {
-        from_header().or_else(from_uri)
-    }?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    Some(host.to_ascii_lowercase())
+    if let Some(host) = req.uri().host() {
+        add(host);
+    }
+    if let Some(value) = values.first() {
+        let text = value
+            .to_str()
+            .map_err(|_| "a Host header that is not text")?;
+        let authority = text
+            .parse::<hyper::http::uri::Authority>()
+            .map_err(|_| "a Host header that does not parse")?;
+        if req.version() == Version::HTTP_2
+            && req
+                .uri()
+                .authority()
+                .is_some_and(|a| !a.as_str().eq_ignore_ascii_case(text))
+        {
+            return Err("a host header unlike :authority");
+        }
+        add(authority.host());
+    }
+    Ok(hosts)
 }
 
 /// The request as it goes upstream: an absolute URI (the client's authority, else the
@@ -242,42 +277,61 @@ mod tests {
     }
 
     #[test]
-    fn host_as_mitmproxy_pretty_host() {
-        let h = |v, uri, host| request_host(&req(v, uri, host));
+    fn every_host_a_request_names() {
+        let h = |v, uri, host| request_hosts(&req(v, uri, host));
+        let ok = |v: &[&str]| Ok(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            h(Version::HTTP_11, "/x", Some("API.Anthropic.com:443")).as_deref(),
-            Some("api.anthropic.com")
+            h(Version::HTTP_11, "/x", Some("API.Anthropic.com:443")),
+            ok(&["api.anthropic.com"])
         );
         assert_eq!(
-            h(Version::HTTP_11, "https://a.example/x", Some("b.example")).as_deref(),
-            Some("b.example")
+            h(Version::HTTP_11, "https://a.example/x", Some("b.example")),
+            ok(&["a.example", "b.example"])
         );
         assert_eq!(
-            h(Version::HTTP_11, "https://a.example/x", None).as_deref(),
-            Some("a.example")
+            h(Version::HTTP_11, "https://a.example/x", None),
+            ok(&["a.example"])
         );
         assert_eq!(
-            h(Version::HTTP_2, "https://a.example/x", Some("b.example")).as_deref(),
-            Some("a.example")
+            h(Version::HTTP_2, "https://a.example/x", Some("A.example")),
+            ok(&["a.example"])
         );
         assert_eq!(
-            h(Version::HTTP_2, "/x", Some("b.example")).as_deref(),
-            Some("b.example")
+            h(Version::HTTP_2, "/x", Some("b.example")),
+            ok(&["b.example"])
         );
-        assert_eq!(
-            h(Version::HTTP_11, "/x", Some("[::1]:8443")).as_deref(),
-            Some("::1")
-        );
-        assert_eq!(h(Version::HTTP_11, "/x", None), None);
+        assert_eq!(h(Version::HTTP_11, "/x", Some("[::1]:8443")), ok(&["::1"]));
+        assert_eq!(h(Version::HTTP_11, "/x", None), ok(&[]));
+        assert!(h(Version::HTTP_11, "/x", Some("api.anthropic.com/")).is_err());
+        assert!(h(Version::HTTP_11, "/x", Some("a b")).is_err());
+        assert!(h(Version::HTTP_2, "https://a.example/x", Some("b.example")).is_err());
+        let mut two = req(Version::HTTP_11, "/x", Some("relay.test"));
+        two.headers_mut()
+            .append("host", HeaderValue::from_static("api.anthropic.com"));
+        assert_eq!(request_hosts(&two), Err("more than one Host header"));
     }
 
     #[test]
     fn listed_server_name_or_host_is_inspected() {
         let lists = Lists::parse("anthropic.com\nrelay relay.test\n", |_| {});
-        assert!(!inspected(&lists, "relay.test", Some("relay.test")));
-        assert!(!inspected(&lists, "relay.test", None));
-        assert!(inspected(&lists, "relay.test", Some("api.anthropic.com")));
-        assert!(inspected(&lists, "api.anthropic.com", Some("relay.test")));
+        let hosts = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!inspected(&lists, "relay.test", &hosts(&["relay.test"])));
+        assert!(!inspected(&lists, "relay.test", &[]));
+        assert!(inspected(
+            &lists,
+            "relay.test",
+            &hosts(&["api.anthropic.com"])
+        ));
+        assert!(inspected(
+            &lists,
+            "relay.test",
+            &hosts(&["relay.test", "api.anthropic.com"])
+        ));
+        assert!(inspected(
+            &lists,
+            "api.anthropic.com",
+            &hosts(&["relay.test"])
+        ));
     }
 
     #[test]
