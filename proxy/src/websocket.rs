@@ -44,8 +44,11 @@
 //!   `scan-memory`), its bytes held under that budget ([`crate::buffers`]) as they arrive,
 //!   in pieces of at most 16 KiB, until its scan ends (a frame's claimed length is checked
 //!   against the limit, never held or allocated ahead of its bytes); a larger one, or
-//!   one in more than [`MAX_FRAMES`] frames, is not kept: what comes of it is read and
-//!   dropped, and the removal note goes in its place, with an event;
+//!   one in more than [`MAX_FRAMES`] frames, or one that has had no data frame for
+//!   [`MESSAGE_IDLE`] (600 s, as a request body read without a frame; control frames such
+//!   as pings keep the connection open but not the message), is not kept: what it held
+//!   goes back, what comes of it is read and dropped, and the removal note goes in its
+//!   place, with an event;
 //! - one message in hand per connection, server frames through a 16 KiB buffer, and the
 //!   connection's own idle bound (600 s) and place under the connection cap.
 
@@ -82,6 +85,10 @@ const FRAGMENT_SIZE: usize = 4000;
 pub(crate) const MAX_FRAMES: usize = 16_384;
 /// The read buffer of each side, and the most of a server frame in hand at once.
 const CHUNK: usize = 16 << 10;
+/// The longest a client message is held without a data frame (control frames between its
+/// fragments do not count): IDLE_TIMEOUT, as a request body read without a frame
+/// (crate::http). Past it, what it held goes back and the removal note goes in its place.
+const MESSAGE_IDLE: Duration = IDLE_TIMEOUT;
 /// How long a close the proxy sends may take.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// A control frame's longest payload (RFC 6455 5.5).
@@ -340,6 +347,20 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    scanned_within(client, server, context, shared, MESSAGE_IDLE).await;
+}
+
+/// [`scanned`], a message held at most `message_idle` without a data frame.
+async fn scanned_within<C, S>(
+    client: C,
+    server: S,
+    context: Context,
+    shared: Arc<Shared>,
+    message_idle: Duration,
+) where
+    C: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (client_r, client_w) = tokio::io::split(client);
     let (server_r, server_w) = tokio::io::split(server);
     // The client's writer: server frames, and the close the proxy sends on a protocol
@@ -351,6 +372,7 @@ where
         to: server_w,
         context,
         shared,
+        message_idle,
     };
     let down = downward(BufReader::with_capacity(CHUNK, server_r), &to_client, &ends);
     tokio::select! {
@@ -491,8 +513,11 @@ struct Message {
     held: Reservation,
     /// The most it may hold to be scanned.
     limit: usize,
-    /// Why it is not kept (too large, too many frames): what comes of it is dropped.
+    /// Why it is not kept (too large, too many frames, no data frame for MESSAGE_IDLE):
+    /// what comes of it is dropped.
     over: Option<String>,
+    /// When its last data frame came.
+    last_data: std::time::Instant,
 }
 
 /// Client to server: messages scanned, control frames passed.
@@ -501,6 +526,8 @@ struct Upward<R, W> {
     to: W,
     context: Context,
     shared: Arc<Shared>,
+    /// The longest a message is held without a data frame ([`MESSAGE_IDLE`]).
+    message_idle: Duration,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
@@ -549,6 +576,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
                 Err(Broken::Io) => return Stop::Gone,
                 Err(Broken::Opcode(_)) => return Stop::Protocol(1002, "a reserved opcode"),
             };
+            // A message held open by control frames alone (pings) lets go of its bytes once
+            // it has had no data frame for its bound, as one over the limit does.
+            if let Some(m) = message.as_mut()
+                && m.over.is_none()
+                && m.last_data.elapsed() >= self.message_idle
+            {
+                m.over = Some(format!(
+                    "websocket message without a data frame for {} s",
+                    self.message_idle.as_secs()
+                ));
+                m.data = Vec::new();
+                m.fragments = Vec::new();
+                m.held = self.shared.scanner.buffers().reader();
+            }
             let h = &head.header;
             let Some(mask) = h.mask else {
                 return Stop::Protocol(1002, "an unmasked frame");
@@ -608,6 +649,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
                     held: self.shared.scanner.buffers().reader(),
                     limit,
                     over: None,
+                    last_data: std::time::Instant::now(),
                 });
             }
             let Some(m) = message.as_mut() else {
@@ -631,6 +673,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
     /// the message is too large or in too many frames.
     async fn add(&mut self, m: &mut Message, len: u64, mask: [u8; 4]) -> io::Result<()> {
         m.frames += 1;
+        m.last_data = std::time::Instant::now();
         if m.over.is_none() {
             if m.frames > MAX_FRAMES {
                 m.over = Some(format!(
@@ -939,6 +982,105 @@ mod tests {
         }
         assert!(got == text, "the message changed");
         drop(writer.await.unwrap());
+    }
+
+    /// One masked client frame.
+    fn client_frame(opcode: OpCode, fin: bool, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x5a, 0x01, 0xc3, 0x7e];
+        let mut out = Vec::new();
+        assert!(frame_header(
+            opcode,
+            fin,
+            Some(mask),
+            payload.len(),
+            &mut out
+        ));
+        let start = out.len();
+        out.extend_from_slice(payload);
+        apply_mask(&mut out[start..], mask);
+        out
+    }
+
+    /// The next frame the upstream gets: its opcode, whether final, and its payload.
+    async fn upstream_frame<R: AsyncRead + Unpin>(server: &mut R) -> (OpCode, bool, Vec<u8>) {
+        let Ok(Some(head)) = read_head(server).await else {
+            panic!("no frame upstream")
+        };
+        let mut got = vec![0u8; head.len as usize];
+        server.read_exact(&mut got).await.unwrap();
+        if let Some(m) = head.header.mask {
+            apply_mask(&mut got, m);
+        }
+        (head.header.opcode, head.header.is_final, got)
+    }
+
+    /// Final review M-2: a message whose first fragment came, followed by pings only, does
+    /// not hold its bytes under `scan-memory` for ever. Once it has had no data frame for
+    /// its bound (IDLE_TIMEOUT, here shortened), what it held goes back and the removal
+    /// note goes in its place, as for a message over the limit; the pings go on meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_held_open_by_pings_lets_go_of_its_bytes() {
+        let (shared, dir) = shared_in("held-open", "");
+        let bound = Duration::from_millis(400);
+        let (mut client, proxy_client) = tokio::io::duplex(64 << 10);
+        let (proxy_server, mut server) = tokio::io::duplex(64 << 10);
+        tokio::spawn(scanned_within(
+            proxy_client,
+            proxy_server,
+            context(),
+            shared.clone(),
+            bound,
+        ));
+        let part = vec![b'q'; 10_000];
+        client
+            .write_all(&client_frame(OpCode::Data(Data::Text), false, &part))
+            .await
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while shared.scanner.buffers().held() != part.len() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the fragment was not held"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Pings only, for three times the bound: each goes on at once.
+        let started = std::time::Instant::now();
+        while started.elapsed() < bound * 3 {
+            client
+                .write_all(&client_frame(OpCode::Control(Control::Ping), true, b"hi"))
+                .await
+                .unwrap();
+            let (opcode, _, payload) = upstream_frame(&mut server).await;
+            assert_eq!(opcode, OpCode::Control(Control::Ping));
+            assert_eq!(payload, b"hi");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            shared.scanner.buffers().held(),
+            0,
+            "a message held open by pings kept its bytes"
+        );
+        // Its end: the note goes in its place, with its event.
+        client
+            .write_all(&client_frame(OpCode::Data(Data::Continue), true, b"end"))
+            .await
+            .unwrap();
+        let (opcode, fin, payload) = upstream_frame(&mut server).await;
+        assert_eq!((opcode, fin), (OpCode::Data(Data::Text), true));
+        assert_eq!(payload, UNSCANNABLE);
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(
+            events.contains("websocket message without a data frame for 0 s"),
+            "{events}"
+        );
+        // The next message is scanned as usual.
+        client
+            .write_all(&client_frame(OpCode::Data(Data::Text), true, b"hello"))
+            .await
+            .unwrap();
+        let (_, _, payload) = upstream_frame(&mut server).await;
+        assert_eq!(payload, b"hello");
     }
 
     fn handshake(edit: impl FnOnce(&mut Request<()>)) -> bool {
