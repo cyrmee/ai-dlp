@@ -122,12 +122,16 @@ enum Event {
     Exited,
     Stdout,
     Stderr,
+    /// The program cannot be waited for (`waitid` failed with this errno, not EINTR).
+    Unwaitable(i32),
 }
 
 /// Waits, without reaping it, until the process `pid` has ended (`waitid` with
 /// `WNOWAIT`): until it is reaped its id stays its own, so its process group can be
-/// killed safely at any moment.
-fn wait_unreaped(pid: libc::pid_t) {
+/// killed safely at any moment. An error (other than EINTR, which is retried) means the
+/// program cannot be waited for: ECHILD when it was reaped elsewhere, as with SIGCHLD
+/// ignored.
+fn wait_unreaped(pid: libc::pid_t) -> io::Result<()> {
     loop {
         // SAFETY: waitid writes only into `info`, a zeroed siginfo_t of our own.
         let rc = unsafe {
@@ -139,10 +143,22 @@ fn wait_unreaped(pid: libc::pid_t) {
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
+        if rc == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
     }
+}
+
+/// The error of a program [`wait_unreaped`] could not wait for.
+fn unwaitable(errno: i32) -> io::Error {
+    io::Error::other(format!(
+        "cannot wait for the program: {}",
+        io::Error::from_raw_os_error(errno)
+    ))
 }
 
 /// Runs `cmd` with `stdin` as its input (None: no input, stdin is /dev/null) and collects
@@ -155,13 +171,26 @@ fn wait_unreaped(pid: libc::pid_t) {
 ///   them for ever), and returns what was collected, with no status. So it returns
 ///   within about `timeout` + [`PIPE_GRACE`].
 /// - At most [`CAPTURE_LIMIT`] bytes of each stream are kept.
-/// - An error is a program that could not be started.
+/// - An error is a program that could not be started, or one that cannot be waited for
+///   (`waitid` fails: reaped elsewhere). That error is returned at once, without waiting
+///   for the program or killing it (its id may no longer be its own), so the call never
+///   blocks past the deadline.
 ///
 /// Never use it for a program that may read the terminal: in a process group of its own,
 /// a read from the terminal stops it (SIGTTIN) until the timeout. Elevation (`sudo`,
 /// `pkexec`, which may ask for a password) runs in the foreground group instead (Task 3's
 /// `elevate`), never through `capture`.
 pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io::Result<Captured> {
+    capture_with(cmd, stdin, timeout, wait_unreaped)
+}
+
+/// [`capture`], with `wait` in place of [`wait_unreaped`] (tests).
+fn capture_with(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    wait: fn(libc::pid_t) -> io::Result<()>,
+) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc::{RecvTimeoutError, channel};
     let deadline = Instant::now() + timeout;
@@ -195,8 +224,11 @@ pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
         open.push(Event::Stderr);
     }
     std::thread::spawn(move || {
-        wait_unreaped(pid);
-        let _ = tx.send(Event::Exited);
+        let event = match wait(pid) {
+            Ok(()) => Event::Exited,
+            Err(e) => Event::Unwaitable(e.raw_os_error().unwrap_or(libc::ECHILD)),
+        };
+        let _ = tx.send(event);
     });
     let mut exited = false;
     let mut timed_out = false;
@@ -204,6 +236,7 @@ pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
     while !(exited && open.is_empty()) {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Exited) => exited = true,
+            Ok(Event::Unwaitable(errno)) => return Err(unwaitable(errno)),
             Ok(stream) => open.retain(|e| *e != stream),
             Err(RecvTimeoutError::Timeout) => {
                 timed_out = true;
@@ -224,6 +257,7 @@ pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
         while !exited {
             match rx.recv() {
                 Ok(Event::Exited) | Err(_) => exited = true,
+                Ok(Event::Unwaitable(errno)) => return Err(unwaitable(errno)),
                 Ok(stream) => open.retain(|e| *e != stream),
             }
         }
@@ -406,6 +440,47 @@ mod tests {
         assert_eq!(got.code(), Some(0));
         assert_eq!(got.stdout.len(), CAPTURE_LIMIT);
         assert!(got.truncated);
+    }
+
+    /// A `waitid` that fails (here at once, as with SIGCHLD ignored, the program reaped
+    /// elsewhere) is an error: `capture` never goes on to `child.wait()`, which would
+    /// block until a program that closed its output has ended.
+    #[test]
+    fn capture_fails_at_once_when_the_program_cannot_be_waited_for() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static PID: AtomicI32 = AtomicI32::new(0);
+        fn fails(pid: libc::pid_t) -> io::Result<()> {
+            PID.store(pid, Ordering::SeqCst);
+            Err(io::Error::from_raw_os_error(libc::ECHILD))
+        }
+        let started = Instant::now();
+        let got = capture_with(
+            Command::new("/bin/sh").args(["-c", "exec >&- 2>&-; sleep 30"]),
+            None,
+            Duration::from_secs(60),
+            fails,
+        );
+        let took = started.elapsed();
+        // Stop and reap the program this test started.
+        let pid = PID.load(Ordering::SeqCst);
+        // SAFETY: kill(2) and waitpid(2) on this test's own child, not reaped yet.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        let err = got.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+        assert!(
+            err.to_string().starts_with("cannot wait for the program: "),
+            "{err}"
+        );
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn wait_unreaped_reports_a_process_that_is_not_a_child() {
+        let err = wait_unreaped(1).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]

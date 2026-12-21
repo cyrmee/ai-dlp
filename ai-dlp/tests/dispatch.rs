@@ -271,11 +271,47 @@ fn os_error_matches_python() {
 
 // ---- the sandbox ----
 
-/// All-caps literals in the files that read the environment that are not variable names
-/// (each with where it is). Anything else all-caps in those files counts as a read.
+/// The files that read the environment themselves (`std::env`), each for a reason. Any
+/// other use of `std::env` (but `std::env::args`), or of `getenv`, in the program's
+/// sources fails the drift test.
+const ENV_READERS: &[&str] = &[
+    // This crate's one reader (`aidlp_cli::env::var`).
+    "ai-dlp/src/env.rs",
+    // The proxy's variables (`Config::from_env`), and PATH for its programs.
+    "proxy/src/config.rs",
+    // `std::env::temp_dir()` (TMPDIR): OCR's scratch folders.
+    "proxy/src/ocr.rs",
+];
+
+/// All-caps literals of the program's sources that are not variable names (each with
+/// where it is). Anything else all-caps counts as a variable read: a name can reach a
+/// read through a call, a closure, a constant or another crate. Each must still be in
+/// the sources (`drift_every_variable_is_set_by_the_sandbox` checks).
 const NOT_VARIABLES: &[&str] = &[
     // proxy/src/config.rs: `os.confstr("CS_PATH")` in a doc comment.
     "CS_PATH",
+    // proxy/src/clienthello.rs: the SSH banner.
+    "SSH",
+    // proxy/src/listen.rs: the CONNECT method.
+    "CONNECT",
+    // proxy/src/scan.rs: what a note names (TLS, the REVEAL setting).
+    "TLS",
+    "REVEAL",
+    // Image signatures: proxy/src/lastresort.rs, proxy/src/ocr.rs, scan/src/extract.rs.
+    "RIFF",
+    "WEBP",
+    "IHDR",
+    "VP8L",
+    "VP8X",
+    // The marker's word: proxy/src/reveal.rs, scan/src/{marker,present,rebuild,redact}.rs.
+    "REDACTED",
+    // scan/src/lib.rs: `env!("OUT_DIR")`, read when the crate is built, not at run time.
+    "OUT_DIR",
+    // scan/src/python.rs: the Python module's attribute names.
+    "VERSION",
+    "PY_VERSION",
+    "UNIDATA_VERSION",
+    "SOURCE_DIGEST",
 ];
 
 /// `source` without its tests module.
@@ -286,23 +322,74 @@ fn without_tests(source: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// Every all-caps string literal (`"[A-Z][A-Z0-9_]{2,}"`) in `source`: every name an
-/// environment read can take, however it reaches the read (a call, a closure, a const).
-fn all_caps_literals(source: &str) -> Vec<String> {
-    let is_name = |s: &str| {
-        s.len() >= 3
-            && s.as_bytes()[0].is_ascii_uppercase()
-            && s.bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    };
-    // Odd pieces are inside quotes (well enough here: these sources escape no quote
-    // before such a literal).
-    source
-        .split('"')
+/// The string literals of `source` (well enough here: these sources escape no quote
+/// before such a literal), each with the text just before its opening quote.
+fn literals(source: &str) -> Vec<(&str, &str)> {
+    let pieces: Vec<&str> = source.split('"').collect();
+    pieces
+        .iter()
         .enumerate()
-        .filter(|(i, piece)| i % 2 == 1 && is_name(piece))
-        .map(|(_, piece)| piece.to_string())
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(i, piece)| (pieces[i - 1], *piece))
         .collect()
+}
+
+/// Whether `s` looks like a variable's name: `[A-Z][A-Z0-9_]{2,}`.
+fn all_caps(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether `word` is in `text` as a whole word (not inside a longer name).
+fn has_word(text: &str, word: &str) -> bool {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(word).any(|(at, _)| {
+        !ident(text[..at].chars().next_back()) && !ident(text[at + word.len()..].chars().next())
+    })
+}
+
+/// The variables one source file of the program (`rel`, from the checkout) may read, or
+/// why it reads the environment where it must not:
+/// - outside [`ENV_READERS`], any use of `std::env` but `std::env::args` (also as `use
+///   std::{..., env, ...}`), or of `getenv`, is refused;
+/// - every all-caps literal not in [`NOT_VARIABLES`] is a name read;
+/// - so is any literal passed straight to a `var(`/`var_os(` call, whatever its case
+///   (`https_proxy`);
+/// - `temp_dir()` reads TMPDIR.
+///
+/// The tests module is left out.
+fn variables_in(rel: &str, source: &str) -> Result<Vec<String>, String> {
+    let source = without_tests(source);
+    if !ENV_READERS.contains(&rel) {
+        let std_env = source
+            .split("std::env")
+            .skip(1)
+            .any(|rest| !rest.starts_with("::args"));
+        let use_group = source.match_indices("std::{").any(|(at, _)| {
+            let group = &source[at..];
+            let end = group.find(';').unwrap_or(group.len());
+            has_word(&group[..end], "env")
+        });
+        if std_env || use_group || source.contains("getenv") {
+            return Err(format!(
+                "{rel} reads the environment itself: use aidlp_cli::env::var (or list it in \
+                 ENV_READERS, with why)"
+            ));
+        }
+    }
+    let mut names = Vec::new();
+    for (before, literal) in literals(source) {
+        let passed = before.ends_with("var(") || before.ends_with("var_os(");
+        if (all_caps(literal) && !NOT_VARIABLES.contains(&literal)) || passed {
+            names.push(literal.to_string());
+        }
+    }
+    if source.contains("temp_dir(") {
+        names.push("TMPDIR".to_string());
+    }
+    Ok(names)
 }
 
 fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -316,46 +403,104 @@ fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The variables the program may read, each with the file it is named in:
-/// - ai-dlp/src reads the environment only through `env::var` (src/env.rs), which takes
-///   the name as a `&'static str`; any other read there fails this. Every all-caps literal
-///   in ai-dlp/src is taken as a name read.
-/// - proxy/src and scan/src (which `ai-dlp proxy` runs): every all-caps literal in a file
-///   that reads the environment (`env::var...`).
-fn variables_read() -> Vec<(String, String)> {
-    let mut read = Vec::new();
+/// The sources of the program: this crate, and the proxy and scan crates it runs
+/// (`ai-dlp proxy`), each with its path from the checkout.
+fn program_sources() -> Vec<(String, String)> {
+    let mut sources = Vec::new();
     for crate_dir in ["ai-dlp/src", "proxy/src", "scan/src"] {
         let mut files = Vec::new();
         rust_sources(&checkout().join(crate_dir), &mut files);
         for file in files {
-            let text = std::fs::read_to_string(&file).expect("source");
-            let source = without_tests(&text);
-            let shown = file.display().to_string();
-            if crate_dir == "ai-dlp/src" {
-                // Any use of std::env but the arguments, or of libc's getenv.
-                let own = source
-                    .split("std::env")
-                    .skip(1)
-                    .any(|rest| !rest.starts_with("::args"))
-                    || source
-                        .lines()
-                        .any(|l| l.trim_start().starts_with("use std::{") && l.contains("env"))
-                    || source.contains("getenv");
-                assert!(
-                    !own || file.ends_with("src/env.rs"),
-                    "{shown} reads the environment itself: use aidlp_cli::env::var"
-                );
-            } else if !(source.contains("env::var") || source.contains("getenv")) {
-                continue;
-            }
-            for name in all_caps_literals(source) {
-                if !NOT_VARIABLES.contains(&name.as_str()) {
-                    read.push((name, shown.clone()));
-                }
-            }
+            let rel = file
+                .strip_prefix(checkout())
+                .expect("in the checkout")
+                .display()
+                .to_string();
+            sources.push((rel, std::fs::read_to_string(&file).expect("source")));
         }
     }
+    sources
+}
+
+/// The variables the program may read, each with the file it is named in
+/// ([`variables_in`] over [`program_sources`]).
+fn variables_read() -> Vec<(String, String)> {
+    let mut read = Vec::new();
+    for (rel, source) in program_sources() {
+        let names = variables_in(&rel, &source).unwrap_or_else(|why| panic!("{why}"));
+        read.extend(names.into_iter().map(|name| (name, rel.clone())));
+    }
     read
+}
+
+/// The scanner catches the ways a read could slip past it (Task 1's re-review): a helper
+/// called from a file that reads nothing itself, a name kept in a constant elsewhere,
+/// `std::env` under another name, and a lower-case name.
+#[test]
+fn drift_scan_catches_reads_however_written() {
+    let names = |rel: &str, source: &str| variables_in(rel, source).expect(rel);
+    // A helper of config.rs called from a file that reads nothing itself.
+    assert!(
+        names(
+            "proxy/src/helper.rs",
+            "fn f() { crate::config::var(\"AI_DLP_NEW\"); }"
+        )
+        .contains(&"AI_DLP_NEW".to_string())
+    );
+    // A name constant in a file that reads nothing, read from elsewhere.
+    assert!(
+        names(
+            "scan/src/names.rs",
+            "pub const NAME: &str = \"AIDLP_SOMETHING\";"
+        )
+        .contains(&"AIDLP_SOMETHING".to_string())
+    );
+    // Lower-case names passed straight to a read.
+    assert!(
+        names(
+            "ai-dlp/src/net.rs",
+            "let p = crate::env::var(\"https_proxy\");"
+        )
+        .contains(&"https_proxy".to_string())
+    );
+    assert!(
+        names("proxy/src/config.rs", "std::env::var_os(\"no_proxy\")")
+            .contains(&"no_proxy".to_string())
+    );
+    // temp_dir() reads TMPDIR.
+    assert_eq!(
+        names("proxy/src/ocr.rs", "let t = std::env::temp_dir();"),
+        ["TMPDIR"]
+    );
+    // std::env outside ENV_READERS, however it is named.
+    for source in [
+        "use std::env as e;\nfn f() { e::var_os(\"X\"); }",
+        "use std::env::var_os;",
+        "use std::{\n    env,\n    io,\n};",
+        "use std::{io::{self, Read}, env::var};",
+        "let t = std::env::temp_dir();",
+        "unsafe { libc::getenv(name.as_ptr()) }",
+    ] {
+        for rel in [
+            "proxy/src/listen.rs",
+            "scan/src/engine.rs",
+            "ai-dlp/src/run.rs",
+        ] {
+            assert!(variables_in(rel, source).is_err(), "{rel}: {source}");
+        }
+    }
+    // What is allowed: the arguments, other words containing "env", the tests module.
+    assert_eq!(
+        names("ai-dlp/src/main.rs", "std::env::args_os().skip(1)"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(
+            "proxy/src/x.rs",
+            "use std::{io, environment_free};\n#[cfg(test)]\nmod tests {\n use std::env;\n const A: &str = \"AIDLP_ONLY_IN_TESTS\";\n}"
+        ),
+        Vec::<String>::new()
+    );
 }
 
 /// Every variable the program reads (this crate, and the proxy and scan crates it runs)
@@ -376,6 +521,15 @@ fn drift_every_variable_is_set_by_the_sandbox() {
         assert!(
             read.iter().any(|(n, _)| n == want),
             "no read of {want} found"
+        );
+    }
+    // Every literal NOT_VARIABLES lets through is still in the sources.
+    let sources = program_sources();
+    for word in NOT_VARIABLES {
+        let quoted = format!("\"{word}\"");
+        assert!(
+            sources.iter().any(|(_, s)| s.contains(&quoted)),
+            "NOT_VARIABLES lists {word}, which no source has any more"
         );
     }
     let set: Vec<&str> = common::set_var_names().collect();
