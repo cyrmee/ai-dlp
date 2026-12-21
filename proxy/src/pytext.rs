@@ -7,7 +7,7 @@ use aidlp_scan::text::{PyChar, py_chars};
 /// Python's `str.splitlines()` of a text in surrogatepass form: the lines, without their
 /// ends (\n, \r, \r\n, \v, \f, \x1c, \x1d, \x1e, \x85, U+2028, U+2029), and no empty last
 /// line after a final end.
-pub(crate) fn py_splitlines(text: &[u8]) -> Vec<&[u8]> {
+pub fn py_splitlines(text: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut chars = py_chars(text).peekable();
@@ -36,22 +36,22 @@ pub(crate) fn py_splitlines(text: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
-pub(crate) fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     PyChar::Char(c).is_space()
 }
 
 /// Python's `str.strip()`.
-pub(crate) fn py_strip(s: &str) -> &str {
+pub fn py_strip(s: &str) -> &str {
     s.trim_matches(is_space)
 }
 
 /// The first word of Python's `str.split()`.
-pub(crate) fn first_word(s: &str) -> Option<&str> {
+pub fn first_word(s: &str) -> Option<&str> {
     s.split(is_space).find(|w| !w.is_empty())
 }
 
 /// [`py_splitlines`] of a text that is valid UTF-8.
-pub(crate) fn py_splitlines_str(text: &str) -> Vec<&str> {
+pub fn py_splitlines_str(text: &str) -> Vec<&str> {
     py_splitlines(text.as_bytes())
         .into_iter()
         // Lines end before a line break, so each is whole UTF-8.

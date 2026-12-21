@@ -1,0 +1,264 @@
+//! The one way an ai-dlp command test runs a command (as the proxy's R-3.10 helper): every
+//! path it may read or write is the test's own scratch folder, never the host's /etc/ai-dlp,
+//! /var/lib/ai-dlp, /var/log/ai-dlp, home folder or system programs.
+//!
+//! - [`Sandbox`] is a scratch folder (removed when dropped, however the test ends: R-3.15),
+//!   with the environment a command runs in: [`Sandbox::env`], every variable of
+//!   [`SET_VARS`] pointed at the folder, nothing inherited (the child's environment is
+//!   cleared first).
+//! - `drift_every_variable_is_set_by_the_sandbox` (tests/dispatch.rs) fails when the code
+//!   reads a variable [`SET_VARS`] does not list.
+//! - [`Sandbox::fake`] puts a program that records its arguments on the sandbox's PATH.
+//! - [`Sandbox::python`] runs this checkout's core/*.py (the 0.6.0 reference) with
+//!   `/usr/bin/python3 -I` in the same environment.
+#![allow(dead_code)]
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The Python 0.6.0's tools run with on this machine (`-I`: no user site, no PYTHON*).
+pub const PYTHON: &str = "/usr/bin/python3";
+
+/// Every variable the sandbox sets, and where it points (relative to the sandbox folder,
+/// `=` for a fixed value). A child sees these and nothing else.
+pub const SET_VARS: &[(&str, &str)] = &[
+    // 0.6.0's paths (core/ai_dlp.py, proxy/src/config.rs).
+    ("AI_DLP_CONFIG_DIR", "etc"),
+    ("AI_DLP_STATE_DIR", "state"),
+    ("AI_DLP_LOG_DIR", "log"),
+    ("AI_DLP_DOMAINS", "etc/domains.txt"),
+    ("AI_DLP_SECRETS", "etc/secrets.txt"),
+    ("AI_DLP_HARVESTED", "etc/harvested.txt"),
+    ("AI_DLP_ALLOW", "etc/allow.txt"),
+    ("AI_DLP_OPTIONS", "etc/options.conf"),
+    ("AI_DLP_GITLEAKS_CONFIG", "etc/gitleaks.toml"),
+    ("AI_DLP_POLICY_DIR", "etc/policy"),
+    ("AI_DLP_CA", "etc/ca.pem"),
+    ("AI_DLP_EVENTS", "log/events.jsonl"),
+    ("AI_DLP_REQUESTS_DIR", "log/requests"),
+    ("AI_DLP_GITLEAKS", "bin/gitleaks"),
+    // An empty folder: Python never loads the host's compiled scan engine.
+    ("AI_DLP_LIB_DIR", "lib"),
+    // 0.6.0's defaults, set so the host's values never reach a child.
+    ("AI_DLP_MARKER_IDS", "=1"),
+    ("AI_DLP_MAX_CONNECTIONS", "=4096"),
+    ("AI_DLP_REQUESTS_UID", "=-1"),
+    ("AI_DLP_KEEP_REQUESTS", "=0"),
+    // The proxy's scan deadline (test harness builds), at 0.6.0's WORKER_TIMEOUT.
+    ("AIDLP_TEST_WORKER_TIMEOUT", "=360"),
+    // The proxy's socket tables (test harness builds): a folder with none, so no account.
+    ("AIDLP_TEST_PROC_NET", "proc-net"),
+    // Where a test harness build resolves the paths 0.6.0 hard-codes (/etc/ai-dlp/...,
+    // /usr/bin/systemctl, ...).
+    ("AIDLP_TEST_ROOT", "sysroot"),
+    // The user's own folders.
+    ("HOME", "home"),
+    ("XDG_CONFIG_HOME", "home/.config"),
+    ("XDG_CACHE_HOME", "home/.cache"),
+    ("PASSWORD_STORE_DIR", "home/.password-store"),
+    // The team service's state folder (systemd's StateDirectory=).
+    ("STATE_DIRECTORY", "team-state"),
+    ("TMPDIR", "tmp"),
+    // Only the fakes: no host program is ever found on PATH.
+    ("PATH", "bin"),
+    ("TZ", "=UTC"),
+    ("LC_ALL", "=C.UTF-8"),
+];
+
+/// The names in [`SET_VARS`].
+pub fn set_var_names() -> impl Iterator<Item = &'static str> {
+    SET_VARS.iter().map(|(name, _)| *name)
+}
+
+/// What a command printed and how it ended.
+#[derive(Debug)]
+pub struct Ran {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Ran {
+    pub fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// A test's scratch folder and the environment its commands run in.
+pub struct Sandbox(tempfile::TempDir);
+
+impl Sandbox {
+    /// A new sandbox in this crate's target tmp folder (never /tmp), with every folder of
+    /// [`SET_VARS`] made (the files are not).
+    pub fn new(name: &str) -> Sandbox {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("make a sandbox folder");
+        let sandbox = Sandbox(dir);
+        for folder in [
+            "etc",
+            "etc/policy",
+            "state",
+            "log",
+            "lib",
+            "proc-net",
+            "sysroot",
+            "home/.config",
+            "home/.cache",
+            "team-state",
+            "tmp",
+            "bin",
+            "fakes",
+        ] {
+            std::fs::create_dir_all(sandbox.root().join(folder)).expect("sandbox folder");
+        }
+        sandbox
+    }
+
+    pub fn root(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// `<sandbox>/<rel>`.
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.root().join(rel)
+    }
+
+    /// The config folder (`AI_DLP_CONFIG_DIR`).
+    pub fn etc(&self) -> PathBuf {
+        self.path("etc")
+    }
+
+    /// Writes `<sandbox>/<rel>`, making its folder.
+    pub fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.path(rel);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("make folder");
+        std::fs::write(&path, data).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+        path
+    }
+
+    /// The environment of every command: [`SET_VARS`] under this sandbox.
+    pub fn env(&self) -> Vec<(&'static str, OsString)> {
+        SET_VARS
+            .iter()
+            .map(|(name, to)| {
+                let value = match to.strip_prefix('=') {
+                    Some(fixed) => OsString::from(fixed),
+                    None => self.path(to).into_os_string(),
+                };
+                (*name, value)
+            })
+            .collect()
+    }
+
+    /// `program` with the sandbox's environment and nothing else, run in the sandbox.
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .envs(self.env())
+            .current_dir(self.root())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `ai-dlp <args>` (this crate's binary) in the sandbox.
+    pub fn ai_dlp(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(env!("CARGO_BIN_EXE_ai-dlp"));
+        cmd.args(args);
+        cmd
+    }
+
+    /// Runs `ai-dlp <args>` with no input.
+    pub fn run(&self, args: &[&str]) -> Ran {
+        run(self.ai_dlp(args), None)
+    }
+
+    /// Runs `ai-dlp <args>` with `stdin` as its input.
+    pub fn run_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Ran {
+        run(self.ai_dlp(args), Some(stdin))
+    }
+
+    /// `/usr/bin/python3 -I -B <checkout>/core/<script> <args>` in the sandbox (`-B`: no
+    /// __pycache__ written into the checkout).
+    pub fn python(&self, script: &str, args: &[&OsString]) -> Command {
+        let mut cmd = self.command(PYTHON);
+        cmd.args(["-I", "-B"])
+            .arg(checkout().join("core").join(script))
+            .args(args);
+        cmd
+    }
+
+    /// Runs [`Sandbox::python`].
+    pub fn run_python(&self, script: &str, args: &[&OsString]) -> Ran {
+        run(self.python(script, args), None)
+    }
+
+    /// A program `name` on the sandbox's PATH that appends its arguments, one line per run
+    /// (each argument followed by a NUL), to `<sandbox>/fakes/<name>.log`, then runs
+    /// `script` (bash) with them.
+    pub fn fake(&self, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let log = self.path(&format!("fakes/{name}.log"));
+        let body = format!(
+            "#!/bin/bash\n{{ for a in \"$@\"; do printf '%s\\0' \"$a\"; done; echo; }} >> '{}'\n{script}\n",
+            log.display()
+        );
+        let path = self.write(&format!("bin/{name}"), body);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// The argument lists `fake(name)` was run with, in order.
+    pub fn fake_calls(&self, name: &str) -> Vec<Vec<String>> {
+        let log = self.path(&format!("fakes/{name}.log"));
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        text.lines()
+            .map(|line| {
+                line.split('\0')
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// The checkout this crate is in.
+pub fn checkout() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("checkout")
+        .to_path_buf()
+}
+
+/// Runs `cmd`, feeding it `stdin`, and collects what it printed.
+pub fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Ran {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("run {cmd:?}: {e}"));
+    let writer = stdin.map(|data| {
+        let mut input = child.stdin.take().expect("stdin");
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = input.write_all(&data);
+        })
+    });
+    let out = child.wait_with_output().expect("command output");
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    Ran {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}

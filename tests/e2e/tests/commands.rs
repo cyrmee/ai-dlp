@@ -80,7 +80,7 @@ fn stats_run(kind: TargetKind) {
         "three redacted events from the addon: {events:?}"
     );
 
-    let cli = cli_or_skip!(&world);
+    let cli = cli_or_skip!(&world, "stats");
     let out = cli.run(&["stats"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let first = |s: &str| s.lines().next().unwrap().to_string();
@@ -151,7 +151,7 @@ fn stats_counts_requests_and_redactions_fails_without_addon() {
 fn check_config_names_a_bad_option_and_passes_a_clean_config() {
     let kind = target_or_skip!();
     let clean = World::start(kind, WorldConfig::default());
-    let out = cli_or_skip!(&clean).run(&["check-config"]);
+    let out = cli_or_skip!(&clean, "check-config").run(&["check-config"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.stdout, "  PASS  settings are valid\n");
     const ALLOWED_DIFFS: &[&str] = &[];
@@ -164,7 +164,7 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
             ..Default::default()
         },
     );
-    let cli = cli_or_skip!(&bad);
+    let cli = cli_or_skip!(&bad, "check-config");
     let out = cli.run(&["check-config"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("scan-wrkers"), "{}", out.stdout);
@@ -185,7 +185,7 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
 fn domains_lists_the_inspected_names() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world);
+    let cli = cli_or_skip!(&world, "domains");
     let out = cli.run(&["domains"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(
@@ -276,7 +276,7 @@ fn doctor_reports_the_world_without_systemd() {
             ..Default::default()
         },
     );
-    let cli = cli_or_skip!(&world);
+    let cli = cli_or_skip!(&world, "doctor");
     let out = cli.run(&["doctor"]);
     assert_eq!(out.stderr, "");
     // The golden masks the version (and allows this line to differ on rust): 0.6.0 is checked here.
@@ -331,7 +331,7 @@ fn doctor_reports_the_world_without_systemd() {
 fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world);
+    let cli = cli_or_skip!(&world, "team");
     let dir = cli.root().join("policies");
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, text: &str| {
@@ -451,7 +451,7 @@ fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
 fn allow_writes_the_fingerprints_the_proxy_uses() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world);
+    let cli = cli_or_skip!(&world, "allow");
     let mut gen = Gen::new(90);
     let (a, b) = (gen.aws_key(), gen.github_token());
 

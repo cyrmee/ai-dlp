@@ -1,0 +1,84 @@
+//! The ai-dlp program's commands: what 0.6.0's `ai-dlp` shell wrapper (linux/ai-dlp) and its
+//! Python tool (core/aidlp_tool.py) do, with the same output and exit codes, and the proxy
+//! daemon (`ai-dlp proxy`). [`run`] is the whole program; main.rs only calls it.
+//!
+//! - [`paths`]: where each command reads and writes (0.6.0's `AI_DLP_*` variables, and the
+//!   fixed paths, under `AIDLP_TEST_ROOT` in a test harness build).
+//! - [`py`]: Python's formatting, ordering and error text, which the output reproduces.
+//! - [`out`]: stdout, ending quietly when the reader has gone.
+//! - [`run`](mod@run): the programs a command runs.
+//! - [`commands`]: one module per command family.
+
+pub mod commands;
+pub mod out;
+pub mod paths;
+pub mod py;
+pub mod run;
+
+use std::ffi::OsString;
+
+/// 0.6.0's usage text (linux/ai-dlp's `usage`), printed for no subcommand or an unknown
+/// one. The `workers`, `engine` and `scan-memory` entries lose their Python wording: Linux
+/// has one scan engine. The internal subcommands (`proxy`, and the ones later tasks add:
+/// `admin`, `make-ca`, `harvest-values`, `widget`) are not listed.
+pub const USAGE: &str = "\
+ai-dlp: redact secrets from everything sent to AI services
+
+  ai-dlp status            proxy, routing, CA trust and version
+  ai-dlp version           installed and running version, and the latest release
+  ai-dlp domains           inspected domains, and whether the CA covers each
+  ai-dlp on                route all HTTPS through the proxy (listed domains are inspected)
+  ai-dlp off               stop routing (AI traffic goes out unscanned!)
+  ai-dlp test [--claude]   send fake secrets through the proxy and check they are redacted;
+                           --claude also checks a new Claude Code session can connect
+  ai-dlp log [-f]          proxy log: redactions and notes (never values)
+  ai-dlp add-secrets ...   add secret values to the exact-match list (see --help)
+  ai-dlp harvest           folders scanned for secret values, and the last result
+  ai-dlp harvest add DIR   scan DIR (.env files, configs) every 15 minutes
+  ai-dlp harvest remove DIR
+  ai-dlp harvest now       scan now
+  ai-dlp allow             mark values (one per line on stdin) as not secret
+  ai-dlp reveal on|off     fill redacted values back into tool calls the model writes
+                           (off by default; see the README before turning it on)
+  ai-dlp doctor            check everything ai-dlp needs, with a live test (for bug reports)
+  ai-dlp stats [--days N]  what was inspected and redacted (default: the last 7 days)
+  ai-dlp check-config      check the settings files for typos and unknown settings
+  ai-dlp pii               personal data redacted (phone, email, card, ...), per category
+  ai-dlp pii CATEGORY on|off
+  ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
+  ai-dlp workers [auto|N]  how many requests are scanned in parallel: up to N threads
+                           (auto: one per core, at most 16)
+  ai-dlp engine [auto|rust|python]   the scan engine setting, kept for older settings
+                           files: Linux has one scan engine, the compiled one
+  ai-dlp scan-memory [auto|SIZE]     memory for scans in progress, 64M to 16G
+                           (auto: an eighth of the RAM, 256M to 1G)
+  ai-dlp containers        whether Docker/Podman containers are inspected, and how to
+                           make a container trust the CA
+  ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
+  ai-dlp team              team policy and anonymous reports: settings and last results
+  ai-dlp team policy URL KEY   apply the policy at URL, signed by KEY (an SSH public key,
+                           \"ssh-ed25519 AAAA...\" or a .pub file); checked every hour
+  ai-dlp team policy off
+  ai-dlp team report URL|off   send daily counts (never values) to URL
+  ai-dlp team sync         check the policy and send the report now
+  ai-dlp team check-policy FILE   (admins) check a policy file before signing it
+";
+
+/// Runs the command line `args` (the arguments after the program's name) and returns the
+/// exit code.
+pub fn run(args: Vec<OsString>) -> i32 {
+    let mut args = args.into_iter();
+    let command = args.next();
+    let rest: Vec<OsString> = args.collect();
+    match command.as_ref().and_then(|c| c.to_str()) {
+        Some("proxy") => commands::proxy::run(rest),
+        // The wrapper passes no arguments of its own to `domains`.
+        Some("domains") => commands::domains::run(&paths::UserPaths::from_process_env()),
+        // linux/ai-dlp: anything else is the usage, exit 0.
+        _ => {
+            let mut out = out::Out::stdout();
+            out.write(USAGE);
+            out.exit_code(0)
+        }
+    }
+}

@@ -289,7 +289,7 @@ fn worker_timeout(var: &impl Fn(&str) -> Option<OsString>) -> Duration {
 /// PATH) that is executable and not a folder. An empty PATH entry is the current folder.
 /// PATH unset is the system's default (`os.confstr("CS_PATH")`, else `os.defpath`); PATH
 /// set but empty finds nothing.
-fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
+pub fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = path.unwrap_or_else(default_path);
     if path.is_empty() {

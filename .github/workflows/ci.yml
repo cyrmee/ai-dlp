@@ -226,7 +226,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           # poppler-utils: the proxy's OCR of PDFs (proxy/src/ocr.rs `real_tools_*` tests).
-          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick poppler-utils
+          # python3-cryptography: the ai-dlp crate's parity tests run 0.6.0's core/*.py with
+          # /usr/bin/python3 -I (ai-dlp/tests/common/mod.rs).
+          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick poppler-utils python3-cryptography
           uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
           uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
           curl -fsSL -o "$RUNNER_TEMP/$uv_tar" "$uv_url/$uv_tar"
@@ -260,16 +262,15 @@ jobs:
              cargo clippy --locked --all-targets -- -D warnings
              cargo clippy --locked --all-targets --features test-harness -- -D warnings)
           done
-      # The proxy's tests run under no_leftovers.sh: it fails when they leave a new entry in
-      # /tmp or proxy/target/tmp (ruling R-3.15).
-      - name: proxy and ai-dlp, cargo test (both feature sets); the proxy's leave nothing behind
+      # The tests run under no_leftovers.sh: it fails when they leave a new entry in /tmp or
+      # proxy/target/tmp (ruling R-3.15).
+      - name: proxy and ai-dlp, cargo test (both feature sets); they leave nothing behind
         run: |
           set -euo pipefail
           proxy/tests/tools/no_leftovers.sh bash -c \
             'cd proxy && cargo test --locked && cargo test --locked --features test-harness'
-          (cd ai-dlp
-           cargo test --locked
-           cargo test --locked --features test-harness)
+          proxy/tests/tools/no_leftovers.sh bash -c \
+            'cd ai-dlp && cargo test --locked && cargo test --locked --features test-harness'
       - name: build ai-dlp with the test harness
         working-directory: ai-dlp
         run: cargo build --locked --features test-harness

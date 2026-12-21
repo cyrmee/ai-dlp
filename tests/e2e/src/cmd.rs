@@ -1,9 +1,15 @@
 //! The `ai-dlp` command-line subcommands that need no root, run against a world.
 //!
 //! `linux/ai-dlp` (0.6.0) maps each subcommand to `python3 -I <tool> ...` with fixed /etc and
-//! /var paths. [`Cli`] runs the same tool invocations from this checkout, with the world's
-//! paths and the same environment the world gives the proxy, so nothing is read from the
-//! host's own ai-dlp. It never runs the installed command.
+//! /var paths. On the python targets [`Cli`] runs the same tool invocations from this
+//! checkout, with the world's paths and the same environment the world gives the proxy, so
+//! nothing is read from the host's own ai-dlp. It never runs the installed command.
+//!
+//! On the rust target [`Cli`] runs `$AIDLP_E2E_RUST_BIN <subcommand>` (a test harness build)
+//! with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (an empty folder: every
+//! path 0.6.0 hard-codes resolves there, never on the host) and the same PATH, HOME, TZ and
+//! LC_ALL. Subcommands whose phase 4 task is not done yet are listed in
+//! [`RUST_CLI_WAITING`]; [`cli_or_skip!`](crate::cli_or_skip) skips them on rust.
 //!
 //! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
 //! `reveal`, `workers`, `engine`, `team policy/report/sync`, ...) and `test` (a live request
@@ -27,22 +33,33 @@ pub struct CmdOut {
     pub stderr: String,
 }
 
-/// Why the commands do not run on the rust target yet: [`Cli`] runs core/aidlp_tool.py, the
-/// 0.6.0 tool, so on rust it would test the old commands and pass falsely.
-pub const RUST_CLI_SKIP: &str =
-    "phase 4: the commands are ported then (until then Cli runs the 0.6.0 tool, core/aidlp_tool.py)";
+/// The subcommands [`Cli`] cannot run on the rust target yet: their phase 4 task is not
+/// done. The list shrinks task by task (docs/superpowers/plans/2026-12-21-phase4-commands.md).
+pub const RUST_CLI_WAITING: &[&str] = &["allow", "check-config", "doctor", "pii", "stats", "team"];
 
-/// A [`Cli`] for `world`; on the rust target (until phase 4) prints why and returns from the
-/// calling test instead (see `target::skip`):
+/// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
+pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";
+
+/// Whether `subcommand` waits for its phase 4 task on the rust target.
+pub fn rust_cli_waiting(subcommand: &str) -> bool {
+    RUST_CLI_WAITING.contains(&subcommand)
+}
+
+/// A [`Cli`] for `world`, for a test that runs the subcommands named after it. On the rust
+/// target, when one of them is in [`RUST_CLI_WAITING`], it prints why and returns from the
+/// calling test instead (see `target::skip`; strict mode fails there, so a rust-ready test
+/// cannot pass on a subcommand that is not ported):
 ///
 /// ```text
-/// let cli = aidlp_e2e::cli_or_skip!(&world);
+/// let cli = aidlp_e2e::cli_or_skip!(&world, "stats");
 /// ```
 #[macro_export]
 macro_rules! cli_or_skip {
-    ($world:expr) => {{
+    ($world:expr, $($subcommand:expr),+ $(,)?) => {{
         let world: &$crate::world::World = $world;
-        if world.kind() == $crate::target::TargetKind::Rust {
+        if world.kind() == $crate::target::TargetKind::Rust
+            && [$($subcommand),+].iter().any(|s| $crate::cmd::rust_cli_waiting(s))
+        {
             $crate::target::skip($crate::cmd::RUST_CLI_SKIP);
             return;
         }
@@ -52,6 +69,7 @@ macro_rules! cli_or_skip {
 
 /// Runs the `ai-dlp` subcommands against one world.
 pub struct Cli {
+    kind: TargetKind,
     tool: PathBuf,
     root: PathBuf,
     etc: PathBuf,
@@ -63,12 +81,9 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Panics on the rust target: start with [`cli_or_skip!`](crate::cli_or_skip) instead.
+    /// Start with [`cli_or_skip!`](crate::cli_or_skip): on the rust target, [`Cli::run`]
+    /// panics on a subcommand in [`RUST_CLI_WAITING`].
     pub fn new(world: &World) -> Cli {
-        assert!(
-            world.kind() != TargetKind::Rust,
-            "{RUST_CLI_SKIP}: use cli_or_skip!()"
-        );
         let paths = world.paths();
         let root = paths
             .etc
@@ -103,8 +118,18 @@ impl Cli {
             ("TZ".into(), "UTC".into()),
             ("LC_ALL".into(), "C.UTF-8".into()),
         ]);
+        let tool = if world.kind() == TargetKind::Rust {
+            // Every path 0.6.0 hard-codes resolves in this empty folder.
+            let sysroot = root.join("sysroot");
+            std::fs::create_dir_all(&sysroot).expect("sysroot");
+            env.push(("AIDLP_TEST_ROOT".into(), sysroot.display().to_string()));
+            crate::world::rust_bin()
+        } else {
+            checkout().join("core/aidlp_tool.py")
+        };
         Cli {
-            tool: checkout().join("core/aidlp_tool.py"),
+            kind: world.kind(),
+            tool,
             etc: paths.etc.clone(),
             events: paths.log.join("events.jsonl"),
             ca: paths.ca_pem.clone(),
@@ -138,6 +163,49 @@ impl Cli {
     /// (values on stdin, `--fp HEX` arguments), written to the world's allow.txt.
     /// `doctor` is run with `--no-live`: the live test needs the system proxy and routing.
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> CmdOut {
+        match self.kind {
+            TargetKind::Rust => self.run_rust(args, stdin),
+            TargetKind::Python | TargetKind::PythonNoAddon => self.run_tool(args, stdin),
+        }
+    }
+
+    /// On rust: `ai-dlp <args>`, `doctor` as `doctor --no-live` and `allow` as its helper,
+    /// `admin allow-values` (the python targets run the tool's helper too).
+    fn run_rust(&self, args: &[&str], stdin: &str) -> CmdOut {
+        let first = args.first().copied().unwrap_or_default();
+        assert!(
+            !rust_cli_waiting(first),
+            "Cli: `ai-dlp {first}` is not ported yet ({RUST_CLI_SKIP}): start with cli_or_skip!"
+        );
+        let argv: Vec<String> = match args {
+            ["domains"]
+            | ["stats", ..]
+            | ["check-config"]
+            | ["pii"]
+            | ["team"]
+            | ["team", "check-policy", _] => args.iter().map(|a| a.to_string()).collect(),
+            ["doctor", rest @ ..] => ["doctor", "--no-live"]
+                .iter()
+                .chain(rest)
+                .map(|a| a.to_string())
+                .collect(),
+            ["allow", rest @ ..] => ["admin", "allow-values"]
+                .iter()
+                .chain(rest)
+                .map(|a| a.to_string())
+                .collect(),
+            _ => panic!(
+                "Cli: `ai-dlp {}` is not an unprivileged command",
+                args.join(" ")
+            ),
+        };
+        let mut cmd = Command::new(&self.tool);
+        cmd.args(&argv);
+        self.spawn(cmd, stdin, "ai-dlp")
+    }
+
+    /// On the python targets: core/aidlp_tool.py with the world's paths, as linux/ai-dlp runs it.
+    fn run_tool(&self, args: &[&str], stdin: &str) -> CmdOut {
         let s = |p: &Path| p.display().to_string();
         let mut tool: Vec<String> = Vec::new();
         match args {
@@ -174,10 +242,14 @@ impl Cli {
             ),
         }
         // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
-        let mut child = Command::new(python())
-            .args(["-I", "-B"])
-            .arg(&self.tool)
-            .args(&tool)
+        let mut cmd = Command::new(python());
+        cmd.args(["-I", "-B"]).arg(&self.tool).args(&tool);
+        self.spawn(cmd, stdin, "core/aidlp_tool.py")
+    }
+
+    /// Runs `cmd` with the world's environment (and nothing else) in the world folder.
+    fn spawn(&self, mut cmd: Command, stdin: &str, what: &str) -> CmdOut {
+        let mut child = cmd
             .env_clear()
             .envs(self.env.iter().cloned())
             .current_dir(&self.root)
@@ -185,7 +257,7 @@ impl Cli {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|e| panic!("run {} core/aidlp_tool.py: {e}", python().display()));
+            .unwrap_or_else(|e| panic!("run {what}: {e}"));
         let mut input = child.stdin.take().expect("stdin");
         let data = stdin.as_bytes().to_vec();
         let writer = std::thread::spawn(move || {

@@ -61,18 +61,19 @@ impl Lists {
         }
     }
 
-    /// Parses a domains.txt text; `warn` gets each invalid entry (at most 80 characters of
-    /// it), like 0.6.0's `parse_domains`/`parse_relay`.
-    pub fn parse(text: &str, mut warn: impl FnMut(&str)) -> Lists {
+    /// Parses a domains.txt text, like 0.6.0's `parse_domains`/`parse_relay`. `warn` gets
+    /// each invalid entry, whole (lowercased, without `relay ` and trailing dots, as 0.6.0's
+    /// `warn` gets it), and whether it is on a relay line, in the order of the lines.
+    pub fn parse(text: &str, mut warn: impl FnMut(&str, bool)) -> Lists {
         let mut lists = Lists::default();
         for line in py_splitlines_str(text) {
             let entry = py_strip(line.split('#').next().unwrap_or("")).to_lowercase();
             if entry.is_empty() {
                 continue;
             }
-            let (list, entry) = match entry.strip_prefix("relay ") {
-                Some(rest) => (&mut lists.relay, py_strip(rest)),
-                None => (&mut lists.inspect, entry.as_str()),
+            let (list, entry, relay) = match entry.strip_prefix("relay ") {
+                Some(rest) => (&mut lists.relay, py_strip(rest), true),
+                None => (&mut lists.inspect, entry.as_str(), false),
             };
             let entry = entry.trim_end_matches('.');
             if valid_domain(entry) {
@@ -80,8 +81,7 @@ impl Lists {
                     list.push(entry.to_string());
                 }
             } else {
-                let shown: String = entry.chars().take(80).collect();
-                warn(&shown);
+                warn(entry, relay);
             }
         }
         lists
@@ -209,7 +209,9 @@ impl DomainList {
             Some(_) => match std::fs::read(&self.path) {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
-                    Lists::parse(&text, |entry| {
+                    Lists::parse(&text, |entry, _| {
+                        // 0.6.0 logs `e[:80]`.
+                        let entry: String = entry.chars().take(80).collect();
                         log::line(format_args!(
                             "ai-dlp: ignoring invalid domain {entry:?} in {}",
                             self.path.display()
@@ -263,7 +265,7 @@ mod tests {
 
     fn parse(text: &str) -> (Lists, Vec<String>) {
         let mut warned = Vec::new();
-        let lists = Lists::parse(text, |e| warned.push(e.to_string()));
+        let lists = Lists::parse(text, |e, _| warned.push(e.to_string()));
         (lists, warned)
     }
 
@@ -280,6 +282,26 @@ mod tests {
         assert_eq!(lists.relay, list(&["gemini.google.com"]));
         // "relay" alone is not a relay line: it is an entry, and not a valid domain.
         assert_eq!(warned, list(&["relay", "not_a_domain", "x.c"]));
+    }
+
+    /// The warning gets the whole entry and whether its line is a relay line (check-config
+    /// lists the inspected ones, then the relay ones); the proxy's log cuts it to 80
+    /// characters, as 0.6.0's `e[:80]`.
+    #[test]
+    fn warn_gets_the_whole_entry_and_its_list() {
+        let long = format!("{}_.com", "a".repeat(100));
+        let text = format!("bad_one\nrelay Bad_Relay.\n{long}\nrelay x\n");
+        let mut warned = Vec::new();
+        Lists::parse(&text, |e, relay| warned.push((e.to_string(), relay)));
+        assert_eq!(
+            warned,
+            [
+                ("bad_one".to_string(), false),
+                ("bad_relay".to_string(), true),
+                (long, false),
+                ("x".to_string(), true),
+            ]
+        );
     }
 
     #[test]
@@ -314,7 +336,7 @@ mod tests {
         assert!(warned.is_empty(), "{warned:?}");
         // Covered only once the CA is renewed for them, like any other listed domain.
         let permitted = list(&["anthropic.com", "relay.test"]);
-        let lists = Lists::parse(text, |_| {}).restricted(Some(&permitted));
+        let lists = Lists::parse(text, |_, _| {}).restricted(Some(&permitted));
         assert_eq!(lists.inspect, ["anthropic.com"]);
         assert_eq!(lists.uncovered, ["ai.example.org", "models.example.net"]);
     }
@@ -416,7 +438,7 @@ mod tests {
             ('\u{2060}', false),
             ('\u{feff}', false),
         ] {
-            let domains = Lists::parse(&format!("{c}example.com{c}\n"), |_| {});
+            let domains = Lists::parse(&format!("{c}example.com{c}\n"), |_, _| {});
             let mut options = std::collections::HashMap::new();
             crate::inputs::parse_options(&format!("{c}scan-workers{c}={c}2{c}\n"), &mut options);
             assert_eq!(
@@ -465,7 +487,7 @@ mod tests {
     fn only_covered_domains_are_kept() {
         let lists = Lists::parse(
             "anthropic.com\nnewai.test\nrelay relay.test\nrelay other.test\n",
-            |_| {},
+            |_, _| {},
         );
         let permitted = list(&["anthropic.com", "relay.test"]);
         let lists = lists.restricted(Some(&permitted));
@@ -475,10 +497,10 @@ mod tests {
         assert!(!lists.inspected(Some("newai.test")));
         assert!(!lists.relayed(Some("other.test")));
         // A permitted parent covers a listed subdomain.
-        let lists = Lists::parse("api.anthropic.com\n", |_| {}).restricted(Some(&permitted));
+        let lists = Lists::parse("api.anthropic.com\n", |_, _| {}).restricted(Some(&permitted));
         assert_eq!(lists.inspect, ["api.anthropic.com"]);
         // No constraint: everything stays.
-        let all = Lists::parse("newai.test\n", |_| {}).restricted(None);
+        let all = Lists::parse("newai.test\n", |_, _| {}).restricted(None);
         assert_eq!(all.inspect, ["newai.test"]);
         assert!(all.uncovered.is_empty());
     }

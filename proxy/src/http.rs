@@ -973,7 +973,7 @@ mod tests {
 
     #[test]
     fn listed_server_name_or_host_is_inspected() {
-        let lists = Lists::parse("anthropic.com\nrelay relay.test\n", |_| {});
+        let lists = Lists::parse("anthropic.com\nrelay relay.test\n", |_, _| {});
         let hosts = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(!inspected(
             &lists,

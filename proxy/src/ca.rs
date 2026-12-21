@@ -283,7 +283,8 @@ fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
 
 /// The permitted names of the certificate in `path` (core/ai_dlp.py's `CA_FILE`, the copy
 /// of the CA certificate the system trusts): `Ok(None)` when it has no name constraint.
-fn certificate_permitted(path: &Path) -> Result<Option<Vec<String>>, CaError> {
+/// 0.6.0's `ca_permitted_names` is this with every error taken as None.
+pub fn permitted_names_of(path: &Path) -> Result<Option<Vec<String>>, CaError> {
     let bytes = read_bounded(path).map_err(|e| CaError::Read(path.to_path_buf(), e))?;
     let bad = |why: String| CaError::Content(path.to_path_buf(), why);
     let cert = CertificateDer::pem_slice_iter(&bytes)
@@ -536,7 +537,7 @@ impl CaWatch {
             }
         }
         if !cert_seen.fresh(&cert) {
-            match certificate_permitted(&self.cert_path) {
+            match permitted_names_of(&self.cert_path) {
                 Ok(read) => {
                     names = read;
                     present = true;

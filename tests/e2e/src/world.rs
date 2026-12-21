@@ -593,7 +593,7 @@ pub fn cmdline_names_confdir(cmdline: &[u8], state: &Path) -> bool {
 
 /// The Rust proxy binary: `AIDLP_E2E_RUST_BIN`, an ai-dlp built with `--features
 /// test-harness` (only that build has the CONNECT front-end and the extra upstream CA).
-fn rust_bin() -> PathBuf {
+pub(crate) fn rust_bin() -> PathBuf {
     let bin = std::env::var_os("AIDLP_E2E_RUST_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

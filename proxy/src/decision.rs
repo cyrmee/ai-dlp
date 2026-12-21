@@ -50,7 +50,7 @@ mod tests {
 
     #[test]
     fn decides_like_0_6_0() {
-        let lists = Lists::parse("anthropic.com\nrelay gemini.google.com\n", |_| {});
+        let lists = Lists::parse("anthropic.com\nrelay gemini.google.com\n", |_, _| {});
         let d = |sni, ech| decide(&hello(sni, ech), &lists, false);
         assert_eq!(d(Some("api.anthropic.com"), false), Decision::Inspect);
         assert_eq!(d(Some("API.ANTHROPIC.COM."), false), Decision::Inspect);
@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn no_name_or_ech_to_a_known_address_is_forced() {
-        let lists = Lists::parse("anthropic.com\nrelay gemini.google.com\n", |_| {});
+        let lists = Lists::parse("anthropic.com\nrelay gemini.google.com\n", |_, _| {});
         let d = |sni, ech, known| decide(&hello(sni, ech), &lists, known);
         assert_eq!(d(None, false, true), Decision::Forced { ech: false });
         assert_eq!(d(Some(""), false, true), Decision::Forced { ech: false });
@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn a_listed_name_wins_over_relay() {
-        let lists = Lists::parse("google.com\nrelay gemini.google.com\n", |_| {});
+        let lists = Lists::parse("google.com\nrelay gemini.google.com\n", |_, _| {});
         assert_eq!(
             decide(&hello(Some("gemini.google.com"), false), &lists, false),
             Decision::Inspect

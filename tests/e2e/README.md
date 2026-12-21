@@ -74,7 +74,7 @@ The design's list (line 20), each with the test that runs it.
 
 - `on`, `off`: F `system_commands` (needs root and systemd).
 - `status`: F `system_commands` (alice; "routing:  active", "reveal:   on/off").
-- `domains`: U tests/commands.rs `domains_lists_the_inspected_names` (golden `domains.txt`).
+- `domains`: U tests/commands.rs `domains_lists_the_inspected_names` (golden `domains.txt`); on rust also ai-dlp/tests/domains.rs `domains_matches_0_6_0` (the output and exit code of 0.6.0's tool on the same files: no domains.txt, relay lines, a CA that leaves two names uncovered, a CA that cannot be read).
 - `allow`: U tests/commands.rs `allow_writes_the_fingerprints_the_proxy_uses` (also `--fp`); F `system_commands` (pipe, then the key passes).
 - `reveal`: F `system_commands`, and the reveal tests above.
 - `doctor`: U tests/commands.rs `doctor_reports_the_world_without_systemd` (`--no-live`, host lines by shape); F `system_commands` (live test and every verdict; golden `system-doctor.txt`).
@@ -175,12 +175,14 @@ Phases 2 and 3 are done: the Rust proxy passes every unprivileged test except th
 - **The readiness probe.** Python and Rust use the pass-through probe: an unlisted name must come back with the upstream's own certificate. python-no-addon uses the intercepted probe.
 - **Buffered bodies.** `system_proxy_restart_keeps_traffic_safe` assumes the proxy buffers an inspected request body before it forwards anything. The Rust proxy does.
 - **The world's CA** comes from core/make_ca.py, run with `target::python()`: the harness needs Python for this until phase 4, and it breaks at phase 9, when core/ goes.
+- **The commands (phase 4).** On rust, `Cli` (src/cmd.rs) runs `$AIDLP_E2E_RUST_BIN <subcommand>` with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (an empty folder: a test harness build resolves every path 0.6.0 hard-codes under it, so nothing of the host's ai-dlp is read) and the same PATH, HOME, TZ and LC_ALL as on python. `doctor` runs as `doctor --no-live` and `allow` as its helper, `admin allow-values`. A test names the subcommands it runs in `cli_or_skip!(&world, "stats")`; on rust it skips (strict mode fails) while one of them is in `RUST_CLI_WAITING`, the subcommands whose phase 4 task is not done. That list shrinks task by task.
 
 ### Rust-ready tests
 
-62 of the 68 unprivileged tests run on rust (the 63rd listed name is the interrupt helper). By file:
+63 of the 68 unprivileged tests run on rust (the 64th listed name is the interrupt helper). By file:
 
 - tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
+- tests/commands.rs: `domains_lists_the_inspected_names` (phase 4 Task 1: `ai-dlp domains`).
 - tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
 - tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
 - tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list, `image_with_secret_is_removed_when_tesseract_present` (phase 3 Task 7: OCR).
@@ -194,7 +196,7 @@ Phases 2 and 3 are done: the Rust proxy passes every unprivileged test except th
 
 Nothing waits for the proxy any more: phase 3 added the last of what the unprivileged tests need. Reveal, the request store and per-account learning are pinned meanwhile by proxy/tests/never_unscanned.rs (`account::*`, through a synthetic socket table) until the full tier runs them on rust.
 
-- Phase 4 (the commands; `Cli` runs the 0.6.0 tool and `cli_or_skip!` skips on rust until then): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `domains_lists_the_inspected_names`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`.
+- Phase 4 (the commands; their subcommands are in src/cmd.rs's `RUST_CLI_WAITING` until their task ports them): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`. `domains_lists_the_inspected_names` runs on rust since phase 4 Task 1.
 - Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`, `reveal_fills_marker_in_streamed_tool_call`, `reveal_never_fills_text_blocks`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
 
 ## Not covered
@@ -499,6 +501,8 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - Output bounds: a request's OCR text is at most the decoding limit (`(scan-memory - 1 MiB) / 5`); pdftotext's output is read up to what is left of it, and a file whose text would pass it gets the new note `image/PDF sent without OCR: the request's OCR text passed <N> MiB (the decoding limit)`. tesseract's output (and pdfimages' and pdfinfo's listings) is read up to 8 MiB; past that the tool is killed and the file noted (`<tool> could not read an image or PDF: output larger than 8388608 bytes`). Error output is kept up to 64 KiB (the note shows 160 characters). The cache holds at most `OCR_CACHE` texts and 64 MiB of text (a larger text is not cached). Pages rendered and images extracted from a PDF go to tesseract as files, never read into the proxy. 0.6.0 reads and caches without a byte limit.
   - A tool that cannot be started, a temporary folder that cannot be made, or a page image pdftoppm did not write is noted as the file not read (`<tool> could not read an image or PDF: <error>`, `PDF text cannot be checked: <error>`); 0.6.0 lets these errors escape its OCR, and its scan falls back.
   - A body the engine declines is OCR'd too (0.6.0's Python engine parses it and OCRs its images): its images and PDFs are found in its readable forms (every base64 run in any view that decodes to one, a data URI's or a deep JSON string's included, and a file as it is at the start of the body or of a multipart part), read under the same limits and notes, and their text is scanned with the declined path's rules. The search is linear and bounded: at most `4 x OCR_MAX_ITEMS` candidates, at most the decoding limit of bytes kept, and a raw file ends at the next part start. One whose text holds a secret is replaced, wherever it appears in the body, by 0.6.0's note `[REDACTED: image removed by ai-dlp, it contained <rules>]` (`document` for a PDF); when a form of it cannot be found as it is in the body, the whole body becomes the removal note.
+- **The commands' usage text (phase 4).** `ai-dlp` with no subcommand, or one it does not know, prints 0.6.0's usage on stdout with exit 0, except the `workers`, `engine` and `scan-memory` entries, which lose their Python wording (Linux has one scan engine). The internal subcommands (`proxy`, `admin`, `make-ca`, `harvest-values`, `widget`) are not listed. Pinned by ai-dlp/tests/dispatch.rs `unknown_command_prints_usage_and_exits_0`.
+- **Tracebacks become one line (phase 4).** Where 0.6.0's tool stops with a Python traceback, `ai-dlp` prints one line, `ai-dlp: <what>: <error>`, on stderr, with the same exit code; an OS error keeps Python's form, `[Errno N] <strerror>: '<path>'`. So far: `ai-dlp domains` with a domains.txt that cannot be read (`ai-dlp: cannot read the domain list: ...`, exit 1; ai-dlp/tests/domains.rs).
 
 ## Tests that can check nothing
 

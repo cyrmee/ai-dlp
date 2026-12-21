@@ -3,20 +3,35 @@ name = "ai-dlp"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "The ai-dlp program: `ai-dlp proxy` runs the proxy daemon"
+description = "The ai-dlp program: the proxy daemon (`ai-dlp proxy`) and the ai-dlp commands"
+
+# The commands live in the library (src/lib.rs, `aidlp_cli::run`); main.rs only calls it,
+# so the tests can call the formatting and path helpers directly.
+[lib]
+name = "aidlp_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "ai-dlp"
 path = "src/main.rs"
 
 [features]
-# The proxy's test-only flags (--connect-listen, --trust-upstream-ca), for the e2e harness.
-# No package build enables it: without it those flags are unknown arguments.
+# The proxy's test-only flags (--connect-listen, --trust-upstream-ca), for the e2e harness,
+# and AIDLP_TEST_ROOT, under which the commands resolve the fixed paths 0.6.0 hard-codes.
+# No package build enables it: without it those flags are unknown arguments, and the
+# variable is never read.
 test-harness = ["aidlp-proxy/test-harness"]
 
 [dependencies]
 aidlp-proxy = { path = "../proxy" }
 aidlp-scan = { path = "../scan", default-features = false }
+# strerror() for Python's OSError text, and process groups for the commands' child
+# programs (already built for the proxy).
+libc = "0.2"
+
+[dev-dependencies]
+# Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.
+tempfile = "3"
 
 [profile.release]
 panic = "unwind"

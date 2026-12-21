@@ -34,7 +34,7 @@ mod looselog;
 mod lru;
 mod ocr;
 pub mod passthrough;
-mod pytext;
+pub mod pytext;
 mod refusal;
 mod reveal;
 mod scan;
