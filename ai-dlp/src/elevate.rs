@@ -46,6 +46,15 @@ pub fn elevate(args: &[&OsStr], input: Option<&[u8]>, sudo_if: Tty) -> io::Resul
     // SAFETY: isatty only looks at the descriptor.
     let tty = unsafe { libc::isatty(fd) } == 1;
     let program = elevator(tty, crate::env::var("PATH"))?;
+    run_elevated(&program, args, input)
+}
+
+/// Runs `program args`, in the foreground, feeding it `input` when there is one.
+fn run_elevated(
+    program: &std::path::Path,
+    args: &[&OsStr],
+    input: Option<&[u8]>,
+) -> io::Result<ExitStatus> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     let Some(input) = input else {
@@ -55,13 +64,14 @@ pub fn elevate(args: &[&OsStr], input: Option<&[u8]>, sudo_if: Tty) -> io::Resul
     let mut pipe = child.stdin.take().expect("stdin is piped");
     let input = input.to_vec();
     // A thread, so a program that waits (for a password) before it reads cannot block us.
-    let writer = std::thread::spawn(move || {
-        // A program that ends without reading all of it gives EPIPE: its status says why.
+    // It is not joined: once the program has ended, a write still blocked (a grandchild
+    // holds the pipe and does not read) must not hold us up; the thread ends with the
+    // process. A program that ends without reading everything gives EPIPE, and its
+    // status says why.
+    std::thread::spawn(move || {
         let _ = pipe.write_all(&input);
     });
-    let status = child.wait();
-    let _ = writer.join();
-    status
+    child.wait()
 }
 
 /// The program that elevates: sudo when `tty` and sudo is on `path`, else pkexec (an error
@@ -123,6 +133,35 @@ mod tests {
             dir.path().join("sudo")
         );
         assert_eq!(elevator(false, path).unwrap(), dir.path().join("pkexec"));
+    }
+
+    /// A program that leaves a grandchild holding its stdin (without reading it) does not
+    /// hold `elevate` up: it returns at the program's exit, with input still unwritten.
+    #[test]
+    fn a_grandchild_holding_stdin_does_not_hang_elevate() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = dir.path().join("prog");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/bash\nsleep 20 <&0 >/dev/null 2>&1 &\necho $! > '{}'\nexit 3\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = vec![b'v'; 4 << 20];
+        let start = std::time::Instant::now();
+        let status = run_elevated(&script, &[], Some(&input));
+        let took = start.elapsed();
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let pid: libc::pid_t = pid.trim().parse().unwrap();
+            // SAFETY: kill only sends a signal to the sleep this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert_eq!(status.unwrap().code(), Some(3));
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 
     #[test]

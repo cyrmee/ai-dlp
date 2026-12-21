@@ -262,6 +262,14 @@ mod tests {
         assert_eq!(p.fixed("/etc/x"), Path::new("/etc/x"));
     }
 
+    /// A packaged build has no test root, and does not even look for one: the lookup
+    /// (`AdminPaths::get` and the root check go through it) never calls the environment.
+    #[cfg(not(feature = "test-harness"))]
+    #[test]
+    fn a_packaged_build_never_reads_the_test_root() {
+        assert_eq!(test_root_from(&|name| panic!("read {name}")), None);
+    }
+
     #[cfg(not(feature = "test-harness"))]
     #[test]
     fn a_packaged_build_has_no_test_root() {

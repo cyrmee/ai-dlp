@@ -628,3 +628,96 @@ fn harness_build_refuses_commands_without_a_test_root() {
     assert_eq!(out.code, 0, "{}", out.stderr());
     assert!(out.stdout().starts_with("usage: ai-dlp proxy"));
 }
+
+/// The one way the root helpers (ai-dlp/src/admin/**) may touch the environment:
+/// `paths::check_test_root(&crate::env::var)` (a test harness build's test root, which
+/// `paths::test_root`, behind `AdminPaths::get`, also reads), and
+/// `crate::env::drop_file_time_zone()` (which only removes a TZ that names a file).
+const ADMIN_ENV_CALLS: &[&str] = &[
+    "paths::check_test_root(&crate::env::var)",
+    "crate::env::drop_file_time_zone()",
+];
+
+/// What in the admin source `source` (outside its tests module and comments) reads the
+/// environment, other than [`ADMIN_ENV_CALLS`]: any other `env::` or `getenv`, a
+/// `var(`/`var_os(` call, or the user commands' paths (`UserPaths`, which follow the
+/// `AI_DLP_*` variables).
+fn admin_env_problems(rel: &str, source: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (n, line) in without_tests(source).lines().enumerate() {
+        let code = line.split("//").next().unwrap_or_default();
+        let mut rest = code.to_string();
+        for allowed in ADMIN_ENV_CALLS {
+            rest = rest.replace(allowed, "");
+        }
+        for bad in [
+            "env::",
+            "getenv",
+            "var(",
+            "var_os(",
+            "UserPaths",
+            "from_process_env",
+            "from_env",
+        ] {
+            if rest.contains(bad) {
+                problems.push(format!("{rel}:{}: `{bad}` in `{}`", n + 1, line.trim()));
+            }
+        }
+    }
+    problems
+}
+
+/// The admin sources, by path relative to the checkout.
+fn admin_sources() -> Vec<(String, String)> {
+    program_sources()
+        .into_iter()
+        .filter(|(rel, _)| rel.starts_with("ai-dlp/src/admin/"))
+        .collect()
+}
+
+/// The root helpers take no path, and nothing else, from the environment: in
+/// src/admin/**, the only reads are [`ADMIN_ENV_CALLS`], and the user commands' paths
+/// (`UserPaths`) are never used. With the packaged-build unit test
+/// `paths::tests::a_packaged_build_never_reads_the_test_root`, this pins that a packaged
+/// helper's paths are the compiled-in constants.
+#[test]
+fn admin_reads_no_environment() {
+    let sources = admin_sources();
+    assert!(
+        sources
+            .iter()
+            .any(|(rel, _)| rel == "ai-dlp/src/admin/mod.rs"),
+        "no admin sources found"
+    );
+    let problems: Vec<String> = sources
+        .iter()
+        .flat_map(|(rel, source)| admin_env_problems(rel, source))
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The check itself catches each way a helper could read the environment.
+    for bad in [
+        "let p = crate::env::var(\"AI_DLP_ALLOW\");",
+        "let p = std::env::var_os(\"X\");",
+        "let p = env::var(\"X\");",
+        "use crate::env::var as v; let p = v(\"X\");",
+        "let p = crate::paths::UserPaths::from_process_env().allow;",
+        "let p = libc::getenv(c);",
+        "let p = paths::check_test_root(&crate::env::var); let q = crate::env::var(\"X\");",
+    ] {
+        assert!(
+            !admin_env_problems("x.rs", bad).is_empty(),
+            "the admin check misses: {bad}"
+        );
+    }
+    for fine in [
+        "if let Err(why) = paths::check_test_root(&crate::env::var) {",
+        "crate::env::drop_file_time_zone();",
+        "// UserPaths are the user commands', never read here",
+        "#[cfg(test)]\nmod tests {\nfn t() { crate::env::var(\"X\"); }\n}",
+    ] {
+        assert!(
+            admin_env_problems("x.rs", fine).is_empty(),
+            "the admin check refuses: {fine}"
+        );
+    }
+}

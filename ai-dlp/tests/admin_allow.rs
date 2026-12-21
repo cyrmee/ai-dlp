@@ -172,24 +172,58 @@ fn call(args: &[&[u8]], stdin: &[u8]) -> Call {
     }
 }
 
-/// Runs `calls` in turn with 0.6.0's helper, then from the same start with
-/// `ai-dlp admin allow-values`, and checks each call prints the same, ends the same and
-/// leaves the same allow.txt (bytes, and the mode of a file that was there before).
-/// Returns what each call printed on stdout.
-fn same_as_0_6_0(sandbox: &Sandbox, case: &str, start: AllowState, calls: &[Call]) -> Vec<String> {
-    let mut printed = Vec::new();
+/// Days since the epoch, in UTC (the sandbox's TZ): the date allow.txt lines carry.
+fn utc_day() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+        / 86_400
+}
+
+/// Each call run with 0.6.0's helper from `start` (what it printed, and allow.txt after
+/// it), then each with `ai-dlp admin allow-values` from `start` (the same, and whether a
+/// temp file was left).
+#[allow(clippy::type_complexity)]
+fn run_both(
+    sandbox: &Sandbox,
+    start: &AllowState,
+    calls: &[Call],
+) -> (Vec<(Ran, AllowState)>, Vec<(Ran, AllowState, bool)>) {
     let mut want = Vec::new();
-    set_allow(sandbox, &start);
+    set_allow(sandbox, start);
     for c in calls {
         let args: Vec<&OsStr> = c.args.iter().map(|a| a.as_os_str()).collect();
         let ran = python_allow(sandbox, &args, &c.stdin);
         want.push((ran, allow_state(sandbox)));
     }
-    set_allow(sandbox, &start);
-    let mut existed = start.is_some();
-    for (i, (c, (want, want_file))) in calls.iter().zip(&want).enumerate() {
+    let mut got = Vec::new();
+    set_allow(sandbox, start);
+    for c in calls {
         let args: Vec<&OsStr> = c.args.iter().map(|a| a.as_os_str()).collect();
-        let got = admin_allow(sandbox, &args, &c.stdin);
+        let ran = admin_allow(sandbox, &args, &c.stdin);
+        let tmp_left = sandbox.path("etc/.allow.txt.tmp").exists();
+        got.push((ran, allow_state(sandbox), tmp_left));
+    }
+    (want, got)
+}
+
+/// Runs `calls` in turn with 0.6.0's helper, then from the same start with
+/// `ai-dlp admin allow-values` ([`run_both`]; again when the day changed meanwhile), and
+/// checks each call prints the same, ends the same and
+/// leaves the same allow.txt (bytes, and the mode of a file that was there before).
+/// Returns what each call printed on stdout.
+fn same_as_0_6_0(sandbox: &Sandbox, case: &str, start: AllowState, calls: &[Call]) -> Vec<String> {
+    // allow.txt gets today's date: when the day changed between the two runs, run them
+    // again (once), both on the new day.
+    let day = utc_day();
+    let (mut want, mut got) = run_both(sandbox, &start, calls);
+    if utc_day() != day {
+        (want, got) = run_both(sandbox, &start, calls);
+    }
+    let mut printed = Vec::new();
+    let mut existed = start.is_some();
+    for (i, ((want, want_file), (got, got_file, tmp_left))) in want.iter().zip(&got).enumerate() {
         let what = format!("{case}, call {i}");
         assert_eq!(got.code, want.code, "{what}: {}", got.stderr());
         assert_eq!(got.stdout(), want.stdout(), "{what}");
@@ -203,8 +237,7 @@ fn same_as_0_6_0(sandbox: &Sandbox, case: &str, start: AllowState, calls: &[Call
         } else {
             assert_eq!(got.stderr(), want.stderr(), "{what}");
         }
-        let got_file = allow_state(sandbox);
-        match (&got_file, want_file) {
+        match (got_file, want_file) {
             (Some((got_bytes, got_mode)), Some((want_bytes, want_mode))) => {
                 assert_eq!(
                     String::from_utf8_lossy(got_bytes),
@@ -225,10 +258,7 @@ fn same_as_0_6_0(sandbox: &Sandbox, case: &str, start: AllowState, calls: &[Call
             _ => panic!("{what}: allow.txt {got_file:?}, 0.6.0 {want_file:?}"),
         }
         existed |= got_file.is_some();
-        assert!(
-            !sandbox.path("etc/.allow.txt.tmp").exists(),
-            "{what}: the temp file is left"
-        );
+        assert!(!tmp_left, "{what}: the temp file is left");
         printed.push(got.stdout());
     }
     printed
@@ -493,12 +523,14 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 use std::os::unix::ffi::OsStringExt;
 
-/// A packaged build refuses to run a helper unless it is root, whatever the environment
-/// says: `AI_DLP_CONFIG_DIR` and `AIDLP_TEST_ROOT` point at scratch, and nothing there
-/// changes. Its `allow` elevates the fixed `/usr/bin/ai-dlp`, never a path from the
-/// environment.
+/// A packaged build's root check ignores `AIDLP_TEST_ROOT` (and `AI_DLP_CONFIG_DIR`): every
+/// helper refuses a non-root caller with `Run as root`, exit 1, and the scratch those
+/// variables name is left as it was. Its `allow` elevates the fixed `/usr/bin/ai-dlp`.
+/// (That the helpers' paths never come from the environment is pinned by the unit test
+/// `paths::tests::a_packaged_build_never_reads_the_test_root` and the source check
+/// `admin_reads_no_environment` in tests/dispatch.rs.)
 #[test]
-fn packaged_admin_refuses_non_root_and_reads_no_env() {
+fn packaged_admin_root_check_ignores_the_env_and_allow_elevates_the_fixed_program() {
     if is_root() {
         eprintln!("skipped: run as root, the root check passes");
         return;
@@ -711,5 +743,66 @@ fn admin_names_its_helpers() {
             "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up ...\n",
             "{args:?}"
         );
+    }
+}
+
+/// Values that are short on stdin but long in allow.txt (each new value is a 79-byte line):
+/// once the list would pass 64 MiB, nothing is written (exit 1, one line).
+#[cfg(feature = "test-harness")]
+#[test]
+fn a_list_past_64_mib_is_refused_and_nothing_written() {
+    let sandbox = sandbox("allow-expand");
+    let before =
+        b"0000000000000000000000000000000000000000000000000000000000000000  # 2020-01-01\n";
+    std::fs::write(allow_txt(&sandbox), before).unwrap();
+    // 900,000 distinct values of at most 5 characters: under 5.5 MiB of input, about
+    // 68 MiB of fingerprint lines.
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut input = Vec::with_capacity(6 * 900_000);
+    for mut n in 0..900_000usize {
+        let mut value = Vec::new();
+        loop {
+            value.push(digits[n % 36]);
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        input.extend_from_slice(&value);
+        input.push(b'\n');
+    }
+    assert!(input.len() < 6 << 20);
+    let got = admin_allow(&sandbox, &[], &input);
+    assert_eq!(got.code, 1, "{}", got.stdout());
+    assert_eq!(got.stdout(), "");
+    let err = got.stderr();
+    assert!(
+        err.starts_with("ai-dlp: cannot write the allow list: ")
+            && err.contains("would be larger than 64 MiB")
+            && err.lines().count() == 1,
+        "{err}"
+    );
+    assert_eq!(std::fs::read(allow_txt(&sandbox)).unwrap(), before);
+    assert!(!sandbox.path("etc/.allow.txt.tmp").exists());
+}
+
+/// A `TZ` that names a file (here a FIFO, which would block an open) is dropped before
+/// anything reads the time: the helper ends at once and writes the date in the system's
+/// zone.
+#[cfg(feature = "test-harness")]
+#[test]
+fn a_time_zone_naming_a_file_is_dropped() {
+    let sandbox = sandbox("allow-tz");
+    let fifo = sandbox.path("tz-fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo reads the NUL-terminated path only.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    for tz in [format!(":{}", fifo.display()), fifo.display().to_string()] {
+        let mut cmd = sandbox.ai_dlp(&["admin", "allow-values"]);
+        cmd.env("TZ", &tz);
+        let got = run_within(cmd, Some(b"tz-value\n"), Duration::from_secs(10));
+        assert_eq!(got.code, 0, "TZ={tz}: {}", got.stderr());
+        assert_eq!(got.stdout(), "Marked 1 value(s) as not secret.\n");
+        let _ = std::fs::remove_file(allow_txt(&sandbox));
     }
 }

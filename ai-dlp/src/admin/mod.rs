@@ -12,7 +12,13 @@
 //! - **No links followed.** Files are read with [`read_private`] (`O_NOFOLLOW`, a regular
 //!   file with one link, bounded) and written with [`write_atomic`] (a temp file in the same
 //!   folder made `O_CREAT|O_EXCL|O_NOFOLLOW`, its owner and mode set on the descriptor,
-//!   fsync, rename). Root never writes in the proxy user's folder ([`AdminPaths::state_dir`]).
+//!   fsync, rename). Root never writes in the proxy user's folders
+//!   ([`AdminPaths::state_dir`], [`AdminPaths::log_dir`]), and never a file over
+//!   [`INPUT_LIMIT`].
+//! - **No time zone file.** A `TZ` that names a file is dropped before anything reads the
+//!   time ([`crate::env::drop_file_time_zone`]).
+//! - **Groups** come from the system's group database (`getgrnam_r`); only under a test
+//!   root from `<root>/etc/group`. A missing group, or gid 4294967295, fails the write.
 //! - **Bounded input.** stdin is read up to [`INPUT_LIMIT`] ([`read_stdin`]).
 //! - **No values in messages.** Errors name files and counts, never what a file or stdin
 //!   holds.
@@ -83,14 +89,14 @@ pub struct AdminPaths {
     pub state_dir: PathBuf,
     /// /var/lib/ai-dlp/marker.key.
     pub marker_key: PathBuf,
+    /// /var/log/ai-dlp: the proxy user's too. Root writes nothing there.
+    pub log_dir: PathBuf,
     /// /var/log/ai-dlp/events.jsonl.
     pub events: PathBuf,
     /// /var/lib/ai-dlp-team: the team service's state.
     pub team_state_dir: PathBuf,
     /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
     pub ca_install: PathBuf,
-    /// /etc/group: where group names are looked up ([`group_id`]).
-    pub group_file: PathBuf,
     /// [`ADMIN_EXE`].
     pub admin_exe: PathBuf,
 }
@@ -117,10 +123,10 @@ impl AdminPaths {
             policy_dir: at("/etc/ai-dlp/policy"),
             state_dir: at("/var/lib/ai-dlp"),
             marker_key: at("/var/lib/ai-dlp/marker.key"),
+            log_dir: at("/var/log/ai-dlp"),
             events: at("/var/log/ai-dlp/events.jsonl"),
             team_state_dir: at("/var/lib/ai-dlp-team"),
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
-            group_file: at("/etc/group"),
             admin_exe: at(ADMIN_EXE),
         }
     }
@@ -128,6 +134,8 @@ impl AdminPaths {
 
 /// `ai-dlp admin <args>`: the root check, then the helper `args[0]` with the rest.
 pub fn run(args: &[OsString]) -> i32 {
+    // Before anything reads the time: a TZ that names a file is not opened as root.
+    crate::env::drop_file_time_zone();
     if let Err(code) = require_root() {
         return code;
     }
@@ -184,7 +192,7 @@ pub enum Owner {
     Keep,
     /// root:root.
     Root,
-    /// root and this group (looked up in [`AdminPaths::group_file`]).
+    /// root and this group ([`group_id`]).
     RootGroup(&'static str),
 }
 
@@ -193,16 +201,18 @@ pub enum Owner {
 /// `O_CREAT|O_EXCL|O_NOFOLLOW`; its owner (when root) and mode set on the descriptor; the
 /// data written and synced; then renamed over `path`. `mode` is a new file's mode, and
 /// every file's with [`Owner::Root`] and [`Owner::RootGroup`]. Nothing is ever written in
-/// [`AdminPaths::state_dir`], and `path` must be a regular file when it exists.
+/// [`AdminPaths::state_dir`] or [`AdminPaths::log_dir`], nor more than [`INPUT_LIMIT`]
+/// bytes (a short input can make a long list: each value becomes a line), and `path` must
+/// be a regular file when it exists.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Result<()> {
-    let admin = AdminPaths::get();
-    if path.starts_with(&admin.state_dir) {
+    writable(path, &AdminPaths::get())?;
+    if data.len() as u64 > INPUT_LIMIT {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
             format!(
-                "{}: root never writes in {}",
+                "{} would be larger than {} MiB",
                 path.display(),
-                admin.state_dir.display()
+                INPUT_LIMIT >> 20
             ),
         ));
     }
@@ -220,7 +230,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
             Err(e) => return Err(e),
         },
         Owner::Root => (Some((0, 0)), mode),
-        Owner::RootGroup(group) => (Some((0, group_id(&admin.group_file, group)?)), mode),
+        Owner::RootGroup(group) => (Some((0, group_id(group)?)), mode),
     };
     let mut tmp_name = OsString::from(".");
     tmp_name.push(name);
@@ -262,8 +272,78 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
     Ok(())
 }
 
+/// Whether root may write `path`: not in a folder the proxy user owns.
+fn writable(path: &Path, admin: &AdminPaths) -> io::Result<()> {
+    for dir in [&admin.state_dir, &admin.log_dir] {
+        if path.starts_with(dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{}: root never writes in {}", path.display(), dir.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The group id of `name`: from the system's group database (`getgrnam_r`, NSS), or under
+/// a test root (test harness builds) from `<root>/etc/group`, never the host's.
+pub fn group_id(name: &str) -> io::Result<u32> {
+    match paths::test_root() {
+        Some(root) => group_id_in(&paths::under(Some(&root), "/etc/group"), name),
+        None => group_id_nss(name),
+    }
+}
+
+/// `getgrnam_r(name)`: the gid, or an error when there is no such group.
+fn group_id_nss(name: &str) -> io::Result<u32> {
+    let cname = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a group name with a NUL"))?;
+    let mut buf: Vec<libc::c_char> = vec![0; 1 << 10];
+    loop {
+        // SAFETY: getgrnam_r writes the entry into `grp`, its strings into `buf` (of the
+        // length given), and `result`; all three are ours and live through the call.
+        let (rc, found, gid) = unsafe {
+            let mut grp: libc::group = std::mem::zeroed();
+            let mut result: *mut libc::group = std::ptr::null_mut();
+            let rc = libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            );
+            (rc, !result.is_null(), grp.gr_gid)
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if !found {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no group {name}"),
+            ));
+        }
+        return usable_gid(gid, name);
+    }
+}
+
+/// `gid` when chown can take it: not (gid_t)-1, which means "leave the group".
+fn usable_gid(gid: u32, name: &str) -> io::Result<u32> {
+    if gid == u32::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("group {name} has gid {gid}, which chown takes as no group"),
+        ));
+    }
+    Ok(gid)
+}
+
 /// The group id of `name` in the group file `file` (`name:x:gid:...`).
-pub fn group_id(file: &Path, name: &str) -> io::Result<u32> {
+fn group_id_in(file: &Path, name: &str) -> io::Result<u32> {
     let text = read_private(file, 4 << 20)?;
     text.split(|&b| b == b'\n')
         .find_map(|line| {
@@ -279,6 +359,7 @@ pub fn group_id(file: &Path, name: &str) -> io::Result<u32> {
                 format!("no group {name} in {}", file.display()),
             )
         })
+        .and_then(|gid| usable_gid(gid, name))
 }
 
 /// The bytes of `path`, read without following a link at it (`O_NOFOLLOW`) or blocking on a
@@ -382,7 +463,7 @@ mod tests {
         assert_eq!(p.admin_exe, Path::new("/usr/bin/ai-dlp"));
         let p = AdminPaths::under(Some(Path::new("/t")));
         assert_eq!(p.allow, Path::new("/t/etc/ai-dlp/allow.txt"));
-        assert_eq!(p.group_file, Path::new("/t/etc/group"));
+        assert_eq!(p.log_dir, Path::new("/t/var/log/ai-dlp"));
         assert_eq!(p.admin_exe, Path::new("/t/usr/bin/ai-dlp"));
     }
 
@@ -407,14 +488,67 @@ mod tests {
         let file = dir.path().join("group");
         fs::write(
             &file,
-            "root:x:0:\nwheel:x:998:u\nai-dlp:x:961:\nbad:x:nan:\n",
+            "root:x:0:\nwheel:x:998:u\nai-dlp:x:961:\nbad:x:nan:\nnogid:x:4294967295:\n",
         )
         .unwrap();
-        assert_eq!(group_id(&file, "ai-dlp").unwrap(), 961);
-        assert_eq!(group_id(&file, "root").unwrap(), 0);
-        assert!(group_id(&file, "ai").is_err());
-        assert!(group_id(&file, "bad").is_err());
-        assert!(group_id(&dir.path().join("missing"), "root").is_err());
+        assert_eq!(group_id_in(&file, "ai-dlp").unwrap(), 961);
+        assert_eq!(group_id_in(&file, "root").unwrap(), 0);
+        assert!(group_id_in(&file, "ai").is_err());
+        assert!(group_id_in(&file, "bad").is_err());
+        // (gid_t)-1 means "no change" to chown: refused.
+        assert!(group_id_in(&file, "nogid").is_err());
+        assert!(group_id_in(&dir.path().join("missing"), "root").is_err());
+    }
+
+    /// The system's group database (NSS), as a packaged build looks groups up.
+    #[test]
+    fn group_ids_from_the_system_database() {
+        assert_eq!(group_id_nss("root").unwrap(), 0);
+        let e = group_id_nss("no-such-group-q9z").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(group_id_nss("a\0b").is_err());
+        assert!(usable_gid(u32::MAX, "x").is_err());
+        assert_eq!(usable_gid(961, "x").unwrap(), 961);
+    }
+
+    /// Root never writes in the proxy user's folders.
+    #[test]
+    fn the_proxy_users_folders_are_not_writable() {
+        let admin = AdminPaths::under(Some(Path::new("/t")));
+        for path in [
+            "/t/var/lib/ai-dlp/marker.key",
+            "/t/var/lib/ai-dlp/x/y",
+            "/t/var/log/ai-dlp/events.jsonl",
+            "/t/var/log/ai-dlp/requests/x.json",
+        ] {
+            let e = writable(Path::new(path), &admin).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{path}");
+        }
+        for path in [
+            "/t/etc/ai-dlp/allow.txt",
+            "/t/var/lib/ai-dlp-team/state.json",
+        ] {
+            assert!(writable(Path::new(path), &admin).is_ok(), "{path}");
+        }
+    }
+
+    /// Nothing over INPUT_LIMIT is written, whoever the caller is.
+    #[test]
+    fn write_atomic_refuses_more_than_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list.txt");
+        fs::write(&file, b"before\n").unwrap();
+        let big = vec![b'x'; INPUT_LIMIT as usize + 1];
+        let e = write_atomic(&file, &big, 0o644, Owner::Keep).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("{} would be larger than 64 MiB", file.display())
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"before\n");
+        assert!(!dir.path().join(".list.txt.tmp").exists());
+        let exact = vec![b'x'; INPUT_LIMIT as usize];
+        write_atomic(&file, &exact, 0o644, Owner::Keep).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), INPUT_LIMIT);
     }
 
     #[test]
