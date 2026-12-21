@@ -2145,12 +2145,10 @@ mod tests {
         assert_eq!(short(&"x".repeat(100)).len(), 80);
     }
 
-    fn scanner_in(name: &str) -> (Arc<Scanner>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn scanner_in(name: &str) -> (Arc<Scanner>, crate::test_support::Scratch) {
+        let dir = crate::test_support::Scratch::new(&format!("scan-{name}"));
         let vars = crate::test_support::vars(&dir, &[]);
-        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let config = crate::Config::from_vars(dir.to_path_buf(), vars).unwrap();
         let scanner = Arc::new(Scanner::new(&config, &crate::ca::provider()));
         (scanner, dir)
     }
@@ -2263,7 +2261,6 @@ mod tests {
             assert!(!line.contains("\"port\""), "{line}");
             assert!(!line.contains(&value), "an event holds the value");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 0.6.0's `_remember`: a value a rule found in one request of an account is redacted
@@ -2310,7 +2307,6 @@ mod tests {
         )
         .await;
         assert!(!later.contains(&other));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // ---- Team-policy effects (phase 3, Task 8). 0.6.0's policy folder (AI_DLP_POLICY_DIR,
@@ -2478,7 +2474,6 @@ mod tests {
             let got = sent(&scanner, request(&text, Some(9), b"")).await;
             assert_eq!(!got.contains(&email), redacted, "{setting}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// When the engine fails, the last resort redacts the account's learned values too
@@ -2487,7 +2482,7 @@ mod tests {
     #[cfg(feature = "test-harness")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_last_resort_redacts_learned_values() {
-        let (scanner, dir) = scanner_in("last-resort");
+        let (scanner, _dir) = scanner_in("last-resort");
         let value = password(5);
         let first = sent(
             &scanner,
@@ -2505,7 +2500,6 @@ mod tests {
             let other = sent(&scanner, request(&bare, Some(12), fault)).await;
             assert!(other.contains(&value), "another account has not learned it");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A body the engine declines is scanned by the declined path with the account's
@@ -2513,7 +2507,7 @@ mod tests {
     #[cfg(feature = "test-harness")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_declined_path_learns_and_uses_learned_values() {
-        let (scanner, dir) = scanner_in("declined");
+        let (scanner, _dir) = scanner_in("declined");
         let value = password(3);
         let first = sent(
             &scanner,
@@ -2543,7 +2537,6 @@ mod tests {
             !declined.contains(&other),
             "the declined path redacts learned values"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A scanner whose OCR runs a fake tesseract (`script`, sh) with a tool timeout of

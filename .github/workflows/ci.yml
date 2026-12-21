@@ -259,14 +259,16 @@ jobs:
              cargo clippy --locked --all-targets -- -D warnings
              cargo clippy --locked --all-targets --features test-harness -- -D warnings)
           done
-      - name: proxy and ai-dlp, cargo test (both feature sets)
+      # The proxy's tests run under no_leftovers.sh: it fails when they leave a new entry in
+      # /tmp or proxy/target/tmp (ruling R-3.15).
+      - name: proxy and ai-dlp, cargo test (both feature sets); the proxy's leave nothing behind
         run: |
           set -euo pipefail
-          for crate in proxy ai-dlp; do
-            (cd "$crate"
-             cargo test --locked
-             cargo test --locked --features test-harness)
-          done
+          proxy/tests/tools/no_leftovers.sh bash -c \
+            'cd proxy && cargo test --locked && cargo test --locked --features test-harness'
+          (cd ai-dlp
+           cargo test --locked
+           cargo test --locked --features test-harness)
       - name: build ai-dlp with the test harness
         working-directory: ai-dlp
         run: cargo build --locked --features test-harness

@@ -3,12 +3,10 @@
 
 mod common;
 
-/// A scratch folder of this test's own (under the target folder, never /tmp).
-fn scratch_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("flags-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A scratch folder of this test's own (under the target folder, never /tmp), removed when
+/// the test ends (R-3.15).
+fn scratch_dir(name: &str) -> common::Scratch {
+    common::Scratch::new_in(&format!("flags-{name}"), env!("CARGO_TARGET_TMPDIR"))
 }
 
 use std::path::{Path, PathBuf};

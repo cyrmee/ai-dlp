@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn gitleaks_is_looked_up_on_path() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("aidlp-which-{}", std::process::id()));
+        let dir = crate::test_support::Scratch::new("aidlp-which");
         let (plain, exec) = (dir.join("plain"), dir.join("exec"));
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::create_dir_all(&exec).unwrap();
@@ -463,7 +463,6 @@ mod tests {
         let c = Config::from_vars(confdir(), vars(&[("PATH", &path), ("AI_DLP_GITLEAKS", "")]))
             .unwrap();
         assert_eq!(c.gitleaks_cmd, exec.join("gitleaks").display().to_string());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// As `shutil.which`: PATH unset is the system's default path, PATH empty finds nothing.

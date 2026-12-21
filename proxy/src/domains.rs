@@ -443,8 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_file_means_default_domains_and_edits_are_reread() {
-        let dir = std::env::temp_dir().join(format!("aidlp-proxy-domains-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::Scratch::new("aidlp-proxy-domains");
         let path = dir.join("domains.txt");
         let _ = std::fs::remove_file(&path);
         let list = Arc::new(DomainList::new(path.clone(), Arc::new(CaWatch::none())));
@@ -460,7 +459,6 @@ mod tests {
         f.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(list.current().await.inspect, ["example.net"]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -495,8 +493,7 @@ mod tests {
     /// not be kept, or every listed body passes unscanned until the next edit.
     #[tokio::test]
     async fn a_write_in_the_same_mtime_tick_is_read_again() {
-        let dir = std::env::temp_dir().join(format!("aidlp-proxy-tick-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::Scratch::new("aidlp-proxy-tick");
         let path = dir.join("domains.txt");
         let list = Arc::new(DomainList::new(path.clone(), Arc::new(CaWatch::none())));
         // Settled: the tick is well in the past.
@@ -523,6 +520,5 @@ mod tests {
             ["example.net"],
             "unsettled: read again"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -387,8 +387,7 @@ mod tests {
 
     #[test]
     fn lines_are_appended_and_the_file_rotates_past_the_limit() {
-        let dir = std::env::temp_dir().join(format!("aidlp-events-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::Scratch::new("aidlp-events");
         let file = dir.join("events.jsonl");
         let events = Events::new(file.clone());
         let counts = Counts::new();
@@ -404,6 +403,5 @@ mod tests {
             max + 1
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

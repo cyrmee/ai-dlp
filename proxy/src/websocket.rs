@@ -822,16 +822,13 @@ fn frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// What a proxy's connections share, in a scratch folder with `options` as options.conf.
-    fn shared_in(name: &str, options: &str) -> (Arc<Shared>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ws-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn shared_in(name: &str, options: &str) -> (Arc<Shared>, crate::test_support::Scratch) {
+        let dir = crate::test_support::Scratch::new(&format!("ws-{name}"));
         std::fs::write(dir.join("options.conf"), options).unwrap();
         let vars = crate::test_support::vars(&dir, &[]);
-        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let config = crate::Config::from_vars(dir.to_path_buf(), vars).unwrap();
         let provider = crate::ca::provider();
         let ca_watch = Arc::new(crate::ca::CaWatch::none());
         let shared = Arc::new(Shared {
@@ -869,7 +866,7 @@ mod tests {
     /// unmasked across them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_claimed_length_holds_nothing_until_its_bytes_arrive() {
-        let (shared, dir) = shared_in("claim", "scan-memory = 64M\n");
+        let (shared, _dir) = shared_in("claim", "scan-memory = 64M\n");
         let limit = shared.scanner.message_limit();
         assert_eq!(limit >> 20, 12);
         let mask = [0x11, 0x22, 0x33, 0x44];
@@ -942,7 +939,6 @@ mod tests {
         }
         assert!(got == text, "the message changed");
         drop(writer.await.unwrap());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn handshake(edit: impl FnOnce(&mut Request<()>)) -> bool {

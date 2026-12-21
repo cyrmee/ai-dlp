@@ -17,9 +17,8 @@
 mod common;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use std::io::{Cursor, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::io::Cursor;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -59,7 +58,7 @@ impl TestCa {
         let mut params = rcgen::CertificateParams::default();
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, cn);
+            .push(rcgen::DnType::CommonName, common::unique_cn(cn));
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         params.key_usages = vec![
             rcgen::KeyUsagePurpose::KeyCertSign,
@@ -334,22 +333,11 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// A proxy on a free loopback port, in this process, with DOMAINS_TXT, `options` as its
-/// options.conf, and the upstream CA trusted; and its state folder.
-fn start_proxy(ca: &TestCa, upstream_ca: &TestCa, options: &str) -> (SocketAddr, PathBuf) {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir: PathBuf = [
-        env!("CARGO_TARGET_TMPDIR"),
-        &format!(
-            "websocket-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ),
-    ]
-    .iter()
-    .collect();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+/// A proxy on a loopback port of its own, in this process, with DOMAINS_TXT, `options` as
+/// its options.conf, and the upstream CA trusted; and its state folder (removed when the
+/// test ends).
+fn start_proxy(ca: &TestCa, upstream_ca: &TestCa, options: &str) -> (SocketAddr, common::Scratch) {
+    let dir = common::Scratch::new_in("websocket", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(
         dir.join("mitmproxy-ca.pem"),
         format!("{}{}", ca.key.serialize_pem(), ca.cert.pem()),
@@ -360,34 +348,18 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa, options: &str) -> (SocketAddr,
     std::fs::write(&upstream_ca_file, upstream_ca.cert.pem()).unwrap();
     std::fs::write(dir.join("domains.txt"), DOMAINS_TXT).unwrap();
     let vars = common::vars(&dir, &[]);
-    let mut config = proxy::Config::from_vars(dir.clone(), vars).unwrap();
+    let mut config = proxy::Config::from_vars(dir.to_path_buf(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
-    let addr = {
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        free.local_addr().unwrap()
-    };
-    let listeners = proxy::Listeners {
-        connect: vec![addr],
+    // Bound here and kept open: the port is the proxy's from the start (R-3.16).
+    let (listener, addr) = common::loopback_listener();
+    let bound = proxy::Bound {
+        connect: vec![listener],
         transparent: vec![],
     };
     std::thread::spawn(move || {
-        let _ = proxy::run_blocking(config, listeners);
+        let e = proxy::run_bound_blocking(config, bound);
+        panic!("the proxy stopped: {e:?}");
     });
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(mut probe) = TcpStream::connect(addr) {
-            probe
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .ok();
-            let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
-            let mut sink = Vec::new();
-            if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
-                break;
-            }
-        }
-        assert!(Instant::now() < until, "the proxy did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     (addr, dir)
 }
 
@@ -395,7 +367,7 @@ struct World {
     ca: TestCa,
     upstream: Upstream,
     proxy: SocketAddr,
-    dir: PathBuf,
+    dir: common::Scratch,
     _turn: Turn,
 }
 

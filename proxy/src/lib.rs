@@ -144,8 +144,6 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     if listeners.is_empty() {
         return Err(RunError::NoListeners);
     }
-    // R-2.23: descriptors first, then the cap they allow.
-    let max_connections = limits::apply(config.max_connections);
     // Every listener is bound first: each must know all their addresses (self-connect guard).
     let mut transparent = Vec::new();
     for addr in &listeners.transparent {
@@ -155,7 +153,7 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         let local = listener.local_addr().unwrap_or(*addr);
         transparent.push((listener, local));
     }
-    #[cfg(feature = "test-harness")]
+    #[allow(unused_mut)]
     let mut connect = Vec::new();
     #[cfg(feature = "test-harness")]
     for addr in &listeners.connect {
@@ -165,6 +163,59 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
         let local = listener.local_addr().unwrap_or(*addr);
         connect.push((listener, local));
     }
+    serve(config, transparent, connect).await
+}
+
+/// Listeners a test has bound itself (test harness only): port 0, kept open from the bind
+/// to the proxy, so no other test can take the port in between, and the test knows the
+/// address before the proxy starts.
+#[cfg(feature = "test-harness")]
+#[derive(Debug, Default)]
+pub struct Bound {
+    pub transparent: Vec<std::net::TcpListener>,
+    pub connect: Vec<std::net::TcpListener>,
+}
+
+/// [`run_blocking`] on listeners the caller has bound (test harness only).
+#[cfg(feature = "test-harness")]
+pub fn run_bound_blocking(config: Config, bound: Bound) -> Result<(), RunError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("ai-dlp-proxy")
+        .build()
+        .map_err(RunError::Runtime)?;
+    runtime.block_on(async move {
+        let take = |listeners: Vec<std::net::TcpListener>| {
+            listeners
+                .into_iter()
+                .map(|l| {
+                    let local = l.local_addr().map_err(RunError::Runtime)?;
+                    l.set_nonblocking(true)
+                        .and_then(|()| tokio::net::TcpListener::from_std(l))
+                        .map(|l| (l, local))
+                        .map_err(|e| RunError::Bind(local, e))
+                })
+                .collect::<Result<Vec<_>, RunError>>()
+        };
+        let (transparent, connect) = (take(bound.transparent)?, take(bound.connect)?);
+        if transparent.is_empty() && connect.is_empty() {
+            return Err(RunError::NoListeners);
+        }
+        serve(config, transparent, connect).await
+    })
+}
+
+/// Serves on bound listeners: the transparent ones, and the CONNECT front-end's (test
+/// harness builds; always empty otherwise).
+async fn serve(
+    config: Config,
+    transparent: Vec<(tokio::net::TcpListener, SocketAddr)>,
+    connect: Vec<(tokio::net::TcpListener, SocketAddr)>,
+) -> Result<(), RunError> {
+    #[cfg(not(feature = "test-harness"))]
+    let _: Vec<(tokio::net::TcpListener, SocketAddr)> = connect;
+    // R-2.23: descriptors first, then the cap they allow.
+    let max_connections = limits::apply(config.max_connections);
     #[allow(unused_mut)]
     let mut own_listeners = Vec::new();
     own_listeners.extend(transparent.iter().map(|(_, local)| *local));

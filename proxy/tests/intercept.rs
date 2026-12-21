@@ -12,12 +12,11 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::{Request, Response, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use proxy::{Config, Listeners};
+use proxy::Config;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::convert::Infallible;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,15 +39,18 @@ struct TestCa {
     key: rcgen::KeyPair,
     cert: rcgen::Certificate,
     params: rcgen::CertificateParams,
+    /// Its common name: the name it was made with, made unique (`common::unique_cn`).
+    cn: String,
 }
 
 impl TestCa {
     fn new(cn: &str, constrained_to: &[&str]) -> TestCa {
+        let cn = common::unique_cn(cn);
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::default();
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, cn);
+            .push(rcgen::DnType::CommonName, cn.as_str());
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         params.key_usages = vec![
             rcgen::KeyUsagePurpose::KeyCertSign,
@@ -64,7 +66,12 @@ impl TestCa {
             });
         }
         let cert = params.self_signed(&key).unwrap();
-        TestCa { key, cert, params }
+        TestCa {
+            key,
+            cert,
+            params,
+            cn,
+        }
     }
 
     /// What `mitmproxy-ca.pem` holds: the key, then the certificate.
@@ -264,21 +271,11 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
-/// A proxy on a free loopback port, in this process, with its CA in a scratch confdir,
-/// DOMAINS_TXT as its domains, and the upstream CA trusted upstream.
-fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, PathBuf) {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir: PathBuf = [
-        env!("CARGO_TARGET_TMPDIR"),
-        &format!(
-            "intercept-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ),
-    ]
-    .iter()
-    .collect();
-    std::fs::create_dir_all(&dir).unwrap();
+/// A proxy on a loopback port of its own, in this process, with its CA in a scratch
+/// confdir (removed when the test ends), DOMAINS_TXT as its domains, and the upstream CA
+/// trusted upstream.
+fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, common::Scratch) {
+    let dir = common::Scratch::new_in("intercept", env!("CARGO_TARGET_TMPDIR"));
     let addr = start_proxy_in(&dir, Some(ca), upstream_ca);
     (addr, dir)
 }
@@ -294,33 +291,17 @@ fn start_proxy_in(dir: &std::path::Path, ca: Option<&TestCa>, upstream_ca: &Test
     let vars = common::vars(dir, &[]);
     let mut config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
-    let addr = {
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        free.local_addr().unwrap()
-    };
-    let listeners = Listeners {
-        connect: vec![addr],
+    // Bound here and kept open: the port is the proxy's from the start (R-3.16), and a
+    // connection made before it serves waits in the backlog.
+    let (listener, addr) = common::loopback_listener();
+    let bound = proxy::Bound {
+        connect: vec![listener],
         transparent: vec![],
     };
     std::thread::spawn(move || {
-        let _ = proxy::run_blocking(config, listeners);
+        let e = proxy::run_bound_blocking(config, bound);
+        panic!("the proxy stopped: {e:?}");
     });
-    // Ready: a probe gets the front-end's 405 answer.
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(mut probe) = TcpStream::connect(addr) {
-            probe
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .ok();
-            let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
-            let mut sink = Vec::new();
-            if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
-                break;
-            }
-        }
-        assert!(Instant::now() < until, "the proxy did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     addr
 }
 
@@ -476,7 +457,7 @@ struct World {
     upstream: Upstream,
     proxy: SocketAddr,
     /// The proxy's scratch folder (its events.jsonl).
-    dir: PathBuf,
+    dir: common::Scratch,
 }
 
 fn world() -> World {
@@ -557,7 +538,7 @@ async fn relayed_requests_are_intercepted_and_forwarded_unchanged() {
             .unwrap();
         assert_eq!(got.status, 200);
         assert_eq!(
-            got.issuer_cn, CA_CN,
+            got.issuer_cn, w.ca.cn,
             "intercepted: the client sees the CA's leaf"
         );
         assert_eq!(
@@ -652,7 +633,7 @@ async fn inspected_requests_leave_only_redacted() {
         ] {
             let got = w.send(sni, h2, host, "/json", &secret).await.unwrap();
             assert_eq!(got.status, 200, "h2={h2} {sni} {host}");
-            assert_eq!(got.issuer_cn, CA_CN);
+            assert_eq!(got.issuer_cn, w.ca.cn);
             assert_eq!(got.body, JSON_REPLY);
         }
         // Relayed: forwarded as it is.
@@ -1029,7 +1010,7 @@ async fn uncovered_relay_domain_is_passed_through() {
     .await
     .unwrap();
     assert_eq!(got.status, 200);
-    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+    assert_eq!(got.issuer_cn, w.upstream_ca.cn);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1317,7 +1298,7 @@ async fn address_forced_connection_inspects_every_request() {
         .await
         .unwrap();
         assert_eq!(got.status, 200, "h2={h2}");
-        assert_eq!(got.issuer_cn, CA_CN);
+        assert_eq!(got.issuer_cn, w.ca.cn);
     }
     let seen = w.upstream.requests();
     assert_eq!(seen.len(), 3);
@@ -1798,7 +1779,7 @@ struct Reload {
 impl Reload {
     /// `ca`: the signing CA the proxy starts with, also written as AI_DLP_CA (None: none yet).
     fn start(ca: Option<&TestCa>) -> Reload {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let upstream_ca = TestCa::new(UPSTREAM_CN, &[]);
         let upstream = Upstream::start(&upstream_ca);
         if let Some(ca) = ca {
@@ -1886,14 +1867,13 @@ async fn a_replaced_ca_serves_new_connections_and_lets_open_ones_finish() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     w.write_key(&new);
     w.write_cert(&new);
-    w.until_issued_by("relay.test", &[new.der()], RELOADED_CN)
-        .await;
+    w.until_issued_by("relay.test", &[new.der()], &new.cn).await;
     assert!(
         w.get("relay.test", &[old.der()]).await.is_err(),
         "the old CA no longer serves new connections"
     );
     let done = streaming.await.unwrap().unwrap();
-    assert_eq!(done.issuer_cn, CA_CN, "the open connection kept its CA");
+    assert_eq!(done.issuer_cn, old.cn, "the open connection kept its CA");
     let all: Vec<u8> = (0..SSE_EVENTS).flat_map(sse_event).collect();
     assert_eq!(done.body, all, "and finished");
 }
@@ -1910,7 +1890,10 @@ async fn a_domain_added_to_domains_txt_and_the_ca_in_separate_writes_is_inspecte
     let upstream_only = [w.upstream_ca.der()];
     let passed_through = |got: Result<Got, String>| {
         let got = got.expect("passed through");
-        assert_eq!(got.issuer_cn, UPSTREAM_CN, "the upstream's own certificate");
+        assert_eq!(
+            got.issuer_cn, w.upstream_ca.cn,
+            "the upstream's own certificate"
+        );
     };
     // other.test is relayed in domains.txt but not covered: passed through.
     passed_through(w.get("other.test", &upstream_only).await);
@@ -1918,15 +1901,13 @@ async fn a_domain_added_to_domains_txt_and_the_ca_in_separate_writes_is_inspecte
     w.write_key(&new);
     passed_through(w.get("other.test", &upstream_only).await);
     w.write_cert(&new);
-    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
-        .await;
+    w.until_issued_by("other.test", &[new.der()], &new.cn).await;
 
     // The same with the name added to domains.txt after the CA is renewed, then removed.
     w.write_domains("anthropic.com\nrelay relay.test\n");
     passed_through(w.get("other.test", &upstream_only).await);
     w.write_domains("anthropic.com\nrelay relay.test\nrelay other.test\n");
-    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
-        .await;
+    w.until_issued_by("other.test", &[new.der()], &new.cn).await;
     // Back to the old CA, the certificate file first: not inspected again.
     w.write_cert(&old);
     passed_through(w.get("other.test", &upstream_only).await);
@@ -1959,7 +1940,10 @@ async fn a_listed_host_is_never_passed_through_during_a_ca_swap() {
     let (mut served, mut seen) = (0, std::collections::HashSet::new());
     while !swapping.is_finished() {
         if let Ok(got) = w.get("anthropic.com", &roots).await {
-            assert_ne!(got.issuer_cn, UPSTREAM_CN, "a listed host passed through");
+            assert_ne!(
+                got.issuer_cn, w.upstream_ca.cn,
+                "a listed host passed through"
+            );
             seen.insert(got.issuer_cn);
             served += 1;
         }
@@ -1981,7 +1965,8 @@ async fn a_ca_that_appears_later_is_used_and_until_then_listed_hosts_are_closed(
     }
     w.write_key(&ca);
     w.write_cert(&ca);
-    w.until_issued_by("anthropic.com", &[ca.der()], CA_CN).await;
+    w.until_issued_by("anthropic.com", &[ca.der()], &ca.cn)
+        .await;
 }
 
 /// AI_DLP_CA covers a listed host that the signing CA does not (a renewal caught between its
@@ -1997,7 +1982,7 @@ async fn a_host_the_certificate_covers_but_the_signing_ca_does_not_is_closed() {
     let roots = [new.der(), old.der(), w.upstream_ca.der()];
     // Not covered by AI_DLP_CA: passed through.
     let got = w.get("other.test", &roots).await.unwrap();
-    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+    assert_eq!(got.issuer_cn, w.upstream_ca.cn);
 
     // The certificate file first: covered by it, not by the signing CA: closed.
     w.write_cert(&new);
@@ -2016,14 +2001,13 @@ async fn a_host_the_certificate_covers_but_the_signing_ca_does_not_is_closed() {
     );
     // The hosts both cover are served all along.
     let got = w.get("relay.test", &roots).await.unwrap();
-    assert_eq!(got.issuer_cn, CA_CN);
+    assert_eq!(got.issuer_cn, old.cn);
 
     // The signing CA follows: inspected. Then a new CA that drops the host: passed through.
     w.write_key(&new);
-    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
-        .await;
+    w.until_issued_by("other.test", &[new.der()], &new.cn).await;
     w.write_cert(&old);
     w.write_key(&old);
     let got = w.get("other.test", &roots).await.unwrap();
-    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+    assert_eq!(got.issuer_cn, w.upstream_ca.cn);
 }

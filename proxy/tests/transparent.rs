@@ -21,27 +21,23 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn scratch(what: &str) -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir: PathBuf = [
-        env!("CARGO_TARGET_TMPDIR"),
-        &format!(
-            "transparent-{what}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ),
-    ]
-    .iter()
-    .collect();
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A scratch folder of the test's own, removed when it ends (R-3.15).
+fn scratch(what: &str) -> common::Scratch {
+    common::Scratch::new_in(&format!("transparent-{what}"), env!("CARGO_TARGET_TMPDIR"))
 }
 
+/// An address for a listener the proxy binds itself (`Listeners`, as the packaged unit
+/// configures it): a free port on a loopback address of this process's own, 127.X.Y.Z with
+/// X from a counter and Y.Z from the process id. The other tests (and other copies of this
+/// suite) listen on 127.0.0.1 or their own such address, so none can take the port between
+/// this choice and the proxy's bind, and a probe that connects reached this proxy (R-3.16).
 fn free_addr() -> SocketAddr {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    assert!(n < 100, "more listeners than addresses");
+    let pid = std::process::id();
+    let ip = Ipv4Addr::new(127, 100 + n as u8, (pid >> 8) as u8, pid as u8);
+    TcpListener::bind((ip, 0)).unwrap().local_addr().unwrap()
 }
 
 /// Settings that read nothing from the machine: a scratch confdir, `max` as the cap.
@@ -147,7 +143,6 @@ fn client_hello(sni: &str) -> Vec<u8> {
 /// Starts `ai-dlp proxy --listen=<free port>` (the packaged build, as the unit runs it) in
 /// `dir`, with `extra_env`, and waits until it listens. Its stderr is `dir/proxy.log`.
 fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemon, SocketAddr) {
-    let addr = free_addr();
     let log = std::fs::File::create(dir.join("proxy.log")).unwrap();
     let bin = packaged_binary();
     let mut cmd = match wrap.split_first() {
@@ -160,17 +155,30 @@ fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemo
     };
     cmd.arg("proxy")
         .arg(format!("--confdir={}", dir.display()))
-        .arg(format!("--listen={addr}"))
+        // Port 0: the address is the one its listening line names (R-3.16).
+        .arg("--listen=127.0.0.1:0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    let daemon = Daemon(cmd.spawn().expect("run ai-dlp proxy"));
+    let mut daemon = Daemon(cmd.spawn().expect("run ai-dlp proxy"));
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         let text = std::fs::read_to_string(dir.join("proxy.log")).unwrap_or_default();
-        if text.contains(&format!("listening at {addr}")) {
+        let listening = text.lines().find_map(|l| {
+            l.strip_prefix("ai-dlp: transparent proxy listening at ")
+                .and_then(|a| a.trim().parse::<SocketAddr>().ok())
+        });
+        if let Some(addr) = listening {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "the daemon exited: {text}"
+            );
             return (daemon, addr);
         }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "the daemon exited at start: {text}"
+        );
         assert!(
             Instant::now() < until,
             "the daemon is not listening: {text}"
@@ -363,17 +371,28 @@ fn a_bound_port_is_an_error_not_a_silent_skip() {
 fn connection_cap_holds_and_frees() {
     let _serial = serial();
     const CAP: usize = 4;
-    let connect = free_addr();
-    let transparent = free_addr();
+    let (connect_listener, connect) = common::loopback_listener();
+    let (transparent_listener, transparent) = common::loopback_listener();
     let dir = scratch("cap");
-    start(
-        config(&dir, Some(CAP)),
-        Listeners {
-            connect: vec![connect],
-            transparent: vec![transparent],
-        },
-        &[connect, transparent],
-    );
+    let config = config(&dir, Some(CAP));
+    // Bound here and kept open: the ports are the proxy's from the start (R-3.16).
+    std::thread::spawn(move || {
+        let _ = proxy::run_bound_blocking(
+            config,
+            proxy::Bound {
+                connect: vec![connect_listener],
+                transparent: vec![transparent_listener],
+            },
+        );
+    });
+    // Serving: a direct connection to the transparent listener is closed by its guard.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !closed_within(
+        &mut TcpStream::connect(transparent).unwrap(),
+        Duration::from_millis(500),
+    ) {
+        assert!(Instant::now() < until, "the proxy did not start");
+    }
     wait_for_open(0, Duration::from_secs(5));
     // 10 idle clients: 4 are admitted, 6 wait in the kernel's backlog, unaccepted.
     let mut idle: Vec<TcpStream> = (0..10)

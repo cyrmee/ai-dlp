@@ -10,12 +10,75 @@
 //! - [`command`] is a child process: every inherited `AI_DLP_*` variable removed, the path
 //!   variables, then `extra`.
 //!
+//! - [`Scratch`] is a test's scratch folder, removed when it is dropped however the test
+//!   ends (ruling R-3.15): no test leaves a folder in /tmp or the target folder.
+//!
 //! The in-crate tests (src/) include this file by path (lib.rs, `test_support`).
 #![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
+
+/// A scratch folder of a test's own (`<prefix>-` and a unique suffix), removed with all it
+/// holds when dropped, also when the test fails. It derefs to its path.
+pub struct Scratch(tempfile::TempDir);
+
+impl Scratch {
+    /// A new folder in the system's temp folder (unit tests: they have no target folder of
+    /// their own).
+    pub fn new(prefix: &str) -> Scratch {
+        Scratch::new_in(prefix, std::env::temp_dir())
+    }
+
+    /// A new folder in `base`.
+    pub fn new_in(prefix: &str, base: impl AsRef<Path>) -> Scratch {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{prefix}-"))
+            .tempdir_in(base)
+            .expect("make a scratch folder");
+        Scratch(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// `base` made unique to this process and call, as a test CA's common name: a client that
+/// reaches another test's proxy then fails with an unknown issuer, which says what
+/// happened, rather than a bad signature.
+pub fn unique_cn(base: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "{base} {}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A listener on 127.0.0.1 at a port the system chose, kept open until the proxy takes it
+/// (test harness: `proxy::Bound`), and its address.
+pub fn loopback_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener, addr)
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        self.0.path()
+    }
+}
 
 /// Each path variable and where it points under the scratch folder (empty: the folder).
 pub const PATH_VARS: &[(&str, &str)] = &[

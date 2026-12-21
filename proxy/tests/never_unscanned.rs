@@ -30,8 +30,7 @@ mod harness {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use std::collections::{HashMap, VecDeque};
     use std::convert::Infallible;
-    use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::process::Stdio;
@@ -245,9 +244,10 @@ mod harness {
         resp
     }
 
-    /// The scratch folder of one test: the proxy's CA, settings and state.
+    /// The scratch folder of one test: the proxy's CA, settings and state. The folder is
+    /// removed when the World is dropped, however the test ends (R-3.15).
     pub struct World {
-        pub dir: PathBuf,
+        pub dir: common::Scratch,
         pub ca: TestCa,
         pub upstream: Upstream,
     }
@@ -255,26 +255,17 @@ mod harness {
     impl World {
         /// A new folder with the CA, `anthropic.com` listed, and `options` as options.conf.
         pub fn new(name: &str, options: &str) -> World {
-            static N: AtomicUsize = AtomicUsize::new(0);
-            let dir: PathBuf = [
-                env!("CARGO_TARGET_TMPDIR"),
-                &format!(
-                    "never-{name}-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, Ordering::SeqCst)
-                ),
-            ]
-            .iter()
-            .collect();
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let ca = TestCa::new("ai-dlp never-unscanned test CA");
+            let dir =
+                common::Scratch::new_in(&format!("never-{name}"), env!("CARGO_TARGET_TMPDIR"));
+            // A CA name of its own (R-3.16): a client that reached another test's proxy
+            // fails with an unknown issuer, not a bad signature.
+            let ca = TestCa::new(&common::unique_cn("ai-dlp never-unscanned test CA"));
             std::fs::write(
                 dir.join("mitmproxy-ca.pem"),
                 format!("{}{}", ca.key.serialize_pem(), ca.cert.pem()),
             )
             .unwrap();
-            let upstream_ca = TestCa::new("never-unscanned upstream CA");
+            let upstream_ca = TestCa::new(&common::unique_cn("never-unscanned upstream CA"));
             std::fs::write(dir.join("upstream-ca.pem"), upstream_ca.cert.pem()).unwrap();
             std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
             std::fs::write(dir.join("options.conf"), options).unwrap();
@@ -497,22 +488,12 @@ mod harness {
     }
 
     impl Child {
-        /// Starts the proxy; a port another test took between the probe and the bind is
-        /// tried again with another.
+        /// Starts the proxy on a port the system chooses (port 0), and takes its address
+        /// from the child's own listening line (the log contract in src/lib.rs): no port is
+        /// chosen before the bind, so none can be taken by another test, and the address is
+        /// this child's, never another test's proxy's (R-3.16).
         fn spawn(dir: &Path, env: &[(&str, &str)]) -> Child {
-            for _ in 0..5 {
-                if let Some(child) = Child::try_spawn(dir, env) {
-                    return child;
-                }
-            }
-            panic!("no free port for the proxy");
-        }
-
-        fn try_spawn(dir: &Path, env: &[(&str, &str)]) -> Option<Child> {
-            let addr = {
-                let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-                free.local_addr().unwrap()
-            };
+            const LISTENING: &str = "ai-dlp: CONNECT proxy (test harness) listening at ";
             static N: AtomicUsize = AtomicUsize::new(0);
             let log = dir.join(format!("proxy-{}.log", N.fetch_add(1, Ordering::SeqCst)));
             let mut cmd = common::command(std::env::current_exe().unwrap(), dir, env);
@@ -523,7 +504,7 @@ mod harness {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env("AIDLP_CHILD_LISTEN", addr.to_string())
+            .env("AIDLP_CHILD_LISTEN", "127.0.0.1:0")
             .env("AIDLP_CHILD_UPSTREAM_CA", dir.join("upstream-ca.pem"))
             // Not inherited; what the test asks for comes after.
             .env_remove("AIDLP_TEST_WORKER_TIMEOUT")
@@ -532,35 +513,23 @@ mod harness {
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap());
             let mut proc = cmd.spawn().unwrap();
-            // Ready: a probe gets the front-end's answer.
             let until = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Some(status) = proc.try_wait().unwrap() {
-                    if std::fs::read_to_string(&log)
-                        .unwrap_or_default()
-                        .contains("AddrInUse")
-                    {
-                        return None;
-                    }
-                    panic!(
-                        "the proxy exited at start ({status}): {}",
-                        std::fs::read_to_string(&log).unwrap_or_default()
-                    );
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let listening = text.lines().find_map(|l| {
+                    l.strip_prefix(LISTENING)
+                        .and_then(|a| a.trim().parse::<SocketAddr>().ok())
+                });
+                let exited = proc.try_wait().unwrap();
+                if let Some(status) = exited {
+                    panic!("the proxy exited at start ({status}): {text}");
                 }
-                if let Ok(mut probe) = TcpStream::connect(addr) {
-                    probe
-                        .set_read_timeout(Some(Duration::from_millis(500)))
-                        .ok();
-                    let _ = probe.write_all(b"GET / HTTP/1.1\r\n\r\n");
-                    let mut sink = Vec::new();
-                    if probe.read_to_end(&mut sink).is_ok() && !sink.is_empty() {
-                        break;
-                    }
+                if let Some(addr) = listening {
+                    return Child { proc, addr, log };
                 }
-                assert!(Instant::now() < until, "the proxy did not start");
-                std::thread::sleep(Duration::from_millis(50));
+                assert!(Instant::now() < until, "the proxy did not start: {text}");
+                std::thread::sleep(Duration::from_millis(20));
             }
-            Some(Child { proc, addr, log })
         }
 
         pub fn log(&self) -> String {

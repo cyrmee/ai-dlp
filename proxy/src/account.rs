@@ -227,15 +227,8 @@ mod tests {
         )
     }
 
-    fn dir(tcp: &str, tcp6: Option<&str>) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "aidlp-account-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&d).unwrap();
+    fn dir(tcp: &str, tcp6: Option<&str>) -> crate::test_support::Scratch {
+        let d = crate::test_support::Scratch::new("aidlp-account");
         std::fs::write(d.join("tcp"), tcp).unwrap();
         if let Some(t) = tcp6 {
             std::fs::write(d.join("tcp6"), t).unwrap();
@@ -397,7 +390,7 @@ mod tests {
         let accounts = Arc::new(Accounts {
             requests_uid: None,
             keep_requests: 0,
-            proc_net: d.clone(),
+            proc_net: d.to_path_buf(),
         });
         let dest = Destination {
             host: "93.184.216.34".into(),

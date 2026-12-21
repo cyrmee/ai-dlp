@@ -4,11 +4,9 @@
 
 mod common;
 
-use proxy::{Config, Listeners};
+use proxy::Config;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -19,34 +17,23 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A proxy on a free loopback port, in this process, that inspects `anthropic.com`. It reads
-/// no settings from the machine (a scratch confdir and domains file).
-fn start_proxy() -> SocketAddr {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let dir: PathBuf = [
-        env!("CARGO_TARGET_TMPDIR"),
-        &format!(
-            "clienthello-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ),
-    ]
-    .iter()
-    .collect();
-    std::fs::create_dir_all(&dir).unwrap();
+/// A proxy on a loopback port of its own, in this process, that inspects `anthropic.com`,
+/// and its scratch folder (removed when the test ends). It reads no settings from the
+/// machine (a scratch confdir and domains file).
+fn start_proxy() -> (SocketAddr, common::Scratch) {
+    let dir = common::Scratch::new_in("clienthello", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
     let vars = common::vars(&dir, &[]);
-    let config = Config::from_vars(dir, vars).unwrap();
-    let addr = {
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        free.local_addr().unwrap()
-    };
-    let listeners = Listeners {
-        connect: vec![addr],
+    let config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
+    // Bound here and kept open: the port is the proxy's from the start (R-3.16).
+    let (listener, addr) = common::loopback_listener();
+    let bound = proxy::Bound {
+        connect: vec![listener],
         transparent: vec![],
     };
     std::thread::spawn(move || {
-        let _ = proxy::run_blocking(config, listeners);
+        let e = proxy::run_bound_blocking(config, bound);
+        panic!("the proxy stopped: {e:?}");
     });
     // Ready means the accept loop has taken a connection: a probe that gets an answer
     // (405) and the close has been accepted, counted, and (below) uncounted again. A bare
@@ -67,7 +54,7 @@ fn start_proxy() -> SocketAddr {
         std::thread::sleep(Duration::from_millis(20));
     }
     wait_for_open(0, Duration::from_secs(5));
-    addr
+    (addr, dir)
 }
 
 /// Waits until the proxy counts `n` open connections.
@@ -217,7 +204,7 @@ fn hello_records_for(sni: Option<&str>, ech: bool, per_record: usize) -> Vec<u8>
 #[test]
 fn split_clienthello_is_assembled() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let up = Upstream::start(b"");
     let hello = hello_records("example.org", 4096);
     let mut client = tunnel(proxy, &up.addr.to_string());
@@ -238,7 +225,7 @@ fn split_clienthello_is_assembled() {
 #[test]
 fn hello_over_several_records_is_assembled() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let up = Upstream::start(b"");
     let hello = hello_records("example.org", 40);
     let mut client = tunnel(proxy, &up.addr.to_string());
@@ -249,7 +236,7 @@ fn hello_over_several_records_is_assembled() {
 #[test]
 fn oversized_record_is_refused_without_panic() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let up = Upstream::start(b"");
     let started = Instant::now();
 
@@ -290,7 +277,7 @@ fn oversized_record_is_refused_without_panic() {
 #[test]
 fn idle_connections_time_out() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let up = Upstream::start(b"");
     let baseline = proxy::stats::open_connections();
     assert_eq!(baseline, 0);
@@ -346,7 +333,7 @@ fn aws_key() -> String {
 #[test]
 fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let up = Upstream::start(b"\x00pong");
     let dest = up.addr.to_string();
     let port = up.addr.port();
@@ -404,7 +391,7 @@ fn non_tls_bytes_are_passed_through_or_dropped_as_0_6_0_does() {
 #[test]
 fn nothing_reaches_a_learned_ai_address_unscanned() {
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     // Two upstreams on different loopback addresses: only the first is taught to the proxy.
     let known = Upstream::start(b"\x00pong");
 
@@ -519,7 +506,7 @@ fn plain_http_upgrade_never_opens_a_tunnel() {
     const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
                             Upgrade: websocket\r\n\r\n";
     let _one = serial();
-    let proxy = start_proxy();
+    let (proxy, _dir) = start_proxy();
     let listed = Upstream::start_on(Ipv4Addr::new(127, 0, 0, 2), SWITCH);
     let learned = Upstream::start(SWITCH);
 

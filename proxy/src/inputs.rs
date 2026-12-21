@@ -672,11 +672,8 @@ mod tests {
             .collect()
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("aidlp-inputs-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> crate::test_support::Scratch {
+        crate::test_support::Scratch::new(&format!("aidlp-inputs-{name}"))
     }
 
     #[test]
@@ -733,7 +730,6 @@ mod tests {
         assert_eq!(list.current().as_slice(), [b"another-one".to_vec()]);
         std::fs::remove_file(&file).unwrap();
         assert!(list.current().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn set_mtime(file: &Path, when: SystemTime) {
@@ -779,7 +775,6 @@ mod tests {
             options.current().get("pii-email").map(String::as_str),
             Some("off")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -807,7 +802,6 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(*got, want);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -843,7 +837,6 @@ mod tests {
             .collect();
         assert_eq!(enabled, defaults);
         assert!(email_allow.is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -879,7 +872,7 @@ mod tests {
     fn gitleaks_rules_like_0_6_0() {
         let dir = scratch("gitleaks");
         let (config, extra) = (dir.join("gitleaks.toml"), dir.join("rules.toml"));
-        let g = GitleaksConfig::new(config.clone(), extra.clone(), dir.clone());
+        let g = GitleaksConfig::new(config.clone(), extra.clone(), dir.to_path_buf());
         assert_eq!(g.current(), (None, "(None, None)".to_string()));
         std::fs::write(&config, "title = \"rules\"\n").unwrap();
         let (path, stamp) = g.current();
@@ -915,7 +908,6 @@ mod tests {
                 .unwrap()
                 .ends_with("\"other\"\n")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -938,6 +930,5 @@ mod tests {
         assert_eq!(short.len(), 32);
         assert_ne!(short, vec![5u8; 32]);
         assert_eq!(std::fs::read(dir.join("marker.key")).unwrap(), [5u8; 8]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

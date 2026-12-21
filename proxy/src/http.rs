@@ -801,15 +801,9 @@ mod tests {
     /// input, then the scan and its event): each value, sent with a key, gives `(the
     /// outcome's body, the event lines)`.
     async fn with_fault_header(values: &[&str]) -> (Vec<Bytes>, Vec<String>) {
-        let dir = std::env::temp_dir().join(format!(
-            "http-fault-{}-{}",
-            std::process::id(),
-            values.len()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::Scratch::new("http-fault");
         let vars = crate::test_support::vars(&dir, &[]);
-        let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
+        let config = crate::Config::from_vars(dir.to_path_buf(), vars).unwrap();
         let scanner = Arc::new(scan::Scanner::new(&config, &crate::ca::provider()));
         // An access-key-shaped value with 16 different characters after its prefix (entropy
         // 4 bits, over gitleaks' 3 for this rule), the same on every run (R-3.4): a fixed

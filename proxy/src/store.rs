@@ -474,11 +474,8 @@ mod tests {
         assert!(!displayable_body(exact.as_bytes(), b"").unwrap().1);
     }
 
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("aidlp-store-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir(name: &str) -> crate::test_support::Scratch {
+        crate::test_support::Scratch::new(&format!("aidlp-store-{name}"))
     }
 
     fn requests(dir: &Path, keep: u64) -> Requests {
@@ -548,7 +545,6 @@ mod tests {
                 ids[4]
             )
         );
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -568,6 +564,5 @@ mod tests {
         );
         assert!(store.store(&copy(&[], &[])).is_none());
         assert!(!base.join("no").exists());
-        let _ = std::fs::remove_dir_all(base);
     }
 }

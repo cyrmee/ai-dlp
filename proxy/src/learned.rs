@@ -765,11 +765,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("learned-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> crate::test_support::Scratch {
+        crate::test_support::Scratch::new(&format!("learned-{name}"))
     }
 
     /// A password-shaped value made at run time (no rule finds it bare).
@@ -941,7 +938,6 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert!(Learned::new(path.clone(), None).lock().accounts.is_empty());
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -981,7 +977,6 @@ mod tests {
             Learned::new(path.clone(), None).current(Some(1000)).len(),
             3
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1020,7 +1015,6 @@ mod tests {
             "the least recently learning"
         );
         assert_eq!(learned.current(Some(99_999)).len(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1047,7 +1041,6 @@ mod tests {
             learned.lock().dirty,
             "the expiry is saved with the next save"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn set_mtime(file: &Path, when: SystemTime) {
@@ -1112,7 +1105,6 @@ mod tests {
         // Unreadable: the values stay as they are.
         std::fs::write(&path, vec![b' '; FILE_MAX as usize + 1]).unwrap();
         assert_eq!(*learned.current(Some(4)), vec![pair("r", b)]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A value made of `n` and control characters: in the file, six bytes per character.
@@ -1153,7 +1145,6 @@ mod tests {
             *Learned::new(path, None).current(Some(2)),
             vec![pair("r", fits)]
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// R-3.5 with the real limits: values whose file form is six times their size fill
@@ -1206,7 +1197,6 @@ mod tests {
         drop(s);
         learned.save(true);
         assert_eq!(Learned::new(path, Some(5)).current(Some(5)).len(), fill);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The installer's account never goes for the number of accounts: -1 first, then the
@@ -1238,7 +1228,6 @@ mod tests {
             ),
             (1, 0)
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// On a read after the first, a file that is not empty and does not parse leaves the
@@ -1269,7 +1258,6 @@ mod tests {
         // A good file wins again.
         std::fs::write(&path, file(&b)).unwrap();
         assert_eq!(*learned.current(Some(4)), vec![pair("r", b)]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1296,7 +1284,6 @@ mod tests {
         assert!(learned.lock().dirty);
         learned.save(true);
         assert_eq!(Learned::new(path, None).current(Some(1)).len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A rule name holding a lone surrogate is kept and written back byte for byte, as
@@ -1312,7 +1299,6 @@ mod tests {
         let learned = Learned::new(path, None);
         assert_eq!(serialize(&learned.lock().accounts), text.as_bytes());
         assert_eq!(*learned.current(Some(3)), vec![pair("r", v.into_bytes())]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The one-off check against 0.6.0 (task-2 report): each `in:out` pair of
