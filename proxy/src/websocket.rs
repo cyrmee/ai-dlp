@@ -33,10 +33,11 @@
 //!   uncompressed.)
 //!
 //! **Not inspected** (a relay host's, say; 0.6.0 scans no message there): a tunnel, both ways
-//! as they come, extensions and all, its framing not checked. It asks the host gate again
-//! every second (one `stat` of domains.txt), and once the handshake would be inspected (a
-//! relay host listed since, say) it is closed: the client's next WebSocket is scanned
-//! (ruling R-3.7; 0.6.0 asks for every message).
+//! as they come, extensions and all, its framing not checked. The open tunnels share one
+//! watcher ([`TunnelWatch`]) that asks the host gate again every second (one `stat` of
+//! domains.txt for all of them), and once a tunnel's handshake would be inspected (a relay
+//! host listed since, say) it is closed: the client's next WebSocket is scanned (ruling
+//! R-3.7; 0.6.0 asks for every message).
 //!
 //! Bounds:
 //! - a message is scanned up to the decoding limit of the scan memory budget
@@ -144,15 +145,77 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Whether the handshake would be inspected now.
-    async fn inspected_now(&self, shared: &Arc<Shared>) -> bool {
-        let lists = shared.domains.current().await;
+    /// Whether the handshake would be inspected under `lists` and the addresses known now.
+    fn inspected_by(&self, lists: &crate::domains::Lists, shared: &Shared) -> bool {
         let address_known = self.forced
             || self
                 .no_sni_dest
                 .as_deref()
                 .is_some_and(|dest| shared.addresses.contains(dest));
-        crate::http::inspected(&lists, &self.server_name, &self.hosts, address_known)
+        crate::http::inspected(lists, &self.server_name, &self.hosts, address_known)
+    }
+}
+
+/// What the open tunnels decide by, as the watcher last saw it: the domain lists, and how
+/// many AI addresses are known (the set only grows).
+#[derive(Clone)]
+struct Seen {
+    lists: Arc<crate::domains::Lists>,
+    addresses: usize,
+}
+
+/// One watcher for every tunnelled WebSocket (final review M-3; before, each open tunnel
+/// asked the host gate itself every second): while any tunnel watches, a ticker asks for
+/// the domain lists every GATE_RECHECK ([`tunnel_watch_loop`]: one `stat` of domains.txt
+/// and the CA's files, a read when they changed) and the count of known addresses, and
+/// publishes them when they changed; each tunnel decides again only then.
+pub(crate) struct TunnelWatch {
+    seen: tokio::sync::watch::Sender<Option<Seen>>,
+    /// How often the ticker asked for the lists (what the tests count).
+    asked: std::sync::atomic::AtomicU64,
+}
+
+impl Default for TunnelWatch {
+    fn default() -> TunnelWatch {
+        TunnelWatch {
+            seen: tokio::sync::watch::Sender::new(None),
+            asked: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl TunnelWatch {
+    #[cfg(test)]
+    fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// The ticker of [`TunnelWatch`], for as long as the proxy runs; with no tunnel open it
+/// asks for nothing.
+pub(crate) async fn tunnel_watch_loop(shared: Arc<Shared>) {
+    let mut tick = tokio::time::interval(GATE_RECHECK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let watch = &shared.tunnels;
+        if watch.seen.receiver_count() == 0 {
+            continue;
+        }
+        watch.asked.fetch_add(1, Ordering::SeqCst);
+        let now = Seen {
+            lists: shared.domains.current().await,
+            addresses: shared.addresses.count(),
+        };
+        watch.seen.send_if_modified(|seen| {
+            let same = seen
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.lists, &now.lists) && s.addresses == now.addresses);
+            if !same {
+                *seen = Some(now);
+            }
+            !same
+        });
     }
 }
 
@@ -300,16 +363,24 @@ async fn relay(client: OnUpgrade, server: OnUpgrade, mode: Mode, shared: Arc<Sha
     }
 }
 
-/// How often an open tunnelled WebSocket asks the host gate again (each time one `stat` of
-/// domains.txt, and a read when it changed).
+/// How often the open tunnelled WebSockets' watcher asks the host gate again
+/// ([`TunnelWatch`]).
 const GATE_RECHECK: Duration = Duration::from_secs(1);
 
-/// Returns once the tunnelled WebSocket's handshake would be inspected (R-3.7).
+/// Returns once the tunnelled WebSocket's handshake would be inspected (R-3.7): decided
+/// again each time the shared watcher sees the lists or the known addresses change (and
+/// at once by what it saw last, which may be a tick older than the handshake's: a tunnel
+/// is then closed rather than left open).
 async fn until_inspected(gate: &Gate, shared: &Arc<Shared>) {
+    let mut seen = shared.tunnels.seen.subscribe();
     loop {
-        tokio::time::sleep(GATE_RECHECK).await;
-        if gate.inspected_now(shared).await {
+        let now = seen.borrow_and_update().clone();
+        if now.is_some_and(|now| gate.inspected_by(&now.lists, shared)) {
             return;
+        }
+        if seen.changed().await.is_err() {
+            // The proxy is going away.
+            return std::future::pending().await;
         }
     }
 }
@@ -889,6 +960,7 @@ mod tests {
             places: Arc::new(tokio::sync::Semaphore::new(16)),
             accounts: Arc::new(crate::account::Accounts::new(&config)),
             refusals: crate::refusal::Refusals::default(),
+            tunnels: TunnelWatch::default(),
         });
         (shared, dir)
     }
@@ -1081,6 +1153,43 @@ mod tests {
             .unwrap();
         let (_, _, payload) = upstream_frame(&mut server).await;
         assert_eq!(payload, b"hello");
+    }
+
+    /// Final review M-3: open tunnels share one watcher. However many there are, the domain
+    /// lists are asked for once per tick (before, each tunnel asked every second), and a
+    /// change reaches every one of them: here the address a tunnel without a server name
+    /// goes to becoming a known AI address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tunnels_share_one_watcher() {
+        let (shared, _dir) = shared_in("watch", "");
+        tokio::spawn(tunnel_watch_loop(shared.clone()));
+        let gate = Arc::new(Gate {
+            server_name: String::new(),
+            hosts: vec!["relay.test".into()],
+            forced: false,
+            no_sni_dest: Some("192.0.2.77".into()),
+        });
+        let tunnels: Vec<_> = (0..50)
+            .map(|_| {
+                let (gate, shared) = (gate.clone(), shared.clone());
+                tokio::spawn(async move { until_inspected(&gate, &shared).await })
+            })
+            .collect();
+        let asked = shared.tunnels.asked();
+        tokio::time::sleep(GATE_RECHECK * 3 + GATE_RECHECK / 2).await;
+        let asked = shared.tunnels.asked() - asked;
+        assert!(
+            (1..=5).contains(&asked),
+            "the lists were asked for {asked} times in 3 ticks for 50 tunnels"
+        );
+        assert!(tunnels.iter().all(|t| !t.is_finished()), "closed early");
+        shared.addresses.learn("192.0.2.77");
+        for t in tunnels {
+            tokio::time::timeout(GATE_RECHECK * 5, t)
+                .await
+                .expect("the change reached every tunnel")
+                .unwrap();
+        }
     }
 
     fn handshake(edit: impl FnOnce(&mut Request<()>)) -> bool {

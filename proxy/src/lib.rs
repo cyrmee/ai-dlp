@@ -86,6 +86,8 @@ pub(crate) struct Shared {
     pub accounts: Arc<account::Accounts>,
     /// Hang-ups and refused certificates, by host (crate::refusal).
     pub refusals: refusal::Refusals,
+    /// What the open tunnelled WebSockets watch to close once inspected (R-3.7).
+    pub tunnels: websocket::TunnelWatch,
 }
 
 /// The fault an `x-ai-dlp-test-fault` header value asks for, by name: `decline`, `fail`,
@@ -247,11 +249,14 @@ async fn serve(
         places: Arc::new(tokio::sync::Semaphore::new(max_connections)),
         accounts: Arc::new(account::Accounts::new(&config)),
         refusals: refusal::Refusals::default(),
+        tunnels: websocket::TunnelWatch::default(),
     });
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;
     // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
     tokio::spawn(addresses::resolve_loop(shared.clone()));
+    // One watcher for every tunnelled WebSocket (crate::websocket, R-3.7).
+    tokio::spawn(websocket::tunnel_watch_loop(shared.clone()));
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).
     tokio::spawn(watchdog::run(shared.scanner.clone()));
     // Learned values are saved every LEARN_SAVE_EVERY seconds, and when the proxy is

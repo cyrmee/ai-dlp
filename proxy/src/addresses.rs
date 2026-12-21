@@ -57,6 +57,11 @@ impl Addresses {
         }
     }
 
+    /// How many addresses are known (the set only grows: a change shows as a new count).
+    pub fn count(&self) -> usize {
+        self.set.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Whether `host` is a known AI address.
     pub fn contains(&self, host: &str) -> bool {
         self.set
