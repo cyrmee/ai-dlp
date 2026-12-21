@@ -115,4 +115,7 @@ image_with_secret_is_removed_when_tesseract_present
 #   system_learning_is_per_account, system_proxy_restart_keeps_traffic_safe,
 #   system_redirect_redacts_listed_and_passes_unlisted, request_store_keeps_redacted_body,
 #   reveal_fills_marker_in_streamed_tool_call, reveal_never_fills_text_blocks): the unit
-#   User=ai-dlp, the nft exemption, LimitNOFILE, IPv6 and LAN.
+#   User=ai-dlp, the nft exemption, LimitNOFILE, IPv6 and LAN. The tests are wired for rust
+#   already (src/system.rs); list them here once phase 5 packages the binary (README, "The
+#   full tier on rust").
+# Phase 3 gate: every unprivileged test but the phase-4 commands is listed above.

@@ -99,10 +99,13 @@ In the explicit-proxy tier the proxy cannot identify the requesting account: the
 Some tests wait on text that 0.6.0 writes to `proxy.log` (or the journal). The Rust proxy must write the same text, or those tests time out.
 
 - `listening at <addr>` in proxy.log: the world's readiness check (src/world.rs, `wait_ready`), every unprivileged test.
-- `ai-dlp ... running` (a line containing "ai-dlp " and ending " running") in the unit's journal: the full tier's readiness check (src/system.rs).
+- `ai-dlp ... running` (a line containing "ai-dlp " and ending " running") in the unit's journal: the full tier's readiness check (src/system.rs, `wait_ready`). The Rust proxy writes `ai-dlp <version> running` once every listener is bound and logged (proxy/src/lib.rs), as 0.6.0's `running()` hook does once mitmproxy serves.
 - `The client disconnected during the handshake`: tests/records.rs `three_hangups_in_two_minutes_count_as_refusal`; one line per hang-up, counted before checking that two hang-ups record nothing. 0.6.0 logs nothing for a hang-up it does not count as the third.
 - `known secret(s) from secrets.txt` (the line `loaded N known secret(s) from secrets.txt`): src/fixtures.rs, used by tests/engine_cases.rs for each of the 1,008 cases (exactly one such line per case, logged when the case's own secrets.txt is read at its request). Also tests/config.rs `secrets_file_edit_takes_effect` waits on the reload, by the result.
 - `NOT inspecting <domain>`: tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped` (the new domain is not covered by the CA, so it is logged and passed on).
+- The proxy's own tests (proxy/tests, not this suite) wait on these too:
+  - `ai-dlp: CONNECT proxy (test harness) listening at <addr>` and `ai-dlp: transparent proxy listening at <addr>`: a proxy test starts its child proxy on port 0 and takes the address from its own log (tests/never_unscanned.rs `Child::spawn`, tests/transparent.rs `spawn_daemon`), so no other test's proxy can answer in its place (ruling R-3.16). In-process proxy tests bind port 0 themselves and hand the listener over (`proxy::run_bound_blocking`, test harness only).
+  - `ai-dlp: test harness: <host> <path>: hangs on the engine's thread` (a `hang` fault, as it begins on the engine's thread) and `ai-dlp: test harness: <host> <path>: handed to the engine (first pass)` or `(scan)` (the `report` fault): test harness builds only, and only for a request with an `x-ai-dlp-test-fault` header. tests/never_unscanned.rs `watchdog_exits_when_no_scan_finishes` waits on them instead of sleeping.
 - Python-only journal lines in `system_commands` (checked only when the target is python, and not a contract for Rust): `ai-dlp: scanning with N worker process(es)`, `ai-dlp: scanning with the Rust engine (up to N threads, `, `ai-dlp: Rust engine limits: up to N threads, N MB for scans in progress`.
 
 ## ALLOWED_DIFFS
@@ -161,9 +164,9 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 - `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned` (tests/bodies.rs).
 - `gzip_header_fields_never_reach_the_upstream`, `brotli_metadata_never_reaches_the_upstream`, `broken_compressed_bodies_are_refused` and `base64_after_padding_is_refused` (tests/bodies.rs).
 
-## The rust target: the phase 2 gate, and what phases 3 to 5 add
+## The rust target: the phase 3 gate, and what phases 4 and 5 add
 
-Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, locally and in CI (the `e2e-rust` job in .github/workflows/ci.yml builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only). What the harness does for rust:
+Phases 2 and 3 are done: the Rust proxy passes every unprivileged test except the six phase-4 command tests, `engine_cases` replays 1,008 of 1,008 cases, and the full-tier tests are wired to run on rust once phase 5 packages the binary. That holds locally and in CI (the `e2e-rust` job in .github/workflows/ci.yml builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only). What the harness does for rust:
 
 - **The rust-ready list.** `target_or_skip!` (src/target.rs) names the test it is expanded in, and on rust runs it only if that name is a line of `rust-ready.txt` (one `#[test]` function name per line, `#` comments; the file's tail says which phase each unlisted test waits for). Otherwise the test prints "skipped: rust target: not ready yet" and returns, an expected skip that strict mode lets through. A unit test (`target::tests::rust_ready_names_real_tests`) fails on a name that is no test, or one defined in more than one file. Start every test with `target_or_skip!()` in the test function itself. The no-addon twins (`World::expect_fails_without_addon`) are never listed; on rust they print "skipped: no-addon twins run on the python targets only", also an expected skip.
 - **The launch.** On rust, `ProxyProcess::spawn` (src/world.rs) runs `$AIDLP_E2E_RUST_BIN proxy --confdir=<state> --connect-listen=127.0.0.1:<port> --trust-upstream-ca=<upstream CA PEM>` with the same `proxy_env`, including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`. Its stderr goes to proxy.log, where it writes `listening at <addr>` (see "Log contracts"). The CONNECT front-end and the extra upstream trust exist only in an ai-dlp built with `--features test-harness`; without it the two flags are unknown arguments (exit 2). proxy/tests/flags.rs checks that, and CI's `e2e-rust` job runs the packaged-style build (no features) with `proxy --connect-listen=127.0.0.1:1` and expects exit 2.
@@ -188,10 +191,10 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ### Waiting tests, and the phase each waits for
 
-- Phase 3 (what the proxy still lacks):
-  - reveal: the full tier's `reveal_fills_marker_in_streamed_tool_call` and `reveal_never_fills_text_blocks` (phase 5 runs them; reveal itself is in since phase 3 Task 4, pinned meanwhile by proxy/tests/never_unscanned.rs `account::reveal_*` through a synthetic socket table).
+Nothing waits for the proxy any more: phase 3 added the last of what the unprivileged tests need. Reveal, the request store and per-account learning are pinned meanwhile by proxy/tests/never_unscanned.rs (`account::*`, through a synthetic socket table) until the full tier runs them on rust.
+
 - Phase 4 (the commands; `Cli` runs the 0.6.0 tool and `cli_or_skip!` skips on rust until then): `allow_writes_the_fingerprints_the_proxy_uses`, `check_config_names_a_bad_option_and_passes_a_clean_config`, `doctor_reports_the_world_without_systemd`, `domains_lists_the_inspected_names`, `stats_counts_requests_and_redactions`, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong`.
-- Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
+- Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`, `reveal_fills_marker_in_streamed_tool_call`, `reveal_never_fills_text_blocks`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
 
 ## Not covered
 
@@ -203,49 +206,51 @@ Phase 2 is done: the Rust proxy passes the tests listed in `rust-ready.txt`, loc
 
 ## Last run
 
-2026-12-19, phase 2's final-review fix wave, checkout at the commit of this README, on this machine (Arch Linux: Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1, tesseract and ImageMagick present). Each block has 16 lines: the unit tests, the two bin targets (empty), the 12 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, nontls, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
+2026-12-21, the phase 3 gate (phase 3 Task 9), checkout at the commit of this README, on this machine (Arch Linux: Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1, tesseract, poppler and ImageMagick present). Each block has 16 lines: the unit tests, the two bin targets (empty), the 12 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, nontls, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
 
-Rust target, `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=<ai-dlp built with --features test-harness> AIDLP_E2E_STRICT=1 cargo test --locked`. Strict mode passed: the only skips were the expected ones (tests not in rust-ready.txt, the no-addon twins, and the Python-only `cli_or_skip!` commands):
-
-```
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 2.72s
-test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.32s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.14s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 17.36s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.19s
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.99s
-test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 2.72s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.02s
-test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.17s
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-```
-
-Python target, `cargo test --locked`:
+Rust target, `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=<ai-dlp built with --features test-harness> AIDLP_E2E_STRICT=1 cargo test --locked`. Strict mode passed: 62 of the 68 unprivileged tests ran, and the only skips were the expected ones (the six phase-4 command tests, which are not in rust-ready.txt, and the no-addon twins). `engine_cases_match_saved_results` replayed 1,008 of 1,008 cases (210.6 s):
 
 ```
 test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 3.23s
-test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.75s
-test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 2.23s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.31s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 175.27s
-test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 25.69s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.13s
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.84s
-test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 4.11s
-test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 2.87s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.75s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.11s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 212.49s
+test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 17.13s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.24s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.86s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 2.91s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.28s
 test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
-test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.30s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.42s
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
+
+Python target, `AIDLP_E2E_STRICT=1 cargo test --locked`:
+
+```
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 21 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 8.61s
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.89s
+test result: ok. 7 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 5.23s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 6.60s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 174.86s
+test result: ok. 9 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 29.63s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.22s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.36s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 6.28s
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 6.29s
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.34s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+The proxy's own suite (proxy/, `cargo test --features test-harness`, under `proxy/tests/tools/no_leftovers.sh`) passed 5 runs in a row and 5 rounds of 3 copies at once, with no new entry left in /tmp or proxy/target/tmp (phase 3 Task 9's report has the counts).
 
 The blocks below are from the earlier final-review fix wave (phase 0), before nontls.rs existed. Each has 15 lines: the unit tests, the two bin targets (empty), the 11 test files in alphabetical order (bodies, commands, config, decisions, engine_cases, http, interrupt, records, redaction, system, ws_reveal), and the doc tests (empty). The ignored tests are the no-addon twins and the 7 full-tier tests in system.rs.
 
@@ -366,6 +371,27 @@ commands that need root or systemd, and a proxy killed mid-request. From the che
   `$container`). Elsewhere they are `#[ignore]`d, and skip when run with `--ignored`
   (`AIDLP_E2E_SYSTEM` is unset).
 
+### The full tier on rust (TODO, phase 5)
+
+The tests themselves are target-neutral: they drive the installed unit through systemd, the
+firewall and the accounts, and check 0.6.0-only output (the doctor's Python line, the
+engine and worker journal lines) on the python target only. The Rust proxy writes the
+readiness line they wait for (`ai-dlp <version> running`, see "Log contracts"). On the rust
+target they skip today, cleanly: they are not in rust-ready.txt ("rust target: not ready
+yet"), and a rust run against a package whose unit still runs mitmdump is refused as a setup
+error (src/system.rs `skip_reason`). When phase 5 packages the Rust binary:
+
+1. Build the package with the Rust `ai-dlp` (the unit's `ExecStart` is `ai-dlp proxy`) and
+   pass it to `container/run.sh` with `AIDLP_E2E_TARGET=rust`.
+2. Replace run.sh's two mitmproxy steps: the fake service's CA is trusted by mitmproxy
+   through `/var/lib/ai-dlp/config.yaml` (`ssl_verify_upstream_trusted_ca`), and the Rust
+   proxy trusts Mozilla's roots only (ruling R-P2c); its `--trust-upstream-ca` exists in
+   test harness builds only. Either the full tier installs a test-harness build with a unit
+   drop-in, or the packaged proxy learns the system trust store (the spec's wording).
+   `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py; the Rust package needs its own
+   way to scan nothing (a harness-only switch), or the no-scan proof stays python-only.
+3. Add the seven full-tier test names to rust-ready.txt, and run the tier on each platform.
+
 ## KNOWN_0_6_0_BUGS
 
 Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix it. Each has a test that is skipped on the python targets and runs on rust.
@@ -466,6 +492,7 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - A `partial_json` that is a list or an object is passed on as it came (0.6.0 put Python's `str()` of it in its place); an `index` that is a list or an object never names a tool block (0.6.0 raises).
 - **OCR (phase 3 Task 7).** The images and PDFs of an inspected request are read as 0.6.0's `OCR` reads them (proxy/src/ocr.rs): tesseract, pdftotext, pdfimages, pdfinfo and pdftoppm found on PATH at start (`shutil.which`, PATH unset being the system's default path), with 0.6.0's arguments, its `OCR_*` limits, its notes and its per-file cache (sha256, least recently used out), and `RLIMIT_AS` = `OCR_MEMORY` and `RLIMIT_FSIZE` = `OCR_FILE_SIZE` set in each tool before exec. As in 0.6.0, a limit or a tool failure is a note, never a refusal, and the file goes on with the readable-text scan only; without tesseract there is no OCR and no note (a line in the proxy log at start). Deviations (ruling R-3.13):
   - The request is read in two passes, as 0.6.0's `media_of` then `redact`, but OCR holds no admission: the images and PDFs are found under the request's admission (`scan-memory`), the admission is given back while the tools run, and the scan is admitted again, charged for the body and its OCR text together (the engine admits it the same way). What OCR holds counts under `scan-memory` too, as read bodies do (proxy/src/buffers.rs): before the tools run the request takes room for the files found and the most text it may get (the decoding limit), waiting for it within the OCR deadline (past that, the deadline note), apart from the queue of bodies being read, so no body waits behind it; when every body held belongs to requests waiting for OCR room, the oldest of them goes on past the budget, one at a time; once read it keeps room for the text it got until its scan ends. A file read before is shared with the cache, not copied. The engine declared hung while a request's OCR runs gives that request the last resort with the hung note. `WORKER_TIMEOUT` bounds the time admitted plus the OCR, as 0.6.0's bounds `media_of`, OCR and the scan together.
+  - OCR is best-effort under load: its room is taken only when it fits in `scan-memory` (or when every body held belongs to a request waiting for OCR room), and text bodies are never held back for it, so steady text traffic that keeps the budget near full can hold a request's OCR until its deadline. Its images and PDFs then go on with the readable-text scan only, logged (`no scan memory came free for OCR in <N> s`) and noted as an OCR stopped at its deadline, never refused. The rules are in proxy/src/buffers.rs's module doc ("OCR room", "OCR is best-effort").
   - `OCR_REQUEST_DEADLINE` bounds all of a request's OCR: at the deadline the running tool is killed and waited for, the files left are not read, and the note is `OCR stopped after 180 s; remaining images/PDFs sent without OCR`. In 0.6.0 the cancellation lands in the running tool's `_run`, which turns it into that file's `timed out` note, and the files left are then read with no deadline (Python's `wait_for` sees the cancellation swallowed).
   - At most `min(4, max(1, CPUs / 2))` tool runs at once in the whole proxy (tesseract runs threads of its own, and each run may take 2 GiB of address space); 0.6.0 starts every request's tools at once.
   - Output bounds: a request's OCR text is at most the decoding limit (`(scan-memory - 1 MiB) / 5`); pdftotext's output is read up to what is left of it, and a file whose text would pass it gets the new note `image/PDF sent without OCR: the request's OCR text passed <N> MiB (the decoding limit)`. tesseract's output (and pdfimages' and pdfinfo's listings) is read up to 8 MiB; past that the tool is killed and the file noted (`<tool> could not read an image or PDF: output larger than 8388608 bytes`). Error output is kept up to 64 KiB (the note shows 160 characters). The cache holds at most `OCR_CACHE` texts and 64 MiB of text (a larger text is not cached). Pages rendered and images extracted from a PDF go to tesseract as files, never read into the proxy. 0.6.0 reads and caches without a byte limit.

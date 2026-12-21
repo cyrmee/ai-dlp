@@ -275,6 +275,9 @@ async fn serve(
         ));
         serving.spawn(listen::connect::accept_loop(listener, shared.clone()));
     }
+    // Log contract (tests/e2e/README.md): "ai-dlp <version> running", as 0.6.0's
+    // `running()` hook logs it once mitmproxy serves; the full tier waits for it.
+    log::line(format_args!("ai-dlp {} running", aidlp_scan::VERSION));
     // The accept loops never end.
     while serving.join_next().await.is_some() {}
     Ok(())

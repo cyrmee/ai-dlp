@@ -26,6 +26,22 @@
 //!   stream still gets its frames.
 //! - **Release.** A body's bytes are given back when its scan has ended (the
 //!   [`Reservation`] is dropped), or when its request goes away while it is read.
+//! - **OCR room** ([`Buffers::room`], for [`crate::scan`]'s OCR). Before its tools run, a
+//!   request takes room for its images and PDFs and for the most OCR text it may get, and
+//!   holds it as a body read whole until its scan ends. Its wait is apart from the readers'
+//!   queue: it is never marked waiting, so no body being read (text-only ones included)
+//!   waits behind it. It takes the room when it fits in the budget, or when nothing else is
+//!   held, checking again whenever the bytes held change, until the OCR deadline. The bytes
+//!   of its own body cannot come free while it waits, so when every byte held by bodies
+//!   read whole belongs to requests waiting for OCR room (no scan can give any back), the
+//!   oldest of them goes on past the budget, one at a time: once it holds its room, its
+//!   bytes are the ones that will come free.
+//! - **OCR is best-effort.** OCR room is taken only when it fits (the exception above
+//!   needs every body read whole to be an OCR waiter's), so steady text traffic that keeps
+//!   the budget near full can hold a request's OCR until its deadline: its images and PDFs
+//!   then go on with the readable-text scan only, logged (`no scan memory came free for
+//!   OCR`) and noted as an OCR stopped at its deadline. As in 0.6.0, an OCR that cannot
+//!   finish is a note, never a refusal; the text bodies are never held back for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};

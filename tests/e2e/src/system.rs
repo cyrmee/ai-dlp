@@ -118,6 +118,12 @@ fn require_container(what: &str) {
 }
 
 /// Why a full-tier test does not run here, if it does not.
+///
+/// The rust target runs the same tests on the Rust package (phase 5 builds it): the unit's
+/// `ExecStart` is then `ai-dlp proxy`, and the proxy writes the same readiness line
+/// ("ai-dlp <version> running", [`SystemWorld::wait_ready`]). Until then the full-tier
+/// tests are not in rust-ready.txt, so `target_or_skip!` skips them on rust first; a rust
+/// run against a package whose unit still runs mitmproxy is a setup error, and says so.
 pub fn skip_reason(kind: TargetKind) -> Option<&'static str> {
     if !enabled() {
         return Some("the full tier runs in its container: tests/e2e/container/run.sh");
@@ -125,7 +131,19 @@ pub fn skip_reason(kind: TargetKind) -> Option<&'static str> {
     if kind == TargetKind::PythonNoAddon {
         return Some("the full tier runs the installed package: there is no no-addon variant");
     }
+    if kind == TargetKind::Rust && installed_proxy_runs_mitmproxy() {
+        return Some(
+            "rust target: the installed package's proxy unit runs mitmproxy (0.6.0); the full \
+             tier on rust needs the Rust package (phase 5)",
+        );
+    }
     None
+}
+
+/// Whether the installed proxy unit runs mitmproxy (0.6.0's package) rather than the Rust
+/// `ai-dlp proxy`.
+fn installed_proxy_runs_mitmproxy() -> bool {
+    unit_property(PROXY_UNIT, "ExecStart").contains("mitmdump")
 }
 
 /// Makes the fake service's CA and saves it in `dir` (upstream-ca.pem, upstream-ca.key).
@@ -575,8 +593,9 @@ impl SystemWorld {
         .stdout
     }
 
-    /// Waits until the proxy runs, listens on 127.0.0.1:18443 and has logged that the addon
-    /// is running ("[time] ai-dlp 0.6.0 running"), in its current run.
+    /// Waits until the proxy runs, listens on 127.0.0.1:18443 and has logged that it is
+    /// running, in its current run: 0.6.0's addon logs "[time] ai-dlp 0.6.0 running", and
+    /// the Rust proxy "ai-dlp 0.6.0 running" once its listeners are bound (proxy/src/lib.rs).
     pub fn wait_ready(&self, within: Duration) {
         let end = Instant::now() + within;
         let mut last = String::new();
