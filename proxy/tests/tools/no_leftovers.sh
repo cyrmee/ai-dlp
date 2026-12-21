@@ -27,7 +27,9 @@ fi
 entries() {
     local dir=$1
     [[ -d $dir ]] || return 0
-    find "$dir" -mindepth 1 -maxdepth 1 -user "$(id -u)" -printf '%f\n' | LC_ALL=C sort
+    # An entry another program removes while it is listed is skipped, not an error.
+    find "$dir" -mindepth 1 -maxdepth 1 -ignore_readdir_race -user "$(id -u)" -printf '%f\n' \
+        | LC_ALL=C sort
 }
 
 scratch=$(mktemp -d)

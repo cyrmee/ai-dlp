@@ -33,6 +33,9 @@ fn scratch(what: &str) -> common::Scratch {
 /// X from a counter and Y.Z from the process id. The other tests (and other copies of this
 /// suite) listen on 127.0.0.1 or their own such address, so none can take the port between
 /// this choice and the proxy's bind, and a probe that connects reached this proxy (R-3.16).
+/// Limit, left as is: Y.Z holds only the id's low 16 bits, so two test processes whose ids
+/// are equal modulo 65536 share the addresses (and would also need the same free port to
+/// collide); X in 100..=199 stays apart from `common::dead_addr`'s 200..=255.
 fn free_addr() -> SocketAddr {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);

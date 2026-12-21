@@ -75,12 +75,15 @@ pub fn loopback_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
 }
 
 /// An address nothing listens on, so a connection to it is refused: a port the system had
-/// free on 127.201.Y.Z, a loopback address of this process's own (Y.Z from its id). No
-/// other test (nor another copy of the suite) listens there, so the port stays closed;
-/// a port just closed on 127.0.0.1 can be taken by another test's listener meanwhile.
+/// free on 127.X.Y.Z, a loopback address of this process's own (X in 200..=255 from the
+/// process id's high bits, Y.Z from its low 16). No other test (nor another copy of the
+/// suite) listens there, so the port stays closed; a port just closed on 127.0.0.1 can be
+/// taken by another test's listener meanwhile. Two processes share the address only when
+/// their ids are equal modulo 56 x 65536 (3.7 million), and then also need the same port.
 pub fn dead_addr() -> std::net::SocketAddr {
     let pid = std::process::id();
-    let ip = std::net::Ipv4Addr::new(127, 201, (pid >> 8) as u8, pid as u8);
+    let high = 200 + (pid >> 16) % 56;
+    let ip = std::net::Ipv4Addr::new(127, high as u8, (pid >> 8) as u8, pid as u8);
     std::net::TcpListener::bind((ip, 0))
         .unwrap()
         .local_addr()
@@ -177,6 +180,12 @@ pub fn command(
             cmd.env(name, value);
         }
     }
+    // The child's temporary files (gitleaks' report folders, OCR's) go in the scratch
+    // folder too: a child killed mid-scan runs no destructor, and what it leaves goes with
+    // the folder rather than staying in /tmp.
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).expect("make the child's TMPDIR");
+    cmd.env("TMPDIR", tmp);
     cmd.envs(extra.iter().copied());
     cmd
 }
