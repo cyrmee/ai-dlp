@@ -697,7 +697,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
                 held.read_whole();
                 let raw = Bytes::from(data);
                 let len = raw.len();
-                let outcome = self.shared.scanner.inspect(self.inspected(text, raw)).await;
+                let mut input = self.inspected(text, raw);
+                input.held = held.bytes();
+                let outcome = self.shared.scanner.inspect(input).await;
                 drop(held);
                 let body = match outcome {
                     Outcome::Forward { body, .. } | Outcome::Echo(body) => body,
@@ -736,6 +738,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Upward<R, W> {
             headers: Vec::new(),
             chunked: false,
             websocket: true,
+            held: 0,
         }
     }
 

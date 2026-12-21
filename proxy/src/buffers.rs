@@ -55,6 +55,9 @@ struct State {
     turn: Option<(u64, Instant)>,
     /// How long a turn lasts once another reader waits ([`TURN`]; shorter in unit tests).
     turn_len: Duration,
+    /// Requests waiting for OCR room ([`Buffers::room`]), oldest first, with the bytes of
+    /// their own bodies (read whole), which cannot come free while they wait.
+    ocr_waiting: BTreeMap<u64, usize>,
 }
 
 #[derive(Default)]
@@ -86,6 +89,7 @@ impl Buffers {
                 read_whole: 0,
                 turn: None,
                 turn_len,
+                ocr_waiting: BTreeMap::new(),
             }),
             changed: Notify::new(),
         })
@@ -120,9 +124,84 @@ impl Buffers {
     pub(crate) fn held(&self) -> usize {
         self.lock().held
     }
+
+    /// Requests waiting for OCR room now.
+    #[cfg(test)]
+    pub(crate) fn ocr_waiting(&self) -> usize {
+        self.lock().ocr_waiting.len()
+    }
+
+    /// Room for a request's OCR ([`crate::scan`]): `n` bytes, held until the reservation is
+    /// dropped, as a body read whole. Apart from the readers' queue: it is never marked
+    /// waiting, so no body being read waits behind it. It takes the bytes when they fit in
+    /// the budget (or nothing else is held), checking again whenever the bytes held change,
+    /// until `until` (None then).
+    ///
+    /// `body` is the bytes of the request's own body, read whole, which cannot come free
+    /// while it waits. When every byte held by bodies read whole belongs to requests
+    /// waiting for OCR room (so no scan can give any back), the oldest of them goes on past
+    /// the budget: one at a time, as once it holds its room its bytes are the ones that
+    /// will come free.
+    pub(crate) async fn room(
+        self: &Arc<Self>,
+        n: usize,
+        body: usize,
+        until: Duration,
+    ) -> Option<Reservation> {
+        struct Waiting<'a>(&'a Buffers, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.lock().ocr_waiting.remove(&self.1);
+                self.0.changed.notify_waiters();
+            }
+        }
+        let id = {
+            let mut st = self.lock();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.ocr_waiting.insert(id, body);
+            id
+        };
+        let _waiting = Waiting(self, id);
+        self.changed.notify_waiters();
+        let end = tokio::time::Instant::now() + until;
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut st = self.lock();
+                if st.ocr_may_take(id, n) {
+                    st.held += n;
+                    st.read_whole += n;
+                    return Some(Reservation {
+                        buffers: self.clone(),
+                        id,
+                        held: n,
+                        reading: false,
+                    });
+                }
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = tokio::time::sleep(RECHECK) => {}
+                () = tokio::time::sleep_until(end) => return None,
+            }
+        }
+    }
 }
 
 impl State {
+    /// Whether OCR waiter `id` may take `n` bytes now ([`Buffers::room`]).
+    fn ocr_may_take(&self, id: u64, n: usize) -> bool {
+        if self.held == 0 || self.held.saturating_add(n) <= self.budget {
+            return true;
+        }
+        // Bodies read whole that can come free: those not of a request waiting here.
+        let stuck: usize = self.ocr_waiting.values().sum();
+        self.read_whole.saturating_sub(stuck) == 0 && self.ocr_waiting.keys().next() == Some(&id)
+    }
+
     /// Whether reader `id` (marked waiting) may take `n` more bytes now (the module's
     /// rule), and whether the turn moved meanwhile.
     fn may_take(&mut self, id: u64, n: usize, now: Instant) -> (bool, bool) {
@@ -213,6 +292,11 @@ impl Reservation {
                 () = tokio::time::sleep(recheck) => {}
             }
         }
+    }
+
+    /// The bytes held now.
+    pub(crate) fn bytes(&self) -> usize {
+        self.held
     }
 
     /// Gives back `n` of the bytes held (at most all of them), as they are no longer needed.
@@ -420,5 +504,88 @@ mod tests {
         drop(gone);
         other.take(MB).await;
         assert_eq!(b.held(), MB);
+    }
+    /// A request waiting for OCR room is not in the readers' queue: a newer body whose
+    /// bytes fit is read at once (R-3.17).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ocr_room_holds_no_reader_back() {
+        let b = Buffers::new(10 * MB);
+        let mut body = b.reader();
+        body.take(8 * MB).await;
+        body.read_whole();
+        let waiting = tokio::spawn({
+            let b = b.clone();
+            async move { b.room(4 * MB, 0, Duration::from_secs(30)).await }
+        });
+        while b.ocr_waiting() == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut newer = b.reader();
+        assert!(!blocked(&mut newer, MB).await, "held back behind OCR room");
+        drop(newer);
+        drop(body);
+        let room = waiting
+            .await
+            .unwrap()
+            .expect("room once the body's scan ended");
+        assert_eq!(b.held(), 4 * MB);
+        drop(room);
+        assert_eq!(b.held(), 0);
+    }
+
+    /// Every body read whole belongs to a request waiting for OCR room: the oldest goes on
+    /// past the budget, one at a time (its room is then what will come free); none waits
+    /// for its deadline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ocr_room_waiters_cannot_starve_one_another() {
+        let b = Buffers::new(10 * MB);
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let mut body = b.reader();
+            body.take(4 * MB).await;
+            body.read_whole();
+            bodies.push(body);
+        }
+        let wait = |b: &Arc<Buffers>| {
+            let b = b.clone();
+            tokio::spawn(async move { b.room(4 * MB, 4 * MB, Duration::from_secs(30)).await })
+        };
+        let first = wait(&b);
+        while b.ocr_waiting() == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // One waiter: the other body can still come free, so it waits.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !first.is_finished(),
+            "past the budget while a body could come free"
+        );
+        let mut second = wait(&b);
+        // Both bodies now wait for room: the oldest is let past the budget.
+        let first = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the oldest waiter is let through")
+            .unwrap()
+            .expect("room");
+        assert_eq!(b.held(), 12 * MB);
+        // Not a second one while the first's bytes can still come free.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut second)
+                .await
+                .is_err(),
+            "two past the budget at once"
+        );
+        // The first's scan ends: its body and its room come free, and the second fits.
+        drop(first);
+        drop(bodies.remove(0));
+        let second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the next waiter gets room")
+            .unwrap()
+            .expect("room");
+        assert_eq!(b.held(), 8 * MB);
+        drop(second);
+        drop(bodies);
+        assert_eq!(b.held(), 0);
     }
 }

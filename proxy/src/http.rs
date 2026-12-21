@@ -318,10 +318,9 @@ async fn inspect(
             fault: fault_of(&parts.headers),
         })
     });
-    let outcome = shared
-        .scanner
-        .inspect(scan_input(&parts, raw, place, host, port, uid, store))
-        .await;
+    let mut input = scan_input(&parts, raw, place, host, port, uid, store);
+    input.held = held.bytes();
+    let outcome = shared.scanner.inspect(input).await;
     // The scan has ended: its body's bytes go back to the budget.
     drop(held);
     let (body, changed, drop_encoding) = match outcome {
@@ -460,6 +459,7 @@ fn scan_input(
         },
         chunked: parts.headers.contains_key(header::TRANSFER_ENCODING),
         websocket: false,
+        held: 0,
     }
 }
 
