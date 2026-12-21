@@ -56,17 +56,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `sleep`,
-/// `hang`, `abort`, `abort-last-resort`, `hang-last-resort`, `hang-abort-last-resort` or
-/// `fail-last-resort`; or, with `report`, only says when the body is handed to the engine.
+/// `hang`, `hang-first-pass`, `abort`, `abort-last-resort`, `hang-last-resort`,
+/// `hang-abort-last-resort` or `fail-last-resort`; or, with `report`, only says when the
+/// body is handed to the engine.
 /// Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
 /// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only),
 /// acted out where the engine is called: the engine declines or fails, the call panics,
-/// takes `SLEEP` and then scans, never ends (from the body's first engine call: the first
-/// pass for OCR when there is one, else the scan), or takes the process down
-/// (`std::process::abort`, without a core dump).
+/// takes `SLEEP` and then scans, never ends (at the scan's engine call, so the scan's own
+/// deadline is reached), or takes the process down (`std::process::abort`, without a core
+/// dump). `HangFirstPass` never ends at the body's first engine call instead: the first pass
+/// for OCR when there is one (its deadline is the first pass's), else the scan.
 /// `AbortLastResort` aborts in the engine call and in the last resort too;
 /// `HangLastResort` and `HangAbortLastResort` never end in the engine call, and in the last
 /// resort never end, or abort; `FailLastResort` fails in the engine call and panics in the
@@ -82,6 +84,7 @@ pub(crate) enum Fault {
     Panic,
     Sleep,
     Hang,
+    HangFirstPass,
     Abort,
     AbortLastResort,
     HangLastResort,
@@ -100,6 +103,7 @@ impl Fault {
             b"panic" => Some(Fault::Panic),
             b"sleep" => Some(Fault::Sleep),
             b"hang" => Some(Fault::Hang),
+            b"hang-first-pass" => Some(Fault::HangFirstPass),
             b"abort" => Some(Fault::Abort),
             b"abort-last-resort" => Some(Fault::AbortLastResort),
             b"hang-last-resort" => Some(Fault::HangLastResort),
@@ -117,6 +121,7 @@ impl Fault {
             Fault::Panic => "panic",
             Fault::Sleep => "sleep",
             Fault::Hang => "hang",
+            Fault::HangFirstPass => "hang-first-pass",
             Fault::Abort => "abort",
             Fault::AbortLastResort => "abort-last-resort",
             Fault::HangLastResort => "hang-last-resort",
@@ -879,9 +884,11 @@ impl Scanner {
             req.content_type.clone(),
             move || {
                 started.store(false, Ordering::SeqCst);
-                // A hang begins at the body's first engine call, this one.
+                // `hang-first-pass` hangs at the body's first engine call, this one.
                 #[cfg(feature = "test-harness")]
-                hang_if_asked(fault, &place);
+                if fault == Some(Fault::HangFirstPass) {
+                    hang_on_engine_thread(&place);
+                }
             },
         );
         queued.store(false, Ordering::SeqCst);
@@ -1814,9 +1821,20 @@ impl Scanner {
             if let Some(queued) = queued {
                 queued.store(false, Ordering::SeqCst);
             }
-            // A scan that never ends runs on the engine's thread, holding its place there.
+            // A scan that never ends runs on the engine's thread, holding its place there
+            // (`hang-first-pass` too, when there was no first pass).
             #[cfg(feature = "test-harness")]
-            hang_if_asked(fault, &place);
+            if matches!(
+                fault,
+                Some(
+                    Fault::Hang
+                        | Fault::HangFirstPass
+                        | Fault::HangLastResort
+                        | Fault::HangAbortLastResort
+                )
+            ) {
+                hang_on_engine_thread(&place);
+            }
         };
         let reply = engine.redact_job_admitted(
             Job {
@@ -1998,7 +2016,9 @@ fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
             Ok(())
         }
         // Acted out on the engine's thread (`redact_blocking`).
-        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort) => Ok(()),
+        Some(
+            Fault::Hang | Fault::HangFirstPass | Fault::HangLastResort | Fault::HangAbortLastResort,
+        ) => Ok(()),
         Some(Fault::Abort | Fault::AbortLastResort) => abort(),
         Some(Fault::Report) | None => Ok(()),
     }
@@ -2027,14 +2047,9 @@ fn harness_line(place: &str, what: &str) {
 /// On the engine's thread, as a call starts: a hang fault never ends there, holding the
 /// thread and its place in the engine's memory (logged first, for a test to wait on).
 #[cfg(feature = "test-harness")]
-fn hang_if_asked(fault: Option<Fault>, place: &str) {
-    if matches!(
-        fault,
-        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort)
-    ) {
-        harness_line(place, "hangs on the engine's thread");
-        hang();
-    }
+fn hang_on_engine_thread(place: &str) -> ! {
+    harness_line(place, "hangs on the engine's thread");
+    hang()
 }
 
 /// A scan that never ends (test harness).

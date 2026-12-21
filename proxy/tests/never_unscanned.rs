@@ -1495,7 +1495,11 @@ mod paths {
     /// machine delays an upload by seconds): the connections are open first; the gzip body
     /// is sent once the hung scan holds its engine thread (the harness's `hangs` line), and
     /// the three once the gzip body is in the engine (its `report` line), so none of them
-    /// is scanned, and no scan ends, before the watchdog has its say.
+    /// is scanned, and no scan ends, before the watchdog has its say. The hung body uses
+    /// `hang-first-pass`: it hangs at its first engine call (the OCR first pass when
+    /// tesseract is installed), so the hang begins before any deadline can pass however
+    /// slow the machine is. This test is also the one that reaches the first pass's
+    /// deadline path; the other hang tests hang at the scan and reach the scan's.
     #[tokio::test(flavor = "multi_thread")]
     async fn watchdog_exits_when_no_scan_finishes() {
         use std::io::Write;
@@ -1507,8 +1511,12 @@ mod paths {
         let hung_body = big_body(&aws_key(), 8);
         let sent = hung_body.clone();
         let hang = tokio::spawn(async move {
-            hung.send("/hung", &sent, &[("x-ai-dlp-test-fault", "hang")])
-                .await
+            hung.send(
+                "/hung",
+                &sent,
+                &[("x-ai-dlp-test-fault", "hang-first-pass")],
+            )
+            .await
         });
         child
             .until_logged(&format!(
@@ -1752,6 +1760,7 @@ mod paths {
             "panic",
             "sleep",
             "hang",
+            "hang-first-pass",
             "abort",
             "abort-last-resort",
             "hang-last-resort",
