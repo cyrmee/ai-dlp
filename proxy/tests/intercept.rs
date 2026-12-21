@@ -1983,3 +1983,47 @@ async fn a_ca_that_appears_later_is_used_and_until_then_listed_hosts_are_closed(
     w.write_cert(&ca);
     w.until_issued_by("anthropic.com", &[ca.der()], CA_CN).await;
 }
+
+/// AI_DLP_CA covers a listed host that the signing CA does not (a renewal caught between its
+/// two files): the connection is closed, never passed through, and nothing reaches the
+/// upstream. A host AI_DLP_CA does not cover is passed through, as 0.6.0 does ("NOT
+/// inspecting"), also when a new CA drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_the_certificate_covers_but_the_signing_ca_does_not_is_closed() {
+    let old = TestCa::new(CA_CN, &CA_DOMAINS);
+    let wider: Vec<&str> = CA_DOMAINS.iter().copied().chain(["other.test"]).collect();
+    let new = TestCa::new(RELOADED_CN, &wider);
+    let w = Reload::start(Some(&old));
+    let roots = [new.der(), old.der(), w.upstream_ca.der()];
+    // Not covered by AI_DLP_CA: passed through.
+    let got = w.get("other.test", &roots).await.unwrap();
+    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+
+    // The certificate file first: covered by it, not by the signing CA: closed.
+    w.write_cert(&new);
+    let before = w.upstream.connections.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        let got = w.get("other.test", &roots).await;
+        // Closed by the proxy before any certificate is sent (a leaf from the old CA would
+        // be refused by the client instead: "invalid peer certificate").
+        let err = got.expect_err("closed, not passed through");
+        assert!(err.contains("eof"), "closed before the certificate: {err}");
+    }
+    assert_eq!(
+        w.upstream.connections.load(Ordering::SeqCst),
+        before,
+        "nothing reached the upstream"
+    );
+    // The hosts both cover are served all along.
+    let got = w.get("relay.test", &roots).await.unwrap();
+    assert_eq!(got.issuer_cn, CA_CN);
+
+    // The signing CA follows: inspected. Then a new CA that drops the host: passed through.
+    w.write_key(&new);
+    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
+        .await;
+    w.write_cert(&old);
+    w.write_key(&old);
+    let got = w.get("other.test", &roots).await.unwrap();
+    assert_eq!(got.issuer_cn, UPSTREAM_CN);
+}

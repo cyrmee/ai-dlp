@@ -49,12 +49,20 @@ pub(crate) async fn intercept<C>(
     let no_sni = sni.is_none();
     let hello_sni = sni.clone();
     let name = sni.unwrap_or_else(|| dest.host.clone());
-    let Some(ca) = shared.ca.current().await.ca.clone() else {
+    let snap = shared.ca.current().await;
+    let Some(ca) = snap.ca.clone() else {
         log::line(format_args!(
             "ai-dlp: closing a connection to {name} ({dest}): there is no CA to intercept it with"
         ));
         return;
     };
+    // A name the CA certificate covers but the CA in use does not: the files disagree mid-renewal.
+    // Closed, never passed through (the client would refuse the leaf). Addresses are not
+    // DNS names: the name constraint does not apply to them.
+    if name.parse::<std::net::IpAddr>().is_err() && snap.covers(&name) && !snap.signs(&name) {
+        snap.log_mismatch(&name);
+        return;
+    }
     let address = dest.ip();
     let leaf = {
         let for_leaf = name.clone();

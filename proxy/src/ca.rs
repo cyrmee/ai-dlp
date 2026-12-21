@@ -302,37 +302,93 @@ pub struct CaSnap {
     /// The CA leaves are made with; None when it cannot be read (listed and relayed
     /// connections are then closed, never passed through).
     pub ca: Option<Arc<Ca>>,
-    /// Coverage: a host is covered when every one of these name sets covers it. They are
-    /// the signing CA's own constraint and the constraint of the certificate in AI_DLP_CA
-    /// (0.6.0's coverage); the two agree unless the CA is being replaced, and until they do
-    /// a name is not inspected rather than served a certificate a client may refuse.
-    constraints: Vec<Vec<String>>,
+    /// What decides whether a listed domain is inspected: the constraint of the certificate
+    /// in AI_DLP_CA (0.6.0's coverage), or the signing CA's own when that file is absent.
+    /// None: no constraint.
+    coverage: Option<Vec<String>>,
+    /// Hosts whose connection was closed because the signing CA could not vouch for them
+    /// (logged once each, at most [`MISMATCH_LOGGED`] of them).
+    mismatched: Mutex<std::collections::HashSet<String>>,
     /// Counts the published snapshots: what is derived from one (the domain lists) is
     /// read again when it changes.
     pub generation: u64,
 }
 
+/// How many hosts' mismatches a snapshot logs.
+const MISMATCH_LOGGED: usize = 256;
+
 impl CaSnap {
-    /// 0.6.0's `_covered`, for every constraint at once.
+    /// 0.6.0's `_covered` against AI_DLP_CA: whether a listed domain is inspected. A domain it
+    /// does not cover is passed through ("NOT inspecting"), as 0.6.0 does.
     pub fn covers(&self, host: &str) -> bool {
-        self.constraints
-            .iter()
-            .all(|names| covered(host, Some(names)))
+        covered(host, self.coverage.as_deref())
+    }
+
+    /// Whether the signing CA can vouch for `host`. When AI_DLP_CA covers a host and the
+    /// signing CA does not, the files disagree mid-renewal: 0.6.0 would intercept and the
+    /// client would refuse the leaf, so the connection is closed, never passed through.
+    pub fn signs(&self, host: &str) -> bool {
+        self.ca.as_ref().is_none_or(|ca| ca.covers(host))
+    }
+
+    /// Logs (once per host) that a connection to `host` is closed for the mismatch.
+    pub fn log_mismatch(&self, host: &str) {
+        let mut seen = self.mismatched.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < MISMATCH_LOGGED && seen.insert(host.to_string()) {
+            log::line(format_args!(
+                "ai-dlp: closing connections to {host}: the CA in use does not cover it, but the \
+                 CA certificate does (a renewal in progress?)"
+            ));
+        }
     }
 }
 
 /// One watched file: the stamp it was last read at, and whether that read may be kept
-/// ([`settled`]).
+/// ([`settled`]); or, after a failed read, the stamp that failed and when to try again.
 #[derive(Clone, Copy, Default)]
 struct Seen {
     read: Option<(Option<FileStamp>, bool)>,
     /// The stamp whose failure was logged (once).
     failed: Option<Option<FileStamp>>,
+    /// A failed read: (the stamp, not before, how many failures in a row at it).
+    retry: Option<(Option<FileStamp>, Instant, u32)>,
 }
 
+/// How long to wait before trying a failed read again, by the number of failures so far: a
+/// failure that is not a change of the file (EMFILE, a chmod after the write) is retried.
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
 impl Seen {
+    /// Whether nothing needs reading: it was read at this stamp and may be kept, or it failed
+    /// at this stamp and the back-off has not passed.
     fn fresh(&self, now: &Option<FileStamp>) -> bool {
-        matches!(&self.read, Some((s, true)) if s == now)
+        match &self.retry {
+            Some((s, not_before, _)) => s == now && Instant::now() < *not_before,
+            None => matches!(&self.read, Some((s, true)) if s == now),
+        }
+    }
+
+    fn succeeded(&mut self, stamp: Option<FileStamp>) {
+        self.retry = None;
+        self.read = Some((stamp, settled(&stamp)));
+    }
+
+    /// Records a failed read at `stamp`; true the first time at that stamp (to log it).
+    fn failed_at(&mut self, stamp: Option<FileStamp>) -> bool {
+        let before = match &self.retry {
+            Some((s, _, n)) if *s == stamp => *n,
+            _ => 0,
+        };
+        let wait = RETRY_AFTER[(before as usize).min(RETRY_AFTER.len() - 1)];
+        self.retry = Some((stamp, Instant::now() + wait, before + 1));
+        self.read = None;
+        let first = self.failed != Some(stamp);
+        self.failed = Some(stamp);
+        first
     }
 }
 
@@ -340,8 +396,9 @@ struct Watched {
     snap: Arc<CaSnap>,
     key: Seen,
     cert: Seen,
-    /// The names of the last good AI_DLP_CA certificate.
+    /// The names of the last good AI_DLP_CA certificate, and whether there is one.
     cert_names: Option<Vec<String>>,
+    cert_present: bool,
 }
 
 /// The CA, read again whenever `<confdir>/mitmproxy-ca.pem` (key and certificate: what
@@ -373,12 +430,14 @@ impl CaWatch {
             state: Mutex::new(Watched {
                 snap: Arc::new(CaSnap {
                     ca: None,
-                    constraints: Vec::new(),
+                    coverage: None,
+                    mismatched: Mutex::default(),
                     generation: 0,
                 }),
                 key: Seen::default(),
                 cert: Seen::default(),
                 cert_names: None,
+                cert_present: false,
             }),
             reading: tokio::sync::Mutex::new(()),
         };
@@ -425,65 +484,88 @@ impl CaWatch {
 
     /// Reads what changed (blocking), as of the stamps, and publishes the result.
     fn read(&self, key: Option<FileStamp>, cert: Option<FileStamp>) -> Arc<CaSnap> {
-        let (old, mut key_seen, mut cert_seen, mut names) = {
+        let (old, mut key_seen, mut cert_seen, mut names, mut present) = {
             let s = self.lock();
-            (s.snap.clone(), s.key, s.cert, s.cert_names.clone())
+            (
+                s.snap.clone(),
+                s.key,
+                s.cert,
+                s.cert_names.clone(),
+                s.cert_present,
+            )
         };
         let mut ca = old.ca.clone();
         if !key_seen.fresh(&key) {
             let loaded = read_bounded(&self.key_path)
                 .map_err(|e| CaError::Read(self.key_path.clone(), e))
-                .and_then(|pem| Ca::from_pem(&self.key_path, &pem, self.provider.clone()));
+                .and_then(|pem| {
+                    // The same certificate again (a file changed within the last second and
+                    // found the same, or touched): the CA, its key and leaves stay.
+                    let same = CertificateDer::pem_slice_iter(&pem)
+                        .next()
+                        .and_then(Result::ok)
+                        .is_some_and(|c| ca.as_ref().is_some_and(|ca| *ca.cert() == c));
+                    if same {
+                        return Ok(None);
+                    }
+                    Ca::from_pem(&self.key_path, &pem, self.provider.clone()).map(Some)
+                });
             match loaded {
-                // The same CA read again (a file changed within the last second and
-                // found the same, or touched): its leaves stay.
-                Ok(new) if ca.as_ref().is_some_and(|ca| ca.cert() == new.cert()) => {}
-                Ok(new) => {
+                Ok(None) => key_seen.succeeded(key),
+                Ok(Some(new)) => {
                     log::line(format_args!(
                         "ai-dlp: {}CA read from {}",
                         if ca.is_some() { "new " } else { "" },
                         self.key_path.display()
                     ));
                     ca = Some(Arc::new(new));
+                    key_seen.succeeded(key);
                 }
-                Err(e) if key_seen.failed != Some(key) => {
-                    key_seen.failed = Some(key);
-                    if ca.is_some() {
-                        log::line(format_args!("ai-dlp: {e}; keeping the CA read before"));
-                    } else {
-                        log::line(format_args!(
-                            "ai-dlp: no CA: {e}; listed and relayed domains are closed, not inspected"
-                        ));
+                Err(e) => {
+                    // Not marked read: tried again after a back-off, or when the file changes.
+                    if key_seen.failed_at(key) {
+                        if ca.is_some() {
+                            log::line(format_args!("ai-dlp: {e}; keeping the CA read before"));
+                        } else {
+                            log::line(format_args!(
+                                "ai-dlp: no CA: {e}; listed and relayed domains are closed, not inspected"
+                            ));
+                        }
                     }
                 }
-                Err(_) => {}
             }
-            key_seen.read = Some((key, settled(&key)));
         }
         if !cert_seen.fresh(&cert) {
             match certificate_permitted(&self.cert_path) {
-                Ok(read) => names = read,
+                Ok(read) => {
+                    names = read;
+                    present = true;
+                    cert_seen.succeeded(cert);
+                }
                 // 0.6.0: no such file, no constraint from it.
                 Err(CaError::Read(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    names = None
+                    names = None;
+                    present = false;
+                    cert_seen.succeeded(cert);
                 }
-                Err(e) if cert_seen.failed != Some(cert) => {
-                    cert_seen.failed = Some(cert);
-                    log::line(format_args!(
-                        "ai-dlp: {e}; keeping the coverage read before"
-                    ));
+                Err(e) => {
+                    if cert_seen.failed_at(cert) {
+                        log::line(format_args!(
+                            "ai-dlp: {e}; keeping the coverage read before"
+                        ));
+                    }
                 }
-                Err(_) => {}
             }
-            cert_seen.read = Some((cert, settled(&cert)));
         }
-        let constraints: Vec<Vec<String>> = ca
-            .as_ref()
-            .and_then(|ca| ca.permitted())
-            .map(<[String]>::to_vec)
-            .into_iter()
-            .chain(names.clone())
-            .collect();
+        // AI_DLP_CA decides what is inspected (0.6.0); without that file, the signing CA's own
+        // constraint does.
+        let coverage = if present {
+            names.clone()
+        } else {
+            ca.as_ref()
+                .and_then(|ca| ca.permitted())
+                .map(<[String]>::to_vec)
+        };
         let same_ca = match (&old.ca, &ca) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -493,10 +575,12 @@ impl CaWatch {
         state.key = key_seen;
         state.cert = cert_seen;
         state.cert_names = names;
-        if !(same_ca && constraints == old.constraints) && state.snap.generation == old.generation {
+        state.cert_present = present;
+        if !(same_ca && coverage == old.coverage) && state.snap.generation == old.generation {
             state.snap = Arc::new(CaSnap {
                 ca,
-                constraints,
+                coverage,
+                mismatched: Mutex::default(),
                 generation: old.generation + 1,
             });
         }
@@ -841,48 +925,111 @@ pub(crate) mod tests {
         assert!(!Arc::ptr_eq(&new, third.ca.as_ref().unwrap()));
     }
 
-    /// A name is covered only when the signing CA and the certificate in AI_DLP_CA both
-    /// cover it, so a name added to one file before the other is not inspected (passed
-    /// through) until both say so, in either order; a missing AI_DLP_CA adds no constraint.
+    /// AI_DLP_CA decides what is inspected (0.6.0): a name it does not cover is passed through,
+    /// whatever the signing CA says. A name it covers that the signing CA does not is a
+    /// mid-renewal disagreement (`signs` is false: the connection is closed). Without
+    /// AI_DLP_CA the signing CA's own constraint decides.
     #[tokio::test]
-    async fn coverage_needs_both_files_to_agree() {
+    async fn the_certificate_file_decides_coverage_and_a_disagreement_is_visible() {
         let dir = tempfile::TempDir::new().unwrap();
         let (key, cert) = (dir.path().join(CA_FILE), dir.path().join("ca.pem"));
         let old = test_ca_pem(&["anthropic.com"]);
         let new = test_ca_pem(&["anthropic.com", "newai.test"]);
         put(&key, &old);
         let watch = Arc::new(CaWatch::new(dir.path(), cert.clone(), provider()));
-        // No AI_DLP_CA: the signing CA's own constraint.
         let snap = watch.current().await;
         assert!(snap.covers("anthropic.com") && !snap.covers("newai.test"));
 
         put(&cert, &cert_only(&old));
         assert!(!watch.current().await.covers("newai.test"));
-        // The signing CA first, then the certificate.
+        // The signing CA first: the certificate does not cover it yet, so it is passed through.
         put(&key, &new);
-        assert!(
-            !watch.current().await.covers("newai.test"),
-            "only one says so"
-        );
+        let snap = watch.current().await;
+        assert!(!snap.covers("newai.test") && snap.signs("newai.test"));
         put(&cert, &cert_only(&new));
         let both = watch.current().await;
-        assert!(both.covers("newai.test") && both.covers("x.newai.test"));
-        assert!(both.covers("api.anthropic.com") && !both.covers("evil.test"));
+        assert!(both.covers("newai.test") && both.signs("newai.test"));
+        assert!(both.covers("x.newai.test") && !both.covers("evil.test"));
 
-        // The certificate first, then the signing CA, going back.
+        // Going back, the certificate first: it no longer covers the name (passed through).
         put(&cert, &cert_only(&old));
         let half = watch.current().await;
-        assert!(!half.covers("newai.test"), "only one says so");
-        assert!(half.generation > both.generation);
+        assert!(!half.covers("newai.test") && half.generation > both.generation);
+        // The certificate ahead of the signing CA: covered, but not signed for (closed).
         put(&key, &old);
-        assert!(!watch.current().await.covers("newai.test"));
+        put(&cert, &cert_only(&new));
+        let ahead = watch.current().await;
+        assert!(ahead.covers("newai.test") && !ahead.signs("newai.test"));
+        assert!(ahead.signs("anthropic.com"));
 
-        // A certificate file that cannot be read keeps the coverage read before; one that
-        // is gone adds no constraint (0.6.0).
+        // A certificate file that cannot be read keeps the coverage read before; one that is
+        // gone leaves the signing CA's own constraint.
         put(&cert, "garbage");
-        assert!(!watch.current().await.covers("newai.test"));
+        assert!(watch.current().await.covers("newai.test"));
         std::fs::remove_file(&cert).unwrap();
         let gone = watch.current().await;
         assert!(gone.covers("anthropic.com") && !gone.covers("newai.test"));
+    }
+
+    /// A read that failed is tried again, without the file changing (a chmod after the write,
+    /// EMFILE): after a back-off of 1 s, not never.
+    #[tokio::test]
+    async fn a_failed_read_is_retried_when_nothing_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (key, cert) = (dir.path().join(CA_FILE), dir.path().join("ca.pem"));
+        let pem = test_ca_pem(&["anthropic.com"]);
+        put(&key, &pem);
+        put(&cert, &cert_only(&pem));
+        for file in [&key, &cert] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if std::fs::read(&key).is_ok() {
+            eprintln!("skipped: permissions do not apply (root)");
+            return;
+        }
+        let watch = Arc::new(CaWatch::new(dir.path(), cert.clone(), provider()));
+        assert!(watch.current().await.ca.is_none(), "unreadable: no CA");
+        let mtime = std::fs::metadata(&key).unwrap().modified().unwrap();
+        for file in [&key, &cert] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&key).unwrap().modified().unwrap(), mtime);
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let snap = watch.current().await;
+            if snap.ca.is_some() {
+                assert!(snap.covers("anthropic.com") && !snap.covers("evil.test"));
+                break;
+            }
+            assert!(Instant::now() < until, "never retried");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The back-off lengthens with each failure at one stamp, and starts again at a new one.
+    #[test]
+    fn the_retry_back_off_grows_and_resets() {
+        let mut seen = Seen::default();
+        let at = stamp(Path::new("/"));
+        let wait = |seen: &Seen| seen.retry.unwrap().1.duration_since(Instant::now());
+        assert!(seen.failed_at(at));
+        assert!(wait(&seen) <= Duration::from_secs(1));
+        assert!(!seen.failed_at(at), "logged once per stamp");
+        assert!(wait(&seen) > Duration::from_secs(4));
+        seen.failed_at(at);
+        assert!(wait(&seen) > Duration::from_secs(25));
+        seen.failed_at(at);
+        assert!(
+            wait(&seen) > Duration::from_secs(25),
+            "stays at the longest"
+        );
+        assert!(seen.failed_at(None));
+        assert!(
+            wait(&seen) <= Duration::from_secs(1),
+            "a new stamp starts again"
+        );
+        seen.succeeded(None);
+        assert!(seen.retry.is_none());
     }
 }
