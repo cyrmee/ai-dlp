@@ -1067,7 +1067,12 @@ impl Scanner {
             Err(_) => Found::Nothing,
         };
         match found {
-            Found::Nothing => (found, Some(entry)),
+            // Handed to the scan: until it starts, the body waits for the engine, so a
+            // watchdog exit in between does not leave it a suspect (crate::guard).
+            Found::Nothing => {
+                entry.engine_queue().store(true, Ordering::SeqCst);
+                (found, Some(entry))
+            }
             // OCR runs on the runtime, no longer in the guard's care; the scan enters again.
             found => (found, None),
         }

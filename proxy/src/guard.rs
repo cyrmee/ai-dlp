@@ -304,7 +304,9 @@ impl CrashGuard {
     /// not a crash, so the lines of this process's scans go, and the lines a crash left
     /// before stay as they were read (a suspect whose last resort runs is a plain line
     /// again). Nothing is written after this. Returns how many lines went. A write that
-    /// fails is logged as any other, and leaves the file as it was.
+    /// fails is logged as any other, and leaves the file as it was. A body that ends the
+    /// process (abort, watchdog) within the stop window, after this, is not remembered:
+    /// at worst it costs one more restart before its line is written again.
     pub(crate) fn stop(&self) -> usize {
         let mut st = self.lock();
         st.stopping = true;

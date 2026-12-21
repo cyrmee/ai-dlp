@@ -37,7 +37,8 @@ struct Markers {
     bytes: usize,
     /// What [`Vault::get`] hands out, made at the first call after a change and shared
     /// until the next (as the learned values' snapshot): a revealed response holds an Arc,
-    /// not a copy of up to VAULT_MAX values.
+    /// not a copy of up to VAULT_MAX values. It sits beside `map`, so an account's markers
+    /// can take about twice `bytes` while one is out: still bounded, by twice the cap.
     snapshot: Option<Arc<Snapshot>>,
 }
 
