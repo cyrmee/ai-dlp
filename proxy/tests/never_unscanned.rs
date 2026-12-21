@@ -536,6 +536,19 @@ mod harness {
             std::fs::read_to_string(&self.log).unwrap_or_default()
         }
 
+        /// Waits (up to 60 s, polling) until the log has a line that contains `text`.
+        pub async fn until_logged(&self, text: &str) {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !self.log().lines().any(|l| l.contains(text)) {
+                assert!(
+                    Instant::now() < until,
+                    "never logged `{text}`: {}",
+                    self.log()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
         /// The process's thread count (/proc).
         pub fn threads(&self) -> usize {
             let status =
@@ -1472,31 +1485,52 @@ mod paths {
     /// request gets the last resort with the hung note, exactly one event each, and the
     /// proxy exits non-zero so its service restarts it. The crash guard keeps the line of
     /// the scan that ran (the hung body) and forgets the one that never started.
+    ///
+    /// Each step waits for the state the last one made, never for time to pass (a loaded
+    /// machine delays an upload by seconds): the connections are open first; the gzip body
+    /// is sent once the hung scan holds its engine thread (the harness's `hangs` line), and
+    /// the three once the gzip body is in the engine (its `report` line), so none of them
+    /// is scanned, and no scan ends, before the watchdog has its say.
     #[tokio::test(flavor = "multi_thread")]
     async fn watchdog_exits_when_no_scan_finishes() {
         use std::io::Write;
         let w = World::new("watchdog", "scan-memory = 64M\nscan-workers = 2\n");
         let mut child = w.proxy(&[("AIDLP_TEST_WORKER_TIMEOUT", "2")]);
         let hung = w.connect(&child, true).await.unwrap();
+        let queued = w.connect(&child, true).await.unwrap();
+        let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
         let hung_body = big_body(&aws_key(), 8);
         let sent = hung_body.clone();
         let hang = tokio::spawn(async move {
             hung.send("/hung", &sent, &[("x-ai-dlp-test-fault", "hang")])
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let queued = w.connect(&child, true).await.unwrap();
+        child
+            .until_logged(&format!(
+                "test harness: {HOST} /hung: hangs on the engine's thread"
+            ))
+            .await;
         let queued_key = aws_key();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(&big_body(&queued_key, 10)).unwrap();
         let gz = gz.finish().unwrap();
         let in_engine = tokio::spawn(async move {
             queued
-                .send("/queued", &gz, &[("content-encoding", "gzip")])
+                .send(
+                    "/queued",
+                    &gz,
+                    &[
+                        ("content-encoding", "gzip"),
+                        ("x-ai-dlp-test-fault", "report"),
+                    ],
+                )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let sender = std::sync::Arc::new(w.connect(&child, true).await.unwrap());
+        child
+            .until_logged(&format!(
+                "test harness: {HOST} /queued: handed to the engine"
+            ))
+            .await;
         let mut waiting = Vec::new();
         let mut keys = Vec::new();
         for i in 0..3 {
@@ -1718,6 +1752,7 @@ mod paths {
             "hang-last-resort",
             "hang-abort-last-resort",
             "fail-last-resort",
+            "report",
         ] {
             assert_eq!(proxy::test_fault(name.as_bytes()), Some(name));
         }

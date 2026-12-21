@@ -57,17 +57,23 @@ use std::time::Duration;
 
 /// A request header that makes the scan fail as asked: `decline`, `fail`, `panic`, `sleep`,
 /// `hang`, `abort`, `abort-last-resort`, `hang-last-resort`, `hang-abort-last-resort` or
-/// `fail-last-resort`. Test harness builds only.
+/// `fail-last-resort`; or, with `report`, only says when the body is handed to the engine.
+/// Test harness builds only.
 #[cfg(feature = "test-harness")]
 pub(crate) const FAULT_HEADER: &str = "x-ai-dlp-test-fault";
 
 /// A fault a request asked for with `x-ai-dlp-test-fault` (test harness builds only),
 /// acted out where the engine is called: the engine declines or fails, the call panics,
-/// takes `SLEEP` and then scans, never ends, or takes the process down (`std::process::abort`, without a core dump).
+/// takes `SLEEP` and then scans, never ends (from the body's first engine call: the first
+/// pass for OCR when there is one, else the scan), or takes the process down
+/// (`std::process::abort`, without a core dump).
 /// `AbortLastResort` aborts in the engine call and in the last resort too;
 /// `HangLastResort` and `HangAbortLastResort` never end in the engine call, and in the last
 /// resort never end, or abort; `FailLastResort` fails in the engine call and panics in the
-/// last resort.
+/// last resort. `Report` acts nothing out: it logs each time the body is handed to the
+/// engine (its first pass for OCR, then its scan), as a hang logs when it begins on the
+/// engine's thread, so a test can wait for a state rather than for time to pass
+/// ([`harness_line`]).
 #[cfg(feature = "test-harness")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -81,6 +87,7 @@ pub(crate) enum Fault {
     HangLastResort,
     HangAbortLastResort,
     FailLastResort,
+    Report,
 }
 
 #[cfg(feature = "test-harness")]
@@ -98,6 +105,7 @@ impl Fault {
             b"hang-last-resort" => Some(Fault::HangLastResort),
             b"hang-abort-last-resort" => Some(Fault::HangAbortLastResort),
             b"fail-last-resort" => Some(Fault::FailLastResort),
+            b"report" => Some(Fault::Report),
             _ => None,
         }
     }
@@ -114,6 +122,7 @@ impl Fault {
             Fault::HangLastResort => "hang-last-resort",
             Fault::HangAbortLastResort => "hang-abort-last-resort",
             Fault::FailLastResort => "fail-last-resort",
+            Fault::Report => "report",
         }
     }
 }
@@ -859,10 +868,21 @@ impl Scanner {
         let queued = entry.engine_queue();
         queued.store(true, Ordering::SeqCst);
         let started = queued.clone();
+        #[cfg(feature = "test-harness")]
+        let (fault, place) = (req.fault, req.place.clone());
+        #[cfg(feature = "test-harness")]
+        if fault == Some(Fault::Report) {
+            harness_line(&place, "handed to the engine (first pass)");
+        }
         let media = engine.media_of_started(
             Arc::new(content.clone()),
             req.content_type.clone(),
-            move || started.store(false, Ordering::SeqCst),
+            move || {
+                started.store(false, Ordering::SeqCst);
+                // A hang begins at the body's first engine call, this one.
+                #[cfg(feature = "test-harness")]
+                hang_if_asked(fault, &place);
+            },
         );
         queued.store(false, Ordering::SeqCst);
         match media {
@@ -1785,19 +1805,18 @@ impl Scanner {
             queued.store(true, Ordering::SeqCst);
         }
         #[cfg(feature = "test-harness")]
-        let fault = req.fault;
+        let (fault, place) = (req.fault, req.place.clone());
+        #[cfg(feature = "test-harness")]
+        if fault == Some(Fault::Report) {
+            harness_line(&place, "handed to the engine (scan)");
+        }
         let started = move || {
             if let Some(queued) = queued {
                 queued.store(false, Ordering::SeqCst);
             }
             // A scan that never ends runs on the engine's thread, holding its place there.
             #[cfg(feature = "test-harness")]
-            if matches!(
-                fault,
-                Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort)
-            ) {
-                hang();
-            }
+            hang_if_asked(fault, &place);
         };
         let reply = engine.redact_job_admitted(
             Job {
@@ -1981,7 +2000,7 @@ fn act_out(fault: Option<Fault>) -> Result<(), ScanError> {
         // Acted out on the engine's thread (`redact_blocking`).
         Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort) => Ok(()),
         Some(Fault::Abort | Fault::AbortLastResort) => abort(),
-        None => Ok(()),
+        Some(Fault::Report) | None => Ok(()),
     }
 }
 
@@ -1994,6 +2013,27 @@ fn last_resort_fault(fault: Option<Fault>) {
         Some(Fault::HangLastResort) => hang(),
         Some(Fault::AbortLastResort | Fault::HangAbortLastResort) => abort(),
         _ => {}
+    }
+}
+
+/// A line of the test harness's own, for a test to wait on: `ai-dlp: test harness:
+/// <place>: <what>` (`Fault::Report`, and a hang as it begins). Test harness builds only,
+/// and only for a request with a fault header.
+#[cfg(feature = "test-harness")]
+fn harness_line(place: &str, what: &str) {
+    log::line(format_args!("ai-dlp: test harness: {place}: {what}"));
+}
+
+/// On the engine's thread, as a call starts: a hang fault never ends there, holding the
+/// thread and its place in the engine's memory (logged first, for a test to wait on).
+#[cfg(feature = "test-harness")]
+fn hang_if_asked(fault: Option<Fault>, place: &str) {
+    if matches!(
+        fault,
+        Some(Fault::Hang | Fault::HangLastResort | Fault::HangAbortLastResort)
+    ) {
+        harness_line(place, "hangs on the engine's thread");
+        hang();
     }
 }
 
