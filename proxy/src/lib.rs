@@ -255,9 +255,18 @@ async fn serve(
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).
     tokio::spawn(watchdog::run(shared.scanner.clone()));
     // Learned values are saved every LEARN_SAVE_EVERY seconds, and when the proxy is
-    // stopped (0.6.0's `done()`).
+    // stopped (0.6.0's `done()`); a stop is not a crash, so the crash guard forgets this
+    // process's scans then (crate::guard).
     tokio::spawn(learned::flush_loop(shared.scanner.learned().clone()));
-    learned::save_on_exit(shared.scanner.learned().clone());
+    let scanner = shared.scanner.clone();
+    learned::save_on_exit(shared.scanner.learned().clone(), move || {
+        let gone = scanner.stop_guard();
+        if gone > 0 {
+            log::line(format_args!(
+                "ai-dlp: stopping: {gone} scan(s) in progress are not remembered as a crash"
+            ));
+        }
+    });
     #[allow(unused_mut)]
     let mut serving: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     for (listener, local) in transparent {

@@ -674,6 +674,13 @@ pub(crate) async fn flush_loop(learned: Arc<Learned>) {
     }
 }
 
+/// How long a stop signal waits for the learned values' save and the crash guard's last
+/// write before the process ends by it.
+const STOP_WINDOW: Duration = Duration::from_secs(5);
+
+/// One of the things done on a stop signal, on a thread of its own.
+type StopJob = Box<dyn FnOnce() + Send>;
+
 /// The write end of the pipe the stop signals are reported on.
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 /// A stop signal came already.
@@ -705,9 +712,12 @@ extern "C" fn on_stop_signal(sig: libc::c_int) {
 }
 
 /// 0.6.0's `done()`: when the proxy is stopped (SIGTERM or SIGINT), what was learned since
-/// the last save is saved (within a few seconds), then the signal takes its default course
-/// (the process ends by it, as before). A second signal while saving ends it at once.
-pub(crate) fn save_on_exit(learned: Arc<Learned>) {
+/// the last save is saved, and `on_stop` runs (the crash guard forgets this process's
+/// scans: a deliberate stop is not a crash, [`crate::guard`]); both on threads of their
+/// own, given STOP_WINDOW together. Then the signal takes its default course (the process
+/// ends by it, as before), whether or not they finished. A second signal meanwhile ends it
+/// at once.
+pub(crate) fn save_on_exit(learned: Arc<Learned>, on_stop: impl FnOnce() + Send + 'static) {
     let mut fds = [-1; 2];
     // SAFETY: pipe2 fills the two descriptors it is given.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -736,15 +746,28 @@ pub(crate) fn save_on_exit(learned: Arc<Learned>) {
                 return;
             }
             let sig = libc::c_int::from(byte);
+            let until = std::time::Instant::now() + STOP_WINDOW;
             let (done, wait) = std::sync::mpsc::channel();
-            let saver = std::thread::Builder::new()
-                .name("ai-dlp-save".into())
-                .spawn(move || {
-                    learned.save(true);
-                    let _ = done.send(());
-                });
-            if saver.is_ok() {
-                let _ = wait.recv_timeout(Duration::from_secs(5));
+            let guard_done = done.clone();
+            let jobs: [(&str, StopJob); 2] = [
+                ("ai-dlp-stop-guard", Box::new(on_stop)),
+                ("ai-dlp-save", Box::new(move || learned.save(true))),
+            ];
+            let mut started = 0;
+            for ((name, job), done) in jobs.into_iter().zip([guard_done, done]) {
+                let spawned = std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || {
+                        job();
+                        let _ = done.send(());
+                    });
+                started += usize::from(spawned.is_ok());
+            }
+            for _ in 0..started {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if wait.recv_timeout(left).is_err() {
+                    break;
+                }
             }
             // SAFETY: raising the signal with its default action ends the process by it.
             unsafe {

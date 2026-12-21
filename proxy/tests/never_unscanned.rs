@@ -834,6 +834,102 @@ mod paths {
         assert!(!events_for(&w, "/other")[0].contains("Rust scan engine"));
     }
 
+    /// Starts `body` with the `hang` fault on `child` at `path` and waits until its scan
+    /// hangs on the engine's thread. The request never ends: the task is returned to be
+    /// dropped once the proxy is gone.
+    async fn hang_scan(
+        w: &World,
+        child: &Child,
+        path: &str,
+        body: &[u8],
+    ) -> tokio::task::JoinHandle<Result<(u16, Vec<u8>), String>> {
+        let sender = w.connect(child, true).await.unwrap();
+        let (task_path, body) = (path.to_string(), body.to_vec());
+        let task = tokio::spawn(async move {
+            sender
+                .send(&task_path, &body, &[("x-ai-dlp-test-fault", "hang")])
+                .await
+        });
+        child
+            .until_logged(&format!(
+                "test harness: {HOST} {path}: hangs on the engine's thread"
+            ))
+            .await;
+        task
+    }
+
+    /// A deliberate stop is not a crash: SIGTERM while a scan runs takes that scan's line
+    /// out of `scan-in-progress` (keeping the line a real crash left before), so after the
+    /// restart the same body gets the engine's full scan, and the start does not report it
+    /// as in progress. A SIGKILL mid-scan still leaves its line: that body is a suspect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_mid_scan_leaves_no_suspect_and_a_kill_does() {
+        use std::os::unix::process::ExitStatusExt;
+        let w = World::new("stop-mid-scan", "");
+        let (killed_key, stopped_key) = (aws_key(), aws_key());
+        let killed = message_with(&format!("deploy with {killed_key} today"));
+        let stopped = message_with(&format!("deploy with {stopped_key} today"));
+        // Killed mid-scan: the body's line stays.
+        {
+            let child = w.proxy(&[]);
+            let task = hang_scan(&w, &child, "/killed", &killed).await;
+            unsafe { libc::kill(child.proc.id() as i32, libc::SIGKILL) };
+            drop(child);
+            task.abort();
+        }
+        let after_kill = w.in_progress();
+        assert_eq!(after_kill.len(), 1, "{after_kill:?}");
+        // Stopped mid-scan: the line of its own scan goes, the killed one's stays.
+        {
+            let mut child = w.proxy(&[]);
+            child
+                .until_logged("1 scan(s) were in progress when the proxy last stopped")
+                .await;
+            let task = hang_scan(&w, &child, "/stopped", &stopped).await;
+            assert_eq!(w.in_progress().len(), 2, "{:?}", w.in_progress());
+            unsafe { libc::kill(child.proc.id() as i32, libc::SIGTERM) };
+            let status = child.wait_exit(Duration::from_secs(10)).expect("stopped");
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{}", child.log());
+            task.abort();
+        }
+        assert_eq!(w.in_progress(), after_kill, "only the killed body's line");
+        assert!(
+            w.upstream.requests().is_empty(),
+            "nothing left unscanned before the stop"
+        );
+        let child = w.proxy(&[]);
+        child.until_logged(" running").await;
+        assert!(
+            child
+                .log()
+                .contains("1 scan(s) were in progress when the proxy last stopped"),
+            "{}",
+            child.log()
+        );
+        // The stopped body: the engine's scan, no crash note.
+        let (status, _) = w
+            .send(&child, true, "/stopped-again", &stopped, &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/stopped-again", &stopped_key);
+        let events = events_for(&w, "/stopped-again");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(!events[0].contains("Rust scan engine"), "{}", events[0]);
+        // The killed body: a suspect, the last resort.
+        let (status, _) = w
+            .send(&child, true, "/killed-again", &killed, &[])
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{}", child.log());
+        assert_redacted(&w, "/killed-again", &killed_key);
+        assert!(
+            events_for(&w, "/killed-again")[0].contains("crash on an earlier try"),
+            "{:?}",
+            events_for(&w, "/killed-again")
+        );
+    }
+
     /// A body that takes the proxy down in the engine, then again in its last resort
     /// (`abort-last-resort`): after the second restart it gets the removal note, with
     /// nothing decoded or scanned, and the proxy stays up.

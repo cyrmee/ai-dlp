@@ -32,6 +32,13 @@
 //!   queue names a body nothing has run on yet: when the watchdog ends the process
 //!   ([`crate::watchdog`]), those lines are taken out first ([`CrashGuard::forget_queued`]),
 //!   and the lines of scans that ran are kept (the body that hung is among them).
+//! - **Stopped on purpose.** A stop signal (SIGTERM, SIGINT: a restart, an upgrade) is not
+//!   a crash. Before the process ends by it ([`crate::learned::save_on_exit`]), the lines of
+//!   this process's scans are taken out and nothing more is written
+//!   ([`CrashGuard::stop`]); the lines a crash left before stay as they were read. So a
+//!   body being scanned at a restart, sent again, gets the engine's full scan, as 0.6.0
+//!   (which has no crash guard) gives it. A kill (SIGKILL, an out-of-memory kill), an
+//!   abort or the watchdog's exit leave their lines as above.
 //! - **Leftovers.** Temporary files of a process that died while it wrote
 //!   (`.scan-in-progress.<pid>.tmp`) are removed at start.
 
@@ -64,6 +71,9 @@ struct Line {
     last_resort: bool,
     /// Listed by a scan of this process (else read at start).
     ours: bool,
+    /// Read at start (a crash left it), whether or not a scan of this process took it
+    /// over since.
+    inherited: bool,
 }
 
 struct State {
@@ -79,6 +89,9 @@ struct State {
     queued: HashMap<u64, Arc<AtomicBool>>,
     /// A write failed (logged once).
     failed: bool,
+    /// The process is being stopped on purpose ([`CrashGuard::stop`]): nothing more is
+    /// written.
+    stopping: bool,
 }
 
 /// What the guard knows of a body.
@@ -171,6 +184,7 @@ impl CrashGuard {
                 suspects,
                 doomed,
                 failed: false,
+                stopping: false,
             }),
         }
     }
@@ -214,6 +228,10 @@ impl CrashGuard {
         let mut st = self.lock();
         let id = st.next_id;
         st.next_id += 1;
+        if st.stopping {
+            // Stopped on purpose: a scan still starting is not a crash.
+            return Entry { guard: self, id };
+        }
         // A suspect's line from before: it now says the last resort runs, and goes when
         // that ends.
         let before = st
@@ -233,6 +251,7 @@ impl CrashGuard {
                     fingerprint,
                     last_resort,
                     ours: true,
+                    inherited: false,
                 });
                 while st.lines.len() > MAX_ENTRIES {
                     st.lines.pop_front();
@@ -266,6 +285,34 @@ impl CrashGuard {
         st.lines.retain(|l| !(l.ours && waiting.contains(&l.id)));
         let gone = before - st.lines.len();
         if gone > 0 {
+            self.write(&mut st);
+        }
+        gone
+    }
+
+    /// Before the process ends on a stop signal (SIGTERM, SIGINT): a deliberate stop is
+    /// not a crash, so the lines of this process's scans go, and the lines a crash left
+    /// before stay as they were read (a suspect whose last resort runs is a plain line
+    /// again). Nothing is written after this. Returns how many lines went. A write that
+    /// fails is logged as any other, and leaves the file as it was.
+    pub(crate) fn stop(&self) -> usize {
+        let mut st = self.lock();
+        st.stopping = true;
+        let mut changed = false;
+        let before = st.lines.len();
+        st.lines
+            .retain_mut(|line| match (line.ours, line.inherited) {
+                (false, _) => true,
+                (true, false) => false,
+                (true, true) => {
+                    changed = true;
+                    line.ours = false;
+                    line.last_resort = false;
+                    true
+                }
+            });
+        let gone = before - st.lines.len();
+        if changed || gone > 0 {
             self.write(&mut st);
         }
         gone
@@ -345,6 +392,7 @@ fn parse(raw: &[u8], id: u64) -> Option<Line> {
         fingerprint: fingerprint.to_ascii_lowercase(),
         last_resort,
         ours: false,
+        inherited: true,
     })
 }
 
@@ -475,6 +523,77 @@ mod tests {
         let after = CrashGuard::new(&dir, &[5u8; 32]);
         assert_eq!(after.status(&ran), Status::Suspect);
         assert_eq!(after.status(&waits), Status::Fresh);
+    }
+
+    /// A deliberate stop (SIGTERM, SIGINT) is not a crash: the lines this process wrote
+    /// go, those a crash left before stay as they were read (a suspect whose last resort
+    /// runs is a plain line again), and nothing new is written after.
+    #[test]
+    fn a_stop_forgets_its_own_lines_and_keeps_a_crashs() {
+        let dir = scratch("stop");
+        let key = [9u8; 32];
+        let (suspect, doomed, retried, running) = (
+            "ab".repeat(32),
+            "cd".repeat(32),
+            "ef".repeat(32),
+            "01".repeat(32),
+        );
+        std::fs::write(
+            dir.join("scan-in-progress"),
+            format!("{suspect}\n{doomed} last-resort\n{retried}\n"),
+        )
+        .unwrap();
+        let guard = CrashGuard::new(&dir, &key);
+        let own = guard.enter(running.clone());
+        let last = guard.enter(retried.clone()); // a suspect: its last resort runs
+        let deadline = guard.enter_last_resort(running.clone());
+        assert_eq!(
+            listed(&dir),
+            vec![
+                suspect.clone(),
+                format!("{doomed} last-resort"),
+                format!("{retried} last-resort"),
+                running.clone(),
+                format!("{running} last-resort"),
+            ]
+        );
+        guard.stop();
+        let kept = vec![
+            suspect.clone(),
+            format!("{doomed} last-resort"),
+            retried.clone(),
+        ];
+        assert_eq!(listed(&dir), kept);
+        // Scans that end, or start, after the stop write nothing.
+        drop((own, last, deadline));
+        std::mem::forget(guard.enter(guard.fingerprint(b"after the stop")));
+        std::mem::forget(guard.enter_last_resort(guard.fingerprint(b"its last resort")));
+        assert_eq!(listed(&dir), kept);
+        let after = CrashGuard::new(&dir, &key);
+        assert_eq!(after.status(&suspect), Status::Suspect);
+        assert_eq!(after.status(&retried), Status::Suspect);
+        assert_eq!(after.status(&doomed), Status::Doomed);
+        assert_eq!(after.status(&running), Status::Fresh);
+    }
+
+    /// A stop whose write fails changes nothing on disk, and the stop still holds.
+    #[test]
+    fn a_stop_that_cannot_write_is_safe() {
+        let dir = scratch("stop-fail");
+        let guard = CrashGuard::new(&dir, &[2u8; 32]);
+        std::mem::forget(guard.enter("12".repeat(32)));
+        let path = dir.join("scan-in-progress");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        guard.stop();
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(guard.enter("34".repeat(32)));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "nothing after the stop"
+        );
     }
 
     #[test]

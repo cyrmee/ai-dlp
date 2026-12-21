@@ -613,6 +613,13 @@ impl Scanner {
         self.guard.forget_queued()
     }
 
+    /// Before the process ends on a stop signal: the crash guard forgets this process's
+    /// scans (a deliberate stop is not a crash) and writes nothing more
+    /// ([`CrashGuard::stop`]). Returns how many lines went.
+    pub(crate) fn stop_guard(&self) -> usize {
+        self.guard.stop()
+    }
+
     /// Requests being inspected now.
     pub(crate) fn inspecting(&self) -> usize {
         self.inspecting.load(Ordering::SeqCst)
