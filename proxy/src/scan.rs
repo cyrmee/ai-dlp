@@ -36,7 +36,7 @@ use crate::buffers::Buffers;
 use crate::config::Config;
 use crate::encoding::{self, Codec, Codings, DecodeError, Encoding};
 use crate::events::{Event, Events};
-use crate::guard::{CrashGuard, Status};
+use crate::guard::{CrashGuard, Entry, Status};
 use crate::inputs::Inputs;
 use crate::lastresort::{self, UNSCANNABLE};
 use crate::learned::{self, Learned};
@@ -155,7 +155,7 @@ pub(crate) struct Scanner {
     gate: Arc<Gate>,
     /// The bodies being read, and those waiting for or in their scan, under the budget.
     buffers: Arc<Buffers>,
-    guard: CrashGuard,
+    guard: Arc<CrashGuard>,
     /// gitleaks for the declined path (the engine's own runner is its own).
     gitleaks: aidlp_scan::gitleaks::Runner,
     worker_timeout: Duration,
@@ -271,6 +271,32 @@ enum Found {
     Media(Vec<Vec<u8>>),
     /// The body is declined: the images and PDFs in its readable forms.
     Declined(Vec<lastresort::Blob>),
+}
+
+/// What the first pass hands to the scan ([`Scanner::media_first`]).
+struct FirstPass {
+    /// The admission the scan runs under.
+    permit: crate::admission::Permit,
+    /// What OCR read.
+    ocr: Arc<OcrRead>,
+    /// What stays held under `scan-memory` until the scan ends: the OCR text's room, a
+    /// declined body's forms.
+    held: Vec<crate::buffers::Reservation>,
+    /// The body's crash-guard entry, when the first pass found nothing to read: the scan
+    /// keeps it.
+    entry: Option<Entry>,
+}
+
+impl FirstPass {
+    /// Nothing to read: the scan goes on under the same admission (and guard entry).
+    fn nothing(permit: crate::admission::Permit, entry: Option<Entry>) -> FirstPass {
+        FirstPass {
+            permit,
+            ocr: Arc::new(OcrRead::default()),
+            held: Vec::new(),
+            entry,
+        }
+    }
 }
 
 impl Found {
@@ -706,13 +732,19 @@ impl Scanner {
         // its scan, as 0.6.0's bounds `media_of`, OCR and the scan together (waiting for
         // admission again after OCR, holding no thread, is not counted).
         let mut spent = Duration::ZERO;
-        let (permit, ocr, room) = match self.ocr.available() {
-            false => (permit, Arc::new(OcrRead::default()), Vec::new()),
+        let first = match self.ocr.available() {
+            false => FirstPass::nothing(permit, None),
             true => match self.media_first(&req, permit, &mut spent).await {
                 Ok(done) => done,
                 Err(why) => return self.last_resort(req, why).await,
             },
         };
+        let FirstPass {
+            permit,
+            ocr,
+            held: room,
+            entry,
+        } = first;
         // Whoever takes it first records the event: the scan, or the last resort that
         // stands in for it here.
         let claim = Arc::new(AtomicBool::new(false));
@@ -721,7 +753,7 @@ impl Scanner {
             // The OCR text's room under `scan-memory`, and a declined body's forms, are
             // held until the scan ends.
             let (_permit, _room) = (permit, room);
-            this.inspect_blocking(&task_req, &task_claim, ocr)
+            this.inspect_blocking(&task_req, &task_claim, ocr, entry)
         });
         // The deadline, or the watchdog declaring the engine hung (a scan still waiting in
         // the engine's own queue is answered then too).
@@ -784,29 +816,23 @@ impl Scanner {
     /// files the budget has no room for, and every body read before the budget was used
     /// cannot add its files past it. Once read, the files are given back; the text it got
     /// and the forms stay held until its scan ends (the reservations returned).
+    /// With nothing to read, the body's guard entry goes on to its scan too.
     /// `spent` gains the time admitted so far, and the OCR's. Err: the request's deadline
     /// passed, or the engine was declared hung, before the scan could start (the reason
     /// for the last resort).
-    #[allow(clippy::type_complexity)]
     async fn media_first(
         self: &Arc<Self>,
         req: &Inspected,
         permit: crate::admission::Permit,
         spent: &mut Duration,
-    ) -> Result<
-        (
-            crate::admission::Permit,
-            Arc<OcrRead>,
-            Vec<crate::buffers::Reservation>,
-        ),
-        Why,
-    > {
+    ) -> Result<FirstPass, Why> {
         let secs = self.worker_timeout.as_secs();
         let hung = || Why::hung(secs);
-        let (permit, found, took) = self.first_pass(req, permit, self.worker_timeout).await?;
+        let (permit, found, took, entry) =
+            self.first_pass(req, permit, self.worker_timeout).await?;
         *spent += took;
         let Some((mut media, mut blobs, mut declined)) = found.split() else {
-            return Ok((permit, Arc::new(OcrRead::default()), Vec::new()));
+            return Ok(FirstPass::nothing(permit, entry));
         };
         let mut live = Live::new(&self.files_live, &media);
         let text_limit = decode_limit(self.inputs.limits().1);
@@ -856,10 +882,10 @@ impl Scanner {
                             .worker_timeout
                             .saturating_sub(*spent)
                             .saturating_sub(began.elapsed());
-                        let (permit, found, _) = self.first_pass(req, permit, left).await?;
+                        let (permit, found, _, entry) = self.first_pass(req, permit, left).await?;
                         let Some(again) = found.split() else {
                             *spent += began.elapsed();
-                            return Ok((permit, Arc::new(OcrRead::default()), Vec::new()));
+                            return Ok(FirstPass::nothing(permit, entry));
                         };
                         drop(permit);
                         (media, blobs, declined) = again;
@@ -911,33 +937,34 @@ impl Scanner {
         let permit = self
             .admit_again(req.raw.len().saturating_add(read.len()))
             .await?;
-        Ok((
+        Ok(FirstPass {
             permit,
-            Arc::new(OcrRead {
+            ocr: Arc::new(OcrRead {
                 handoff: Mutex::new(Some((read, blobs))),
                 declined,
             }),
             held,
-        ))
+            entry: None,
+        })
     }
 
     /// One look for a request's images and PDFs ([`Scanner::find_media`]) under `permit`,
-    /// on a blocking thread, within `limit`: the permit back, what was found and how long it
-    /// took. Err: past `limit`, or the engine was declared hung (the reason for the last
+    /// on a blocking thread, within `limit`: the permit back, what was found, how long it
+    /// took, and with nothing found the body's guard entry for its scan. Err: past `limit`, or the engine was declared hung (the reason for the last
     /// resort, logged).
     async fn first_pass(
         self: &Arc<Self>,
         req: &Inspected,
         permit: crate::admission::Permit,
         limit: Duration,
-    ) -> Result<(crate::admission::Permit, Found, Duration), Why> {
+    ) -> Result<(crate::admission::Permit, Found, Duration, Option<Entry>), Why> {
         let finished_before = self.gate.finished();
         let began = std::time::Instant::now();
         let (this, task_req) = (self.clone(), req.clone());
         let mut task = tokio::task::spawn_blocking(move || {
-            let found = catch_unwind(AssertUnwindSafe(|| this.find_media(&task_req)))
-                .unwrap_or(Found::Nothing);
-            (permit, found)
+            let (found, entry) = catch_unwind(AssertUnwindSafe(|| this.find_media(&task_req)))
+                .unwrap_or((Found::Nothing, None));
+            (permit, found, entry)
         });
         let ended = tokio::select! {
             ended = tokio::time::timeout(limit, &mut task) => ended.ok(),
@@ -945,11 +972,12 @@ impl Scanner {
         };
         let secs = self.worker_timeout.as_secs();
         match ended {
-            Some(Ok((permit, found))) => Ok((permit, found, began.elapsed())),
+            Some(Ok((permit, found, entry))) => Ok((permit, found, began.elapsed(), entry)),
             // Cannot happen (caught above); the scan goes on without OCR.
             Some(Err(_)) => {
                 let took = began.elapsed();
-                Ok((self.admit_again(req.raw.len()).await?, Found::Nothing, took))
+                let permit = self.admit_again(req.raw.len()).await?;
+                Ok((permit, Found::Nothing, took, None))
             }
             None => {
                 let busy = !self.gate.hung() && self.gate.finished() > finished_before;
@@ -982,14 +1010,16 @@ impl Scanner {
     /// The images and PDFs of a request's decoded body, as the engine finds them
     /// (`media_of`), or for a body it declines, in its readable forms. Under the crash
     /// guard, as the scan (a body the guard remembers gets no OCR: its scan is the last
-    /// resort).
-    fn find_media(&self, req: &Inspected) -> Found {
+    /// resort). With nothing found, the body's guard entry is returned for its scan, which
+    /// follows under the same admission: its line stays as it is, rather than going and
+    /// coming back (final review M-4: two rewrites of the file fewer per request).
+    fn find_media(&self, req: &Inspected) -> (Found, Option<Entry>) {
         let Some(engine) = &self.engine else {
-            return Found::Nothing;
+            return (Found::Nothing, None);
         };
         let fingerprint = self.guard.fingerprint(&req.raw);
         if !matches!(self.guard.status(&fingerprint), Status::Fresh) {
-            return Found::Nothing;
+            return (Found::Nothing, None);
         }
         let entry = self.guard.enter(fingerprint);
         let limit = decode_limit(self.apply_limits(self.inputs.limits()).1);
@@ -1003,7 +1033,7 @@ impl Scanner {
             Encoding::Unknown | Encoding::Unsupported(_) => None,
         };
         let Some(content) = content else {
-            return Found::Nothing;
+            return (Found::Nothing, Some(entry));
         };
         let queued = entry.engine_queue();
         queued.store(true, Ordering::SeqCst);
@@ -1027,7 +1057,7 @@ impl Scanner {
             },
         );
         queued.store(false, Ordering::SeqCst);
-        match media {
+        let found = match media {
             Ok(media) if media.is_empty() => Found::Nothing,
             Ok(media) => Found::Media(media),
             Err(ScanError::Declined(_)) => match lastresort::media_blobs(&content, limit) {
@@ -1035,6 +1065,11 @@ impl Scanner {
                 _ => Found::Nothing,
             },
             Err(_) => Found::Nothing,
+        };
+        match found {
+            Found::Nothing => (found, Some(entry)),
+            // OCR runs on the runtime, no longer in the guard's care; the scan enters again.
+            found => (found, None),
         }
     }
 
@@ -1229,8 +1264,16 @@ impl Scanner {
     }
 
     /// The crash guard, then the scan: a body a scan died on before gets the last resort,
-    /// and one whose last resort died too gets the removal note, nothing scanned.
-    fn inspect_blocking(&self, req: &Inspected, claim: &AtomicBool, ocr: Arc<OcrRead>) -> Outcome {
+    /// and one whose last resort died too gets the removal note, nothing scanned. `entry`:
+    /// the body's own, from a first pass that found nothing to read (a body the guard
+    /// remembers never has one).
+    fn inspect_blocking(
+        &self,
+        req: &Inspected,
+        claim: &AtomicBool,
+        ocr: Arc<OcrRead>,
+        entry: Option<Entry>,
+    ) -> Outcome {
         let fingerprint = self.guard.fingerprint(&req.raw);
         match self.guard.status(&fingerprint) {
             Status::Doomed => self.doomed(req, claim),
@@ -1244,7 +1287,8 @@ impl Scanner {
                 self.scan_blocking(req, &Route::LastResort(Why::crash()), claim)
             }
             Status::Fresh => {
-                let entry = self.guard.enter(fingerprint);
+                // The first pass's entry when it found nothing (the line stays as it is).
+                let entry = entry.unwrap_or_else(|| self.guard.enter(fingerprint));
                 self.scan_blocking(req, &Route::Engine(Some(entry.engine_queue()), ocr), claim)
             }
         }
@@ -3228,6 +3272,32 @@ mod tests {
         let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert_eq!(events.lines().count(), N as usize, "{events}");
         assert!(!events.contains("OCR stopped"), "{events}");
+    }
+
+    /// Final review M-4: with OCR available, a body with no image or PDF is listed in
+    /// `scan-in-progress` once for its first pass and its scan together (one write as it
+    /// enters, one as it leaves), as without OCR; before, the first pass entered and left
+    /// on its own, two more rewrites for every inspected request. A body whose files are
+    /// read by OCR still has its first pass guarded on its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_body_without_media_is_listed_once() {
+        let (scanner, _dir) = scanner_with_tesseract(
+            "guard-writes",
+            "cat >/dev/null; echo text",
+            Duration::from_secs(30),
+        );
+        assert!(scanner.ocr.available());
+        let before = scanner.guard.writes();
+        sent(&scanner, request("nothing to see here", None, b"")).await;
+        assert_eq!(scanner.guard.writes() - before, 2, "plain text");
+        let before = scanner.guard.writes();
+        let (req, _) = image_request();
+        sent(&scanner, req).await;
+        assert_eq!(
+            scanner.guard.writes() - before,
+            4,
+            "an image: first pass, then scan"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

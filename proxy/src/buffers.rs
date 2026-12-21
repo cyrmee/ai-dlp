@@ -583,7 +583,10 @@ mod tests {
         let mut files = b.try_hold(8 * MB).expect("fits");
         assert!(b.try_hold(2 * MB).is_none(), "would pass the budget");
         let mut newer = b.reader();
-        assert!(blocked(&mut newer, 2 * MB).await, "read past the files held");
+        assert!(
+            blocked(&mut newer, 2 * MB).await,
+            "read past the files held"
+        );
         files.give_back(8 * MB);
         newer.take(2 * MB).await;
         assert_eq!(b.held(), 3 * MB);

@@ -92,6 +92,8 @@ struct State {
     /// The process is being stopped on purpose ([`CrashGuard::stop`]): nothing more is
     /// written.
     stopping: bool,
+    /// Writes of the file so far (what the tests count).
+    writes: usize,
 }
 
 /// What the guard knows of a body.
@@ -105,19 +107,20 @@ pub(crate) enum Status {
     Doomed,
 }
 
-/// A body's line while it is scanned; the line goes when this is dropped.
-pub(crate) struct Entry<'a> {
-    guard: &'a CrashGuard,
+/// A body's line while it is scanned; the line goes when this is dropped. It may be
+/// handed from a body's first pass to its scan (crate::scan).
+pub(crate) struct Entry {
+    guard: Arc<CrashGuard>,
     id: u64,
 }
 
-impl Drop for Entry<'_> {
+impl Drop for Entry {
     fn drop(&mut self) {
         self.guard.leave(self.id);
     }
 }
 
-impl Entry<'_> {
+impl Entry {
     /// The flag that says the body waits in the engine's queue: set when it is handed to
     /// the engine, cleared by the engine as the scan starts.
     pub(crate) fn engine_queue(&self) -> Arc<AtomicBool> {
@@ -130,7 +133,7 @@ impl Entry<'_> {
 impl CrashGuard {
     /// The guard of `<state_dir>/scan-in-progress`: what it lists now are the suspects and
     /// the doomed.
-    pub(crate) fn new(state_dir: &Path, key: &[u8]) -> CrashGuard {
+    pub(crate) fn new(state_dir: &Path, key: &[u8]) -> Arc<CrashGuard> {
         let path = state_dir.join("scan-in-progress");
         sweep_leftovers(state_dir);
         let bytes = std::fs::read(&path).unwrap_or_default();
@@ -174,7 +177,7 @@ impl CrashGuard {
                 doomed.len()
             ));
         }
-        CrashGuard {
+        Arc::new(CrashGuard {
             path,
             key: key.to_vec(),
             state: Mutex::new(State {
@@ -185,8 +188,9 @@ impl CrashGuard {
                 doomed,
                 failed: false,
                 stopping: false,
+                writes: 0,
             }),
-        }
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -211,7 +215,7 @@ impl CrashGuard {
 
     /// Lists the body as being scanned by the engine, until the entry is dropped (a plain
     /// line; the last resort of a suspect, see [`CrashGuard::enter_last_resort`]).
-    pub(crate) fn enter(&self, fingerprint: String) -> Entry<'_> {
+    pub(crate) fn enter(self: &Arc<Self>, fingerprint: String) -> Entry {
         if self.status(&fingerprint) == Status::Suspect {
             return self.enter_last_resort(fingerprint);
         }
@@ -220,17 +224,20 @@ impl CrashGuard {
 
     /// Lists the body as being scanned by the last resort (a `last-resort` line), until the
     /// entry is dropped. A doomed body is never scanned and needs no entry.
-    pub(crate) fn enter_last_resort(&self, fingerprint: String) -> Entry<'_> {
+    pub(crate) fn enter_last_resort(self: &Arc<Self>, fingerprint: String) -> Entry {
         self.add(fingerprint, true)
     }
 
-    fn add(&self, fingerprint: String, last_resort: bool) -> Entry<'_> {
+    fn add(self: &Arc<Self>, fingerprint: String, last_resort: bool) -> Entry {
         let mut st = self.lock();
         let id = st.next_id;
         st.next_id += 1;
         if st.stopping {
             // Stopped on purpose: a scan still starting is not a crash.
-            return Entry { guard: self, id };
+            return Entry {
+                guard: self.clone(),
+                id,
+            };
         }
         // A suspect's line from before: it now says the last resort runs, and goes when
         // that ends.
@@ -259,7 +266,10 @@ impl CrashGuard {
             }
         }
         self.write(&mut st);
-        Entry { guard: self, id }
+        Entry {
+            guard: self.clone(),
+            id,
+        }
     }
 
     fn leave(&self, id: u64) {
@@ -318,8 +328,15 @@ impl CrashGuard {
         gone
     }
 
+    /// How many times the file was written.
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> usize {
+        self.lock().writes
+    }
+
     /// The file, whole: a temporary file renamed over it.
     fn write(&self, st: &mut State) {
+        st.writes += 1;
         let mut text = String::with_capacity(st.lines.len() * 77);
         for line in &st.lines {
             text.push_str(&line.fingerprint);
