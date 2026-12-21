@@ -386,6 +386,8 @@ fn variables_in(rel: &str, source: &str) -> Result<Vec<String>, String> {
     }
     let mut names = Vec::new();
     for (before, literal) in literals(source) {
+        // rustfmt may put the literal on the line after the call's parenthesis.
+        let before = before.trim_end();
         let passed = before.ends_with("var(") || before.ends_with("var_os(");
         if (all_caps(literal) && !NOT_VARIABLES.contains(&literal)) || passed {
             names.push(literal.to_string());
@@ -471,6 +473,13 @@ fn drift_scan_catches_reads_however_written() {
     assert!(
         names("proxy/src/config.rs", "std::env::var_os(\"no_proxy\")")
             .contains(&"no_proxy".to_string())
+    );
+    assert!(
+        names(
+            "ai-dlp/src/net.rs",
+            "let p = crate::env::var(\n        \"no_proxy\",\n    );"
+        )
+        .contains(&"no_proxy".to_string())
     );
     // temp_dir() reads TMPDIR.
     assert_eq!(
