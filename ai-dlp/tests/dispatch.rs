@@ -649,7 +649,7 @@ const ADMIN_ENV_CALLS: &[&str] = &[
 ];
 
 /// Functions outside admin/ that read the environment, which a helper must not call
-/// whatever [`env_reading_fns`] finds: PATH lookups (a helper uses `system_tool`), HOME,
+/// whatever [`env_readers`] finds: PATH lookups (a helper uses `system_tool`), HOME,
 /// and the user side's elevation.
 const ADMIN_FORBIDDEN_WORDS: &[&str] = &[
     "which",
@@ -685,13 +685,16 @@ fn code_only(source: &str) -> String {
             }
             i = (i + 2).min(b.len());
             keep_breaks(&mut out, &b[start..i]);
-        } else if c == 'r'
-            && (next == Some('"') || next == Some('#'))
-            && !b[..i]
-                .last()
-                .is_some_and(|p| p.is_alphanumeric() || *p == '_')
-        {
-            // r"..." or r#"..."#: ends at a quote followed by as many #.
+        } else if c == 'r' && (next == Some('"') || next == Some('#')) && {
+            // Not inside a longer name; a `b` before it (br"...", a raw byte string) only
+            // when the `b` itself starts a word.
+            let ident = |p: &char| p.is_alphanumeric() || *p == '_';
+            match b[..i].last() {
+                Some('b') => !b[..i - 1].last().is_some_and(ident),
+                last => !last.is_some_and(ident),
+            }
+        } {
+            // r"..." or r#"..."# (br"..." too): ends at a quote followed by as many #.
             let mut j = i + 1;
             let mut hashes = 0;
             while b.get(j) == Some(&'#') {
@@ -751,24 +754,100 @@ fn code_only(source: &str) -> String {
     out
 }
 
-/// The functions of the program outside admin/, env.rs and the dispatch (lib.rs, main.rs)
-/// whose code reads the environment (`env::var`, `var_os(`, `getenv`, `temp_dir()`): the
-/// drift scan's call sites, by enclosing function.
-fn env_reading_fns() -> Vec<String> {
-    let mut names = Vec::new();
-    for (rel, source) in program_sources() {
-        if rel.starts_with("ai-dlp/src/admin/")
-            || [
-                "ai-dlp/src/env.rs",
-                "ai-dlp/src/lib.rs",
-                "ai-dlp/src/main.rs",
-            ]
-            .contains(&rel.as_str())
-        {
+/// A function of the program, as the source check sees it.
+#[derive(Clone, Debug, PartialEq)]
+struct ProgramFn {
+    /// Its file, from the checkout.
+    file: String,
+    /// Its module's name: the file's stem (its folder's, for a mod.rs).
+    module: String,
+    /// The type of the `impl` block it is in, if any.
+    owner: Option<String>,
+    name: String,
+    /// Its code, comments and literals taken out: from the line after its `fn` to the next
+    /// `fn`.
+    body: String,
+}
+
+/// The module name of the source file `rel`.
+fn module_of(rel: &str) -> String {
+    let path = std::path::Path::new(rel);
+    let stem = if path.file_name().is_some_and(|n| n == "mod.rs") {
+        path.parent().and_then(|p| p.file_name())
+    } else {
+        path.file_stem()
+    };
+    stem.map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Every `use` declaration of `code` (code only), joined.
+fn uses_of(code: &str) -> String {
+    let mut uses = String::new();
+    for (at, _) in code.match_indices("use ") {
+        let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+        let before = code[line_start..at].trim();
+        if !before.is_empty() && !before.starts_with("pub") {
             continue;
         }
-        let mut current: Option<String> = None;
-        for line in code_only(without_tests(&source)).lines() {
+        let end = code[at..].find(';').map_or(code.len(), |n| at + n + 1);
+        uses.push_str(&code[at..end]);
+        uses.push('\n');
+    }
+    uses
+}
+
+/// The type an `impl` line (code only, at the start of a line) is for: the last path part
+/// of the type after `for`, or after `impl` and its generics, without its own generics.
+fn impl_type(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("impl")?;
+    if !rest.starts_with([' ', '<']) {
+        return None;
+    }
+    let rest = rest.split('{').next().unwrap_or_default();
+    let target = match rest.rfind(" for ") {
+        Some(at) => &rest[at + 5..],
+        // Skip the impl's own generics: `impl<'a, W: Write> Out<W>`.
+        None if rest.starts_with('<') => {
+            let mut depth = 0;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '<' => depth += 1,
+                    '>' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+            &rest[end..]
+        }
+        None => rest,
+    };
+    let target = target.trim().split('<').next().unwrap_or_default();
+    let name = target.rsplit("::").next().unwrap_or_default().trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The functions of `sources` (each with its path from the checkout), outside their tests
+/// modules, and each file's `use` declarations.
+fn program_fns(sources: &[(String, String)]) -> (Vec<ProgramFn>, Vec<(String, String)>) {
+    let mut fns: Vec<ProgramFn> = Vec::new();
+    let mut uses = Vec::new();
+    for (rel, source) in sources {
+        let code = code_only(without_tests(source));
+        uses.push((rel.clone(), uses_of(&code)));
+        let module = module_of(rel);
+        let mut owner: Option<String> = None;
+        let mut current: Option<usize> = None;
+        for line in code.lines() {
+            if line.starts_with("impl") {
+                owner = impl_type(line);
+            } else if line == "}" {
+                owner = None;
+            }
             if let Some(at) = line.find("fn ") {
                 let ident: String = line[at + 3..]
                     .chars()
@@ -777,32 +856,188 @@ fn env_reading_fns() -> Vec<String> {
                 if !ident.is_empty()
                     && (at == 0 || !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
                 {
-                    current = Some(ident);
+                    fns.push(ProgramFn {
+                        file: rel.clone(),
+                        module: module.clone(),
+                        owner: if line.starts_with(char::is_whitespace) {
+                            owner.clone()
+                        } else {
+                            None
+                        },
+                        name: ident,
+                        body: String::new(),
+                    });
+                    current = Some(fns.len() - 1);
+                    continue;
                 }
             }
-            let reads = ["env::var", "var_os(", "getenv", "temp_dir()"]
-                .iter()
-                .any(|r| line.contains(r));
-            if reads
-                && let Some(name) = &current
-                && !names.contains(name)
-            {
-                names.push(name.clone());
+            if let Some(n) = current {
+                fns[n].body.push_str(line);
+                fns[n].body.push('\n');
             }
         }
     }
-    names.sort();
-    names
+    (fns, uses)
+}
+
+/// The functions that read the environment, and what a source must not name.
+struct EnvReaders {
+    /// The readers, the direct ones first.
+    readers: Vec<ProgramFn>,
+    /// How many functions of the program (admin/ included) have each name.
+    defined: std::collections::HashMap<String, usize>,
+}
+
+/// Whether `text` (code only) of file `file`, whose `use` declarations are `uses`, in an
+/// `impl` of `owner`, names the reader `r`:
+/// - a method: `Type::name`, or `Self::name`/`self.name(` in the same type's impl;
+/// - a function of the same file: its name;
+/// - a function of another file: `module::name`, or its name where the file's `use`
+///   declarations import it (by name, or `module::*`);
+/// - any reader whose name no other function of the program has: its name.
+fn names_reader(
+    text: &str,
+    file: &str,
+    owner: Option<&str>,
+    uses: &str,
+    r: &ProgramFn,
+    defined: &std::collections::HashMap<String, usize>,
+) -> bool {
+    let name = r.name.as_str();
+    if defined.get(name).copied().unwrap_or(0) == 1 && has_word(text, name) {
+        return true;
+    }
+    match &r.owner {
+        Some(ty) => {
+            has_word(text, &format!("{ty}::{name}"))
+                || (owner == Some(ty.as_str())
+                    && (has_word(text, &format!("Self::{name}"))
+                        || text.contains(&format!("self.{name}("))))
+        }
+        None if r.file == file => has_word(text, name),
+        None => {
+            has_word(text, &format!("{}::{name}", r.module))
+                || (has_word(uses, &r.module)
+                    && (has_word(uses, name) || uses.contains(&format!("{}::*", r.module)))
+                    && has_word(text, name))
+        }
+    }
+}
+
+/// The functions of `sources` outside admin/, env.rs and the dispatch (lib.rs, main.rs)
+/// that read the environment, computed until nothing new is added:
+/// - a direct reader's code has `env::var`, `var_os(`, `getenv` or `temp_dir()` (the drift
+///   scan's call sites);
+/// - a function that names a reader ([`names_reader`]) is one, however deep the chain
+///   (`Ocr::new` -> `Ocr::with_limits` -> `temp_dir()`), across ai-dlp/, proxy/ and scan/.
+///
+/// `paths::test_root` is left out: it reads only `AIDLP_TEST_ROOT`, which a helper may
+/// read ([`ADMIN_ENV_CALLS`]), so what calls it (`run::system_tool`) is not a reader for
+/// that.
+fn env_readers_in(sources: &[(String, String)]) -> EnvReaders {
+    let (all, uses) = program_fns(sources);
+    let mut defined = std::collections::HashMap::new();
+    for f in &all {
+        *defined.entry(f.name.clone()).or_insert(0) += 1;
+    }
+    let fns: Vec<ProgramFn> = all
+        .into_iter()
+        .filter(|f| {
+            !f.file.starts_with("ai-dlp/src/admin/")
+                && ![
+                    "ai-dlp/src/env.rs",
+                    "ai-dlp/src/lib.rs",
+                    "ai-dlp/src/main.rs",
+                ]
+                .contains(&f.file.as_str())
+        })
+        .collect();
+    let uses_of_file = |file: &str| {
+        uses.iter()
+            .find(|(rel, _)| rel == file)
+            .map(|(_, u)| u.as_str())
+            .unwrap_or_default()
+    };
+    let allowed = |f: &ProgramFn| f.file == "ai-dlp/src/paths.rs" && f.name == "test_root";
+    let mut readers: Vec<ProgramFn> = fns
+        .iter()
+        .filter(|f| {
+            !allowed(f)
+                && ["env::var", "var_os(", "getenv", "temp_dir()"]
+                    .iter()
+                    .any(|r| f.body.contains(r))
+        })
+        .cloned()
+        .collect();
+    loop {
+        let found: Vec<ProgramFn> = fns
+            .iter()
+            .filter(|f| !allowed(f) && !readers.contains(f))
+            .filter(|f| {
+                readers.iter().any(|r| {
+                    names_reader(
+                        &f.body,
+                        &f.file,
+                        f.owner.as_deref(),
+                        uses_of_file(&f.file),
+                        r,
+                        &defined,
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        readers.extend(found);
+    }
+    EnvReaders { readers, defined }
+}
+
+/// [`env_readers_in`] of the program.
+fn env_readers() -> EnvReaders {
+    env_readers_in(&program_sources())
+}
+
+/// The words that name a reader of `readers` in a source whose `use` declarations are
+/// `uses` (see [`names_reader`]): `Type::name` for a method, `module::name` for a
+/// function, and the bare name where `uses` imports it or no other function has it.
+fn reader_words(uses: &str, readers: &EnvReaders) -> Vec<String> {
+    let mut words = Vec::new();
+    for r in &readers.readers {
+        let name = &r.name;
+        let mut add = |w: String| {
+            if !words.contains(&w) {
+                words.push(w);
+            }
+        };
+        if readers.defined.get(name).copied().unwrap_or(0) == 1 {
+            add(name.clone());
+        }
+        match &r.owner {
+            Some(ty) => add(format!("{ty}::{name}")),
+            None => {
+                add(format!("{}::{name}", r.module));
+                if has_word(uses, &r.module)
+                    && (has_word(uses, name) || uses.contains(&format!("{}::*", r.module)))
+                {
+                    add(name.clone());
+                }
+            }
+        }
+    }
+    words
 }
 
 /// What in the admin source `source` reads the environment, other than through
 /// [`ADMIN_ENV_CALLS`]. Comments and literals are taken out first. Refused:
 /// - any other `env::` (`std::env`, `crate::env`, a `use ... env::...`), `env as`, `getenv`,
 ///   or a `var(`/`var_os(` call;
-/// - the words of [`ADMIN_FORBIDDEN_WORDS`] and `readers` (functions that read it, called
-///   or named);
+/// - the words of [`ADMIN_FORBIDDEN_WORDS`], and any function of `readers`, called or
+///   named ([`reader_words`]);
 /// - code after the tests module (which the other checks skip).
-fn admin_env_problems(rel: &str, source: &str, readers: &[String]) -> Vec<String> {
+fn admin_env_problems(rel: &str, source: &str, readers: &EnvReaders) -> Vec<String> {
     let mut problems = Vec::new();
     let mut parts = source.splitn(2, "#[cfg(test)]\nmod tests {");
     let head = parts.next().unwrap_or_default();
@@ -818,7 +1053,9 @@ fn admin_env_problems(rel: &str, source: &str, readers: &[String]) -> Vec<String
             ));
         }
     }
-    for (n, line) in code_only(head).lines().enumerate() {
+    let code = code_only(head);
+    let words = reader_words(&uses_of(&code), readers);
+    for (n, line) in code.lines().enumerate() {
         let mut rest = line.to_string();
         for allowed in ADMIN_ENV_CALLS {
             rest = rest.replace(allowed, "");
@@ -831,7 +1068,7 @@ fn admin_env_problems(rel: &str, source: &str, readers: &[String]) -> Vec<String
         for word in ADMIN_FORBIDDEN_WORDS
             .iter()
             .copied()
-            .chain(readers.iter().map(String::as_str))
+            .chain(words.iter().map(String::as_str))
         {
             if has_word(&rest, word) {
                 problems.push(format!("{rel}:{}: `{word}` in `{}`", n + 1, line.trim()));
@@ -841,12 +1078,80 @@ fn admin_env_problems(rel: &str, source: &str, readers: &[String]) -> Vec<String
     problems
 }
 
+/// How a reader is shown: `Type::name` for a method, `module::name` for a function.
+fn reader_name(r: &ProgramFn) -> String {
+    format!("{}::{}", r.owner.as_deref().unwrap_or(&r.module), r.name)
+}
+
 /// The admin sources, by path relative to the checkout.
 fn admin_sources() -> Vec<(String, String)> {
     program_sources()
         .into_iter()
         .filter(|(rel, _)| rel.starts_with("ai-dlp/src/admin/"))
         .collect()
+}
+
+/// The reader list is computed until nothing new is added (Task 3's security re-review,
+/// m-1): a function that calls a reader is one, however many calls away from the read, in
+/// ai-dlp/, proxy/ and scan/ alike; and the admin check refuses what names any of them.
+#[test]
+fn env_readers_reach_every_caller() {
+    let sources: Vec<(String, String)> = [
+        (
+            "proxy/src/deep.rs",
+            "pub struct Deep;\nimpl Deep {\n    pub fn new() -> Deep {\n        Deep::with_limits(1)\n    }\n    fn with_limits(n: u8) -> Deep {\n        let t = std::env::temp_dir();\n        Deep\n    }\n}\n",
+        ),
+        (
+            "scan/src/user.rs",
+            "pub struct Other;\nimpl Other {\n    pub fn new() -> Other {\n        Other\n    }\n}\npub fn helper() -> u8 {\n    let d = proxy::deep::Deep::new();\n    0\n}\npub fn unrelated() -> Other {\n    Other::new()\n}\n",
+        ),
+        (
+            "ai-dlp/src/mid.rs",
+            "use aidlp_scan::user::helper;\npub fn middle() {\n    helper();\n}\n",
+        ),
+        (
+            "ai-dlp/src/top.rs",
+            "pub fn top() {\n    crate::mid::middle();\n}\n",
+        ),
+    ]
+    .iter()
+    .map(|(rel, s)| (rel.to_string(), s.to_string()))
+    .collect();
+    let readers = env_readers_in(&sources);
+    let shown: Vec<String> = readers.readers.iter().map(reader_name).collect();
+    assert_eq!(
+        shown,
+        [
+            "Deep::with_limits",
+            "Deep::new",
+            "user::helper",
+            "mid::middle",
+            "top::top"
+        ],
+        "four calls from the read"
+    );
+    for bad in [
+        "let x = crate::top::top();",
+        "use crate::mid::*;\nfn f() { middle(); }",
+        "use crate::mid::{middle as m};",
+        "let d = proxy::deep::Deep::new();",
+    ] {
+        assert!(
+            !admin_env_problems("x.rs", bad, &readers).is_empty(),
+            "the admin check misses: {bad}"
+        );
+    }
+    // Another type's `new` is not a reader, nor a longer name that holds a reader's.
+    for fine in [
+        "let o = Other::new(); let v = Vec::new();",
+        "let t = top_level(); let m = middle_of(1);",
+    ] {
+        assert!(
+            admin_env_problems("x.rs", fine, &readers).is_empty(),
+            "the admin check refuses: {fine}: {:?}",
+            admin_env_problems("x.rs", fine, &readers)
+        );
+    }
 }
 
 /// The root helpers take no path, and nothing else, from the environment: in
@@ -858,17 +1163,28 @@ fn admin_sources() -> Vec<(String, String)> {
 /// compiled-in constants.
 #[test]
 fn admin_reads_no_environment() {
-    let readers = env_reading_fns();
+    let readers = env_readers();
+    let shown: Vec<String> = readers.readers.iter().map(reader_name).collect();
     for known in [
-        "which_on_path",
-        "expanduser",
-        "elevate",
-        "from_process_env",
-        "test_root",
+        "run::which_on_path",
+        "py::expanduser",
+        "elevate::elevate",
+        "UserPaths::from_process_env",
+        "Config::from_env",
+        "Ocr::with_limits",
+        // Two calls from the read: Ocr::new -> Ocr::with_limits -> temp_dir().
+        "Ocr::new",
     ] {
         assert!(
-            readers.iter().any(|r| r == known),
-            "env_reading_fns misses {known}: {readers:?}"
+            shown.iter().any(|r| r == known),
+            "env_readers misses {known}: {shown:?}"
+        );
+    }
+    // A helper may read the test root: what reads only that is not a reader.
+    for allowed in ["paths::test_root", "run::system_tool"] {
+        assert!(
+            !shown.iter().any(|r| r == allowed),
+            "{allowed} reads only the test root: {shown:?}"
         );
     }
     let sources = admin_sources();
@@ -911,6 +1227,9 @@ fn admin_reads_no_environment() {
         &format!("{tail}fn after() {{ let x = 1; }}\n"),
         // A block comment does not end the line's check early.
         "/* note */ let p = crate::env::var(\"X\");",
+        // A raw byte string ends at its first quote: its `\"` does not hide the rest.
+        "let u = br\"x\\\"; let p = crate::env::var(\"X\");",
+        "let u = br#\"x\\\"#; let p = crate::env::var(\"X\");",
     ] {
         assert!(
             !admin_env_problems("x.rs", bad, &readers).is_empty(),
