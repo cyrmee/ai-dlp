@@ -950,8 +950,8 @@ impl Scanner {
 
     /// One look for a request's images and PDFs ([`Scanner::find_media`]) under `permit`,
     /// on a blocking thread, within `limit`: the permit back, what was found, how long it
-    /// took, and with nothing found the body's guard entry for its scan. Err: past `limit`, or the engine was declared hung (the reason for the last
-    /// resort, logged).
+    /// took, and with nothing found the body's guard entry for its scan. Err: past `limit`,
+    /// or the engine was declared hung (the reason for the last resort, logged).
     async fn first_pass(
         self: &Arc<Self>,
         req: &Inspected,
