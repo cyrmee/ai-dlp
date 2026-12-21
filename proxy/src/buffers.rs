@@ -26,16 +26,31 @@
 //!   stream still gets its frames.
 //! - **Release.** A body's bytes are given back when its scan has ended (the
 //!   [`Reservation`] is dropped), or when its request goes away while it is read.
+//! - **In hand** ([`Buffers::try_hold`], for [`crate::scan`]'s OCR; final review I-1).
+//!   The images and PDFs a request's first pass decoded (for a body the engine declines,
+//!   the files found in its readable forms and those base64 forms) are held as a body read
+//!   whole from the moment the first pass ends, when they fit in the budget: while the
+//!   request waits for OCR room, while its tools run, and (the forms) until its scan ends;
+//!   the files are given back once OCR is done with them. When they do not fit, the
+//!   request lets them go and waits for room for them and its text together (OCR room,
+//!   below), then finds them again. So no request keeps files the budget has no room for,
+//!   and new bodies wait to be read once it is used, as for any other bytes held.
 //! - **OCR room** ([`Buffers::room`], for [`crate::scan`]'s OCR). Before its tools run, a
-//!   request takes room for its images and PDFs and for the most OCR text it may get, and
-//!   holds it as a body read whole until its scan ends. Its wait is apart from the readers'
-//!   queue: it is never marked waiting, so no body being read (text-only ones included)
-//!   waits behind it. It takes the room when it fits in the budget, or when nothing else is
-//!   held, checking again whenever the bytes held change, until the OCR deadline. The bytes
-//!   of its own body cannot come free while it waits, so when every byte held by bodies
-//!   read whole belongs to requests waiting for OCR room (no scan can give any back), the
-//!   oldest of them goes on past the budget, one at a time: once it holds its room, its
-//!   bytes are the ones that will come free.
+//!   request takes room for the most OCR text it may get (the decoding limit; and for its
+//!   files when they were let go), and holds it as a body read whole until its scan ends, less
+//!   what the text did not use. Its wait is apart from the readers' queue: it is never
+//!   marked waiting, so no body being read (text-only ones included) waits behind it. It
+//!   takes the room when it fits in the budget, or when nothing else is held, checking
+//!   again whenever the bytes held change, until the OCR deadline. The bytes of its own
+//!   body and its files in hand cannot come free while it waits, so when every byte held by
+//!   bodies read whole belongs to requests waiting for OCR room (no scan can give any
+//!   back), the oldest of them goes on past the budget, one at a time: once it holds its
+//!   room, its bytes are the ones that will come free.
+//! - **Past the budget.** So what is held passes the budget only by the body read alone
+//!   or on its turn (above), and by the one OCR waiter let past (its files and text, each
+//!   at most the decoding limit). Files a first pass found are in memory, uncounted, only
+//!   until it ends (first passes run under [`crate::admission`], each decoding at most the
+//!   decoding limit).
 //! - **OCR is best-effort.** OCR room is taken only when it fits (the exception above
 //!   needs every body read whole to be an OCR waiter's), so steady text traffic that keeps
 //!   the budget near full can hold a request's OCR until its deadline: its images and PDFs
@@ -141,6 +156,38 @@ impl Buffers {
         self.lock().held
     }
 
+    /// `n` bytes already in memory, held from now on as a body read whole, until the
+    /// reservation is dropped (or they are given back): what a request's first pass found
+    /// ([`crate::scan`]). Never waits.
+    pub(crate) fn hold(self: &Arc<Self>, n: usize) -> Reservation {
+        let mut st = self.lock();
+        self.held_whole(&mut st, n)
+    }
+
+    /// `n` bytes held as a body read whole, under the lock.
+    fn held_whole(self: &Arc<Self>, st: &mut State, n: usize) -> Reservation {
+        let id = st.next_id;
+        st.next_id += 1;
+        st.held += n;
+        st.read_whole += n;
+        Reservation {
+            buffers: self.clone(),
+            id,
+            held: n,
+            reading: false,
+        }
+    }
+
+    /// [`Buffers::hold`] when the `n` bytes fit in the budget (or nothing is held); None
+    /// otherwise, and nothing is held.
+    pub(crate) fn try_hold(self: &Arc<Self>, n: usize) -> Option<Reservation> {
+        let mut st = self.lock();
+        if st.held != 0 && st.held.saturating_add(n) > st.budget {
+            return None;
+        }
+        Some(self.held_whole(&mut st, n))
+    }
+
     /// Requests waiting for OCR room now.
     #[cfg(test)]
     pub(crate) fn ocr_waiting(&self) -> usize {
@@ -153,8 +200,8 @@ impl Buffers {
     /// the budget (or nothing else is held), checking again whenever the bytes held change,
     /// until `until` (None then).
     ///
-    /// `body` is the bytes of the request's own body, read whole, which cannot come free
-    /// while it waits. When every byte held by bodies read whole belongs to requests
+    /// `body` is the bytes the request holds, read whole, which cannot come free while it
+    /// waits: its own body's and what its first pass found ([`Buffers::hold`]). When every byte held by bodies read whole belongs to requests
     /// waiting for OCR room (so no scan can give any back), the oldest of them goes on past
     /// the budget: one at a time, as once it holds its room its bytes are the ones that
     /// will come free.
@@ -521,6 +568,29 @@ mod tests {
         other.take(MB).await;
         assert_eq!(b.held(), MB);
     }
+    /// A first pass's files are held when they fit (or nothing is held), else not at all;
+    /// once held, a newer body waits to be read as for any bytes held (final review I-1).
+    #[tokio::test]
+    async fn files_in_hand_are_held_when_they_fit() {
+        let b = Buffers::new(10 * MB);
+        let alone = b.try_hold(12 * MB).expect("nothing else held");
+        assert!(b.try_hold(MB).is_none(), "over the budget");
+        assert_eq!(b.held(), 12 * MB);
+        drop(alone);
+        let mut body = b.reader();
+        body.take(MB).await;
+        body.read_whole();
+        let mut files = b.try_hold(8 * MB).expect("fits");
+        assert!(b.try_hold(2 * MB).is_none(), "would pass the budget");
+        let mut newer = b.reader();
+        assert!(blocked(&mut newer, 2 * MB).await, "read past the files held");
+        files.give_back(8 * MB);
+        newer.take(2 * MB).await;
+        assert_eq!(b.held(), 3 * MB);
+        drop((files, newer, body));
+        assert_eq!(b.held(), 0);
+    }
+
     /// A request waiting for OCR room is not in the readers' queue: a newer body whose
     /// bytes fit is read at once (R-3.17).
     #[tokio::test(flavor = "multi_thread")]

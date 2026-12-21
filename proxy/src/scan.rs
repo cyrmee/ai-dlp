@@ -169,6 +169,9 @@ pub(crate) struct Scanner {
     vault: Vault,
     /// The images and PDFs of a request read before its scan (crate::ocr).
     ocr: crate::ocr::Ocr,
+    /// Bytes of images and PDFs that first passes found and that are still in memory
+    /// before or during their OCR (what the tests compare with what `scan-memory` holds).
+    files_live: AtomicUsize,
 }
 
 /// What an inspected request's event says that the scan knows (the head's part is
@@ -268,6 +271,55 @@ enum Found {
     Media(Vec<Vec<u8>>),
     /// The body is declined: the images and PDFs in its readable forms.
     Declined(Vec<lastresort::Blob>),
+}
+
+impl Found {
+    /// The files to read, a declined body's files with their forms (their bytes moved to
+    /// the first), and whether it was declined; None when there is nothing to read.
+    fn split(self) -> Option<(Vec<Vec<u8>>, Vec<lastresort::Blob>, bool)> {
+        match self {
+            Found::Nothing => None,
+            Found::Media(media) => Some((media, Vec::new(), false)),
+            Found::Declined(mut blobs) => {
+                let media = blobs
+                    .iter_mut()
+                    .map(|b| std::mem::take(&mut b.raw))
+                    .collect();
+                Some((media, blobs, true))
+            }
+        }
+    }
+}
+
+/// Files counted in [`Scanner::files_live`] while this lives.
+struct Live<'a>(&'a AtomicUsize, usize);
+
+impl<'a> Live<'a> {
+    fn new(count: &'a AtomicUsize, media: &[Vec<u8>]) -> Live<'a> {
+        let n = media.iter().map(Vec::len).sum();
+        count.fetch_add(n, Ordering::SeqCst);
+        Live(count, n)
+    }
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::SeqCst);
+    }
+}
+
+/// The bytes of a declined body's base64 forms of its files.
+fn forms_bytes(blobs: &[lastresort::Blob]) -> usize {
+    blobs.iter().flat_map(|b| &b.forms).map(Vec::len).sum()
+}
+
+/// The bytes a first pass leaves in memory: the files, and a declined body's forms.
+fn in_hand(media: &[Vec<u8>], blobs: &[lastresort::Blob]) -> usize {
+    media
+        .iter()
+        .map(Vec::len)
+        .sum::<usize>()
+        .saturating_add(forms_bytes(blobs))
 }
 
 /// The note that replaces a body 0.6.0 cannot decode when its readable bytes hold a secret.
@@ -500,6 +552,7 @@ impl Scanner {
             vault,
             inputs,
             ocr: crate::ocr::Ocr::new(config.ocr_tools.clone()),
+            files_live: AtomicUsize::new(0),
         }
     }
 
@@ -654,7 +707,7 @@ impl Scanner {
         // admission again after OCR, holding no thread, is not counted).
         let mut spent = Duration::ZERO;
         let (permit, ocr, room) = match self.ocr.available() {
-            false => (permit, Arc::new(OcrRead::default()), None),
+            false => (permit, Arc::new(OcrRead::default()), Vec::new()),
             true => match self.media_first(&req, permit, &mut spent).await {
                 Ok(done) => done,
                 Err(why) => return self.last_resort(req, why).await,
@@ -665,7 +718,8 @@ impl Scanner {
         let claim = Arc::new(AtomicBool::new(false));
         let (this, task_req, task_claim) = (self.clone(), req.clone(), claim.clone());
         let mut task = tokio::task::spawn_blocking(move || {
-            // The OCR text's room under `scan-memory` is held until the scan ends.
+            // The OCR text's room under `scan-memory`, and a declined body's forms, are
+            // held until the scan ends.
             let (_permit, _room) = (permit, room);
             this.inspect_blocking(&task_req, &task_claim, ocr)
         });
@@ -721,10 +775,15 @@ impl Scanner {
     /// request's deadline allows; then admission again, charged for the body and the OCR
     /// text, for the scan. With nothing to read, the first admission goes on to the scan.
     ///
-    /// What OCR holds is counted under `scan-memory` ([`crate::buffers`]): before the tools
-    /// run, the request takes room for the files found and for the most OCR text it may
-    /// get (the decoding limit), waiting for it within the OCR deadline; once read, it
-    /// keeps room for the text it got until its scan ends (the reservation returned).
+    /// What OCR holds is counted under `scan-memory` ([`crate::buffers`], "In hand"): the
+    /// files the first pass found (and a declined body's base64 forms of them) are held from
+    /// the moment it ends when they fit in the budget; the request then waits for room for
+    /// the most OCR text it may get (the decoding limit), within the OCR deadline. When
+    /// they do not fit, they are let go, and the request waits for room for them and the
+    /// text together, then finds them again (a second first pass): so no request holds
+    /// files the budget has no room for, and every body read before the budget was used
+    /// cannot add its files past it. Once read, the files are given back; the text it got
+    /// and the forms stay held until its scan ends (the reservations returned).
     /// `spent` gains the time admitted so far, and the OCR's. Err: the request's deadline
     /// passed, or the engine was declared hung, before the scan could start (the reason
     /// for the last resort).
@@ -738,74 +797,85 @@ impl Scanner {
         (
             crate::admission::Permit,
             Arc<OcrRead>,
-            Option<crate::buffers::Reservation>,
+            Vec<crate::buffers::Reservation>,
         ),
         Why,
     > {
-        let finished_before = self.gate.finished();
-        let began = std::time::Instant::now();
-        let (this, task_req) = (self.clone(), req.clone());
-        let mut task = tokio::task::spawn_blocking(move || {
-            let found = catch_unwind(AssertUnwindSafe(|| this.find_media(&task_req)))
-                .unwrap_or(Found::Nothing);
-            (permit, found)
-        });
-        let ended = tokio::select! {
-            ended = tokio::time::timeout(self.worker_timeout, &mut task) => ended.ok(),
-            () = self.gate.wait_hung() => None,
-        };
-        *spent += began.elapsed();
         let secs = self.worker_timeout.as_secs();
-        let (permit, found) = match ended {
-            Some(Ok(done)) => done,
-            // Cannot happen (caught above); the scan goes on without OCR.
-            Some(Err(_)) => (self.admit_again(req.raw.len()).await?, Found::Nothing),
-            None => {
-                let busy = !self.gate.hung() && self.gate.finished() > finished_before;
-                log::line(format_args!(
-                    "ai-dlp: {}: the Rust scan engine did not answer in {secs} s{}; this \
-                     request is redacted with the built-in rules",
-                    req.place,
-                    match busy {
-                        true => " while busy",
-                        false => "",
-                    }
-                ));
-                return Err(match busy {
-                    true => Why::busy(secs),
-                    false => Why::hung(secs),
-                });
-            }
+        let hung = || Why::hung(secs);
+        let (permit, found, took) = self.first_pass(req, permit, self.worker_timeout).await?;
+        *spent += took;
+        let Some((mut media, mut blobs, mut declined)) = found.split() else {
+            return Ok((permit, Arc::new(OcrRead::default()), Vec::new()));
         };
-        let (media, blobs, declined) = match found {
-            Found::Nothing => return Ok((permit, Arc::new(OcrRead::default()), None)),
-            Found::Media(media) => (media, Vec::new(), false),
-            Found::Declined(mut blobs) => {
-                let media = blobs
-                    .iter_mut()
-                    .map(|b| std::mem::take(&mut b.raw))
-                    .collect();
-                (media, blobs, true)
-            }
-        };
-        // Neither a thread nor admission is held while the tools run.
-        drop(permit);
+        let mut live = Live::new(&self.files_live, &media);
         let text_limit = decode_limit(self.inputs.limits().1);
         let deadline = self
             .ocr
             .deadline()
             .min(self.worker_timeout.saturating_sub(*spent));
         let began = std::time::Instant::now();
-        let media_bytes: usize = media.iter().map(Vec::len).sum();
-        let reserved = text_limit.saturating_add(media_bytes);
-        let hung = || Why::hung(secs);
-        // Apart from the body readers' queue: a request waiting for OCR room holds no body
-        // back (crate::buffers).
-        let room = tokio::select! {
-            room = self.buffers.room(reserved, req.held, deadline) => room,
-            () = self.gate.wait_hung() => return Err(hung()),
+        let in_hand = in_hand(&media, &blobs);
+        let mut held = Vec::new();
+        // Neither a thread nor admission is held while the request waits or the tools run.
+        let room = match self.buffers.try_hold(in_hand) {
+            Some(files) => {
+                drop(permit);
+                held.push(files);
+                // Apart from the body readers' queue: a request waiting for OCR room holds
+                // no body back (crate::buffers). Its files cannot come free meanwhile.
+                let stuck = req.held.saturating_add(in_hand);
+                tokio::select! {
+                    room = self.buffers.room(text_limit, stuck, deadline) => room,
+                    () = self.gate.wait_hung() => return Err(hung()),
+                }
+            }
+            None => {
+                drop((
+                    std::mem::take(&mut media),
+                    std::mem::take(&mut blobs),
+                    permit,
+                ));
+                drop(live);
+                live = Live::new(&self.files_live, &media);
+                let wanted = in_hand.saturating_add(text_limit);
+                let room = tokio::select! {
+                    room = self.buffers.room(wanted, req.held, deadline) => room,
+                    () = self.gate.wait_hung() => return Err(hung()),
+                };
+                match room {
+                    // No room came: the scan goes on without OCR (and a declined body's
+                    // files are found again by its scan, for the OCR text cached).
+                    None => {
+                        declined = false;
+                        None
+                    }
+                    Some(room) => {
+                        let permit = self.admit_again(req.raw.len()).await?;
+                        let left = self
+                            .worker_timeout
+                            .saturating_sub(*spent)
+                            .saturating_sub(began.elapsed());
+                        let (permit, found, _) = self.first_pass(req, permit, left).await?;
+                        let Some(again) = found.split() else {
+                            *spent += began.elapsed();
+                            return Ok((permit, Arc::new(OcrRead::default()), Vec::new()));
+                        };
+                        drop(permit);
+                        (media, blobs, declined) = again;
+                        live = Live::new(&self.files_live, &media);
+                        // The same body: the same files. Should they be more, the rest is
+                        // in memory already (at most the decoding limit).
+                        let more = self::in_hand(&media, &blobs).saturating_sub(in_hand);
+                        if more > 0 {
+                            held.push(self.buffers.hold(more));
+                        }
+                        Some(room)
+                    }
+                }
+            }
         };
-        let read = match room {
+        let read = match &room {
             Some(_) => {
                 let left = deadline.saturating_sub(began.elapsed());
                 tokio::select! {
@@ -822,12 +892,21 @@ impl Scanner {
                 crate::ocr::Read::stopped(deadline)
             }
         };
-        drop(media);
-        // The files are gone; the text stays until the scan ends.
-        let room = room.map(|mut room| {
-            room.give_back(reserved.saturating_sub(read.len()));
-            room
-        });
+        drop((media, live));
+        // The files are gone; the text, and a declined body's forms, stay until the scan
+        // ends.
+        held.extend(room);
+        let keep = forms_bytes(&blobs).saturating_add(read.len());
+        let mut extra = held
+            .iter()
+            .map(crate::buffers::Reservation::bytes)
+            .sum::<usize>()
+            .saturating_sub(keep);
+        for r in &mut held {
+            let n = extra.min(r.bytes());
+            r.give_back(n);
+            extra -= n;
+        }
         *spent += began.elapsed();
         let permit = self
             .admit_again(req.raw.len().saturating_add(read.len()))
@@ -838,8 +917,57 @@ impl Scanner {
                 handoff: Mutex::new(Some((read, blobs))),
                 declined,
             }),
-            room,
+            held,
         ))
+    }
+
+    /// One look for a request's images and PDFs ([`Scanner::find_media`]) under `permit`,
+    /// on a blocking thread, within `limit`: the permit back, what was found and how long it
+    /// took. Err: past `limit`, or the engine was declared hung (the reason for the last
+    /// resort, logged).
+    async fn first_pass(
+        self: &Arc<Self>,
+        req: &Inspected,
+        permit: crate::admission::Permit,
+        limit: Duration,
+    ) -> Result<(crate::admission::Permit, Found, Duration), Why> {
+        let finished_before = self.gate.finished();
+        let began = std::time::Instant::now();
+        let (this, task_req) = (self.clone(), req.clone());
+        let mut task = tokio::task::spawn_blocking(move || {
+            let found = catch_unwind(AssertUnwindSafe(|| this.find_media(&task_req)))
+                .unwrap_or(Found::Nothing);
+            (permit, found)
+        });
+        let ended = tokio::select! {
+            ended = tokio::time::timeout(limit, &mut task) => ended.ok(),
+            () = self.gate.wait_hung() => None,
+        };
+        let secs = self.worker_timeout.as_secs();
+        match ended {
+            Some(Ok((permit, found))) => Ok((permit, found, began.elapsed())),
+            // Cannot happen (caught above); the scan goes on without OCR.
+            Some(Err(_)) => {
+                let took = began.elapsed();
+                Ok((self.admit_again(req.raw.len()).await?, Found::Nothing, took))
+            }
+            None => {
+                let busy = !self.gate.hung() && self.gate.finished() > finished_before;
+                log::line(format_args!(
+                    "ai-dlp: {}: the Rust scan engine did not answer in {secs} s{}; this \
+                     request is redacted with the built-in rules",
+                    req.place,
+                    match busy {
+                        true => " while busy",
+                        false => "",
+                    }
+                ));
+                Err(match busy {
+                    true => Why::busy(secs),
+                    false => Why::hung(secs),
+                })
+            }
+        }
     }
 
     /// Admission for the scan after OCR, charged `len` bytes; Err when the engine was
@@ -2989,5 +3117,126 @@ mod tests {
         assert!(!events.contains("OCR stopped"), "{events}");
         assert_eq!(events.lines().count(), 5, "{events}");
         assert_eq!(scanner.buffers.held(), 0);
+    }
+
+    /// While a request waits for OCR room, the images and PDFs its first pass decoded (and
+    /// a declined body's files with their base64 forms) count under `scan-memory` (final
+    /// review I-1): no request holds files the budget has no room for. Small gzip bodies,
+    /// all read at once, that each decode to a large image (9 MiB; 3 MiB for a declined
+    /// body, whose files and forms together must stay under the decoding limit to be
+    /// kept), tesseract held until the test lets it go: once things settle, every file in
+    /// memory is counted, and what is held passes the budget by at most one request's
+    /// files and text (the OCR waiter let past it). Before, every request kept its file,
+    /// uncounted, while it waited: 16 × 9 MiB against 45 MB counted.
+    async fn media_in_hand_is_counted(declined: bool) {
+        use std::io::Write as _;
+        let name = format!("ocr-in-hand-{declined}");
+        let script = "d=\"$(dirname \"$0\")\"\ncat >/dev/null\necho started >> \"$d/started\"\n\
+                      while [ ! -e \"$d/go\" ]; do sleep 0.05; done\necho text";
+        let (scanner, dir) = scanner_with_ocr_deadline(
+            &name,
+            &[("tesseract", script)],
+            Duration::from_secs(120),
+            Duration::from_secs(120),
+            "scan-memory = 64m\nscan-workers = 2\n",
+        );
+        let image = if declined { 3 << 20 } else { 9 << 20 };
+        let (budget, limit) = (64 << 20, decode_limit(64 << 20));
+        let deep = format!("{}1{}", "[".repeat(600), "]".repeat(600));
+        let body = |n: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10".to_vec();
+            png.extend_from_slice(&std::process::id().to_be_bytes());
+            png.extend_from_slice(&n.to_be_bytes());
+            png.resize(image, 0);
+            let data = base64(&png);
+            let json = format!(
+                r#"{{"deep":{},"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}]}}]}}"#,
+                if declined { deep.as_str() } else { "1" }
+            );
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gz.write_all(json.as_bytes()).unwrap();
+            Inspected {
+                raw: Bytes::from(gz.finish().unwrap()),
+                content_encoding: Some(b"gzip".to_vec()),
+                ..request("", None, b"")
+            }
+        };
+        const N: u32 = 16;
+        let requests: Vec<_> = (0..N)
+            .map(|n| {
+                let (scanner, req) = (scanner.clone(), body(n));
+                tokio::spawn(async move {
+                    let mut held = scanner.buffers.reader();
+                    held.take(req.raw.len()).await;
+                    held.read_whole();
+                    let req = Inspected {
+                        held: held.bytes(),
+                        ..req
+                    };
+                    let outcome = scanner.inspect(req).await;
+                    drop(held);
+                    matches!(outcome, Outcome::Forward { .. })
+                })
+            })
+            .collect();
+        let started = || {
+            std::fs::read_to_string(dir.path().join("bin/started"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        // Until tesseract has started, and the files in memory, the requests waiting for
+        // room and the bytes held have not changed for 2 s.
+        let began = std::time::Instant::now();
+        let mut last = (0, 0, 0, 0);
+        let mut since = std::time::Instant::now();
+        loop {
+            let now = (
+                scanner.files_live.load(Ordering::SeqCst),
+                scanner.buffers.ocr_waiting(),
+                started(),
+                scanner.buffers.held(),
+            );
+            if now != last {
+                (last, since) = (now, std::time::Instant::now());
+            } else if now.2 > 0 && since.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "never settled: {now:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (files, waiting, _, held) = last;
+        assert!(files >= image, "no file in memory: {last:?}");
+        assert!(waiting > 0, "none waited for room: {last:?}");
+        assert!(
+            held >= files,
+            "{files} bytes of files in memory, {held} counted"
+        );
+        assert!(
+            held <= budget + 2 * limit,
+            "{held} bytes held, the budget {budget}"
+        );
+        std::fs::write(dir.path().join("bin/go"), "").unwrap();
+        for r in requests {
+            assert!(r.await.unwrap(), "not forwarded");
+        }
+        assert_eq!(scanner.buffers.held(), 0, "all given back");
+        assert_eq!(scanner.files_live.load(Ordering::SeqCst), 0);
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert_eq!(events.lines().count(), N as usize, "{events}");
+        assert!(!events.contains("OCR stopped"), "{events}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn media_in_hand_while_waiting_for_ocr_room_is_counted() {
+        media_in_hand_is_counted(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_bodys_files_and_forms_are_counted() {
+        media_in_hand_is_counted(true).await;
     }
 }
