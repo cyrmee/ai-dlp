@@ -248,13 +248,12 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_destination_is_an_error() {
-        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
+        // Refused for sure: a port just closed on 127.0.0.1 may be another test's by now.
+        let dead = crate::test_support::dead_addr();
         let (_app, mut proxy_side) = tokio::io::duplex(64);
         let dest = Destination {
-            host: "127.0.0.1".into(),
-            port,
+            host: dead.ip().to_string(),
+            port: dead.port(),
         };
         assert!(matches!(
             splice(&mut proxy_side, b"", &dest, &[]).await,

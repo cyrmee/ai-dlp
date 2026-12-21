@@ -320,14 +320,19 @@ fn aws_key() -> String {
         .unwrap()
         .as_nanos() as u64
         | 1;
-    let mut key = ["AK", "IA"].concat();
-    for _ in 0..16 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        key.push(BASE32[(x % 32) as usize] as char);
+    loop {
+        let mut key = ["AK", "IA"].concat();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            key.push(BASE32[(x % 32) as usize] as char);
+        }
+        // One the rules find (gitleaks' entropy floor).
+        if common::findable_key(&key) {
+            return key;
+        }
     }
-    key
 }
 
 #[test]

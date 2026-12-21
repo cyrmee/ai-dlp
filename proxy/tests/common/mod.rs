@@ -74,6 +74,39 @@ pub fn loopback_listener() -> (std::net::TcpListener, std::net::SocketAddr) {
     (listener, addr)
 }
 
+/// An address nothing listens on, so a connection to it is refused: a port the system had
+/// free on 127.201.Y.Z, a loopback address of this process's own (Y.Z from its id). No
+/// other test (nor another copy of the suite) listens there, so the port stays closed;
+/// a port just closed on 127.0.0.1 can be taken by another test's listener meanwhile.
+pub fn dead_addr() -> std::net::SocketAddr {
+    let pid = std::process::id();
+    let ip = std::net::Ipv4Addr::new(127, 201, (pid >> 8) as u8, pid as u8);
+    std::net::TcpListener::bind((ip, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// Whether a made-up key is one the rules find: gitleaks reports an access key only when
+/// its Shannon entropy is over 3 bits per character, which about 1 in 5,000 keys of 20
+/// random base32 characters is not (they would leave unredacted, as they should). A margin
+/// keeps the test keys well clear of it.
+pub fn findable_key(key: &str) -> bool {
+    let mut counts = std::collections::HashMap::new();
+    for c in key.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = key.chars().count() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&k| {
+            let p = k as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.5
+}
+
 impl AsRef<Path> for Scratch {
     fn as_ref(&self) -> &Path {
         self.0.path()

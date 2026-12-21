@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The tests that read the process-wide connection count run one at a time.
+/// The tests that run a proxy in this process run one at a time: the connection count
+/// (`proxy::stats::open_connections`) is process-wide, so another test's connections would
+/// show in the cap test's.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -435,6 +437,7 @@ fn connection_cap_holds_and_frees() {
 #[test]
 #[allow(clippy::needless_update)] // the test-harness field
 fn the_containers_option_does_not_change_the_listeners() {
+    let _serial = serial();
     let packaged = Listeners::packaged_default();
     assert_eq!(
         packaged.transparent,

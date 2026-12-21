@@ -594,20 +594,25 @@ async fn relayed_event_streams_are_streamed() {
 fn aws_key() -> String {
     static N: AtomicUsize = AtomicUsize::new(0);
     const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-        ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
-        ^ u64::from(std::process::id());
-    let mut key = ["AK", "IA"].concat();
-    for _ in 0..16 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        key.push(BASE32[(x % 32) as usize] as char);
+    loop {
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
+            ^ u64::from(std::process::id());
+        let mut key = ["AK", "IA"].concat();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            key.push(BASE32[(x % 32) as usize] as char);
+        }
+        // One the rules find (gitleaks' entropy floor), so a key that leaves is a bug.
+        if common::findable_key(&key) {
+            return key;
+        }
     }
-    key
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -1016,10 +1021,8 @@ async fn uncovered_relay_domain_is_passed_through() {
 #[tokio::test(flavor = "multi_thread")]
 async fn dead_upstream_gets_502_and_the_proxy_survives() {
     let w = world();
-    let dead = {
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        l.local_addr().unwrap()
-    };
+    // Refused for sure: a port just closed on 127.0.0.1 may be another test's by now.
+    let dead = common::dead_addr();
     let started = Instant::now();
     let got = send(
         w.proxy,

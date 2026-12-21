@@ -520,20 +520,25 @@ async fn next(tls: &mut Tls) -> Wire {
 fn aws_key() -> String {
     static N: AtomicUsize = AtomicUsize::new(0);
     const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64
-        ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
-        ^ u64::from(std::process::id());
-    let mut key = ["AK", "IA"].concat();
-    for _ in 0..16 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        key.push(BASE32[(x % 32) as usize] as char);
+    loop {
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            ^ ((N.fetch_add(1, Ordering::SeqCst) as u64) << 48)
+            ^ u64::from(std::process::id());
+        let mut key = ["AK", "IA"].concat();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            key.push(BASE32[(x % 32) as usize] as char);
+        }
+        // One the rules find (gitleaks' entropy floor), so a key that leaves is a bug.
+        if common::findable_key(&key) {
+            return key;
+        }
     }
-    key
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
