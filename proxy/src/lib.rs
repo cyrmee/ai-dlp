@@ -53,7 +53,7 @@ mod test_support;
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
 
-use ca::Ca;
+use ca::CaWatch;
 use domains::DomainList;
 use rustls::crypto::CryptoProvider;
 use std::fmt;
@@ -71,9 +71,10 @@ pub(crate) struct Shared {
     pub addresses: addresses::Addresses,
     /// The addresses the listeners are bound at: a destination among them is refused.
     pub own_listeners: Vec<std::net::SocketAddr>,
-    /// The CA leaves are made with; None when it cannot be read (listed and relayed
-    /// connections are then closed, never passed through).
-    pub ca: Option<Arc<Ca>>,
+    /// The CA leaves are made with and what it covers, read again when its files change
+    /// (None inside when it cannot be read: listed and relayed connections are then
+    /// closed, never passed through).
+    pub ca: Arc<CaWatch>,
     pub provider: Arc<CryptoProvider>,
     pub upstream: Upstream,
     /// The scan engine and its inputs.
@@ -170,15 +171,11 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     #[cfg(feature = "test-harness")]
     own_listeners.extend(connect.iter().map(|(_, local)| *local));
     let provider = ca::provider();
-    let ca = match Ca::load(&config.confdir, provider.clone()) {
-        Ok(ca) => Some(Arc::new(ca)),
-        Err(e) => {
-            log::line(format_args!(
-                "ai-dlp: no CA: {e}; listed and relayed domains are closed, not inspected"
-            ));
-            None
-        }
-    };
+    let ca = Arc::new(CaWatch::new(
+        &config.confdir,
+        config.ca_file.clone(),
+        provider.clone(),
+    ));
     #[allow(unused_mut)]
     let mut extra_roots = Vec::new();
     #[cfg(feature = "test-harness")]
@@ -187,10 +184,9 @@ pub async fn run(config: Config, listeners: Listeners) -> Result<(), RunError> {
     }
     let upstream = Upstream::new(provider.clone(), extra_roots, own_listeners.clone())
         .map_err(|e| RunError::UpstreamTls(e.to_string()))?;
-    let permitted = ca.as_ref().and_then(|ca| ca.permitted()).map(<[_]>::to_vec);
     let scanner = Arc::new(scan::Scanner::new(&config, &provider));
     let shared = Arc::new(Shared {
-        domains: Arc::new(DomainList::new(config.domains_file.clone(), permitted)),
+        domains: Arc::new(DomainList::new(config.domains_file.clone(), ca.clone())),
         addresses: addresses::Addresses::new(),
         own_listeners,
         ca,

@@ -407,3 +407,44 @@ fn connection_cap_holds_and_frees() {
     drop(idle);
     wait_for_open(0, Duration::from_secs(10));
 }
+
+/// `containers = on|off` (options.conf, or a team policy's) changes only the firewall
+/// (linux/firewall-up loads ai-dlp-containers.nft for it): the proxy listens on its container
+/// listener whatever the option says, because the unit's guard table (ai-dlp-guard.nft)
+/// already admits only redirected connections there. The packaged listeners are both, and
+/// the proxy binds every listener it is given, with the option off or on.
+#[test]
+#[allow(clippy::needless_update)] // the test-harness field
+fn the_containers_option_does_not_change_the_listeners() {
+    let packaged = Listeners::packaged_default();
+    assert_eq!(
+        packaged.transparent,
+        [proxy::listen::HOST_LISTEN, proxy::listen::CONTAINERS_LISTEN]
+    );
+    assert_eq!(proxy::listen::CONTAINERS_LISTEN.port(), 18444);
+    let mut folders = Vec::new();
+    for (local, policy) in [
+        ("containers = off\n", None),
+        ("containers = on\n", None),
+        ("", Some("containers = off\n")),
+        ("containers = on\n", Some("containers = off\n")),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("options.conf"), local).unwrap();
+        if let Some(policy) = policy {
+            std::fs::create_dir(dir.path().join("policy")).unwrap();
+            std::fs::write(dir.path().join("policy/options.conf"), policy).unwrap();
+        }
+        let (host, containers) = (free_addr(), free_addr());
+        let config = config(dir.path(), None);
+        start(
+            config,
+            Listeners {
+                transparent: vec![host, containers],
+                ..Listeners::default()
+            },
+            &[host, containers],
+        );
+        folders.push(dir);
+    }
+}

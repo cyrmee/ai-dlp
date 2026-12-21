@@ -67,6 +67,11 @@ impl TestCa {
         TestCa { key, cert, params }
     }
 
+    /// What `mitmproxy-ca.pem` holds: the key, then the certificate.
+    fn pem_with_key(&self) -> String {
+        format!("{}{}", self.key.serialize_pem(), self.cert.pem())
+    }
+
     fn der(&self) -> CertificateDer<'static> {
         self.cert.der().clone()
     }
@@ -274,17 +279,20 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, PathBuf) {
     .iter()
     .collect();
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("mitmproxy-ca.pem"),
-        format!("{}{}", ca.key.serialize_pem(), ca.cert.pem()),
-    )
-    .unwrap();
+    let addr = start_proxy_in(&dir, Some(ca), upstream_ca);
+    (addr, dir)
+}
+
+/// [`start_proxy`] in `dir`, with `ca` as the signing CA (None: no CA file yet).
+fn start_proxy_in(dir: &std::path::Path, ca: Option<&TestCa>, upstream_ca: &TestCa) -> SocketAddr {
+    if let Some(ca) = ca {
+        std::fs::write(dir.join("mitmproxy-ca.pem"), ca.pem_with_key()).unwrap();
+    }
     let upstream_ca_file = dir.join("upstream-ca.pem");
     std::fs::write(&upstream_ca_file, upstream_ca.cert.pem()).unwrap();
     std::fs::write(dir.join("domains.txt"), DOMAINS_TXT).unwrap();
-    let vars = common::vars(&dir, &[]);
-    let events_dir = dir.clone();
-    let mut config = Config::from_vars(dir, vars).unwrap();
+    let vars = common::vars(dir, &[]);
+    let mut config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
     let addr = {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -313,7 +321,7 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa) -> (SocketAddr, PathBuf) {
         assert!(Instant::now() < until, "the proxy did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    (addr, events_dir)
+    addr
 }
 
 /// What the client got.
@@ -1773,4 +1781,205 @@ async fn a_bad_host_on_a_relay_connection_is_refused_without_an_event() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(w.events().is_empty(), "{:?}", w.events());
     assert!(w.upstream.requests().is_empty());
+}
+
+// ---- live reload of the CA and of the CA's coverage (phase 3, Task 8) ----
+
+const RELOADED_CN: &str = "ai-dlp reloaded test CA";
+
+/// A proxy in a scratch folder (removed when this drops) whose CA files the test rewrites.
+struct Reload {
+    dir: tempfile::TempDir,
+    proxy: SocketAddr,
+    upstream: Upstream,
+    upstream_ca: TestCa,
+}
+
+impl Reload {
+    /// `ca`: the signing CA the proxy starts with, also written as AI_DLP_CA (None: none yet).
+    fn start(ca: Option<&TestCa>) -> Reload {
+        let dir = tempfile::TempDir::new().unwrap();
+        let upstream_ca = TestCa::new(UPSTREAM_CN, &[]);
+        let upstream = Upstream::start(&upstream_ca);
+        if let Some(ca) = ca {
+            std::fs::write(dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
+        }
+        let proxy = start_proxy_in(dir.path(), ca, &upstream_ca);
+        Reload {
+            dir,
+            proxy,
+            upstream,
+            upstream_ca,
+        }
+    }
+
+    /// The signing CA file (key and certificate), as the installer writes it.
+    fn write_key(&self, ca: &TestCa) {
+        std::fs::write(self.dir.path().join("mitmproxy-ca.pem"), ca.pem_with_key()).unwrap();
+    }
+
+    /// The certificate the system trusts (AI_DLP_CA).
+    fn write_cert(&self, ca: &TestCa) {
+        std::fs::write(self.dir.path().join("ca.pem"), ca.cert.pem()).unwrap();
+    }
+
+    fn write_domains(&self, text: &str) {
+        std::fs::write(self.dir.path().join("domains.txt"), text).unwrap();
+    }
+
+    /// One request to `host`, trusting `roots`.
+    async fn get(&self, host: &str, roots: &[CertificateDer<'static>]) -> Result<Got, String> {
+        send(
+            self.proxy,
+            self.upstream.addr,
+            host,
+            roots,
+            false,
+            host,
+            "/json",
+            b"{}",
+        )
+        .await
+    }
+
+    /// Requests to `host` trusting `roots` until one is answered by a certificate issued by
+    /// `cn` (up to 10 s).
+    async fn until_issued_by(&self, host: &str, roots: &[CertificateDer<'static>], cn: &str) {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut last = String::new();
+        while Instant::now() < end {
+            match self.get(host, roots).await {
+                Ok(got) if got.issuer_cn == cn => return,
+                other => last = format!("{other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{host} never got a certificate from {cn}; last: {last}");
+    }
+}
+
+/// A CA swapped while the proxy runs: connections made after it use the new CA, and one
+/// already intercepted finishes on the CA it started with (an event stream that spans the
+/// swap arrives whole).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_ca_serves_new_connections_and_lets_open_ones_finish() {
+    let old = TestCa::new(CA_CN, &CA_DOMAINS);
+    let new = TestCa::new(RELOADED_CN, &CA_DOMAINS);
+    let w = Reload::start(Some(&old));
+    let streaming = {
+        let (proxy, to, roots) = (w.proxy, w.upstream.addr, [old.der()]);
+        tokio::spawn(async move {
+            send(
+                proxy,
+                to,
+                "relay.test",
+                &roots,
+                false,
+                "relay.test",
+                "/sse",
+                b"{}",
+            )
+            .await
+        })
+    };
+    // Past the handshake and the first event, then the swap, as the installer does it.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    w.write_key(&new);
+    w.write_cert(&new);
+    w.until_issued_by("relay.test", &[new.der()], RELOADED_CN)
+        .await;
+    assert!(
+        w.get("relay.test", &[old.der()]).await.is_err(),
+        "the old CA no longer serves new connections"
+    );
+    let done = streaming.await.unwrap().unwrap();
+    assert_eq!(done.issuer_cn, CA_CN, "the open connection kept its CA");
+    let all: Vec<u8> = (0..SSE_EVENTS).flat_map(sse_event).collect();
+    assert_eq!(done.body, all, "and finished");
+}
+
+/// A listed domain the CA did not cover is inspected, without a restart, once it is added to
+/// domains.txt and to the CA, in separate writes and in any order; until both files agree it
+/// is passed through (never served a certificate the system's CA may refuse).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_added_to_domains_txt_and_the_ca_in_separate_writes_is_inspected() {
+    let old = TestCa::new(CA_CN, &CA_DOMAINS);
+    let wider: Vec<&str> = CA_DOMAINS.iter().copied().chain(["other.test"]).collect();
+    let new = TestCa::new(RELOADED_CN, &wider);
+    let w = Reload::start(Some(&old));
+    let upstream_only = [w.upstream_ca.der()];
+    let passed_through = |got: Result<Got, String>| {
+        let got = got.expect("passed through");
+        assert_eq!(got.issuer_cn, UPSTREAM_CN, "the upstream's own certificate");
+    };
+    // other.test is relayed in domains.txt but not covered: passed through.
+    passed_through(w.get("other.test", &upstream_only).await);
+    // The signing CA first: the certificate the system trusts does not cover it yet.
+    w.write_key(&new);
+    passed_through(w.get("other.test", &upstream_only).await);
+    w.write_cert(&new);
+    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
+        .await;
+
+    // The same with the name added to domains.txt after the CA is renewed, then removed.
+    w.write_domains("anthropic.com\nrelay relay.test\n");
+    passed_through(w.get("other.test", &upstream_only).await);
+    w.write_domains("anthropic.com\nrelay relay.test\nrelay other.test\n");
+    w.until_issued_by("other.test", &[new.der()], RELOADED_CN)
+        .await;
+    // Back to the old CA, the certificate file first: not inspected again.
+    w.write_cert(&old);
+    passed_through(w.get("other.test", &upstream_only).await);
+}
+
+/// While a CA is replaced (each file in two writes, one of them truncated first), a covered
+/// listed host is never passed through: every answer is from one of the two CAs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_host_is_never_passed_through_during_a_ca_swap() {
+    let a = TestCa::new(CA_CN, &CA_DOMAINS);
+    let b = TestCa::new(RELOADED_CN, &CA_DOMAINS);
+    let w = Reload::start(Some(&a));
+    let roots = [a.der(), b.der(), w.upstream_ca.der()];
+    let swapping = {
+        let (dir, a_pem, b_pem) = (
+            w.dir.path().to_path_buf(),
+            [a.pem_with_key(), a.cert.pem()],
+            [b.pem_with_key(), b.cert.pem()],
+        );
+        std::thread::spawn(move || {
+            for round in 0..20 {
+                let [key, cert] = if round % 2 == 0 { &b_pem } else { &a_pem };
+                std::fs::write(dir.join("mitmproxy-ca.pem"), key).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                std::fs::write(dir.join("ca.pem"), cert).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        })
+    };
+    let (mut served, mut seen) = (0, std::collections::HashSet::new());
+    while !swapping.is_finished() {
+        if let Ok(got) = w.get("anthropic.com", &roots).await {
+            assert_ne!(got.issuer_cn, UPSTREAM_CN, "a listed host passed through");
+            seen.insert(got.issuer_cn);
+            served += 1;
+        }
+    }
+    swapping.join().unwrap();
+    assert!(served > 5, "served {served}");
+    assert_eq!(seen.len(), 2, "both CAs served during the swaps: {seen:?}");
+}
+
+/// No CA at start: listed and relayed connections are closed, never passed through; the CA
+/// is used as soon as it exists, without a restart. Unlisted names are passed through all along.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_that_appears_later_is_used_and_until_then_listed_hosts_are_closed() {
+    let ca = TestCa::new(CA_CN, &CA_DOMAINS);
+    let w = Reload::start(None);
+    let roots = [ca.der(), w.upstream_ca.der()];
+    for host in ["anthropic.com", "relay.test"] {
+        assert!(w.get(host, &roots).await.is_err(), "{host}: closed");
+    }
+    w.write_key(&ca);
+    w.write_cert(&ca);
+    w.until_issued_by("anthropic.com", &[ca.der()], CA_CN).await;
 }

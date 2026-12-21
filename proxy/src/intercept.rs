@@ -49,7 +49,7 @@ pub(crate) async fn intercept<C>(
     let no_sni = sni.is_none();
     let hello_sni = sni.clone();
     let name = sni.unwrap_or_else(|| dest.host.clone());
-    let Some(ca) = shared.ca.clone() else {
+    let Some(ca) = shared.ca.current().await.ca.clone() else {
         log::line(format_args!(
             "ai-dlp: closing a connection to {name} ({dest}): there is no CA to intercept it with"
         ));

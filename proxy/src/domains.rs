@@ -7,6 +7,7 @@
 //! the others are logged as `NOT inspecting ...` and passed through, so a client is never
 //! served a certificate it must refuse.
 
+use crate::ca::{CaSnap, CaWatch};
 use crate::inputs::{FileStamp, settled, stamp};
 use crate::log;
 use crate::pytext::{py_splitlines_str, py_strip};
@@ -40,7 +41,12 @@ impl Lists {
     /// Keeps only the domains `permitted` covers (all of them when it is None), as 0.6.0's
     /// `DomainList.current` does with `ca_permitted_names`; the rest go to `uncovered`.
     pub fn restricted(self, permitted: Option<&[String]>) -> Lists {
-        let covered = |d: &String| crate::ca::covered(d, permitted);
+        self.restricted_by(|d| crate::ca::covered(d, permitted))
+    }
+
+    /// [`Lists::restricted`] for a CA as the proxy holds it ([`CaSnap::covers`]).
+    pub fn restricted_by(self, covers: impl Fn(&str) -> bool) -> Lists {
+        let covered = |d: &String| covers(d);
         let uncovered = self
             .inspect
             .iter()
@@ -128,35 +134,36 @@ pub fn valid_domain(entry: &str) -> bool {
 /// a read of the file runs on a blocking thread, one at a time.
 pub struct DomainList {
     path: PathBuf,
-    /// The CA's permitted names (`Ca::permitted`); None: no constraint, or no CA.
-    permitted: Option<Vec<String>>,
+    /// The CA and what it covers; the lists are read again when it is replaced.
+    ca: Arc<CaWatch>,
     state: Mutex<Loaded>,
     /// Held while the file is read, so one read serves the calls that wait for it.
     reading: tokio::sync::Mutex<()>,
 }
 
 struct Loaded {
-    /// The stamp the lists were read at (None inside: the file was missing) and whether
-    /// that read may be kept; None: never read.
-    read: Option<(Option<FileStamp>, bool)>,
+    /// The stamp the lists were read at (None inside: the file was missing), the CA
+    /// generation they were restricted by, and whether that read may be kept; None: never
+    /// read.
+    read: Option<(Option<FileStamp>, u64, bool)>,
     lists: Arc<Lists>,
 }
 
 impl Loaded {
-    /// The lists, if they were read at `stamp` and may be kept.
-    fn hit(&self, stamp: &Option<FileStamp>) -> Option<Arc<Lists>> {
+    /// The lists, if they were read at `stamp`, under CA `generation`, and may be kept.
+    fn hit(&self, stamp: &Option<FileStamp>, generation: u64) -> Option<Arc<Lists>> {
         match &self.read {
-            Some((read, true)) if read == stamp => Some(self.lists.clone()),
+            Some((read, g, true)) if read == stamp && *g == generation => Some(self.lists.clone()),
             _ => None,
         }
     }
 }
 
 impl DomainList {
-    pub fn new(path: PathBuf, permitted: Option<Vec<String>>) -> DomainList {
+    pub fn new(path: PathBuf, ca: Arc<CaWatch>) -> DomainList {
         DomainList {
             path,
-            permitted,
+            ca,
             state: Mutex::new(Loaded {
                 read: None,
                 lists: Arc::new(Lists::defaults()),
@@ -176,24 +183,27 @@ impl DomainList {
     /// The current lists, read again first if the file changed. If it cannot be read, the
     /// previous lists stay (logged), and the next call tries again.
     pub async fn current(self: &Arc<Self>) -> Arc<Lists> {
-        if let Some(lists) = self.lock().hit(&stamp(&self.path)) {
+        let snap = self.ca.current().await;
+        if let Some(lists) = self.lock().hit(&stamp(&self.path), snap.generation) {
             return lists;
         }
         let _reading = self.reading.lock().await;
-        // Read by the call this one waited for?
+        // Read by the call this one waited for? The CA is asked again: the lists are never
+        // restricted by one older than the one a connection that follows would sign with.
+        let snap = self.ca.current().await;
         let now = stamp(&self.path);
-        if let Some(lists) = self.lock().hit(&now) {
+        if let Some(lists) = self.lock().hit(&now, snap.generation) {
             return lists;
         }
         let this = self.clone();
-        match tokio::task::spawn_blocking(move || this.read(now)).await {
+        match tokio::task::spawn_blocking(move || this.read(now, &snap)).await {
             Ok(lists) => lists,
             Err(_) => self.lock().lists.clone(),
         }
     }
 
-    /// Reads the file (blocking), as of `stamp`.
-    fn read(&self, stamp: Option<FileStamp>) -> Arc<Lists> {
+    /// Reads the file (blocking), as of `stamp`, restricted by the CA `snap`.
+    fn read(&self, stamp: Option<FileStamp>, snap: &CaSnap) -> Arc<Lists> {
         let lists = match stamp {
             None => Lists::defaults(),
             Some(_) => match std::fs::read(&self.path) {
@@ -215,13 +225,16 @@ impl DomainList {
                 }
             },
         };
-        let lists = lists.restricted(self.permitted.as_deref());
+        let lists = lists.restricted_by(|d| snap.covers(d));
         let mut state = self.lock();
         // A file read again only because it changed recently, and found the same, is not
         // logged again.
-        let same =
-            state.read.as_ref().is_some_and(|(read, _)| *read == stamp) && *state.lists == lists;
-        state.read = Some((stamp, settled(&stamp)));
+        let same = state
+            .read
+            .as_ref()
+            .is_some_and(|(read, _, _)| *read == stamp)
+            && *state.lists == lists;
+        state.read = Some((stamp, snap.generation, settled(&stamp)));
         if !same {
             state.lists = Arc::new(lists);
             log::line(format_args!(
@@ -282,6 +295,28 @@ mod tests {
                 "d.example.com"
             ])
         );
+    }
+
+    /// A team policy's domains are a managed block of comment-delimited lines in domains.txt
+    /// (core/aidlp_team.py, BLOCK_START and BLOCK_END): the proxy reads them as any others.
+    #[test]
+    fn a_team_policys_managed_block_is_read_as_domains() {
+        let text = "anthropic.com\nrelay relay.test\n\n\
+            # --- team policy: managed by `ai-dlp team`, changes here are replaced ---\n\
+            ai.example.org\nmodels.example.net\n\
+            # --- end of team policy ---\n";
+        let (lists, warned) = parse(text);
+        assert_eq!(
+            lists.inspect,
+            list(&["anthropic.com", "ai.example.org", "models.example.net"])
+        );
+        assert_eq!(lists.relay, list(&["relay.test"]));
+        assert!(warned.is_empty(), "{warned:?}");
+        // Covered only once the CA is renewed for them, like any other listed domain.
+        let permitted = list(&["anthropic.com", "relay.test"]);
+        let lists = Lists::parse(text, |_| {}).restricted(Some(&permitted));
+        assert_eq!(lists.inspect, ["anthropic.com"]);
+        assert_eq!(lists.uncovered, ["ai.example.org", "models.example.net"]);
     }
 
     #[test]
@@ -412,7 +447,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domains.txt");
         let _ = std::fs::remove_file(&path);
-        let list = Arc::new(DomainList::new(path.clone(), None));
+        let list = Arc::new(DomainList::new(path.clone(), Arc::new(CaWatch::none())));
         assert_eq!(*list.current().await, Lists::defaults());
 
         std::fs::write(&path, "example.org\nrelay relay.test\n").unwrap();
@@ -463,7 +498,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aidlp-proxy-tick-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("domains.txt");
-        let list = Arc::new(DomainList::new(path.clone(), None));
+        let list = Arc::new(DomainList::new(path.clone(), Arc::new(CaWatch::none())));
         // Settled: the tick is well in the past.
         let tick = SystemTime::now() - std::time::Duration::from_secs(10);
         std::fs::write(&path, "").unwrap();

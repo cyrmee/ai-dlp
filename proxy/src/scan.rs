@@ -2313,6 +2313,150 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // ---- Team-policy effects (phase 3, Task 8). 0.6.0's policy folder (AI_DLP_POLICY_DIR,
+    // written by `ai-dlp team`) has four effects on the proxy: options.conf wins over the
+    // local one, allow-values.txt joins the allowed values, rules.toml joins the gitleaks
+    // rules, and its domains live in domains.txt's managed block (no folder file). Each is
+    // read again when its file changes, is gone with the file, and needs no restart.
+
+    /// A scanner over `dir`'s files (`policy/` is its team policy).
+    fn scanner_over(dir: &std::path::Path) -> Arc<Scanner> {
+        let vars = crate::test_support::vars(dir, &[]);
+        let config = crate::Config::from_vars(dir.to_path_buf(), vars).unwrap();
+        Arc::new(Scanner::new(&config, &crate::ca::provider()))
+    }
+
+    fn policy_file(dir: &std::path::Path, name: &str, text: &str) {
+        std::fs::create_dir_all(dir.join("policy")).unwrap();
+        std::fs::write(dir.join("policy").join(name), text).unwrap();
+    }
+
+    fn drop_policy_file(dir: &std::path::Path, name: &str) {
+        std::fs::remove_file(dir.join("policy").join(name)).unwrap();
+    }
+
+    /// A team policy's options.conf wins over the local one, key by key, live: a personal-data
+    /// rule the local file leaves on is off while the policy says so, and on again when the
+    /// policy file goes; `reveal = off` from a policy beats a local `reveal = on`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_policys_options_win_over_the_local_ones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path();
+        std::fs::write(dir.join("options.conf"), "pii-email = on\nreveal = on\n").unwrap();
+        let scanner = scanner_over(dir);
+        let email = format!("dawit.tesfaye{}@abebemail.com", std::process::id());
+        let text = format!("write to {email} please");
+        assert!(
+            !sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&email)
+        );
+        assert!(scanner.option_on("reveal"));
+
+        policy_file(
+            dir,
+            "options.conf",
+            "# From the team policy\npii-email = off\nreveal = off\n",
+        );
+        assert!(
+            sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&email)
+        );
+        assert!(!scanner.option_on("reveal"));
+
+        // A key the policy does not set stays the local one's.
+        policy_file(dir, "options.conf", "reveal = off\n");
+        assert!(
+            !sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&email)
+        );
+        assert!(!scanner.option_on("reveal"));
+
+        drop_policy_file(dir, "options.conf");
+        assert!(
+            !sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&email)
+        );
+        assert!(scanner.option_on("reveal"));
+    }
+
+    /// A team policy's allow-values.txt lists plain values that are never redacted (each
+    /// line's keyed fingerprint joins allow.txt's), live, and only while the file is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_policys_allow_values_are_not_redacted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path();
+        let scanner = scanner_over(dir);
+        let email = format!("selam.bekele{}@abebemail.com", std::process::id());
+        let other = format!("liya.hailu{}@abebemail.com", std::process::id());
+        let text = format!("write to {email} or {other} please");
+        let got = sent(&scanner, request(&text, None, b"")).await;
+        assert!(!got.contains(&email) && !got.contains(&other));
+
+        policy_file(dir, "allow-values.txt", &format!("{email}\n\n"));
+        let got = sent(&scanner, request(&text, None, b"")).await;
+        assert!(got.contains(&email), "the policy's value is allowed");
+        assert!(!got.contains(&other), "and only it");
+
+        drop_policy_file(dir, "allow-values.txt");
+        let got = sent(&scanner, request(&text, None, b"")).await;
+        assert!(
+            !got.contains(&email),
+            "redacted again once the file is gone"
+        );
+    }
+
+    /// A team policy's rules.toml adds gitleaks rules to gitleaks.toml (combined into the
+    /// state folder's gitleaks-effective.toml), live, and only while the file is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_policys_gitleaks_rules_are_added() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path();
+        let vars = crate::test_support::vars(dir, &[]);
+        let config = crate::Config::from_vars(dir.to_path_buf(), vars).unwrap();
+        if !std::path::Path::new(&config.gitleaks_cmd).is_file() {
+            eprintln!("skipped: no gitleaks command");
+            return;
+        }
+        let scanner = Arc::new(Scanner::new(&config, &crate::ca::provider()));
+        std::fs::write(dir.join("gitleaks.toml"), "title = \"rules\"\n").unwrap();
+        let token = format!(
+            "TEAMTOK-{:012X}",
+            u64::from(std::process::id()) << 20 | 0xABC
+        );
+        let text = format!("our token {token} here");
+        assert!(
+            sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&token)
+        );
+
+        policy_file(
+            dir,
+            "rules.toml",
+            "[[rules]]\nid = \"team-token\"\ndescription = \"team token\"\nregex = \'\'\'TEAMTOK-[A-Z0-9]{12}\'\'\'\n",
+        );
+        let got = sent(&scanner, request(&text, None, b"")).await;
+        assert!(!got.contains(&token), "the team's rule redacts it: {got}");
+        assert!(dir.join("gitleaks-effective.toml").is_file());
+
+        // Without the file the rule is gone (a value it found stays learned, as 0.6.0's).
+        drop_policy_file(dir, "rules.toml");
+        let later = format!(
+            "TEAMTOK-{:012X}",
+            u64::from(std::process::id()) << 20 | 0xDEF
+        );
+        let text = format!("another token {later} here");
+        assert!(
+            sent(&scanner, request(&text, None, b""))
+                .await
+                .contains(&later)
+        );
+    }
+
     /// A learned value whose rule is a personal-data rule options.conf turns off is not
     /// redacted while it is off, and again once it is back on (it stays learned).
     #[tokio::test(flavor = "multi_thread")]

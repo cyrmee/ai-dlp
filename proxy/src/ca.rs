@@ -16,6 +16,8 @@
 //! Leaves are cached in a bounded LRU ([`LEAF_CACHE`] entries), and made again after
 //! [`REISSUE_AFTER`], well before they expire.
 
+use crate::inputs::{FileStamp, settled, stamp};
+use crate::log;
 use crate::lru::Lru;
 use rcgen::PublicKeyData;
 use rustls::crypto::CryptoProvider;
@@ -261,6 +263,245 @@ fn permitted_names(cert: &x509_parser::certificate::X509Certificate<'_>) -> Opti
         })
         .collect();
     Some(names)
+}
+
+/// The most a CA file may be: a CA certificate with its key is a few KiB.
+const CA_FILE_MAX: u64 = 1 << 20;
+
+/// A CA file's bytes, at most [`CA_FILE_MAX`] of them (a longer file is an error).
+fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(CA_FILE_MAX + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CA_FILE_MAX {
+        return Err(std::io::Error::other("larger than 1 MiB"));
+    }
+    Ok(bytes)
+}
+
+/// The permitted names of the certificate in `path` (core/ai_dlp.py's `CA_FILE`, the copy
+/// of the CA certificate the system trusts): `Ok(None)` when it has no name constraint.
+fn certificate_permitted(path: &Path) -> Result<Option<Vec<String>>, CaError> {
+    let bytes = read_bounded(path).map_err(|e| CaError::Read(path.to_path_buf(), e))?;
+    let bad = |why: String| CaError::Content(path.to_path_buf(), why);
+    let cert = CertificateDer::pem_slice_iter(&bytes)
+        .next()
+        .ok_or_else(|| bad("no certificate".into()))?
+        .map_err(|e| bad(format!("certificate: {e}")))?;
+    let (_, parsed) =
+        x509_parser::parse_x509_certificate(&cert).map_err(|e| bad(format!("certificate: {e}")))?;
+    Ok(permitted_names(&parsed))
+}
+
+/// The CA the proxy signs with, and what it covers, as of one moment: published whole, so a
+/// connection never sees one CA with another's coverage.
+#[derive(Debug)]
+pub struct CaSnap {
+    /// The CA leaves are made with; None when it cannot be read (listed and relayed
+    /// connections are then closed, never passed through).
+    pub ca: Option<Arc<Ca>>,
+    /// Coverage: a host is covered when every one of these name sets covers it. They are
+    /// the signing CA's own constraint and the constraint of the certificate in AI_DLP_CA
+    /// (0.6.0's coverage); the two agree unless the CA is being replaced, and until they do
+    /// a name is not inspected rather than served a certificate a client may refuse.
+    constraints: Vec<Vec<String>>,
+    /// Counts the published snapshots: what is derived from one (the domain lists) is
+    /// read again when it changes.
+    pub generation: u64,
+}
+
+impl CaSnap {
+    /// 0.6.0's `_covered`, for every constraint at once.
+    pub fn covers(&self, host: &str) -> bool {
+        self.constraints
+            .iter()
+            .all(|names| covered(host, Some(names)))
+    }
+}
+
+/// One watched file: the stamp it was last read at, and whether that read may be kept
+/// ([`settled`]).
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    read: Option<(Option<FileStamp>, bool)>,
+    /// The stamp whose failure was logged (once).
+    failed: Option<Option<FileStamp>>,
+}
+
+impl Seen {
+    fn fresh(&self, now: &Option<FileStamp>) -> bool {
+        matches!(&self.read, Some((s, true)) if s == now)
+    }
+}
+
+struct Watched {
+    snap: Arc<CaSnap>,
+    key: Seen,
+    cert: Seen,
+    /// The names of the last good AI_DLP_CA certificate.
+    cert_names: Option<Vec<String>>,
+}
+
+/// The CA, read again whenever `<confdir>/mitmproxy-ca.pem` (key and certificate: what
+/// signs) or AI_DLP_CA (the certificate the system trusts: 0.6.0's coverage) changes, keyed
+/// as domains.txt is ([`FileStamp`], [`settled`]).
+///
+/// A new CA applies to connections made after it is published; a connection already
+/// intercepted finishes on the CA it started with. Its leaf cache is the new CA's own, so a
+/// swap clears it. A file that cannot be read leaves the last good CA (logged once per
+/// change); with no good one there is no CA, and connections that need one are closed.
+///
+/// [`CaWatch::current`] takes two `stat`s on the runtime and a short lock; a read of a file
+/// (at most 1 MiB) runs on a blocking thread, one at a time.
+pub struct CaWatch {
+    key_path: PathBuf,
+    cert_path: PathBuf,
+    provider: Arc<CryptoProvider>,
+    state: Mutex<Watched>,
+    reading: tokio::sync::Mutex<()>,
+}
+
+impl CaWatch {
+    /// Watches `<confdir>/mitmproxy-ca.pem` and `cert_path`, reading both now (blocking).
+    pub fn new(confdir: &Path, cert_path: PathBuf, provider: Arc<CryptoProvider>) -> CaWatch {
+        let watch = CaWatch {
+            key_path: confdir.join(CA_FILE),
+            cert_path,
+            provider,
+            state: Mutex::new(Watched {
+                snap: Arc::new(CaSnap {
+                    ca: None,
+                    constraints: Vec::new(),
+                    generation: 0,
+                }),
+                key: Seen::default(),
+                cert: Seen::default(),
+                cert_names: None,
+            }),
+            reading: tokio::sync::Mutex::new(()),
+        };
+        watch.read(stamp(&watch.key_path), stamp(&watch.cert_path));
+        watch
+    }
+
+    #[cfg(test)]
+    /// No CA and no constraint, nothing to read (tests that never intercept).
+    pub(crate) fn none() -> CaWatch {
+        CaWatch::new(
+            Path::new("/nonexistent-ai-dlp-test"),
+            PathBuf::from("/nonexistent-ai-dlp-test/ca.pem"),
+            provider(),
+        )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Watched> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The CA and its coverage as of now, read again first if a file changed.
+    pub async fn current(self: &Arc<Self>) -> Arc<CaSnap> {
+        let (key, cert) = (stamp(&self.key_path), stamp(&self.cert_path));
+        if let Some(snap) = self.hit(&key, &cert) {
+            return snap;
+        }
+        let _reading = self.reading.lock().await;
+        let (key, cert) = (stamp(&self.key_path), stamp(&self.cert_path));
+        if let Some(snap) = self.hit(&key, &cert) {
+            return snap;
+        }
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.read(key, cert)).await {
+            Ok(snap) => snap,
+            Err(_) => self.lock().snap.clone(),
+        }
+    }
+
+    fn hit(&self, key: &Option<FileStamp>, cert: &Option<FileStamp>) -> Option<Arc<CaSnap>> {
+        let state = self.lock();
+        (state.key.fresh(key) && state.cert.fresh(cert)).then(|| state.snap.clone())
+    }
+
+    /// Reads what changed (blocking), as of the stamps, and publishes the result.
+    fn read(&self, key: Option<FileStamp>, cert: Option<FileStamp>) -> Arc<CaSnap> {
+        let (old, mut key_seen, mut cert_seen, mut names) = {
+            let s = self.lock();
+            (s.snap.clone(), s.key, s.cert, s.cert_names.clone())
+        };
+        let mut ca = old.ca.clone();
+        if !key_seen.fresh(&key) {
+            let loaded = read_bounded(&self.key_path)
+                .map_err(|e| CaError::Read(self.key_path.clone(), e))
+                .and_then(|pem| Ca::from_pem(&self.key_path, &pem, self.provider.clone()));
+            match loaded {
+                // The same CA read again (a file changed within the last second and
+                // found the same, or touched): its leaves stay.
+                Ok(new) if ca.as_ref().is_some_and(|ca| ca.cert() == new.cert()) => {}
+                Ok(new) => {
+                    log::line(format_args!(
+                        "ai-dlp: {}CA read from {}",
+                        if ca.is_some() { "new " } else { "" },
+                        self.key_path.display()
+                    ));
+                    ca = Some(Arc::new(new));
+                }
+                Err(e) if key_seen.failed != Some(key) => {
+                    key_seen.failed = Some(key);
+                    if ca.is_some() {
+                        log::line(format_args!("ai-dlp: {e}; keeping the CA read before"));
+                    } else {
+                        log::line(format_args!(
+                            "ai-dlp: no CA: {e}; listed and relayed domains are closed, not inspected"
+                        ));
+                    }
+                }
+                Err(_) => {}
+            }
+            key_seen.read = Some((key, settled(&key)));
+        }
+        if !cert_seen.fresh(&cert) {
+            match certificate_permitted(&self.cert_path) {
+                Ok(read) => names = read,
+                // 0.6.0: no such file, no constraint from it.
+                Err(CaError::Read(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    names = None
+                }
+                Err(e) if cert_seen.failed != Some(cert) => {
+                    cert_seen.failed = Some(cert);
+                    log::line(format_args!(
+                        "ai-dlp: {e}; keeping the coverage read before"
+                    ));
+                }
+                Err(_) => {}
+            }
+            cert_seen.read = Some((cert, settled(&cert)));
+        }
+        let constraints: Vec<Vec<String>> = ca
+            .as_ref()
+            .and_then(|ca| ca.permitted())
+            .map(<[String]>::to_vec)
+            .into_iter()
+            .chain(names.clone())
+            .collect();
+        let same_ca = match (&old.ca, &ca) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let mut state = self.lock();
+        state.key = key_seen;
+        state.cert = cert_seen;
+        state.cert_names = names;
+        if !(same_ca && constraints == old.constraints) && state.snap.generation == old.generation {
+            state.snap = Arc::new(CaSnap {
+                ca,
+                constraints,
+                generation: old.generation + 1,
+            });
+        }
+        state.snap.clone()
+    }
 }
 
 /// The crypto provider every TLS connection uses: aws-lc-rs (see proxy/Cargo.toml), with
@@ -521,5 +762,127 @@ pub(crate) mod tests {
         }
         let missing = Ca::load(Path::new("/nonexistent-aidlp-confdir"), provider());
         assert!(matches!(missing, Err(CaError::Read(..))));
+    }
+
+    /// The certificate alone (what AI_DLP_CA holds), from a `mitmproxy-ca.pem` text.
+    fn cert_only(pem: &str) -> String {
+        pem[pem.find("BEGIN CERTIFICATE").unwrap() - 5..].to_string()
+    }
+
+    fn put(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The CA is read again when `mitmproxy-ca.pem` changes: new snapshots get the new CA
+    /// (its own leaf cache), the one already taken keeps the old (a connection on it
+    /// finishes), a file that cannot be read leaves the last good CA, and a CA that was
+    /// never read is replaced when a good one appears.
+    #[tokio::test]
+    async fn a_replaced_ca_is_swapped_and_the_old_one_stays_usable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = dir.path().join(CA_FILE);
+        let watch = Arc::new(CaWatch::new(
+            dir.path(),
+            dir.path().join("ca.pem"),
+            provider(),
+        ));
+        // Never a CA: none (fail closed), and no constraint of its own.
+        let none = watch.current().await;
+        assert!(none.ca.is_none());
+
+        put(&key, &test_ca_pem(&["anthropic.com"]));
+        let first = watch.current().await;
+        assert!(first.generation > none.generation);
+        let old = first.ca.clone().expect("the CA that appeared");
+        let leaf = old.leaf("api.anthropic.com", None).unwrap();
+
+        // The same file read again (touched): the same CA, its cache and generation kept.
+        let again = watch.current().await;
+        assert!(Arc::ptr_eq(&old, again.ca.as_ref().unwrap()));
+        assert_eq!(again.generation, first.generation);
+
+        // A new CA: new snapshots use it; the old one still signs and verifies on its own.
+        put(&key, &test_ca_pem(&["anthropic.com", "newai.test"]));
+        let second = watch.current().await;
+        let new = second.ca.clone().unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(second.generation > first.generation);
+        assert!(second.covers("newai.test") && !first.covers("newai.test"));
+        verify(&old, &leaf, "api.anthropic.com").unwrap();
+        let fresh = new.leaf("api.anthropic.com", None).unwrap();
+        assert!(
+            !Arc::ptr_eq(&leaf, &fresh),
+            "the leaf cache is the new CA's"
+        );
+        verify(&new, &fresh, "api.anthropic.com").unwrap();
+        assert!(verify(&old, &fresh, "api.anthropic.com").is_err());
+
+        // Unreadable: the last good CA stays, however the file is broken.
+        for broken in ["", "not a pem", "BEGIN CERTIFICATE"] {
+            put(&key, broken);
+            let kept = watch.current().await;
+            assert!(Arc::ptr_eq(&new, kept.ca.as_ref().unwrap()), "{broken:?}");
+            assert_eq!(kept.generation, second.generation);
+        }
+        std::fs::remove_file(&key).unwrap();
+        assert!(Arc::ptr_eq(
+            &new,
+            watch.current().await.ca.as_ref().unwrap()
+        ));
+        // Larger than 1 MiB is refused too.
+        put(&key, &"x".repeat(2 << 20));
+        assert!(Arc::ptr_eq(
+            &new,
+            watch.current().await.ca.as_ref().unwrap()
+        ));
+        // And a good one is taken again.
+        put(&key, &test_ca_pem(&["anthropic.com"]));
+        let third = watch.current().await;
+        assert!(!Arc::ptr_eq(&new, third.ca.as_ref().unwrap()));
+    }
+
+    /// A name is covered only when the signing CA and the certificate in AI_DLP_CA both
+    /// cover it, so a name added to one file before the other is not inspected (passed
+    /// through) until both say so, in either order; a missing AI_DLP_CA adds no constraint.
+    #[tokio::test]
+    async fn coverage_needs_both_files_to_agree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (key, cert) = (dir.path().join(CA_FILE), dir.path().join("ca.pem"));
+        let old = test_ca_pem(&["anthropic.com"]);
+        let new = test_ca_pem(&["anthropic.com", "newai.test"]);
+        put(&key, &old);
+        let watch = Arc::new(CaWatch::new(dir.path(), cert.clone(), provider()));
+        // No AI_DLP_CA: the signing CA's own constraint.
+        let snap = watch.current().await;
+        assert!(snap.covers("anthropic.com") && !snap.covers("newai.test"));
+
+        put(&cert, &cert_only(&old));
+        assert!(!watch.current().await.covers("newai.test"));
+        // The signing CA first, then the certificate.
+        put(&key, &new);
+        assert!(
+            !watch.current().await.covers("newai.test"),
+            "only one says so"
+        );
+        put(&cert, &cert_only(&new));
+        let both = watch.current().await;
+        assert!(both.covers("newai.test") && both.covers("x.newai.test"));
+        assert!(both.covers("api.anthropic.com") && !both.covers("evil.test"));
+
+        // The certificate first, then the signing CA, going back.
+        put(&cert, &cert_only(&old));
+        let half = watch.current().await;
+        assert!(!half.covers("newai.test"), "only one says so");
+        assert!(half.generation > both.generation);
+        put(&key, &old);
+        assert!(!watch.current().await.covers("newai.test"));
+
+        // A certificate file that cannot be read keeps the coverage read before; one that
+        // is gone adds no constraint (0.6.0).
+        put(&cert, "garbage");
+        assert!(!watch.current().await.covers("newai.test"));
+        std::fs::remove_file(&cert).unwrap();
+        let gone = watch.current().await;
+        assert!(gone.covers("anthropic.com") && !gone.covers("newai.test"));
     }
 }

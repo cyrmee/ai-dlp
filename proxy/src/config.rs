@@ -50,6 +50,9 @@ pub struct Config {
     /// `AI_DLP_POLICY_DIR` (POLICY_DIR), default `<config dir>/policy`: a team policy's
     /// options.conf, allow-values.txt and rules.toml.
     pub policy_dir: PathBuf,
+    /// `AI_DLP_CA` (CA_FILE), default `<config dir>/ca.pem`: the CA certificate the system
+    /// trusts, whose name constraint is what domains.txt is checked against.
+    pub ca_file: PathBuf,
     /// `AI_DLP_EVENTS` (EVENTS_FILE), default `<log dir>/events.jsonl` with the log dir
     /// `AI_DLP_LOG_DIR` or /var/log/ai-dlp: one JSON line per request.
     pub events_file: PathBuf,
@@ -217,6 +220,7 @@ impl Config {
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             policy_dir: path("AI_DLP_POLICY_DIR", config_dir.join("policy")),
+            ca_file: path("AI_DLP_CA", config_dir.join("ca.pem")),
             events_file: path("AI_DLP_EVENTS", log_dir.join("events.jsonl")),
             marker_ids: var("AI_DLP_MARKER_IDS").is_none_or(|v| v != "0"),
             worker_timeout: worker_timeout(&var),

@@ -833,14 +833,15 @@ mod tests {
         let vars = crate::test_support::vars(&dir, &[]);
         let config = crate::Config::from_vars(dir.clone(), vars).unwrap();
         let provider = crate::ca::provider();
+        let ca_watch = Arc::new(crate::ca::CaWatch::none());
         let shared = Arc::new(Shared {
             domains: Arc::new(crate::domains::DomainList::new(
                 dir.join("domains.txt"),
-                None,
+                ca_watch.clone(),
             )),
             addresses: crate::addresses::Addresses::new(),
             own_listeners: Vec::new(),
-            ca: None,
+            ca: ca_watch,
             provider: provider.clone(),
             upstream: crate::upstream::Upstream::new(provider.clone(), Vec::new(), Vec::new())
                 .unwrap(),

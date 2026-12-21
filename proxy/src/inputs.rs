@@ -15,7 +15,7 @@
 //! modification time, size and inode ([`FileStamp`]), and a file changed within the last
 //! second is read again at every request ([`settled`]): a write that lands within the
 //! mtime's granularity, or a truncate-then-write caught in the middle, is never kept. The
-//! marker key is read once. Phase 3 adds the rest of live reload (the CA, events, reveal).
+//! marker key is read once. The CA is read again the same way (`crate::ca::CaWatch`).
 //!
 //! Texts handed to the engine are in surrogatepass form (aidlp_scan::text): a file read
 //! with Python's `errors="surrogateescape"` is converted with `decode_surrogateescape`.
