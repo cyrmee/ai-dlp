@@ -123,6 +123,8 @@ impl Cli {
             let sysroot = root.join("sysroot");
             std::fs::create_dir_all(&sysroot).expect("sysroot");
             env.push(("AIDLP_TEST_ROOT".into(), sysroot.display().to_string()));
+            // Panics unless it is a test harness build: a packaged one ignores
+            // AIDLP_TEST_ROOT and would read the host's paths.
             crate::world::rust_bin()
         } else {
             checkout().join("core/aidlp_tool.py")

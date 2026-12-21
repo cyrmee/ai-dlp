@@ -609,7 +609,36 @@ pub(crate) fn rust_bin() -> PathBuf {
          `cargo build --features test-harness` in ai-dlp/)",
         bin.display()
     );
+    assert!(
+        is_harness_build(&bin),
+        "AIDLP_E2E_RUST_BIN={}: not a test harness build (its `proxy --help` has no \
+         --connect-listen; a packaged build also ignores AIDLP_TEST_ROOT, so the commands \
+         would read the host's paths): build it with `cargo build --features test-harness`",
+        bin.display()
+    );
     bin
+}
+
+/// Whether `bin` is an ai-dlp built with `--features test-harness`: only that build lists
+/// the CONNECT front-end in `proxy --help`. Asked once per binary and test process.
+fn is_harness_build(bin: &Path) -> bool {
+    static SEEN: OnceLock<std::sync::Mutex<Vec<(PathBuf, bool)>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, harness)) = seen.iter().find(|(b, _)| b == bin) {
+        return *harness;
+    }
+    let harness = Command::new(bin)
+        .args(["proxy", "--help"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("--connect-listen")
+        });
+    seen.push((bin.to_path_buf(), harness));
+    harness
 }
 
 /// Spawns `cmd` from a thread that lives as long as the test process. The proxy is told

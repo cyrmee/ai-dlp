@@ -2,6 +2,7 @@
 //! Python tool (core/aidlp_tool.py) do, with the same output and exit codes, and the proxy
 //! daemon (`ai-dlp proxy`). [`run`] is the whole program; main.rs only calls it.
 //!
+//! - [`env`]: the one reader of the environment.
 //! - [`paths`]: where each command reads and writes (0.6.0's `AI_DLP_*` variables, and the
 //!   fixed paths, under `AIDLP_TEST_ROOT` in a test harness build).
 //! - [`py`]: Python's formatting, ordering and error text, which the output reproduces.
@@ -10,6 +11,7 @@
 //! - [`commands`]: one module per command family.
 
 pub mod commands;
+pub mod env;
 pub mod out;
 pub mod paths;
 pub mod py;
@@ -70,7 +72,16 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let mut args = args.into_iter();
     let command = args.next();
     let rest: Vec<OsString> = args.collect();
-    match command.as_ref().and_then(|c| c.to_str()) {
+    let command = command.as_ref().and_then(|c| c.to_str());
+    // A test harness build never runs a command against the host's paths. The proxy has
+    // its own guards (an explicit --confdir and listeners, AI_DLP_* from its test helper).
+    if command != Some("proxy")
+        && let Err(why) = paths::check_test_root(&env::var)
+    {
+        eprintln!("{why}");
+        return 2;
+    }
+    match command {
         Some("proxy") => commands::proxy::run(rest),
         // The wrapper passes no arguments of its own to `domains`.
         Some("domains") => commands::domains::run(&paths::UserPaths::from_process_env()),

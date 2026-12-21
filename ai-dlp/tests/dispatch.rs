@@ -210,24 +210,40 @@ fn sort_matches_python() {
 #[test]
 fn text_helpers_match_python() {
     let sandbox = Sandbox::new("dispatch-text");
-    let words = ["", "ab", "日本語", "é", "abcdefghijkl"];
+    let cases: Vec<Vec<u32>> = vec![
+        vec![],
+        cps("ab"),
+        cps("日本語"),
+        cps("é"),
+        cps("abcdefghijkl"),
+        vec![0xd800, 0x61],
+        vec![0x61, 0xdcff, 0xdc80, 0x1f600],
+    ];
+    // Each result in surrogatepass form, as hex.
     let code = format!(
-        "for w in {:?}:\n print('[' + w.ljust(6) + '|' + w.rjust(6) + '|' + w[:2] + '|' + str(len(w)) + ']')",
-        words
+        "cases = {:?}\n\
+         for c in cases:\n\
+         \x20w = ''.join(map(chr, c))\n\
+         \x20print('|'.join(x.encode('utf-8', 'surrogatepass').hex() for x in \
+         (w.ljust(6), w.rjust(6), w[:2], w[:3])) + '|' + str(len(w)))",
+        cases
     );
     let want = python_lines(&sandbox, &code);
-    for (w, want) in words.iter().zip(&want) {
+    assert_eq!(want.len(), cases.len());
+    let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for (case, want) in cases.iter().zip(&want) {
+        let w = text(case);
         let got = format!(
-            "[{}|{}|{}|{}]",
-            aidlp_cli::py::ljust(w, 6),
-            aidlp_cli::py::rjust(w, 6),
-            aidlp_cli::py::chars(w, 2),
-            aidlp_cli::py::len(w)
+            "{}|{}|{}|{}|{}",
+            hex(&aidlp_cli::py::ljust(&w, 6)),
+            hex(&aidlp_cli::py::rjust(&w, 6)),
+            hex(aidlp_cli::py::chars(&w, 2)),
+            hex(aidlp_cli::py::chars(&w, 3)),
+            aidlp_cli::py::len(&w)
         );
-        assert_eq!(&got, want);
+        assert_eq!(&got, want, "code points {case:x?}");
     }
-    // A lone surrogate is one character, as is a byte that is not UTF-8.
-    assert_eq!(aidlp_cli::py::len(text(&[0x61, 0xd800, 0x62])), 3);
+    // A byte that is not UTF-8 is one character too.
     assert_eq!(aidlp_cli::py::len([0x61u8, 0xff]), 2);
 }
 
@@ -255,39 +271,38 @@ fn os_error_matches_python() {
 
 // ---- the sandbox ----
 
-/// The names of the environment variables `source` reads: every `"AI_DLP_..."` or
-/// `"AIDLP_..."` literal, and the literal in every `var("X")`/`var_os("X")`. Its tests
-/// module is left out.
-fn variables_read(source: &str) -> Vec<String> {
-    let source = source
+/// All-caps literals in the files that read the environment that are not variable names
+/// (each with where it is). Anything else all-caps in those files counts as a read.
+const NOT_VARIABLES: &[&str] = &[
+    // proxy/src/config.rs: `os.confstr("CS_PATH")` in a doc comment.
+    "CS_PATH",
+];
+
+/// `source` without its tests module.
+fn without_tests(source: &str) -> &str {
+    source
         .split("#[cfg(test)]\nmod tests {")
         .next()
-        .unwrap_or_default();
-    let mut names = Vec::new();
+        .unwrap_or_default()
+}
+
+/// Every all-caps string literal (`"[A-Z][A-Z0-9_]{2,}"`) in `source`: every name an
+/// environment read can take, however it reaches the read (a call, a closure, a const).
+fn all_caps_literals(source: &str) -> Vec<String> {
     let is_name = |s: &str| {
-        !s.is_empty()
+        s.len() >= 3
+            && s.as_bytes()[0].is_ascii_uppercase()
             && s.bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
     };
-    for (i, literal) in source.split('"').enumerate() {
-        // Odd pieces are inside quotes (well enough for these sources: no escaped quotes
-        // before a name).
-        if i % 2 == 1
-            && is_name(literal)
-            && (literal.starts_with("AI_DLP_") || literal.starts_with("AIDLP_"))
-        {
-            names.push(literal.to_string());
-        }
-    }
-    for call in ["var(\"", "var_os(\""] {
-        for rest in source.split(call).skip(1) {
-            let name = rest.split('"').next().unwrap_or_default();
-            if is_name(name) {
-                names.push(name.to_string());
-            }
-        }
-    }
-    names
+    // Odd pieces are inside quotes (well enough here: these sources escape no quote
+    // before such a literal).
+    source
+        .split('"')
+        .enumerate()
+        .filter(|(i, piece)| i % 2 == 1 && is_name(piece))
+        .map(|(_, piece)| piece.to_string())
+        .collect()
 }
 
 fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -301,28 +316,62 @@ fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// The variables the program may read, each with the file it is named in:
+/// - ai-dlp/src reads the environment only through `env::var` (src/env.rs), which takes
+///   the name as a `&'static str`; any other read there fails this. Every all-caps literal
+///   in ai-dlp/src is taken as a name read.
+/// - proxy/src and scan/src (which `ai-dlp proxy` runs): every all-caps literal in a file
+///   that reads the environment (`env::var...`).
+fn variables_read() -> Vec<(String, String)> {
+    let mut read = Vec::new();
+    for crate_dir in ["ai-dlp/src", "proxy/src", "scan/src"] {
+        let mut files = Vec::new();
+        rust_sources(&checkout().join(crate_dir), &mut files);
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("source");
+            let source = without_tests(&text);
+            let shown = file.display().to_string();
+            if crate_dir == "ai-dlp/src" {
+                // Any use of std::env but the arguments, or of libc's getenv.
+                let own = source
+                    .split("std::env")
+                    .skip(1)
+                    .any(|rest| !rest.starts_with("::args"))
+                    || source
+                        .lines()
+                        .any(|l| l.trim_start().starts_with("use std::{") && l.contains("env"))
+                    || source.contains("getenv");
+                assert!(
+                    !own || file.ends_with("src/env.rs"),
+                    "{shown} reads the environment itself: use aidlp_cli::env::var"
+                );
+            } else if !(source.contains("env::var") || source.contains("getenv")) {
+                continue;
+            }
+            for name in all_caps_literals(source) {
+                if !NOT_VARIABLES.contains(&name.as_str()) {
+                    read.push((name, shown.clone()));
+                }
+            }
+        }
+    }
+    read
+}
+
 /// Every variable the program reads (this crate, and the proxy and scan crates it runs)
 /// is one the sandbox sets; the sandbox's children see nothing else.
 #[test]
 fn drift_every_variable_is_set_by_the_sandbox() {
-    let mut files = Vec::new();
-    for crate_dir in ["ai-dlp/src", "proxy/src", "scan/src"] {
-        rust_sources(&checkout().join(crate_dir), &mut files);
-    }
-    let mut read: Vec<(String, String)> = Vec::new();
-    for file in &files {
-        let source = std::fs::read_to_string(file).expect("source");
-        for name in variables_read(&source) {
-            read.push((name, file.display().to_string()));
-        }
-    }
-    // The scanner finds the reads it is meant to find.
+    let read = variables_read();
+    // The scanner finds the reads it is meant to find, through calls and closures alike.
     for want in [
         "AI_DLP_CONFIG_DIR",
         "AIDLP_TEST_ROOT",
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
+        "STATE_DIRECTORY",
+        "AIDLP_TEST_PROC_NET",
     ] {
         assert!(
             read.iter().any(|(n, _)| n == want),
@@ -366,4 +415,48 @@ fn test_root_is_only_in_harness_builds() {
     let bytes = std::fs::read(env!("CARGO_BIN_EXE_ai-dlp")).expect("the ai-dlp binary");
     let has = bytes.windows(name.len()).any(|w| w == name);
     assert_eq!(has, cfg!(feature = "test-harness"));
+}
+
+/// A test harness build runs no command but `proxy` without a test root: unset, empty,
+/// relative or not an existing folder, it is refused (one line, exit 2) rather than run
+/// against the host's /etc/ai-dlp and /usr/bin. A packaged build has no test root.
+#[test]
+fn harness_build_refuses_commands_without_a_test_root() {
+    let sandbox = Sandbox::new("dispatch-root");
+    std::fs::write(sandbox.path("a-file"), "").unwrap();
+    let file = sandbox.path("a-file").display().to_string();
+    let missing = sandbox.path("missing").display().to_string();
+    let bad: [Option<&str>; 5] = [None, Some(""), Some("sysroot"), Some(&missing), Some(&file)];
+    for root in bad {
+        for args in [&["domains"][..], &[][..], &["bogus"][..]] {
+            let mut cmd = sandbox.ai_dlp(args);
+            match root {
+                None => cmd.env_remove("AIDLP_TEST_ROOT"),
+                Some(root) => cmd.env("AIDLP_TEST_ROOT", root),
+            };
+            let out = common::run(cmd, None);
+            if cfg!(feature = "test-harness") {
+                assert_eq!(
+                    out.code,
+                    2,
+                    "root {root:?}, ai-dlp {args:?}: {}",
+                    out.stdout()
+                );
+                assert_eq!(out.stdout(), "", "root {root:?}, ai-dlp {args:?}");
+                let err = out.stderr();
+                assert!(
+                    err.lines().count() == 1 && err.contains("AIDLP_TEST_ROOT"),
+                    "root {root:?}: {err}"
+                );
+            } else {
+                assert_eq!(out.code, 0, "{}", out.stderr());
+            }
+        }
+    }
+    // `proxy` has guards of its own and is not held back.
+    let mut cmd = sandbox.ai_dlp(&["proxy", "--help"]);
+    cmd.env_remove("AIDLP_TEST_ROOT");
+    let out = common::run(cmd, None);
+    assert_eq!(out.code, 0, "{}", out.stderr());
+    assert!(out.stdout().starts_with("usage: ai-dlp proxy"));
 }

@@ -11,6 +11,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where a root helper looks for a system program, in this order.
@@ -24,7 +26,7 @@ pub fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
 
 /// [`which`] with this process's PATH.
 pub fn which_on_path(name: &str) -> Option<PathBuf> {
-    which(name, std::env::var_os("PATH"))
+    which(name, crate::env::var("PATH"))
 }
 
 /// The system program `name` in [`SYSTEM_DIRS`] (under the test root in a test harness
@@ -48,6 +50,15 @@ pub fn system_tool_in(root: Option<&Path>, name: &str) -> Option<PathBuf> {
         })
 }
 
+/// The most of each stream [`capture`] keeps: the programs the commands capture print a
+/// version, a few status lines or a page of journal. Past it the rest is read and dropped
+/// (so the program is never blocked on a full pipe), and [`Captured::truncated`] is set.
+pub const CAPTURE_LIMIT: usize = 16 << 20;
+
+/// How long [`capture`] waits for the pipes once the program is dead (killed at the
+/// timeout): a descendant that left its process group may hold them open for ever.
+pub const PIPE_GRACE: Duration = Duration::from_millis(200);
+
 /// What a program printed and how it ended.
 #[derive(Debug)]
 pub struct Captured {
@@ -55,6 +66,8 @@ pub struct Captured {
     pub status: Option<ExitStatus>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Whether stdout or stderr passed [`CAPTURE_LIMIT`] (the rest was dropped).
+    pub truncated: bool,
 }
 
 impl Captured {
@@ -69,20 +82,88 @@ impl Captured {
     }
 }
 
-/// Runs `cmd` with `stdin` as its input (None: no input, stdin is /dev/null), collects its
-/// stdout and stderr until both close, and waits for it, all within `timeout`, as Python's
-/// `subprocess.run(..., capture_output=True, timeout=)`. The program runs in a process
-/// group of its own; at the timeout the whole group is killed, so nothing it started is
-/// left running or holding the pipes, and the result has no status. An error is a program
-/// that could not be started.
+/// One stream's output, filled as it is read (so a stream still open at the end gives
+/// what came so far).
+#[derive(Default)]
+struct Collected {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Reads `pipe` to its end into `into`, keeping at most [`CAPTURE_LIMIT`] bytes; then
+/// sends `done`.
+fn collect(
+    mut pipe: impl Read + Send + 'static,
+    into: Arc<Mutex<Collected>>,
+    done: Sender<Event>,
+    event: Event,
+) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut c = into.lock().unwrap_or_else(|e| e.into_inner());
+                    let room = CAPTURE_LIMIT.saturating_sub(c.bytes.len());
+                    c.bytes.extend_from_slice(&buf[..n.min(room)]);
+                    c.truncated |= n > room;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(event);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Exited,
+    Stdout,
+    Stderr,
+}
+
+/// Waits, without reaping it, until the process `pid` has ended (`waitid` with
+/// `WNOWAIT`): until it is reaped its id stays its own, so its process group can be
+/// killed safely at any moment.
+fn wait_unreaped(pid: libc::pid_t) {
+    loop {
+        // SAFETY: waitid writes only into `info`, a zeroed siginfo_t of our own.
+        let rc = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// Runs `cmd` with `stdin` as its input (None: no input, stdin is /dev/null) and collects
+/// its stdout and stderr, as Python's `subprocess.run(..., capture_output=True,
+/// timeout=)`: the program must end, and both pipes close, within `timeout`.
+///
+/// - The program runs in a process group of its own. At the timeout the program and its
+///   group are killed; [`capture`] waits for the program's end, then at most
+///   [`PIPE_GRACE`] for the pipes (a descendant that left the group, a daemon, may hold
+///   them for ever), and returns what was collected, with no status. So it returns
+///   within about `timeout` + [`PIPE_GRACE`].
+/// - At most [`CAPTURE_LIMIT`] bytes of each stream are kept.
+/// - An error is a program that could not be started.
+///
+/// Never use it for a program that may read the terminal: in a process group of its own,
+/// a read from the terminal stops it (SIGTTIN) until the timeout. Elevation (`sudo`,
+/// `pkexec`, which may ask for a password) runs in the foreground group instead (Task 3's
+/// `elevate`), never through `capture`.
 pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc::{RecvTimeoutError, channel};
-    enum Event {
-        Exited(io::Result<ExitStatus>),
-        Stdout(Vec<u8>),
-        Stderr(Vec<u8>),
-    }
     let deadline = Instant::now() + timeout;
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -102,63 +183,72 @@ pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
             let _ = input.write_all(&data);
         });
     }
-    let read = |pipe: Option<Box<dyn Read + Send>>, wrap: fn(Vec<u8>) -> Event| {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            let _ = tx.send(wrap(buf));
-        });
-    };
-    read(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        Event::Stdout,
-    );
-    read(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        Event::Stderr,
-    );
+    let stdout = Arc::new(Mutex::new(Collected::default()));
+    let stderr = Arc::new(Mutex::new(Collected::default()));
+    let mut open = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        collect(pipe, stdout.clone(), tx.clone(), Event::Stdout);
+        open.push(Event::Stdout);
+    }
+    if let Some(pipe) = child.stderr.take() {
+        collect(pipe, stderr.clone(), tx.clone(), Event::Stderr);
+        open.push(Event::Stderr);
+    }
     std::thread::spawn(move || {
-        let _ = tx.send(Event::Exited(child.wait()));
+        wait_unreaped(pid);
+        let _ = tx.send(Event::Exited);
     });
-    let (mut status, mut stdout, mut stderr) = (None, None, None);
-    let mut killed = false;
-    while status.is_none() || stdout.is_none() || stderr.is_none() {
-        let event = if killed {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        };
-        match event {
-            Ok(Event::Exited(s)) => status = Some(s?),
-            Ok(Event::Stdout(b)) => stdout = Some(b),
-            Ok(Event::Stderr(b)) => stderr = Some(b),
+    let mut exited = false;
+    let mut timed_out = false;
+    // Until the program has ended and both pipes are closed, or the deadline.
+    while !(exited && open.is_empty()) {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Event::Exited) => exited = true,
+            Ok(stream) => open.retain(|e| *e != stream),
             Err(RecvTimeoutError::Timeout) => {
-                // SAFETY: kill(2) on the program's group. Before the program is reaped
-                // its id is its own; after, the group lives on in what it started (which
-                // holds the pipes still open), and an id in use as a group's is not reused.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                killed = true;
+                timed_out = true;
+                break;
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(io::Error::other("lost a program's output"));
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if timed_out {
+        // SAFETY: kill(2) on the program and on its group. The program is not reaped yet
+        // (only `child.wait()` below reaps it), so its id, and its group's, are still its
+        // own: no other process can have them.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        // SIGKILL ends it: wait for that, then give the pipes a short grace.
+        while !exited {
+            match rx.recv() {
+                Ok(Event::Exited) | Err(_) => exited = true,
+                Ok(stream) => open.retain(|e| *e != stream),
+            }
+        }
+        let grace = Instant::now() + PIPE_GRACE;
+        while !open.is_empty() {
+            match rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {
+                Ok(stream) => open.retain(|e| *e != stream),
+                Err(_) => break,
             }
         }
     }
+    // Reaps it (it has ended, so this does not block). A reader still blocked on a pipe
+    // a descendant holds is left to end on its own; what it read so far is taken now.
+    let status = child.wait()?;
+    let take = |c: &Arc<Mutex<Collected>>| {
+        let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut c.bytes), c.truncated)
+    };
+    let (stdout, out_cut) = take(&stdout);
+    let (stderr, err_cut) = take(&stderr);
     Ok(Captured {
-        status: if killed { None } else { status },
-        stdout: stdout.unwrap_or_default(),
-        stderr: stderr.unwrap_or_default(),
+        status: (!timed_out).then_some(status),
+        stdout,
+        stderr,
+        truncated: out_cut || err_cut,
     })
 }
 
@@ -232,6 +322,90 @@ mod tests {
         assert!(got.timed_out());
         assert_eq!(got.stdout, b"started\n");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A descendant that left the process group (setsid) keeps the pipes open: the
+    /// timeout still bounds the wait (timeout + the pipes' grace).
+    #[test]
+    fn capture_returns_at_the_timeout_when_a_daemon_holds_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("daemon.pid");
+        let started = Instant::now();
+        let got = capture(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "setsid sleep 30 & echo $! > \"$1\"; echo started; sleep 30",
+                    "sh",
+                ])
+                .arg(&pidfile),
+            None,
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let took = started.elapsed();
+        // Stop the daemon this test started.
+        let daemon: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: kill(2) on the sleep this test started (setsid execs it in place).
+        unsafe {
+            libc::kill(daemon, libc::SIGKILL);
+        }
+        assert!(got.timed_out());
+        assert_eq!(got.stdout, b"started\n");
+        assert!(
+            took < Duration::from_millis(300) + Duration::from_millis(500),
+            "took {took:?}"
+        );
+    }
+
+    /// The program ended but a daemon it left holds the pipes: at the deadline it is a
+    /// timeout (Python's `run` raises TimeoutExpired), with the output so far.
+    #[test]
+    fn capture_counts_open_pipes_against_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("daemon.pid");
+        let started = Instant::now();
+        let got = capture(
+            Command::new("/bin/sh")
+                .args(["-c", "setsid sleep 30 & echo $! > \"$1\"; echo done", "sh"])
+                .arg(&pidfile),
+            None,
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let took = started.elapsed();
+        let daemon: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: as above.
+        unsafe {
+            libc::kill(daemon, libc::SIGKILL);
+        }
+        assert!(got.timed_out());
+        assert_eq!(got.stdout, b"done\n");
+        assert!(took < Duration::from_millis(800), "took {took:?}");
+    }
+
+    #[test]
+    fn capture_keeps_at_most_the_limit() {
+        let got = capture(
+            Command::new("/bin/sh").args([
+                "-c",
+                &format!("head -c {} /dev/zero", CAPTURE_LIMIT + 100_000),
+            ]),
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(got.code(), Some(0));
+        assert_eq!(got.stdout.len(), CAPTURE_LIMIT);
+        assert!(got.truncated);
     }
 
     #[test]

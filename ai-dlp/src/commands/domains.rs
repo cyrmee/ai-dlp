@@ -1,7 +1,8 @@
 //! `ai-dlp domains` (0.6.0: linux/ai-dlp runs `aidlp_tool.py domains
 //! /etc/ai-dlp/domains.txt /etc/ai-dlp/ca.pem`, aidlp_tool.py `cmd_domains`): the inspected
 //! domains, the relayed ones, and the ones the CA does not cover, as the proxy decides
-//! them (`DomainList`). The invalid entries the proxy logs are not printed: 0.6.0 turns its
+//! them (`DomainList`), from the files the proxy reads (`AI_DLP_DOMAINS`, `AI_DLP_CA`;
+//! README "Differences from 0.6.0"). The invalid entries the proxy logs are not printed: 0.6.0 turns its
 //! log down to errors for this command.
 
 use crate::out::Out;

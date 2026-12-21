@@ -48,6 +48,11 @@ fn same_as_0_6_0(sandbox: &Sandbox, case: &str) -> String {
 /// A CA from 0.6.0's own maker (core/make_ca.py) for the domains in `domains`, written to
 /// the sandbox's ca.pem.
 fn make_ca(sandbox: &Sandbox, name: &str, domains: &str) {
+    make_ca_at(sandbox, name, domains, &sandbox.etc().join("ca.pem"));
+}
+
+/// [`make_ca`], written to `out`.
+fn make_ca_at(sandbox: &Sandbox, name: &str, domains: &str, out: &std::path::Path) {
     let list = sandbox.write(&format!("ca-{name}/domains.txt"), domains);
     let state = sandbox.path(&format!("ca-{name}/state"));
     std::fs::create_dir_all(&state).unwrap();
@@ -56,7 +61,7 @@ fn make_ca(sandbox: &Sandbox, name: &str, domains: &str) {
         &[
             &list.into_os_string(),
             &state.into_os_string(),
-            &sandbox.etc().join("ca.pem").into_os_string(),
+            &out.as_os_str().to_os_string(),
         ],
     );
     assert_eq!(out.code, 0, "make_ca.py: {}{}", out.stdout(), out.stderr());
@@ -153,4 +158,36 @@ fn domains_matches_0_6_0() {
     std::fs::remove_file(&domains).unwrap();
     std::fs::create_dir(&domains).unwrap();
     same_as_0_6_0(&sandbox, "domains.txt is a folder");
+}
+
+/// `ai-dlp domains` reads the files the proxy reads: `AI_DLP_DOMAINS` and `AI_DLP_CA`
+/// (each defaulting under `AI_DLP_CONFIG_DIR`), not the config folder's when they point
+/// elsewhere. 0.6.0's wrapper hard-codes /etc/ai-dlp/domains.txt and ca.pem; the tool is
+/// run here with the files the variables name.
+#[test]
+fn domains_honours_ai_dlp_domains_and_ai_dlp_ca() {
+    let sandbox = Sandbox::new("domains-vars");
+    // The config folder's own files, which must not be read.
+    sandbox.write("etc/domains.txt", "anthropic.com\n");
+    make_ca(&sandbox, "etc", "anthropic.com\n");
+    let list = sandbox.write("elsewhere/list.txt", "openai.com\nrelay google.com\n");
+    let ca = sandbox.path("elsewhere/ca-cert.pem");
+    make_ca_at(&sandbox, "elsewhere", "openai.com\n", &ca);
+    let want = sandbox.run_python(
+        "aidlp_tool.py",
+        &[
+            &OsString::from("domains"),
+            &list.clone().into_os_string(),
+            &ca.clone().into_os_string(),
+        ],
+    );
+    let mut cmd = sandbox.ai_dlp(&["domains"]);
+    cmd.env("AI_DLP_DOMAINS", &list).env("AI_DLP_CA", &ca);
+    let got = common::run(cmd, None);
+    assert_eq!(got.code, 0, "{}", got.stderr());
+    assert_eq!(got.stdout(), want.stdout());
+    assert_eq!(
+        got.stdout(),
+        "  inspected      openai.com\n  NOT inspected  google.com  (the CA does not cover it: run the installer again)\n"
+    );
 }

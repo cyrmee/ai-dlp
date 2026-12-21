@@ -3,8 +3,11 @@
 # entries in the temp folder or in proxy/target/tmp (ruling R-3.15): every proxy test,
 # unit or integration, removes its scratch folders however it ends.
 #
-#   proxy/tests/tools/no_leftovers.sh [COMMAND...]
+#   proxy/tests/tools/no_leftovers.sh [--watch DIR]... [COMMAND...]
 #   (default COMMAND: cargo test --locked --features test-harness, run in proxy/)
+#
+# --watch DIR also checks DIR (repeatable; relative to the folder the script is run from),
+# e.g. ai-dlp/target/tmp, where the ai-dlp crate's test sandboxes live.
 #
 # Entries are compared by name, before and after, and only entries owned by the user
 # running the tests count (another user's service may make its own at any time). On a
@@ -20,6 +23,10 @@ proxy=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 keep='^(ai-dlp-packaged|ai-dlp-harness)$'
 
 folders=(/tmp "$proxy/target/tmp")
+while (($# >= 2)) && [[ $1 == --watch ]]; do
+    folders+=("$(realpath -m "$2")")
+    shift 2
+done
 if [[ -n ${TMPDIR:-} && $(realpath -m "$TMPDIR") != /tmp ]]; then
     folders+=("$TMPDIR")
 fi

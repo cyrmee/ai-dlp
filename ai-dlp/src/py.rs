@@ -47,29 +47,32 @@ pub fn repr(s: impl AsRef<[u8]>) -> String {
     out
 }
 
-/// `s[:n]`: the first `n` characters.
-pub fn chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
+/// `s[:n]`: the first `n` characters (a lone surrogate, or a byte that is not UTF-8, is
+/// one).
+pub fn chars<T: AsRef<[u8]> + ?Sized>(s: &T, n: usize) -> &[u8] {
+    let s = s.as_ref();
+    match py_chars(s).nth(n) {
         Some((at, _)) => &s[..at],
         None => s,
     }
 }
 
 /// `s.ljust(width)`: padded with spaces on the right to `width` characters.
-pub fn ljust(s: &str, width: usize) -> String {
-    let pad = width.saturating_sub(s.chars().count());
-    let mut out = String::with_capacity(s.len() + pad);
-    out.push_str(s);
-    out.extend(std::iter::repeat_n(' ', pad));
+pub fn ljust(s: impl AsRef<[u8]>, width: usize) -> Vec<u8> {
+    let s = s.as_ref();
+    let pad = width.saturating_sub(len(s));
+    let mut out = Vec::with_capacity(s.len() + pad);
+    out.extend_from_slice(s);
+    out.resize(s.len() + pad, b' ');
     out
 }
 
 /// `s.rjust(width)`: padded with spaces on the left to `width` characters.
-pub fn rjust(s: &str, width: usize) -> String {
-    let pad = width.saturating_sub(s.chars().count());
-    let mut out = String::with_capacity(s.len() + pad);
-    out.extend(std::iter::repeat_n(' ', pad));
-    out.push_str(s);
+pub fn rjust(s: impl AsRef<[u8]>, width: usize) -> Vec<u8> {
+    let s = s.as_ref();
+    let pad = width.saturating_sub(len(s));
+    let mut out = vec![b' '; pad];
+    out.extend_from_slice(s);
     out
 }
 
@@ -133,10 +136,15 @@ mod tests {
 
     #[test]
     fn chars_and_padding() {
-        assert_eq!(chars("日本語", 2), "日本");
-        assert_eq!(chars("ab", 5), "ab");
-        assert_eq!(ljust("日本", 4), "日本  ");
-        assert_eq!(rjust("abc", 2), "abc");
+        assert_eq!(chars("日本語", 2), "日本".as_bytes());
+        assert_eq!(chars("ab", 5), b"ab");
+        assert_eq!(ljust("日本", 4), "日本  ".as_bytes());
+        assert_eq!(rjust("abc", 2), b"abc");
+        // A lone surrogate (ED A0 80) and a byte that is not UTF-8 are one character each.
+        let text = [b'a', 0xed, 0xa0, 0x80, 0xff, b'b'];
+        assert_eq!(chars(&text, 2), &text[..4]);
+        assert_eq!(chars(&text[..], 3), &text[..5]);
+        assert_eq!(rjust(text, 5), [b" ".as_slice(), &text].concat());
     }
 
     #[test]

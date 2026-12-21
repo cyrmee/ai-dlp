@@ -8,7 +8,7 @@
 //!   the variables above: a test never reaches the host's own ai-dlp. A packaged build has no
 //!   such variable: [`test_root`] is None there by `cfg`, and the name is not in the binary.
 
-use std::ffi::OsString;
+use crate::env::Lookup;
 use std::path::{Path, PathBuf};
 
 /// 0.6.0's folders (core/ai_dlp.py, linux/ai-dlp).
@@ -34,10 +34,11 @@ pub struct UserPaths {
     pub events: PathBuf,
     /// `AI_DLP_REQUESTS_DIR`, default `<log_dir>/requests`.
     pub requests_dir: PathBuf,
-    /// `<config_dir>/domains.txt`: the file linux/ai-dlp hands `domains` and the CA maker
-    /// (/etc/ai-dlp/domains.txt).
+    /// `AI_DLP_DOMAINS`, default `<config_dir>/domains.txt`: the domain list the proxy
+    /// reads (linux/ai-dlp hard-codes /etc/ai-dlp/domains.txt).
     pub domains: PathBuf,
-    /// `<config_dir>/ca.pem`: the wrapper's `$CA`, the CA certificate the system trusts.
+    /// `AI_DLP_CA`, default `<config_dir>/ca.pem`: the CA certificate the system trusts, the
+    /// one the proxy checks coverage with (the wrapper's `$CA`, /etc/ai-dlp/ca.pem).
     pub ca: PathBuf,
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf` (the wrapper's
     /// `HARVEST_CONF`).
@@ -51,10 +52,11 @@ pub struct UserPaths {
 
 impl UserPaths {
     /// The paths from the variables `var` returns.
-    pub fn from_env(var: &dyn Fn(&str) -> Option<OsString>) -> UserPaths {
+    pub fn from_env(var: Lookup) -> UserPaths {
         let test_root = test_root_from(var);
         let fixed = |abs: &str| under(test_root.as_deref(), abs);
-        let path = |name: &str, default: PathBuf| var(name).map(PathBuf::from).unwrap_or(default);
+        let path =
+            |name: &'static str, default: PathBuf| var(name).map(PathBuf::from).unwrap_or(default);
         let config_dir = path("AI_DLP_CONFIG_DIR", fixed(DEFAULT_CONFIG_DIR));
         let state_dir = path("AI_DLP_STATE_DIR", fixed(DEFAULT_STATE_DIR));
         let log_dir = path("AI_DLP_LOG_DIR", fixed(DEFAULT_LOG_DIR));
@@ -72,8 +74,8 @@ impl UserPaths {
         // Python's `os.environ.get("STATE_DIRECTORY", default)`: set is used as given.
         let team_state = path("STATE_DIRECTORY", fixed(DEFAULT_TEAM_STATE_DIR)).join("state.json");
         UserPaths {
-            domains: config_dir.join("domains.txt"),
-            ca: config_dir.join("ca.pem"),
+            domains: path("AI_DLP_DOMAINS", config_dir.join("domains.txt")),
+            ca: path("AI_DLP_CA", config_dir.join("ca.pem")),
             config_dir,
             state_dir,
             log_dir,
@@ -87,7 +89,7 @@ impl UserPaths {
 
     /// [`UserPaths::from_env`] with this process's environment.
     pub fn from_process_env() -> UserPaths {
-        UserPaths::from_env(&|name| std::env::var_os(name))
+        UserPaths::from_env(&crate::env::var)
     }
 
     /// The absolute path `abs` that 0.6.0 hard-codes, under the test root when there is one.
@@ -98,18 +100,43 @@ impl UserPaths {
 
 /// `AIDLP_TEST_ROOT` (not empty) in a test harness build; always None in a packaged one.
 pub fn test_root() -> Option<PathBuf> {
-    test_root_from(&|name| std::env::var_os(name))
+    test_root_from(&crate::env::var)
+}
+
+/// Whether the commands may run. A test harness build runs every command but `proxy` only
+/// under a test root: `AIDLP_TEST_ROOT` set to an existing folder by absolute path. Without
+/// one, the fixed paths and the defaults would be the host's (/etc/ai-dlp, /usr/bin, ...),
+/// so the command is refused with one line to print (exit 2). A packaged build always may.
+#[cfg(feature = "test-harness")]
+pub fn check_test_root(var: Lookup) -> Result<(), String> {
+    let why = match var(TEST_ROOT_VAR) {
+        None => "it is not set",
+        Some(v) if v.is_empty() => "it is empty",
+        Some(v) if !Path::new(&v).is_absolute() => "it is not an absolute path",
+        Some(v) if !Path::new(&v).is_dir() => "it is not an existing folder",
+        Some(_) => return Ok(()),
+    };
+    Err(format!(
+        "ai-dlp: a test harness build runs its commands only under {TEST_ROOT_VAR}, an \
+         existing folder by absolute path ({why})"
+    ))
+}
+
+/// Whether the commands may run: always, in a packaged build.
+#[cfg(not(feature = "test-harness"))]
+pub fn check_test_root(_var: Lookup) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(feature = "test-harness")]
-fn test_root_from(var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn test_root_from(var: Lookup) -> Option<PathBuf> {
     var(TEST_ROOT_VAR)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
 #[cfg(not(feature = "test-harness"))]
-fn test_root_from(_var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn test_root_from(_var: Lookup) -> Option<PathBuf> {
     None
 }
 
@@ -125,6 +152,7 @@ pub fn under(root: Option<&Path>, abs: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::ffi::OsString;
 
     fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
         let map: HashMap<String, OsString> = pairs
@@ -170,6 +198,13 @@ mod tests {
         assert_eq!(p.requests_dir, Path::new("/r"));
         assert_eq!(p.harvest_conf, Path::new("/x/ai-dlp/harvest.conf"));
         assert_eq!(p.team_state, Path::new("/s/state.json"));
+        let p = UserPaths::from_env(&vars(&[
+            ("AI_DLP_CONFIG_DIR", "/c"),
+            ("AI_DLP_DOMAINS", "/d/list.txt"),
+            ("AI_DLP_CA", "/k/ca.pem"),
+        ]));
+        assert_eq!(p.domains, Path::new("/d/list.txt"));
+        assert_eq!(p.ca, Path::new("/k/ca.pem"));
         // An empty XDG_CONFIG_HOME is bash's unset; an empty STATE_DIRECTORY is Python's
         // "" (the current folder).
         let p = UserPaths::from_env(&vars(&[
