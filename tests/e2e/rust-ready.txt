@@ -109,10 +109,12 @@ domains_lists_the_inspected_names
 # Phase 4, Task 2: the settings checks, `check-config` and `pii`.
 check_config_names_a_bad_option_and_passes_a_clean_config
 pii_lists_the_categories_and_email_allow
+# Phase 4, Task 3: `allow`, as its root helper `admin allow-values` (the world's sysroot
+# links /etc/ai-dlp and /var/lib/ai-dlp to the world's own folders: src/cmd.rs).
+allow_writes_the_fingerprints_the_proxy_uses
 
 # Still skipped on rust (every test not listed here), each with the phase that brings it:
-# - phase 4: allow_writes_the_fingerprints_the_proxy_uses,
-#   doctor_reports_the_world_without_systemd, stats_counts_requests_and_redactions,
+# - phase 4: doctor_reports_the_world_without_systemd, stats_counts_requests_and_redactions,
 #   team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong (their subcommands
 #   are in src/cmd.rs's RUST_CLI_WAITING until their task ports them).
 # - phase 5: the full tier (tests/system.rs, ignored outside the container: system_commands,

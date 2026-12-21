@@ -15,8 +15,9 @@ use crate::text::py_utf8;
 /// Characters of the fingerprint that make a marker's id (`MARKER_ID_LEN` in ai_dlp.py).
 pub const MARKER_ID_LEN: usize = 4;
 
-/// How every marker starts. Written in pieces so no marker-shaped text sits in the source.
-const PREFIX: &str = concat!("[", "REDACTED", ":");
+/// How every marker starts. Written in pieces so no marker-shaped text sits in the source;
+/// public so the commands build their marker patterns from it rather than typing it out.
+pub const PREFIX: &str = concat!("[", "REDACTED", ":");
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 

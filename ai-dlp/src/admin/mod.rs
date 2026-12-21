@@ -1,0 +1,456 @@
+//! The root helpers, `ai-dlp admin <name> ...`: what 0.6.0's /usr/local/lib/ai-dlp/<name>
+//! scripts do, run through sudo or pkexec by the user commands ([`crate::elevate`]) or by a
+//! unit.
+//!
+//! The rules every helper keeps (the plan's Global Constraints, "Root helpers"):
+//! - **Root only.** [`run`] refuses, before anything else, unless the effective uid is 0
+//!   ([`require_root`]): `Run as root`, exit 1.
+//! - **No caller paths.** Every path is a compiled-in constant of [`AdminPaths`]. Nothing is
+//!   taken from the arguments, the environment or stdin. A test harness build alone puts
+//!   the constants under `AIDLP_TEST_ROOT` (and skips the root check when it is set); a
+//!   packaged build has no such variable, by `cfg`.
+//! - **No links followed.** Files are read with [`read_private`] (`O_NOFOLLOW`, a regular
+//!   file with one link, bounded) and written with [`write_atomic`] (a temp file in the same
+//!   folder made `O_CREAT|O_EXCL|O_NOFOLLOW`, its owner and mode set on the descriptor,
+//!   fsync, rename). Root never writes in the proxy user's folder ([`AdminPaths::state_dir`]).
+//! - **Bounded input.** stdin is read up to [`INPUT_LIMIT`] ([`read_stdin`]).
+//! - **No values in messages.** Errors name files and counts, never what a file or stdin
+//!   holds.
+
+pub mod allow_values;
+
+use crate::paths;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+/// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
+pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
+
+/// The helpers, by 0.6.0's file names.
+pub const HELPERS: &[&str] = &[
+    "allow-values",
+    "set-option",
+    "team-set",
+    "merge-secrets",
+    "renew-ca",
+    "harvest",
+    "team-sync",
+    "firewall-up",
+];
+
+/// The usage line for a name that is not a helper (exit 2).
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up ...";
+
+/// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
+/// bound).
+pub const INPUT_LIMIT: u64 = 64 << 20;
+
+/// The most marker.key may hold (the installer writes 32 bytes).
+pub const MARKER_KEY_LIMIT: u64 = 4 << 10;
+
+/// The fixed paths of the root helpers, as 0.6.0's helpers hard-code them. In a test harness
+/// build each is under the test root ([`paths::test_root`]); nothing else is ever read to
+/// make them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminPaths {
+    /// /etc/ai-dlp.
+    pub config_dir: PathBuf,
+    /// /etc/ai-dlp/options.conf.
+    pub options: PathBuf,
+    /// /etc/ai-dlp/team.conf.
+    pub team_conf: PathBuf,
+    /// /etc/ai-dlp/allow.txt.
+    pub allow: PathBuf,
+    /// /etc/ai-dlp/secrets.txt.
+    pub secrets: PathBuf,
+    /// /etc/ai-dlp/harvested.txt.
+    pub harvested: PathBuf,
+    /// /etc/ai-dlp/domains.txt.
+    pub domains: PathBuf,
+    /// /etc/ai-dlp/ca.pem.
+    pub ca: PathBuf,
+    /// /etc/ai-dlp/owner: the installer's account.
+    pub owner: PathBuf,
+    /// /etc/ai-dlp/policy: the team policy's files.
+    pub policy_dir: PathBuf,
+    /// /var/lib/ai-dlp: the proxy user's folder. Root reads marker.key there and writes
+    /// nothing.
+    pub state_dir: PathBuf,
+    /// /var/lib/ai-dlp/marker.key.
+    pub marker_key: PathBuf,
+    /// /var/log/ai-dlp/events.jsonl.
+    pub events: PathBuf,
+    /// /var/lib/ai-dlp-team: the team service's state.
+    pub team_state_dir: PathBuf,
+    /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
+    pub ca_install: PathBuf,
+    /// /etc/group: where group names are looked up ([`group_id`]).
+    pub group_file: PathBuf,
+    /// [`ADMIN_EXE`].
+    pub admin_exe: PathBuf,
+}
+
+impl AdminPaths {
+    /// The paths: the constants, under the test root in a test harness build.
+    pub fn get() -> AdminPaths {
+        AdminPaths::under(paths::test_root().as_deref())
+    }
+
+    /// The constants under `root` (None: as they are).
+    fn under(root: Option<&Path>) -> AdminPaths {
+        let at = |abs: &str| paths::under(root, abs);
+        AdminPaths {
+            config_dir: at("/etc/ai-dlp"),
+            options: at("/etc/ai-dlp/options.conf"),
+            team_conf: at("/etc/ai-dlp/team.conf"),
+            allow: at("/etc/ai-dlp/allow.txt"),
+            secrets: at("/etc/ai-dlp/secrets.txt"),
+            harvested: at("/etc/ai-dlp/harvested.txt"),
+            domains: at("/etc/ai-dlp/domains.txt"),
+            ca: at("/etc/ai-dlp/ca.pem"),
+            owner: at("/etc/ai-dlp/owner"),
+            policy_dir: at("/etc/ai-dlp/policy"),
+            state_dir: at("/var/lib/ai-dlp"),
+            marker_key: at("/var/lib/ai-dlp/marker.key"),
+            events: at("/var/log/ai-dlp/events.jsonl"),
+            team_state_dir: at("/var/lib/ai-dlp-team"),
+            ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
+            group_file: at("/etc/group"),
+            admin_exe: at(ADMIN_EXE),
+        }
+    }
+}
+
+/// `ai-dlp admin <args>`: the root check, then the helper `args[0]` with the rest.
+pub fn run(args: &[OsString]) -> i32 {
+    if let Err(code) = require_root() {
+        return code;
+    }
+    // A test harness build runs a helper only under a valid test root (it may be root).
+    if let Err(why) = paths::check_test_root(&crate::env::var) {
+        eprintln!("{why}");
+        return 2;
+    }
+    let (name, rest) = match args.split_first() {
+        Some((name, rest)) => (name.to_str().unwrap_or_default(), rest),
+        None => ("", &[][..]),
+    };
+    match name {
+        "allow-values" => allow_values::run(rest),
+        name if HELPERS.contains(&name) => {
+            eprintln!("ai-dlp: admin {name} is not ported yet");
+            2
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
+/// Whether this process may run a helper: its effective uid is 0. Otherwise prints
+/// `Run as root` and gives exit 1. A test harness build with `AIDLP_TEST_ROOT` set skips
+/// the check (its paths are all under that folder).
+pub fn require_root() -> Result<(), i32> {
+    if paths::test_root().is_some() || is_root() {
+        return Ok(());
+    }
+    eprintln!("Run as root");
+    Err(1)
+}
+
+/// Whether the effective uid is 0.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The system program `name` in /usr/sbin, /usr/bin, /sbin or /bin (under the test root in
+/// a test harness build), never looked up on PATH.
+pub fn system_tool(name: &str) -> Option<PathBuf> {
+    crate::run::system_tool(name)
+}
+
+/// Whose a file [`write_atomic`] writes is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// An existing file's owner, group and mode (0.6.0's `_write_private`); a new file is
+    /// the process's, with the mode given.
+    Keep,
+    /// root:root.
+    Root,
+    /// root and this group (looked up in [`AdminPaths::group_file`]).
+    RootGroup(&'static str),
+}
+
+/// Replaces `path` with `data`: a temp file `.<name>.tmp` in the same folder (a stale one,
+/// or anything else at that name, is unlinked first, never followed), made
+/// `O_CREAT|O_EXCL|O_NOFOLLOW`; its owner (when root) and mode set on the descriptor; the
+/// data written and synced; then renamed over `path`. `mode` is a new file's mode, and
+/// every file's with [`Owner::Root`] and [`Owner::RootGroup`]. Nothing is ever written in
+/// [`AdminPaths::state_dir`], and `path` must be a regular file when it exists.
+pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Result<()> {
+    let admin = AdminPaths::get();
+    if path.starts_with(&admin.state_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: root never writes in {}",
+                path.display(),
+                admin.state_dir.display()
+            ),
+        ));
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a file path", path.display()),
+        ));
+    };
+    let (ids, mode) = match owner {
+        Owner::Keep => match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_file() => (Some((m.uid(), m.gid())), m.mode() & 0o777),
+            Ok(_) => return Err(not_regular(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, mode),
+            Err(e) => return Err(e),
+        },
+        Owner::Root => (Some((0, 0)), mode),
+        Owner::RootGroup(group) => (Some((0, group_id(&admin.group_file, group)?)), mode),
+    };
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".tmp");
+    let tmp = dir.join(tmp_name);
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // 0600 until the owner and mode are set below.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    let written = (|| {
+        if let Some((uid, gid)) = ids
+            && is_root()
+        {
+            // SAFETY: fchown on a descriptor we own; it changes only that file.
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return written;
+    }
+    // The rename itself, on disk (best effort: the file is in place either way).
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// The group id of `name` in the group file `file` (`name:x:gid:...`).
+pub fn group_id(file: &Path, name: &str) -> io::Result<u32> {
+    let text = read_private(file, 4 << 20)?;
+    text.split(|&b| b == b'\n')
+        .find_map(|line| {
+            let mut fields = line.split(|&b| b == b':');
+            if fields.next()? != name.as_bytes() {
+                return None;
+            }
+            std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no group {name} in {}", file.display()),
+            )
+        })
+}
+
+/// The bytes of `path`, read without following a link at it (`O_NOFOLLOW`) or blocking on a
+/// FIFO (`O_NONBLOCK`), and only from a regular file with one link and at most `max` bytes.
+/// Anything else is an error that names the file, never its content.
+pub fn read_private(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular(path));
+    }
+    if meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} has more than one link", path.display()),
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data)?;
+    if meta.len() > max || data.len() as u64 > max {
+        return Err(too_large(&path.display().to_string(), max));
+    }
+    Ok(data)
+}
+
+/// All of stdin, or None when stdin is a terminal (0.6.0 reads stdin only when it is not
+/// one). More than [`INPUT_LIMIT`] bytes is an error.
+pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
+    // SAFETY: isatty only looks at descriptor 0.
+    if unsafe { libc::isatty(0) } == 1 {
+        return Ok(None);
+    }
+    read_bounded(io::stdin().lock(), INPUT_LIMIT).map(Some)
+}
+
+/// Everything `input` gives, if that is at most `max` bytes.
+pub fn read_bounded(input: impl Read, max: u64) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    input.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(too_large("the input", max));
+    }
+    Ok(data)
+}
+
+/// An error's text for a message about `path`: Python's `[Errno N] <strerror>: '<path>'` for
+/// an OS error, else the error's own text (which names the file).
+pub fn error_text(e: &io::Error, path: &Path) -> String {
+    if e.raw_os_error().is_some() {
+        crate::py::os_error(e, path)
+    } else {
+        e.to_string()
+    }
+}
+
+fn not_regular(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{} is not a regular file", path.display()),
+    )
+}
+
+fn too_large(what: &str, max: u64) -> io::Error {
+    let size = if max >= 1 << 20 && max.is_multiple_of(1 << 20) {
+        format!("{} MiB", max >> 20)
+    } else if max >= 1 << 10 && max.is_multiple_of(1 << 10) {
+        format!("{} KiB", max >> 10)
+    } else {
+        format!("{max} bytes")
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{what} is larger than {size}"),
+    )
+}
+
+/// A helper's argument in the form Python's `sys.argv` has it (decoded with
+/// surrogateescape), for the text helpers of [`crate::py`].
+pub fn py_arg(arg: &OsStr) -> Vec<u8> {
+    aidlp_scan::text::decode_surrogateescape(arg.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_paths_are_the_constants_or_under_the_root() {
+        let p = AdminPaths::under(None);
+        assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
+        assert_eq!(p.marker_key, Path::new("/var/lib/ai-dlp/marker.key"));
+        assert_eq!(p.events, Path::new("/var/log/ai-dlp/events.jsonl"));
+        assert_eq!(p.team_state_dir, Path::new("/var/lib/ai-dlp-team"));
+        assert_eq!(
+            p.ca_install,
+            Path::new("/usr/local/share/ca-certificates/ai-dlp.crt")
+        );
+        assert_eq!(p.admin_exe, Path::new("/usr/bin/ai-dlp"));
+        let p = AdminPaths::under(Some(Path::new("/t")));
+        assert_eq!(p.allow, Path::new("/t/etc/ai-dlp/allow.txt"));
+        assert_eq!(p.group_file, Path::new("/t/etc/group"));
+        assert_eq!(p.admin_exe, Path::new("/t/usr/bin/ai-dlp"));
+    }
+
+    #[cfg(not(feature = "test-harness"))]
+    #[test]
+    fn a_packaged_build_has_only_the_constants() {
+        assert_eq!(AdminPaths::get(), AdminPaths::under(None));
+    }
+
+    #[test]
+    fn read_bounded_stops_past_the_limit() {
+        assert_eq!(read_bounded(&b"abcd"[..], 4).unwrap(), b"abcd");
+        let e = read_bounded(&b"abcde"[..], 4).unwrap_err();
+        assert_eq!(e.to_string(), "the input is larger than 4 bytes");
+        let e = read_bounded(&vec![0u8; (64 << 20) + 1][..], INPUT_LIMIT).unwrap_err();
+        assert_eq!(e.to_string(), "the input is larger than 64 MiB");
+    }
+
+    #[test]
+    fn group_ids_from_the_group_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("group");
+        fs::write(
+            &file,
+            "root:x:0:\nwheel:x:998:u\nai-dlp:x:961:\nbad:x:nan:\n",
+        )
+        .unwrap();
+        assert_eq!(group_id(&file, "ai-dlp").unwrap(), 961);
+        assert_eq!(group_id(&file, "root").unwrap(), 0);
+        assert!(group_id(&file, "ai").is_err());
+        assert!(group_id(&file, "bad").is_err());
+        assert!(group_id(&dir.path().join("missing"), "root").is_err());
+    }
+
+    #[test]
+    fn write_atomic_keeps_or_sets_the_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list.txt");
+        write_atomic(&file, b"one\n", 0o644, Owner::Keep).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one\n");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&file), 0o644);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&file, b"two\n", 0o644, Owner::Keep).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"two\n");
+        assert_eq!(mode(&file), 0o600);
+        // Not a regular file: refused, nothing written.
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(write_atomic(&link, b"x\n", 0o644, Owner::Keep).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"two\n");
+        assert!(!dir.path().join(".link.txt.tmp").exists());
+    }
+
+    #[test]
+    fn read_private_refuses_what_is_not_a_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        fs::write(&file, b"0123").unwrap();
+        assert_eq!(read_private(&file, 4).unwrap(), b"0123");
+        assert!(read_private(&file, 3).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let e = read_private(&link, 4).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP));
+        let hard = dir.path().join("hard");
+        fs::hard_link(&file, &hard).unwrap();
+        assert!(read_private(&hard, 4).is_err());
+        assert!(read_private(dir.path(), 4).is_err());
+    }
+}

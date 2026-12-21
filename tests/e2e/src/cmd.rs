@@ -6,9 +6,9 @@
 //! nothing is read from the host's own ai-dlp. It never runs the installed command.
 //!
 //! On the rust target [`Cli`] runs `$AIDLP_E2E_RUST_BIN <subcommand>` (a test harness build)
-//! with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (an empty folder: every
-//! path 0.6.0 hard-codes resolves there, never on the host) and the same PATH, HOME, TZ and
-//! LC_ALL. Subcommands whose phase 4 task is not done yet are listed in
+//! with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (every path 0.6.0
+//! hard-codes resolves there, never on the host; it holds only the links of
+//! [`SYSROOT_LINKS`] into the world) and the same PATH, HOME, TZ and LC_ALL. Subcommands whose phase 4 task is not done yet are listed in
 //! [`RUST_CLI_WAITING`]; [`cli_or_skip!`](crate::cli_or_skip) skips them on rust.
 //!
 //! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
@@ -35,7 +35,7 @@ pub struct CmdOut {
 
 /// The subcommands [`Cli`] cannot run on the rust target yet: their phase 4 task is not
 /// done. The list shrinks task by task (docs/superpowers/plans/2026-12-21-phase4-commands.md).
-pub const RUST_CLI_WAITING: &[&str] = &["allow", "doctor", "stats", "team"];
+pub const RUST_CLI_WAITING: &[&str] = &["doctor", "stats", "team"];
 
 /// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
 pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";
@@ -65,6 +65,49 @@ macro_rules! cli_or_skip {
         }
         $crate::cmd::Cli::new(world)
     }};
+}
+
+/// What `<world>/sysroot` (the rust target's `AIDLP_TEST_ROOT`) holds: links, relative and
+/// inside the world, from the root helpers' fixed folders (ai-dlp's `admin::AdminPaths`) to
+/// the world's own, so `admin allow-values` writes the world's allow.txt with its
+/// marker.key, as the python targets' helper does.
+pub const SYSROOT_LINKS: &[(&str, &str)] = &[
+    ("etc/ai-dlp", "../../etc"),
+    ("var/lib/ai-dlp", "../../../state"),
+    ("var/log/ai-dlp", "../../../log"),
+];
+
+/// Makes `<root>/sysroot` with [`SYSROOT_LINKS`] (once per world), and checks that every
+/// link in it resolves inside the world (`root`, canonical): nothing there may lead to the
+/// host's own /etc/ai-dlp or /var/lib/ai-dlp.
+fn sysroot(root: &Path) -> PathBuf {
+    let sysroot = root.join("sysroot");
+    for (link, to) in SYSROOT_LINKS {
+        let link = sysroot.join(link);
+        std::fs::create_dir_all(link.parent().expect("a parent")).expect("sysroot folder");
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(to, &link).expect("sysroot link");
+        }
+    }
+    let mut todo = vec![sysroot.clone()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the sysroot") {
+            let path = entry.expect("sysroot entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("sysroot entry");
+            if meta.file_type().is_symlink() {
+                let to = path.canonicalize().expect("a sysroot link resolves");
+                assert!(
+                    to.starts_with(root),
+                    "{} leads out of the world, to {}",
+                    path.display(),
+                    to.display()
+                );
+            } else if meta.is_dir() {
+                todo.push(path);
+            }
+        }
+    }
+    sysroot
 }
 
 /// Runs the `ai-dlp` subcommands against one world.
@@ -119,9 +162,9 @@ impl Cli {
             ("LC_ALL".into(), "C.UTF-8".into()),
         ]);
         let tool = if world.kind() == TargetKind::Rust {
-            // Every path 0.6.0 hard-codes resolves in this empty folder.
-            let sysroot = root.join("sysroot");
-            std::fs::create_dir_all(&sysroot).expect("sysroot");
+            // Every path 0.6.0 hard-codes resolves in this folder, which holds only the
+            // links of SYSROOT_LINKS into the world.
+            let sysroot = sysroot(&root);
             env.push(("AIDLP_TEST_ROOT".into(), sysroot.display().to_string()));
             // Panics unless it is a test harness build: a packaged one ignores
             // AIDLP_TEST_ROOT and would read the host's paths.

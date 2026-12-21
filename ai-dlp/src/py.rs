@@ -46,6 +46,26 @@ pub fn rjust(s: impl AsRef<[u8]>, width: usize) -> Vec<u8> {
     out
 }
 
+/// `s` as Python writes it to stderr (UTF-8, errors `backslashreplace`): a lone surrogate
+/// as `\uXXXX`, so a byte that is not UTF-8 (surrogateescape's U+DC80..U+DCFF, whether
+/// given decoded or raw) as `\udcNN`; everything else as it is.
+pub fn backslashreplace(s: impl AsRef<[u8]>) -> Vec<u8> {
+    use aidlp_scan::text::PyChar;
+    let s = s.as_ref();
+    if std::str::from_utf8(s).is_ok() {
+        return s.to_vec();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    for (i, c) in py_chars(s) {
+        match c {
+            PyChar::Surrogate(u) => out.extend_from_slice(format!("\\u{u:04x}").as_bytes()),
+            PyChar::Escaped(b) => out.extend_from_slice(format!("\\udc{b:02x}").as_bytes()),
+            PyChar::Char(_) => out.extend_from_slice(&s[i..i + c.len_utf8()]),
+        }
+    }
+    out
+}
+
 /// `len(s)`: characters, a lone surrogate (or a byte that is not UTF-8) counted as one.
 pub fn len(s: impl AsRef<[u8]>) -> usize {
     py_len(s.as_ref())

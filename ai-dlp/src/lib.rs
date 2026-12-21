@@ -9,13 +9,19 @@
 //! - [`out`]: stdout, ending quietly when the reader has gone.
 //! - [`run`](mod@run): the programs a command runs.
 //! - [`commands`]: one module per command family.
+//! - [`admin`]: the root helpers (`ai-dlp admin <name>`), and [`elevate`], how the user
+//!   commands run them.
+//! - [`time`]: local dates.
 
+pub mod admin;
 pub mod commands;
+pub mod elevate;
 pub mod env;
 pub mod out;
 pub mod paths;
 pub mod py;
 pub mod run;
+pub mod time;
 
 use std::ffi::OsString;
 
@@ -73,6 +79,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let command = args.next();
     let rest: Vec<OsString> = args.collect();
     let command = command.as_ref().and_then(|c| c.to_str());
+    // The root helpers check for root first, then for the test root (admin::run).
+    if command == Some("admin") {
+        return admin::run(&rest);
+    }
     // A test harness build never runs a command against the host's paths. The proxy has
     // its own guards (an explicit --confdir and listeners, AI_DLP_* from its test helper).
     if command != Some("proxy")
@@ -94,6 +104,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             commands::config::pii(&paths::UserPaths::from_process_env().options)
         }
         Some("pii") => commands::config::pii_set(&rest),
+        Some("allow") => commands::allow::run(&rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {
             let mut out = out::Out::stdout();

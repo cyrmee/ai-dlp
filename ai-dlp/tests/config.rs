@@ -371,7 +371,7 @@ const GITLEAKS_CASES: &[(&str, &[u8], bool, bool)] = &[
         "a byte order mark",
         b"\xef\xbb\xbf[[rules]]\nid = 'a'\nregex = 'x'\n",
         false,
-        true,
+        false,
     ),
 ];
 

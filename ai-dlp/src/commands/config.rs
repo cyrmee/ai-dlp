@@ -552,7 +552,7 @@ fn datetime_repr(d: &toml::value::Datetime) -> String {
 /// The bad sequence is the start byte and the continuation bytes that fit it (Rust's
 /// `error_len`, or what is left at the end): one byte is named by its value, more by their
 /// positions (`bytes in position 1-2`).
-fn utf8_error(raw: &[u8], e: &std::str::Utf8Error) -> String {
+pub fn utf8_error(raw: &[u8], e: &std::str::Utf8Error) -> String {
     let at = e.valid_up_to();
     let (len, reason) = match e.error_len() {
         None => (raw.len() - at, "unexpected end of data"),

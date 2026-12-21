@@ -9,6 +9,9 @@
 //! - `drift_every_variable_is_set_by_the_sandbox` (tests/dispatch.rs) fails when the code
 //!   reads a variable [`SET_VARS`] does not list.
 //! - [`Sandbox::fake`] puts a program that records its arguments on the sandbox's PATH.
+//! - The test root (`<sandbox>/sysroot`) holds only [`SYSROOT_LINKS`], into the sandbox,
+//!   and `usr/bin/ai-dlp`, this build: the program the user commands elevate.
+//! - [`run_on_pty`] runs a command with its stdin or stdout on a terminal (`openpty`).
 //! - [`Sandbox::python`] runs this checkout's core/*.py (the 0.6.0 reference) with
 //!   `/usr/bin/python3 -I` in the same environment.
 #![allow(dead_code)]
@@ -67,6 +70,16 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("LC_ALL", "=C.UTF-8"),
 ];
 
+/// The links in `<sandbox>/sysroot` (the test root) to the sandbox's folders, so the admin
+/// helpers' fixed paths (/etc/ai-dlp, /var/lib/ai-dlp, ...) are the files the user commands
+/// read through [`SET_VARS`].
+pub const SYSROOT_LINKS: &[(&str, &str)] = &[
+    ("etc/ai-dlp", "../../etc"),
+    ("var/lib/ai-dlp", "../../../state"),
+    ("var/lib/ai-dlp-team", "../../../team-state"),
+    ("var/log/ai-dlp", "../../../log"),
+];
+
 /// The names in [`SET_VARS`].
 pub fn set_var_names() -> impl Iterator<Item = &'static str> {
     SET_VARS.iter().map(|(name, _)| *name)
@@ -119,6 +132,17 @@ impl Sandbox {
         ] {
             std::fs::create_dir_all(sandbox.root().join(folder)).expect("sandbox folder");
         }
+        // The admin helpers' fixed paths (`aidlp_cli::admin::AdminPaths`) under the test
+        // root: links to the sandbox's own folders (relative, so they stay inside it), and
+        // the program the user commands elevate (`<root>/usr/bin/ai-dlp`, this build).
+        for (link, to) in SYSROOT_LINKS {
+            let link = sandbox.path(&format!("sysroot/{link}"));
+            std::fs::create_dir_all(link.parent().expect("a parent")).expect("sysroot folder");
+            std::os::unix::fs::symlink(to, &link).expect("sysroot link");
+        }
+        let exe = sandbox.path("sysroot/usr/bin/ai-dlp");
+        std::fs::create_dir_all(exe.parent().expect("a parent")).expect("sysroot folder");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ai-dlp"), &exe).expect("sysroot ai-dlp");
         sandbox
     }
 
@@ -263,6 +287,80 @@ impl Sandbox {
                     .collect()
             })
             .collect()
+    }
+}
+
+/// Which stream of a command [`run_on_pty`] puts on a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnPty {
+    Stdin,
+    Stdout,
+}
+
+/// Runs `cmd` with its stdin or its stdout on a new pseudo-terminal (`openpty`), and
+/// collects what it printed. The other streams are pipes; stdin gets no input either way.
+/// What the command writes to a terminal stdout is read from the master side, with the
+/// terminal's `\r\n` line ends turned back into `\n`.
+pub fn run_on_pty(mut cmd: Command, on: OnPty) -> Ran {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes the two descriptors it opens into `master` and `slave`; the
+    // name, termios and window size arguments may be null.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: both descriptors were just opened by openpty and are owned by nothing else.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    match on {
+        OnPty::Stdin => cmd.stdin(Stdio::from(slave)).stdout(Stdio::piped()),
+        OnPty::Stdout => cmd.stdin(Stdio::null()).stdout(Stdio::from(slave)),
+    };
+    cmd.stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap_or_else(|e| panic!("run {cmd:?}: {e}"));
+    // The parent's copy of the terminal side goes with `cmd`: once the command ends, a read
+    // of the master side ends (EIO) instead of waiting for more.
+    drop(cmd);
+    let reader = (on == OnPty::Stdout).then(|| {
+        let mut master = std::fs::File::from(master.try_clone().expect("dup the master"));
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = master.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got
+        })
+    });
+    let out = child.wait_with_output().expect("command output");
+    let stdout = match reader {
+        Some(reader) => {
+            let raw = reader.join().expect("the terminal reader");
+            let mut out = Vec::with_capacity(raw.len());
+            for (i, &b) in raw.iter().enumerate() {
+                if !(b == b'\r' && raw.get(i + 1) == Some(&b'\n')) {
+                    out.push(b);
+                }
+            }
+            out
+        }
+        None => out.stdout,
+    };
+    drop(master);
+    Ran {
+        code: out.status.code().unwrap_or(-1),
+        stdout,
+        stderr: out.stderr,
     }
 }
 
