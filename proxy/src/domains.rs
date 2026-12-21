@@ -439,8 +439,10 @@ mod tests {
             ('\u{feff}', false),
         ] {
             let domains = Lists::parse(&format!("{c}example.com{c}\n"), |_, _| {});
-            let mut options = std::collections::HashMap::new();
-            crate::inputs::parse_options(&format!("{c}scan-workers{c}={c}2{c}\n"), &mut options);
+            let options: std::collections::HashMap<_, _> =
+                crate::inputs::parse_options_ordered(&format!("{c}scan-workers{c}={c}2{c}\n"))
+                    .into_iter()
+                    .collect();
             assert_eq!(
                 domains.inspect == ["example.com"],
                 space,

@@ -200,6 +200,42 @@ impl Sandbox {
         run(self.python(script, args), None)
     }
 
+    /// `/usr/bin/python3 -I -B -c <code> <args>` in the sandbox, with this checkout's core/
+    /// first on `sys.path` (`import ai_dlp` is 0.6.0's module).
+    pub fn python_code(&self, code: &str, args: &[&std::ffi::OsStr]) -> Command {
+        let core = checkout().join("core");
+        let code = format!(
+            "import sys; sys.path.insert(0, {:?})\n{code}",
+            core.display().to_string()
+        );
+        let mut cmd = self.command(PYTHON);
+        cmd.args(["-I", "-B", "-c", &code]).args(args);
+        cmd
+    }
+
+    /// A CA from 0.6.0's own maker (core/make_ca.py) for the domains.txt text `domains`,
+    /// its certificate written to `out` (`name` keeps its scratch files apart).
+    pub fn make_ca(&self, name: &str, domains: &str, out: &Path) {
+        let list = self.write(&format!("ca-{name}/domains.txt"), domains);
+        let state = self.path(&format!("ca-{name}/state"));
+        std::fs::create_dir_all(&state).expect("CA state folder");
+        let made = self.run_python(
+            "make_ca.py",
+            &[
+                &list.into_os_string(),
+                &state.into_os_string(),
+                &out.as_os_str().to_os_string(),
+            ],
+        );
+        assert_eq!(
+            made.code,
+            0,
+            "make_ca.py: {}{}",
+            made.stdout(),
+            made.stderr()
+        );
+    }
+
     /// A program `name` on the sandbox's PATH that appends its arguments, one line per run
     /// (each argument followed by a NUL), to `<sandbox>/fakes/<name>.log`, then runs
     /// `script` (bash) with them.

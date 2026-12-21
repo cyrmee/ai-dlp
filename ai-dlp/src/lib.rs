@@ -83,8 +83,17 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
     match command {
         Some("proxy") => commands::proxy::run(rest),
-        // The wrapper passes no arguments of its own to `domains`.
+        // The wrapper passes no arguments of its own to `domains` and `check-config`.
         Some("domains") => commands::domains::run(&paths::UserPaths::from_process_env()),
+        Some("check-config") => {
+            commands::config::check_config(&paths::UserPaths::from_process_env())
+        }
+        // linux/ai-dlp: `pii` lists /etc/ai-dlp/options.conf.
+        Some("pii") if rest.is_empty() => {
+            let paths = paths::UserPaths::from_process_env();
+            commands::config::pii(&paths.config_dir.join("options.conf"))
+        }
+        Some("pii") => commands::config::pii_set(&rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {
             let mut out = out::Out::stdout();

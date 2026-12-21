@@ -35,7 +35,7 @@ pub struct CmdOut {
 
 /// The subcommands [`Cli`] cannot run on the rust target yet: their phase 4 task is not
 /// done. The list shrinks task by task (docs/superpowers/plans/2026-12-21-phase4-commands.md).
-pub const RUST_CLI_WAITING: &[&str] = &["allow", "check-config", "doctor", "pii", "stats", "team"];
+pub const RUST_CLI_WAITING: &[&str] = &["allow", "doctor", "stats", "team"];
 
 /// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
 pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";

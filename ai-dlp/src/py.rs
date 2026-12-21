@@ -5,46 +5,16 @@
 //! that is not UTF-8 as the surrogate surrogateescape decodes it to (U+DC80..U+DCFF). A
 //! `&str` is such a text too.
 
-use aidlp_scan::text::{PyChar, decode_surrogateescape, py_chars, py_len};
-use std::fmt::Write as _;
+use aidlp_scan::text::{decode_surrogateescape, py_chars, py_len};
 use std::path::Path;
 
-/// Python 3.12's `repr(s)` of a `str`: single quotes unless the text holds `'` and no `"`;
-/// the quote and `\` escaped; `\t`, `\n`, `\r`; other characters below U+0020 and U+007F as
-/// `\xNN`; characters Python does not print (`str.isprintable`) as `\xNN`, `\uNNNN` or
+/// Python 3.12's `repr(s)` of a `str` (`proxy::pytext::py_repr`, which the proxy's
+/// messages use too): single quotes unless the text holds `'` and no `"`; the quote and `\`
+/// escaped; `\t`, `\n`, `\r`; other characters below U+0020 and U+007F as `\xNN`;
+/// characters Python does not print (`str.isprintable`) as `\xNN`, `\uNNNN` or
 /// `\UNNNNNNNN`; everything else as it is.
 pub fn repr(s: impl AsRef<[u8]>) -> String {
-    let s = s.as_ref();
-    let has = |b: u8| s.contains(&b);
-    let quote = if has(b'\'') && !has(b'"') { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for (_, c) in py_chars(s) {
-        match c {
-            PyChar::Char(ch) if ch == quote || ch == '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            PyChar::Char('\t') => out.push_str("\\t"),
-            PyChar::Char('\n') => out.push_str("\\n"),
-            PyChar::Char('\r') => out.push_str("\\r"),
-            PyChar::Char(ch) if ch < ' ' || ch == '\x7f' => {
-                let _ = write!(out, "\\x{:02x}", ch as u32);
-            }
-            PyChar::Char(ch) if ch.is_ascii() => out.push(ch),
-            PyChar::Char(ch) if c.is_printable() => out.push(ch),
-            _ => {
-                let code = c.code();
-                let _ = match code {
-                    0..=0xff => write!(out, "\\x{code:02x}"),
-                    0x100..=0xffff => write!(out, "\\u{code:04x}"),
-                    _ => write!(out, "\\U{code:08x}"),
-                };
-            }
-        }
-    }
-    out.push(quote);
-    out
+    proxy::pytext::py_repr(s)
 }
 
 /// `s[:n]`: the first `n` characters (a lone surrogate, or a byte that is not UTF-8, is
@@ -121,6 +91,104 @@ pub fn strerror(errno: i32) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// `str(Path(p))`: the path as Python's pathlib shows it, with repeated slashes and `.`
+/// parts dropped (`/etc//ai-dlp/./x/` is `/etc/ai-dlp/x`; two leading slashes stay, as
+/// POSIX allows), and `.` for an empty path. Bytes that are not UTF-8 are shown replaced.
+pub fn path(p: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let text = String::from_utf8_lossy(p.as_os_str().as_bytes());
+    let root = if text.starts_with("//") && !text.starts_with("///") {
+        "//"
+    } else if text.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let parts: Vec<&str> = text
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    match (root, parts.is_empty()) {
+        ("", true) => ".".to_string(),
+        _ => format!("{root}{}", parts.join("/")),
+    }
+}
+
+/// `Path(p).expanduser()` (Python 3.12's pathlib): a first part `~` becomes `$HOME` (the
+/// account's home folder when HOME is not set), `~name` that account's home folder; any
+/// other path is returned as it is. Err when the home folder cannot be found (pathlib's
+/// `RuntimeError: Could not determine home directory.`), as for an unknown account.
+pub fn expanduser(p: &str) -> Result<String, String> {
+    let shown = path(Path::new(p));
+    let Some(rest) = shown.strip_prefix('~') else {
+        return Ok(shown);
+    };
+    let (name, tail) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let home = if name.is_empty() {
+        match crate::env::var("HOME") {
+            Some(home) => Some(home.to_string_lossy().into_owned()),
+            None => home_of(None),
+        }
+    } else {
+        home_of(Some(name))
+    };
+    let Some(home) = home else {
+        return Err("Could not determine home directory.".to_string());
+    };
+    // os.path.expanduser: the home folder without its trailing slashes, then the rest;
+    // "/" when that leaves nothing.
+    let joined = format!("{}{tail}", home.trim_end_matches('/'));
+    Ok(if joined.is_empty() {
+        "/".to_string()
+    } else {
+        joined
+    })
+}
+
+/// The home folder of account `name` (None: this process's account) from the password
+/// database (`pwd.getpwnam`, `pwd.getpwuid(os.getuid())`).
+fn home_of(name: Option<&str>) -> Option<String> {
+    let name = match name {
+        Some(n) => Some(std::ffi::CString::new(n).ok()?),
+        None => None,
+    };
+    let mut buf = vec![0u8; 16 << 10];
+    // SAFETY: getpwnam_r/getpwuid_r write the entry into `pwd` and its strings into `buf`
+    // (its length given); `found` points at `pwd` on success. pw_dir is read before `buf`
+    // goes out of scope.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let rc = match &name {
+            Some(n) => libc::getpwnam_r(
+                n.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            ),
+            None => libc::getpwuid_r(
+                libc::getuid(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut found,
+            ),
+        };
+        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(pwd.pw_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +213,24 @@ mod tests {
         assert_eq!(chars(&text, 2), &text[..4]);
         assert_eq!(chars(&text[..], 3), &text[..5]);
         assert_eq!(rjust(text, 5), [b" ".as_slice(), &text].concat());
+    }
+
+    #[test]
+    fn paths_as_pathlib_shows_them() {
+        assert_eq!(path(Path::new("/etc//ai-dlp/./x/")), "/etc/ai-dlp/x");
+        assert_eq!(path(Path::new("//net/x")), "//net/x");
+        assert_eq!(path(Path::new("///x")), "/x");
+        assert_eq!(path(Path::new("")), ".");
+        assert_eq!(path(Path::new("a/../b")), "a/../b");
+    }
+
+    #[test]
+    fn expanduser_like_pathlib() {
+        assert_eq!(expanduser("/abs/~x").unwrap(), "/abs/~x");
+        assert_eq!(expanduser("rel//x").unwrap(), "rel/x");
+        assert!(expanduser("~no_such_account_q9/x").is_err());
+        let root = expanduser("~root/x").unwrap();
+        assert!(root.ends_with("/x") && !root.starts_with('~'), "{root}");
     }
 
     #[test]

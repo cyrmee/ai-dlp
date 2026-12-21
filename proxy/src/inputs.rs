@@ -22,8 +22,9 @@
 
 use crate::config::Config;
 use crate::log;
-use crate::pytext::{first_word, py_splitlines, py_splitlines_str, py_strip};
+use crate::pytext::{first_word, py_repr, py_splitlines, py_splitlines_str, py_strip};
 use aidlp_scan::pypatterns as pp;
+use aidlp_scan::pyre::Rx;
 use aidlp_scan::text::{decode_surrogateescape, py_len, py_utf8};
 use rustls::crypto::CryptoProvider;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -347,11 +348,15 @@ impl AllowList {
 
 /// options.conf (`Options`): `key = value` lines, `#` comments, keys and values stripped
 /// and lowercased; a team policy's options.conf wins. Read again when either file's
-/// modification time changes.
+/// modification time changes. The local file's problems ([`option_problems`]) are logged
+/// once per change of that file, as 0.6.0's `Options.get` logs them when it reads it again
+/// (not the policy's, which the team policy's own checks cover).
 struct Options {
     path: PathBuf,
     policy: PathBuf,
     state: Mutex<Option<Cached<HashMap<String, String>>>>,
+    /// The local file's stamp and problems when they were last logged.
+    logged: Mutex<Option<(Option<FileStamp>, Vec<String>)>>,
 }
 
 impl Options {
@@ -360,41 +365,142 @@ impl Options {
             path,
             policy,
             state: Mutex::new(None),
+            logged: Mutex::new(None),
         }
     }
 
-    fn read(path: &Path, values: &mut HashMap<String, String>) {
-        let Ok(raw) = std::fs::read(path) else {
-            return;
-        };
-        parse_options(&String::from_utf8_lossy(&raw), values);
+    /// A file's `key = value` pairs in order (`Options._read`); none when it cannot be
+    /// read.
+    fn read(path: &Path) -> Vec<(String, String)> {
+        match std::fs::read(path) {
+            Ok(raw) => parse_options_ordered(&String::from_utf8_lossy(&raw)),
+            Err(_) => Vec::new(),
+        }
     }
 
     fn current(&self) -> Arc<HashMap<String, String>> {
+        self.current_logging(&mut |line| log::line(format_args!("{line}")))
+    }
+
+    /// [`Options::current`], with the problem lines given to `log`.
+    fn current_logging(&self, log: &mut dyn FnMut(String)) -> Arc<HashMap<String, String>> {
         let stamps = (stamp(&self.path), stamp(&self.policy));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(values) = Cached::hit(&state, &stamps) {
             return values;
         }
-        let mut values = HashMap::new();
-        Options::read(&self.path, &mut values);
-        Options::read(&self.policy, &mut values);
+        let own = Options::read(&self.path);
+        self.log_problems(stamps.0, &own, log);
+        let mut values: HashMap<String, String> = own.into_iter().collect();
+        values.extend(Options::read(&self.policy));
         let cached = Cached::new(stamps, values);
         let values = cached.value.clone();
         *state = Some(cached);
         values
     }
+
+    /// Logs the problems of the local file as read now (`own`, at `stamp`), unless the
+    /// same stamp and problems were logged last: a file read again while it is unsettled
+    /// is logged once, a rewrite within its mtime tick again.
+    fn log_problems(
+        &self,
+        stamp: Option<FileStamp>,
+        own: &[(String, String)],
+        log: &mut dyn FnMut(String),
+    ) {
+        let problems = option_problems(own);
+        let mut logged = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+        if logged
+            .as_ref()
+            .is_some_and(|(s, p)| *s == stamp && *p == problems)
+        {
+            return;
+        }
+        for problem in &problems {
+            log(format!("ai-dlp: {}: {problem}", self.path.display()));
+        }
+        *logged = Some((stamp, problems));
+    }
 }
 
-/// One options.conf text into `values`: `key = value` lines, `#` comments, keys and values
-/// stripped and lowercased.
-pub(crate) fn parse_options(text: &str, values: &mut HashMap<String, String>) {
+/// One options.conf text as 0.6.0's `Options._read` reads it into a dict: `key = value`
+/// lines (split at the first `=`), `#` comments, keys and values stripped and lowercased
+/// (Python's `str.strip`, `str.lower`), in dict order: a key keeps the position of its
+/// first line and takes the value of its last.
+pub fn parse_options_ordered(text: &str) -> Vec<(String, String)> {
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
     for line in py_splitlines_str(text) {
         let line = line.split('#').next().unwrap_or_default();
         if let Some((k, v)) = line.split_once('=') {
-            values.insert(py_strip(k).to_lowercase(), py_strip(v).to_lowercase());
+            let (k, v) = (py_strip(k).to_lowercase(), py_strip(v).to_lowercase());
+            match at.get(&k) {
+                Some(&i) => values[i].1 = v,
+                None => {
+                    at.insert(k.clone(), values.len());
+                    values.push((k, v));
+                }
+            }
         }
     }
+    values
+}
+
+/// What a valid value of option `key` looks like (`_known_option`), or None when the key
+/// is unknown.
+fn known_option(key: &str) -> Option<&'static str> {
+    let pii = key
+        .strip_prefix("pii-")
+        .is_some_and(|c| pp::PII_CATEGORIES.iter().any(|(name, _)| *name == c));
+    match key {
+        "reveal" | "containers" => Some("on|off"),
+        _ if pii => Some("on|off"),
+        "email-allow" => Some("a comma-separated list of domains"),
+        "scan-workers" => Some("auto, or a number of worker processes from 0 to 16"),
+        "scan-engine" => Some("auto, rust or python"),
+        "scan-memory" => Some("auto, or a size from 64M to 16G"),
+        _ => None,
+    }
+}
+
+/// Whether `value` is a list of domains as `email-allow` takes it (`_DOMAIN_LIST_RX`, from
+/// core/rules, through the scan engine's translation of Python's `re`).
+fn domain_list(value: &str) -> bool {
+    static RX: std::sync::OnceLock<Rx> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| Rx::pat(&pp::_DOMAIN_LIST_RX).expect("_DOMAIN_LIST_RX compiles"));
+    matches!(rx.match_at(value.as_bytes(), 0), Ok(Some(_)))
+}
+
+/// 0.6.0's `option_problems(values)` (core/ai_dlp.py): an unknown key, or a known one
+/// with a value it does not take, each as 0.6.0 words it (`{value!r}` as Python's `repr`),
+/// in the order of `values`.
+pub fn option_problems(values: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in values {
+        let Some(want) = known_option(key) else {
+            out.push(format!("unknown option {} (ignored)", py_repr(key)));
+            continue;
+        };
+        let v = value.as_str();
+        let message = if want == "on|off" {
+            (!pp::_ON_OFF.contains(&v)).then(|| "expected on or off".to_string())
+        } else {
+            let bad = match key.as_str() {
+                "email-allow" => !domain_list(v),
+                "scan-workers" => {
+                    !(v == "auto" || small_number(v) && v.parse::<u32>().is_ok_and(|n| n <= 16))
+                }
+                "scan-engine" => !matches!(v, "auto" | "rust" | "python"),
+                "scan-memory" => v != "auto" && parse_size(v).is_none(),
+                _ => false,
+            };
+            bad.then(|| format!("expected {want}"))
+        };
+        if let Some(message) = message {
+            out.push(format!("option {key} = {}: {message}", py_repr(v)));
+        }
+    }
+    out
 }
 
 /// `pii_settings(options)`: (the personal-data rules on, sorted; the email domains not
@@ -775,6 +881,108 @@ mod tests {
             options.current().get("pii-email").map(String::as_str),
             Some("off")
         );
+    }
+
+    #[test]
+    fn options_in_python_dict_order() {
+        let got = parse_options_ordered("b = 1\nA = x # c\nno equals\n b= 2\r\n=v\nc = a=b\n");
+        let want: Vec<(String, String)> = [("b", "2"), ("a", "x"), ("", "v"), ("c", "a=b")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn option_problems_like_0_6_0() {
+        let problems = |text: &str| option_problems(&parse_options_ordered(text));
+        assert!(problems("reveal = on\npii-names = 1\nscan-workers = 16\nscan-memory = 2g\nemail-allow = a.org; b.org\n").is_empty());
+        assert_eq!(
+            problems(
+                "Reveal = Maybe\nscan-wrkers = 2\nscan-workers = 017\nscan-memory = 63M\nscan-engine = pypy\nemail-allow = @x.org\npii-bogus = on\n"
+            ),
+            [
+                "option reveal = 'maybe': expected on or off",
+                "unknown option 'scan-wrkers' (ignored)",
+                "option scan-workers = '017': expected auto, or a number of worker processes from 0 to 16",
+                "option scan-memory = '63m': expected auto, or a size from 64M to 16G",
+                "option scan-engine = 'pypy': expected auto, rust or python",
+                "option email-allow = '@x.org': expected a comma-separated list of domains",
+                "unknown option 'pii-bogus' (ignored)",
+            ]
+        );
+        // Full-width and Arabic-Indic digits are not a number of workers.
+        assert_eq!(
+            problems("scan-workers = \u{ff11}\u{ff16}\nscan-workers2 = x\n").len(),
+            2
+        );
+        assert_eq!(
+            problems("scan-workers = \u{663}\n"),
+            [
+                "option scan-workers = '\u{663}': expected auto, or a number of worker processes from 0 to 16"
+            ]
+        );
+    }
+
+    /// 0.6.0's `Options.get` logs the local file's problems each time it reads it again;
+    /// here once per change of that file (not at every read while it is unsettled), and
+    /// never the team policy's.
+    #[test]
+    fn options_problems_are_logged_once_per_change() {
+        let dir = scratch("options-log");
+        let local = dir.join("options.conf");
+        let policy = dir.join("policy.conf");
+        let o = Options::new(local.clone(), policy.clone());
+        let read = |o: &Options| {
+            let mut logged = Vec::new();
+            o.current_logging(&mut |line| logged.push(line));
+            logged
+        };
+        let old = SystemTime::now() - std::time::Duration::from_secs(60);
+        // No file: nothing to say.
+        assert!(read(&o).is_empty());
+        std::fs::write(&local, "reveal = maybe\nfoo = 1\n").unwrap();
+        set_mtime(&local, old);
+        let shown = local.display();
+        assert_eq!(
+            read(&o),
+            [
+                format!("ai-dlp: {shown}: option reveal = 'maybe': expected on or off"),
+                format!("ai-dlp: {shown}: unknown option 'foo' (ignored)"),
+            ]
+        );
+        assert!(read(&o).is_empty());
+        // The policy's own problems are never logged, and its change does not repeat the
+        // local file's.
+        std::fs::write(&policy, "bogus = 1\n").unwrap();
+        assert!(read(&o).is_empty());
+        assert!(read(&o).is_empty());
+        // A change of the local file, read again at every call while it is recent: logged
+        // once.
+        std::fs::write(&local, "reveal = nope\n").unwrap();
+        let tick = SystemTime::now();
+        set_mtime(&local, tick);
+        assert_eq!(
+            read(&o),
+            [format!(
+                "ai-dlp: {shown}: option reveal = 'nope': expected on or off"
+            )]
+        );
+        assert!(read(&o).is_empty());
+        assert!(read(&o).is_empty());
+        // Rewritten within the same tick to the same size: its new problem is logged.
+        std::fs::write(&local, "reveal = nah!\n").unwrap();
+        set_mtime(&local, tick);
+        assert_eq!(
+            read(&o),
+            [format!(
+                "ai-dlp: {shown}: option reveal = 'nah!': expected on or off"
+            )]
+        );
+        assert!(read(&o).is_empty());
+        // Fixed: nothing more.
+        std::fs::write(&local, "reveal = on\n").unwrap();
+        assert!(read(&o).is_empty());
     }
 
     #[test]

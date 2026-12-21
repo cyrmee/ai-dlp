@@ -179,6 +179,48 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
     );
 }
 
+// ---- pii ----
+
+/// `ai-dlp pii`: one line per category (on or off, what it redacts, and whether it is off
+/// by default), then the email domains never redacted (aidlp_tool.py `cmd_pii`). The
+/// `email-allow` value is lowercased, and its `@` makes it a bad option, which 0.6.0's
+/// `Options.get` warns about on stderr.
+#[test]
+fn pii_lists_the_categories_and_email_allow() {
+    let kind = target_or_skip!();
+    let world = World::start(
+        kind,
+        WorldConfig {
+            options: vec![
+                ("pii-names".into(), "on".into()),
+                ("pii-card".into(), "off".into()),
+                ("email-allow".into(), "Corp.Example, @x.org".into()),
+            ],
+            ..Default::default()
+        },
+    );
+    let cli = cli_or_skip!(&world, "pii");
+    let out = cli.run(&["pii"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.stdout,
+        "  phone         on   Ethiopian mobile numbers (09.., 07.., +251)\n\
+         \x20 email         on   email addresses\n\
+         \x20 card          off  card numbers (Luhn-checked)\n\
+         \x20 iban          on   IBANs (check digits)\n\
+         \x20 tin           on   TIN after a TIN label\n\
+         \x20 bank-account  on   account numbers after an account label\n\
+         \x20 passport      on   passport numbers after a passport label\n\
+         \x20 names         on   names after a person-name label (full_name: ...)  (off by default)\n\
+         \x20 email addresses never redacted at: corp.example, x.org\n"
+    );
+    assert_eq!(
+        normalize(&out.stderr, cli.root()),
+        "ai-dlp: <WORLD>/etc/options.conf: option email-allow = 'corp.example, @x.org': \
+         expected a comma-separated list of domains\n"
+    );
+}
+
 // ---- domains ----
 
 #[test]

@@ -290,6 +290,11 @@ const ENV_READERS: &[&str] = &[
 const NOT_VARIABLES: &[&str] = &[
     // proxy/src/config.rs: `os.confstr("CS_PATH")` in a doc comment.
     "CS_PATH",
+    // ai-dlp/src/commands/config.rs: `Level::as_str`, a check's verdict.
+    "PASS",
+    "WARN",
+    "FAIL",
+    "SKIP",
     // proxy/src/clienthello.rs: the SSH banner.
     "SSH",
     // proxy/src/listen.rs: the CONNECT method.

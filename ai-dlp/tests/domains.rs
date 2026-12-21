@@ -53,18 +53,7 @@ fn make_ca(sandbox: &Sandbox, name: &str, domains: &str) {
 
 /// [`make_ca`], written to `out`.
 fn make_ca_at(sandbox: &Sandbox, name: &str, domains: &str, out: &std::path::Path) {
-    let list = sandbox.write(&format!("ca-{name}/domains.txt"), domains);
-    let state = sandbox.path(&format!("ca-{name}/state"));
-    std::fs::create_dir_all(&state).unwrap();
-    let out = sandbox.run_python(
-        "make_ca.py",
-        &[
-            &list.into_os_string(),
-            &state.into_os_string(),
-            &out.as_os_str().to_os_string(),
-        ],
-    );
-    assert_eq!(out.code, 0, "make_ca.py: {}{}", out.stdout(), out.stderr());
+    sandbox.make_ca(name, domains, out);
 }
 
 /// A domains.txt with what 0.6.0's parser handles: comments, relay lines, case, trailing
