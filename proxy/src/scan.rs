@@ -225,6 +225,26 @@ impl OcrRead {
     }
 }
 
+/// OCR text by digest and the OCR notes, as the engine's job takes them.
+type ForEngine = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
+impl OcrRead {
+    /// The OCR text and notes as the engine's job takes them.
+    fn for_engine(&self) -> ForEngine {
+        let handoff = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        match &*handoff {
+            Some((read, _)) => (
+                read.media_text
+                    .iter()
+                    .map(|(k, t)| (k.clone(), t.to_vec()))
+                    .collect(),
+                read.notes.clone(),
+            ),
+            None => Default::default(),
+        }
+    }
+}
+
 /// What the first pass found in a body (crate::ocr).
 enum Found {
     /// Nothing to read (no image or PDF, no OCR, or the body cannot be read here: its scan
@@ -612,8 +632,8 @@ impl Scanner {
         // its scan, as 0.6.0's bounds `media_of`, OCR and the scan together (waiting for
         // admission again after OCR, holding no thread, is not counted).
         let mut spent = Duration::ZERO;
-        let (permit, ocr) = match self.ocr.available() {
-            false => (permit, Arc::new(OcrRead::default())),
+        let (permit, ocr, room) = match self.ocr.available() {
+            false => (permit, Arc::new(OcrRead::default()), None),
             true => match self.media_first(&req, permit, &mut spent).await {
                 Ok(done) => done,
                 Err(why) => return self.last_resort(req, why).await,
@@ -624,7 +644,8 @@ impl Scanner {
         let claim = Arc::new(AtomicBool::new(false));
         let (this, task_req, task_claim) = (self.clone(), req.clone(), claim.clone());
         let mut task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            // The OCR text's room under `scan-memory` is held until the scan ends.
+            let (_permit, _room) = (permit, room);
             this.inspect_blocking(&task_req, &task_claim, ocr)
         });
         // The deadline, or the watchdog declaring the engine hung (a scan still waiting in
@@ -678,15 +699,28 @@ impl Scanner {
     /// ([`crate::ocr::Ocr::media`]), at most `OCR_REQUEST_DEADLINE` and no longer than the
     /// request's deadline allows; then admission again, charged for the body and the OCR
     /// text, for the scan. With nothing to read, the first admission goes on to the scan.
-    /// `spent` gains the time admitted so far. Err: the request's deadline passed, or the
-    /// engine was declared hung, before the scan could start (the reason for the last
-    /// resort).
+    ///
+    /// What OCR holds is counted under `scan-memory` ([`crate::buffers`]): before the tools
+    /// run, the request takes room for the files found and for the most OCR text it may
+    /// get (the decoding limit), waiting for it within the OCR deadline; once read, it
+    /// keeps room for the text it got until its scan ends (the reservation returned).
+    /// `spent` gains the time admitted so far, and the OCR's. Err: the request's deadline
+    /// passed, or the engine was declared hung, before the scan could start (the reason
+    /// for the last resort).
+    #[allow(clippy::type_complexity)]
     async fn media_first(
         self: &Arc<Self>,
         req: &Inspected,
         permit: crate::admission::Permit,
         spent: &mut Duration,
-    ) -> Result<(crate::admission::Permit, Arc<OcrRead>), Why> {
+    ) -> Result<
+        (
+            crate::admission::Permit,
+            Arc<OcrRead>,
+            Option<crate::buffers::Reservation>,
+        ),
+        Why,
+    > {
         let finished_before = self.gate.finished();
         let began = std::time::Instant::now();
         let (this, task_req) = (self.clone(), req.clone());
@@ -723,7 +757,7 @@ impl Scanner {
             }
         };
         let (media, blobs, declined) = match found {
-            Found::Nothing => return Ok((permit, Arc::new(OcrRead::default()))),
+            Found::Nothing => return Ok((permit, Arc::new(OcrRead::default()), None)),
             Found::Media(media) => (media, Vec::new(), false),
             Found::Declined(mut blobs) => {
                 let media = blobs
@@ -741,8 +775,35 @@ impl Scanner {
             .deadline()
             .min(self.worker_timeout.saturating_sub(*spent));
         let began = std::time::Instant::now();
-        let read = self.ocr.media(&media, text_limit, deadline).await;
+        let media_bytes: usize = media.iter().map(Vec::len).sum();
+        let reserved = text_limit.saturating_add(media_bytes);
+        let mut room = self.buffers.reader();
+        let hung = || Why::hung(secs);
+        let roomy = tokio::select! {
+            got = tokio::time::timeout(deadline, room.take(reserved)) => got.is_ok(),
+            () = self.gate.wait_hung() => return Err(hung()),
+        };
+        room.read_whole();
+        let read = match roomy {
+            true => {
+                let left = deadline.saturating_sub(began.elapsed());
+                tokio::select! {
+                    read = self.ocr.media(&media, text_limit, left) => read,
+                    () = self.gate.wait_hung() => return Err(hung()),
+                }
+            }
+            false => {
+                log::line(format_args!(
+                    "ai-dlp: {}: no scan memory came free for OCR in {} s",
+                    req.place,
+                    deadline.as_secs()
+                ));
+                crate::ocr::Read::stopped(deadline)
+            }
+        };
         drop(media);
+        // The files are gone; the text stays until the scan ends.
+        room.give_back(reserved.saturating_sub(read.len()));
         *spent += began.elapsed();
         let permit = self
             .admit_again(req.raw.len().saturating_add(read.len()))
@@ -753,6 +814,7 @@ impl Scanner {
                 handoff: Mutex::new(Some((read, blobs))),
                 declined,
             }),
+            Some(room),
         ))
     }
 
@@ -803,7 +865,7 @@ impl Scanner {
         match media {
             Ok(media) if media.is_empty() => Found::Nothing,
             Ok(media) => Found::Media(media),
-            Err(ScanError::Declined(_)) => match lastresort::media_blobs(&content) {
+            Err(ScanError::Declined(_)) => match lastresort::media_blobs(&content, limit) {
                 Ok(blobs) if !blobs.is_empty() => Found::Declined(blobs),
                 _ => Found::Nothing,
             },
@@ -1660,15 +1722,18 @@ impl Scanner {
         content: &[u8],
         ocr: &OcrRead,
     ) -> (Vec<lastresort::BlobText>, Vec<Vec<u8>>) {
-        let (read, blobs) = match ocr.declined {
-            true => ocr.take().unwrap_or_default(),
-            false if self.ocr.available() => (
-                crate::ocr::Read::default(),
-                lastresort::media_blobs(content).unwrap_or_default(),
+        let (read, blobs) = match ocr.take() {
+            Some((read, blobs)) if ocr.declined => (read, blobs),
+            // The first pass's files went to the engine, which declined the body all the
+            // same: the files in its readable forms, with what the first pass read.
+            Some((read, _)) => (
+                read,
+                lastresort::media_blobs(content, decode_limit(self.inputs.limits().1))
+                    .unwrap_or_default(),
             ),
-            false => return Default::default(),
+            None => return Default::default(),
         };
-        let mut texts: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+        let mut texts: std::collections::HashMap<Vec<u8>, crate::ocr::Text> =
             read.media_text.into_iter().collect();
         let media = blobs
             .into_iter()
@@ -1706,11 +1771,11 @@ impl Scanner {
         self.apply_limits(input.limits);
         // The body is shared with the engine, not copied (ruling R-4b).
         let body: aidlp_scan::redact::Body = Arc::new(body);
-        // Moved into the job, not copied; a body found declined keeps them for the declined
-        // path.
-        let read = match ocr.declined {
-            false => ocr.take().map(|(read, _)| read).unwrap_or_default(),
-            true => crate::ocr::Read::default(),
+        // A copy for the engine (admitted with the body): the declined path may need them
+        // after. None for a body found declined: the engine declines it too.
+        let (media_text, ocr_notes) = match ocr.declined {
+            false => ocr.for_engine(),
+            true => Default::default(),
         };
         // Waiting in the engine's queue until the engine starts the scan (crate::guard).
         if let Some(queued) = &queued {
@@ -1740,8 +1805,8 @@ impl Scanner {
                 allow: input.allow,
                 pii_enabled: input.pii_enabled,
                 email_allow: input.email_allow,
-                media_text: read.media_text,
-                ocr_notes: read.notes,
+                media_text,
+                ocr_notes,
                 gitleaks_config: input.gitleaks_config,
                 config_stamp: input.config_stamp,
                 labels: input.labels,
@@ -2336,7 +2401,7 @@ mod tests {
         name: &str,
         script: &str,
         timeout: Duration,
-    ) -> (Arc<Scanner>, std::path::PathBuf) {
+    ) -> (Arc<Scanner>, tempfile::TempDir) {
         scanner_with_tools(name, &[("tesseract", script)], timeout, "")
     }
 
@@ -2347,10 +2412,13 @@ mod tests {
         tools: &[(&str, &str)],
         timeout: Duration,
         options: &str,
-    ) -> (Arc<Scanner>, std::path::PathBuf) {
+    ) -> (Arc<Scanner>, tempfile::TempDir) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("scan-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("scan-{name}-"))
+            .tempdir()
+            .unwrap();
+        let dir = scratch.path().to_path_buf();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(dir.join("options.conf"), options).unwrap();
@@ -2367,8 +2435,9 @@ mod tests {
             config.ocr_tools.clone(),
             timeout,
             Duration::from_secs(60),
-        );
-        (Arc::new(scanner), dir)
+        )
+        .in_folder(dir.clone());
+        (Arc::new(scanner), scratch)
     }
 
     fn base64(data: &[u8]) -> String {
@@ -2424,9 +2493,8 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("what is in this picture?"));
-        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert!(events.contains("\"action\": \"redacted\""), "{events}");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A tesseract that hangs is killed at the tool timeout; the request is answered, its
@@ -2445,7 +2513,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(body.as_bytes(), &raw[..], "sent as it came");
         assert!(body.contains(&data));
-        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert!(
             events.contains(
                 "\"notes\": [\"image/PDF sent without OCR: tesseract timed out reading an \
@@ -2453,18 +2521,17 @@ mod tests {
             ),
             "{events}"
         );
-        let pid = std::fs::read_to_string(dir.join("bin").join("pid")).unwrap();
+        let pid = std::fs::read_to_string(dir.path().join("bin").join("pid")).unwrap();
         assert!(
             !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
             "the tool still runs"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
     /// OCR holds no admission: while a PDF's tools run, a text-only request is scanned at
     /// once, though the engine admits one scan at a time.
     #[tokio::test(flavor = "multi_thread")]
     async fn slow_ocr_does_not_hold_up_other_requests() {
-        let (scanner, dir) = scanner_with_tools(
+        let (scanner, _dir) = scanner_with_tools(
             "ocr-slow",
             &[
                 ("tesseract", "cat >/dev/null; echo text"),
@@ -2501,7 +2568,6 @@ mod tests {
         assert!(!slow.is_finished(), "the PDF's OCR ended early");
         slow.await.unwrap();
         assert!(started.elapsed() >= Duration::from_secs(4));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A body the engine declines (JSON deeper than it reads) is OCR'd all the same: an
@@ -2530,8 +2596,96 @@ mod tests {
             "{}",
             &sent[sent.len().saturating_sub(300)..]
         );
-        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert!(events.contains("Rust scan engine declined ("), "{events}");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A request with a (made-up) PDF document block.
+    fn pdf_request(salt: u32) -> Inspected {
+        let data = base64(format!("%PDF-1.7 {} {salt}", std::process::id()).as_bytes());
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"document","source":{{"type":"base64","media_type":"application/pdf","data":"{data}"}}}}]}}]}}"#
+        );
+        Inspected {
+            raw: Bytes::from(body),
+            ..request("", None, b"")
+        }
+    }
+
+    /// What OCR holds is counted under `scan-memory`: many requests with the same PDF,
+    /// each read text of 1 MiB, never hold more than the budget at once, and do hold it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ocr_memory_stays_within_the_budget() {
+        let (scanner, _dir) = scanner_with_tools(
+            "ocr-budget",
+            &[
+                ("tesseract", "cat >/dev/null; echo text"),
+                (
+                    "pdftotext",
+                    "sleep 0.5; head -c 1048576 /dev/zero | tr '\\0' 'a'",
+                ),
+                ("pdfimages", "printf 'page num\\n----\\n'"),
+                ("pdfinfo", ""),
+                ("pdftoppm", ""),
+            ],
+            Duration::from_secs(30),
+            "scan-memory = 64m\n",
+        );
+        let budget = 64 << 20;
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let watch = {
+            let (scanner, peak, done) = (scanner.clone(), peak.clone(), done.clone());
+            tokio::spawn(async move {
+                while !done.load(Ordering::SeqCst) {
+                    peak.fetch_max(scanner.buffers.held(), Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                let scanner = scanner.clone();
+                tokio::spawn(async move { sent(&scanner, pdf_request(1)).await })
+            })
+            .collect();
+        for r in requests {
+            r.await.unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        watch.await.unwrap();
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak > 1 << 20, "OCR's memory was not counted: {peak}");
+        assert!(peak <= budget, "{peak} bytes held, over the budget");
+        assert_eq!(scanner.buffers.held(), 0, "all given back");
+    }
+
+    /// The engine declared hung while a request's OCR runs: the request takes the last
+    /// resort with the hung note, as one waiting for its scan does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn engine_declared_hung_during_ocr_gives_the_last_resort() {
+        let (scanner, dir) = scanner_with_tools(
+            "ocr-hung",
+            &[
+                ("tesseract", "cat >/dev/null; echo text"),
+                ("pdftotext", "exec sleep 30"),
+                ("pdfimages", ""),
+                ("pdfinfo", ""),
+                ("pdftoppm", ""),
+            ],
+            Duration::from_secs(60),
+            "",
+        );
+        let started = std::time::Instant::now();
+        let request = tokio::spawn({
+            let scanner = scanner.clone();
+            async move { scanner.inspect(pdf_request(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        scanner.gate.declare_hung();
+        let outcome = request.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(matches!(outcome, Outcome::Forward { .. }));
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert!(events.contains("(hung)"), "{events}");
     }
 }

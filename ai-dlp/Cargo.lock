@@ -27,6 +27,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "memchr",
  "rcgen",
  "rustls",
  "tokio",

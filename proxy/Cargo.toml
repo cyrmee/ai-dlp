@@ -46,9 +46,14 @@ zstd = { version = "0.14", default-features = false }
 # layer under tokio-tungstenite, without its handshake or message stream (the proxy relays
 # frame by frame and must neither answer pings itself nor gather server messages).
 tungstenite = { version = "0.30", default-features = false }
+# Linear substring search (memmem) for the images and PDFs of a declined body
+# (src/lastresort.rs); already built for the scan crate.
+memchr = "2"
 
 [dev-dependencies]
 tokio = { version = "1.54", features = ["test-util"] }
+# Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.
+tempfile = "3"
 
 [profile.release]
 panic = "unwind"

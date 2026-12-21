@@ -45,8 +45,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -62,8 +62,11 @@ pub(crate) const CACHE_BYTES: usize = 64 << 20;
 /// A tool waiting this long for a free run, or running this long, is logged.
 const SLOW: Duration = Duration::from_secs(5);
 
+/// OCR text, shared with the cache: a cache hit costs no copy.
+pub(crate) type Text = Arc<Vec<u8>>;
+
 /// OCR text by the sha256 digest of each file, in the order read (`Job::media_text`).
-pub(crate) type MediaText = Vec<(Vec<u8>, Vec<u8>)>;
+pub(crate) type MediaText = Vec<(Vec<u8>, Text)>;
 
 /// What a request's OCR gives: the text of its files, and the notes written on the way.
 #[derive(Clone, Debug, Default)]
@@ -73,6 +76,16 @@ pub(crate) struct Read {
 }
 
 impl Read {
+    /// Nothing read: the request's OCR stopped at its deadline before any tool ran.
+    pub(crate) fn stopped(deadline: Duration) -> Read {
+        let mut notes = Notes::new();
+        notes.add(stopped_note(deadline).as_bytes());
+        Read {
+            media_text: Vec::new(),
+            notes: notes.into_items(),
+        }
+    }
+
     /// Bytes of OCR text (keys and texts), as the engine admits them.
     pub(crate) fn len(&self) -> usize {
         self.media_text.iter().map(|(k, t)| k.len() + t.len()).sum()
@@ -102,7 +115,7 @@ pub(crate) struct Ocr {
 
 #[derive(Default)]
 struct Cache {
-    texts: Ordered<[u8; 32], Vec<u8>>,
+    texts: Ordered<[u8; 32], Text>,
     bytes: usize,
 }
 
@@ -266,13 +279,7 @@ impl Ocr {
                     "ai-dlp: OCR stopped at the request deadline ({} s)",
                     deadline.as_secs()
                 ));
-                notes.add(
-                    format!(
-                        "OCR stopped after {} s; remaining images/PDFs sent without OCR",
-                        deadline.as_secs()
-                    )
-                    .as_bytes(),
-                );
+                notes.add(stopped_note(deadline).as_bytes());
             }
         }
         Read {
@@ -293,7 +300,7 @@ impl Ocr {
     }
 
     /// The text cached for the file of this digest, if any.
-    pub(crate) fn cached_text(&self, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    pub(crate) fn cached_text(&self, digest: &[u8; 32]) -> Option<Text> {
         self.cache().texts.get(digest).cloned()
     }
 
@@ -305,7 +312,7 @@ impl Ocr {
 
     /// `OCR.text_of`: from the cache (moved to its end), or read and cached; at most
     /// `room` bytes of it.
-    async fn text_of(&self, raw: &[u8], room: Room) -> Result<Vec<u8>, Unread> {
+    async fn text_of(&self, raw: &[u8], room: Room) -> Result<Text, Unread> {
         let key = aidlp_scan::redact::digest(raw);
         {
             let mut cache = self.cache();
@@ -323,11 +330,13 @@ impl Ocr {
                 raw.len() / 1_000_000
             ));
         }
-        let text = match raw.starts_with(b"%PDF-") {
-            true => self.pdf(raw, room).await?,
-            false => self.image(Image::Bytes(raw), room).await?,
-        }
-        .into_bytes();
+        let text = Arc::new(
+            match raw.starts_with(b"%PDF-") {
+                true => self.pdf(raw, room).await?,
+                false => self.image(Image::Bytes(raw), room, None).await?,
+            }
+            .into_bytes(),
+        );
         let mut cache = self.cache();
         let cache = &mut *cache;
         if let Some(old) = cache.texts.remove(&key) {
@@ -345,7 +354,12 @@ impl Ocr {
     }
 
     /// `OCR._image`: tesseract over the image, unless its header says it is too large.
-    async fn image(&self, image: Image<'_>, room: Room) -> Result<String, Unread> {
+    async fn image(
+        &self,
+        image: Image<'_>,
+        room: Room,
+        keep: Option<&Arc<TempDir>>,
+    ) -> Result<String, Unread> {
         // A file here is always a PNG (pdftoppm -png, pdfimages -png): its size is in the
         // first 24 bytes.
         let mut head = [0u8; 64];
@@ -369,7 +383,7 @@ impl Ocr {
         let tesseract = self.tools.tesseract.as_deref().ok_or_else(no_tesseract)?;
         let args: [&OsStr; 4] = ["stdin", "stdout", "-l", "eng"].map(OsStr::new);
         let out = self
-            .run(tesseract, &args, input, Cap::of(TOOL_OUTPUT, room))
+            .run(tesseract, &args, input, Cap::of(TOOL_OUTPUT, room), keep)
             .await?;
         Ok(text(out))
     }
@@ -390,8 +404,10 @@ impl Ocr {
                     .into(),
             );
         };
-        let tmp =
-            TempDir::new(&self.tmp).map_err(|e| format!("PDF text cannot be checked: {e}"))?;
+        let tmp = Arc::new(
+            TempDir::new(&self.tmp).map_err(|e| format!("PDF text cannot be checked: {e}"))?,
+        );
+        let keep = Some(&tmp);
         let src = tmp.0.join("in.pdf");
         std::fs::write(&src, raw).map_err(|e| format!("PDF text cannot be checked: {e}"))?;
         let s = src.as_os_str();
@@ -407,14 +423,21 @@ impl Ocr {
                 &[o("-layout"), s, o("-")],
                 Input::Nothing,
                 Cap::of(usize::MAX, room),
+                keep,
             )
             .await?;
         let mut out = text(layer);
         // OCR every page without a text layer (scans) AND every page that embeds an image
         // (a screenshot inside a text document), whatever its text layer says.
         let listing = text(
-            self.run(pdfimages, &[o("-list"), s], Input::Nothing, listing_cap())
-                .await?,
+            self.run(
+                pdfimages,
+                &[o("-list"), s],
+                Input::Nothing,
+                listing_cap(),
+                keep,
+            )
+            .await?,
         );
         let embedded = image_listing(&listing);
         // Refused before anything is extracted: too many images, or any image too large.
@@ -461,6 +484,7 @@ impl Ocr {
                     &[o("-box"), o("-f"), o("1"), o("-l"), o(&last), s],
                     Input::Nothing,
                     listing_cap(),
+                    keep,
                 )
                 .await?;
             sizes = page_sizes(&text(info));
@@ -507,11 +531,11 @@ impl Ocr {
                 s,
                 page.as_os_str(),
             ];
-            self.run(pdftoppm, &args, Input::Nothing, listing_cap())
+            self.run(pdftoppm, &args, Input::Nothing, listing_cap(), keep)
                 .await?;
             let png = page.with_extension("png");
             let read = self
-                .image(Image::File(&png), room.less(out.len() + 1))
+                .image(Image::File(&png), room.less(out.len() + 1), keep)
                 .await?;
             out.push('\n');
             out.push_str(&read);
@@ -526,6 +550,7 @@ impl Ocr {
             &[o("-png"), s, prefix.as_os_str()],
             Input::Nothing,
             listing_cap(),
+            keep,
         )
         .await?;
         let mut extracted: Vec<PathBuf> = std::fs::read_dir(&images)
@@ -551,7 +576,7 @@ impl Ocr {
                 ));
             }
             let read = self
-                .image(Image::File(&f), room.less(out.len() + 1))
+                .image(Image::File(&f), room.less(out.len() + 1), keep)
                 .await?;
             out.push('\n');
             out.push_str(&read);
@@ -569,6 +594,7 @@ impl Ocr {
         args: &[&OsStr],
         input: Input<'_>,
         cap: Cap,
+        keep: Option<&Arc<TempDir>>,
     ) -> Result<Vec<u8>, Unread> {
         let name = program
             .file_name()
@@ -600,12 +626,17 @@ impl Ocr {
         }
         let began = Instant::now();
         let mut tool = Running {
-            child: cmd.spawn().map_err(|e| failed(&e))?,
+            child: Some(cmd.spawn().map_err(|e| failed(&e))?),
+            settled: false,
+            keep: keep.cloned(),
             name: &name,
             waited,
             began,
         };
-        let child = &mut tool.child;
+        let (child, settled) = (
+            tool.child.as_mut().expect("just spawned"),
+            &mut tool.settled,
+        );
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let limit = cap.bytes;
@@ -620,7 +651,10 @@ impl Ocr {
             let (_, out, err) = tokio::try_join!(write, read_capped(stdout, limit), async {
                 Ok::<Vec<u8>, Overflow>(read_kept(stderr, STDERR_KEPT).await)
             })?;
-            Ok::<_, Overflow>((out, err, child.wait().await))
+            let status = child.wait().await;
+            // Waited for, whatever it gave: nothing left to stop (crate::ocr::Running).
+            *settled = true;
+            Ok::<_, Overflow>((out, err, status))
         })
         .await;
         let ran_for = began.elapsed();
@@ -662,6 +696,14 @@ impl Ocr {
     }
 }
 
+/// `ocr_media`'s note at the request deadline.
+fn stopped_note(deadline: Duration) -> String {
+    format!(
+        "OCR stopped after {} s; remaining images/PDFs sent without OCR",
+        deadline.as_secs()
+    )
+}
+
 fn no_tesseract() -> Unread {
     "tesseract is not installed".into()
 }
@@ -676,10 +718,14 @@ fn text(bytes: Vec<u8>) -> String {
 struct Overflow;
 
 /// A running tool. Dropped before it was waited for (the request's OCR dropped at its
-/// deadline), it is killed and waited for there and then, without being reaped (tokio's
-/// `kill_on_drop` reaps it), so it writes nothing more in a folder about to be removed.
+/// deadline), it is killed, and reaped by a task of its own on the runtime, which keeps
+/// the PDF's folder (`keep`) until then: the folder is removed only once the tool can
+/// write nothing more in it. Nothing in the drop blocks.
 struct Running<'a> {
-    child: tokio::process::Child,
+    child: Option<tokio::process::Child>,
+    /// `wait` returned (Ok or Err): nothing to stop.
+    settled: bool,
+    keep: Option<Arc<TempDir>>,
     name: &'a str,
     waited: Duration,
     began: Instant,
@@ -688,17 +734,26 @@ struct Running<'a> {
 impl Running<'_> {
     /// `_kill` and `proc.wait()`: a tool that has just ended is not an error.
     async fn stop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        if let Some(child) = &mut self.child {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        self.settled = true;
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        // None once tokio has reaped it: nothing to do, and the pid may be another's.
-        let Some(pid) = self.child.id() else {
+        if self.settled {
+            return;
+        }
+        let Some(mut child) = self.child.take() else {
             return;
         };
+        // None once tokio has reaped it: nothing to do.
+        if child.id().is_none() {
+            return;
+        }
         log::line(format_args!(
             "ai-dlp: OCR: {} waited {:.1} s for a free run, then ran {:.1} s: stopped at the \
              request deadline",
@@ -706,20 +761,26 @@ impl Drop for Running<'_> {
             self.waited.as_secs_f64(),
             self.began.elapsed().as_secs_f64()
         ));
-        let pid = pid as libc::pid_t;
-        // SAFETY: the child is ours and not yet reaped, so `pid` is still it; waitid with
-        // WNOWAIT only waits for it to end and leaves it to be reaped.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            while libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            ) != 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
+        let _ = child.start_kill();
+        let keep = self.keep.take();
+        let reap = async move {
+            let _ = child.wait().await;
+            drop(keep); // the folder goes once the tool is gone
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(reap);
+            }
+            // Outside a runtime (never in the proxy): a thread of its own waits.
+            Err(_) => {
+                std::thread::spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(reap);
+                    }
+                });
             }
         }
     }
@@ -1087,7 +1148,7 @@ mod tests {
     fn texts(media: &MediaText) -> Vec<String> {
         media
             .iter()
-            .map(|(_, t)| String::from_utf8(t.clone()).unwrap())
+            .map(|(_, t)| String::from_utf8(t.to_vec()).unwrap())
             .collect()
     }
 
@@ -1655,6 +1716,13 @@ mod tests {
             notes(&got),
             ["OCR stopped after 1 s; remaining images/PDFs sent without OCR"]
         );
+        // Removed once the killed tool is reaped (off the request's path), and not made
+        // again after.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !s.left().is_empty() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(s.left().is_empty(), "left behind: {:?}", s.left());
         let timeout = Ocr::with_limits(s.tools(), Duration::from_secs(1), Duration::from_secs(60))
             .in_folder(s.tmp());

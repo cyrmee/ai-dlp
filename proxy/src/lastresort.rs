@@ -80,7 +80,7 @@ pub(crate) struct Settings<'a> {
 }
 
 /// An image or PDF of a declined body and its OCR text.
-pub(crate) type BlobText = (Blob, Vec<u8>);
+pub(crate) type BlobText = (Blob, crate::ocr::Text);
 
 /// A declined body, scanned.
 pub(crate) struct Swept {
@@ -252,7 +252,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
     // A form not found as it is in the body (escaped there, say): still readable.
     let mut rules: BTreeSet<&str> = BTreeSet::new();
     for (form, form_rules) in gone {
-        if after.iter().any(|view| find(view, form, 0).is_some()) {
+        if after.iter().any(|view| holds(view, form)) {
             rules.extend(form_rules);
         }
     }
@@ -506,11 +506,14 @@ fn replace_batched(
     }
 }
 
-/// `hay` with every `needle` replaced by `with`.
+/// `hay` with every `needle` replaced by `with` (memmem: linear).
 fn replaced(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(hay.len());
     let mut at = 0;
-    while let Some(i) = find(hay, needle, at) {
+    for i in memchr::memmem::find_iter(hay, needle) {
+        if i < at {
+            continue; // overlapping a replaced one
+        }
         out.extend_from_slice(&hay[at..i]);
         out.extend_from_slice(with);
         at = i + needle.len();
@@ -519,20 +522,9 @@ fn replaced(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Where `needle` (not empty) is in `hay` from `from` on.
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    let (&first, rest) = needle.split_first()?;
-    let mut i = from;
-    while i + needle.len() <= hay.len() {
-        let at = i + hay[i..=hay.len() - needle.len()]
-            .iter()
-            .position(|&b| b == first)?;
-        if hay[at + 1..at + needle.len()] == *rest {
-            return Some(at);
-        }
-        i = at + 1;
-    }
-    None
+/// Whether `needle` is in `hay` (memmem: linear).
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    memchr::memmem::find(hay, needle).is_some()
 }
 
 /// An image or PDF in a declined body's readable forms: its bytes and digest, and each
@@ -555,29 +547,51 @@ fn is_media(head: &[u8]) -> bool {
         || (head.get(..4) == Some(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
 }
 
+/// At most this many images and PDFs are taken from a declined body (OCR reads at most
+/// `OCR_MAX_ITEMS` of them; the rest only make the note).
+pub(crate) const MAX_BLOBS: usize = 4 * pp::OCR_MAX_ITEMS as usize;
+
 /// The images and PDFs in a body the engine declines, for OCR (0.6.0's Python engine finds
 /// them by parsing it): every base64 run in any readable form of it ([`views_of`]: a JSON
 /// string at any depth, a data URI, a form field) that decodes to one, and the files in it
 /// as they are where a file starts (the start of the body, or of a multipart part's
-/// content), to the end of their part. In the order found, without repeats.
-pub(crate) fn media_blobs(body: &[u8]) -> Result<Vec<Blob>, ScanError> {
+/// content), each to the next such start or part boundary. In the order found, without
+/// repeats; at most [`MAX_BLOBS`] candidates looked at, and at most `limit` bytes (their
+/// bytes and their forms) kept, so a crafted body cannot make it hold more than that.
+pub(crate) fn media_blobs(body: &[u8], limit: usize) -> Result<Vec<Blob>, ScanError> {
     let mut blobs: Vec<Blob> = Vec::new();
-    let mut add = |raw: Vec<u8>, form: Vec<u8>| {
+    let mut by_digest: std::collections::HashMap<[u8; 32], usize> =
+        std::collections::HashMap::new();
+    let mut candidates = 0usize;
+    let mut kept = 0usize;
+    let mut full = false;
+    // Takes a candidate: false once no more are looked at.
+    let mut add = |raw: Vec<u8>, form: Vec<u8>| -> bool {
+        candidates += 1;
         let digest = aidlp_scan::redact::digest(&raw);
-        match blobs.iter_mut().find(|b| b.digest == digest) {
-            Some(b) if !b.forms.contains(&form) => b.forms.push(form),
-            Some(_) => {}
-            None => blobs.push(Blob {
-                pdf: raw.starts_with(b"%PDF-"),
-                raw,
-                digest,
-                forms: vec![form],
-            }),
+        match by_digest.get(&digest) {
+            Some(&i) => {
+                let b = &mut blobs[i];
+                if kept + form.len() <= limit && !b.forms.contains(&form) {
+                    kept += form.len();
+                    b.forms.push(form);
+                }
+            }
+            None if kept + raw.len() + form.len() <= limit => {
+                kept += raw.len() + form.len();
+                by_digest.insert(digest, blobs.len());
+                blobs.push(Blob {
+                    pdf: raw.starts_with(b"%PDF-"),
+                    raw,
+                    digest,
+                    forms: vec![form],
+                });
+            }
+            None => {}
         }
+        candidates < MAX_BLOBS
     };
-    let mut views = views_of(body)?;
-    views.push(body.to_vec());
-    for view in &views {
+    'views: for view in &views_of(body)? {
         let mut i = 0;
         while i < view.len() {
             if !is_b64(view[i]) {
@@ -605,26 +619,34 @@ pub(crate) fn media_blobs(body: &[u8]) -> Result<Vec<Blob>, ScanError> {
             let whole = run.len() - run.len() % 4;
             if let Ok(raw) = aidlp_scan::pybin::a2b_base64(&run[..whole], false)
                 && is_media(&raw)
+                && !add(raw, run.to_vec())
             {
-                add(raw, run.to_vec());
+                full = true;
+                break 'views;
             }
         }
     }
-    // Files as they are: where the body starts, and after a part's headers.
-    let mut starts = vec![0];
-    let mut at = 0;
-    while let Some(i) = find(body, b"\r\n\r\n", at) {
-        starts.push(i + 4);
-        at = i + 4;
+    if full {
+        drop(add);
+        return Ok(blobs);
     }
-    for start in starts {
-        let rest = &body[start..];
-        if !is_media(rest) {
+    // Files as they are: where the body starts, and after a part's headers; each ends at
+    // the next start or part boundary.
+    let mut starts = std::iter::once(0)
+        .chain(memchr::memmem::find_iter(body, b"\r\n\r\n").map(|i| i + 4))
+        .peekable();
+    while let Some(start) = starts.next() {
+        let next = starts.peek().copied().unwrap_or(body.len()).max(start);
+        let part = &body[start..next];
+        if !is_media(part) {
             continue;
         }
-        let end = find(rest, b"\r\n--", 0).unwrap_or(rest.len());
-        add(rest[..end].to_vec(), rest[..end].to_vec());
+        let end = memchr::memmem::find(part, b"\r\n--").unwrap_or(part.len());
+        if !add(part[..end].to_vec(), part[..end].to_vec()) {
+            break;
+        }
     }
+    drop(add);
     Ok(blobs)
 }
 
@@ -658,6 +680,80 @@ mod tests {
 
     fn contains(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The bytes `media_blobs` keeps: files and their forms.
+    fn kept(blobs: &[Blob]) -> usize {
+        blobs
+            .iter()
+            .map(|b| b.raw.len() + b.forms.iter().map(Vec::len).sum::<usize>())
+            .sum()
+    }
+
+    /// A body of many part starts, each with a PDF's magic and no part boundary (the
+    /// review's `"[" * 600 + "\r\n\r\n%PDF-" * K`, declined as too deep): each file ends at
+    /// the next start, and at most MAX_BLOBS are looked at.
+    #[test]
+    fn media_blobs_of_many_starts_stay_small() {
+        let mut body = "[".repeat(600).into_bytes();
+        for _ in 0..4000 {
+            body.extend_from_slice(b"\r\n\r\n%PDF-");
+        }
+        let started = std::time::Instant::now();
+        let blobs = media_blobs(&body, 12 << 20).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(kept(&blobs) < 2 << 20, "{} bytes kept", kept(&blobs));
+        assert_eq!(blobs.len(), 1, "one file, many times");
+        assert_eq!(blobs[0].raw, b"%PDF-\r\n\r\n");
+    }
+
+    /// 20,000 base64 image headers: at most MAX_BLOBS taken, in time linear in the body
+    /// (about 85 ms here in a debug build, alone), and the bytes kept bounded by the limit
+    /// given.
+    #[test]
+    fn media_blobs_of_many_images_are_capped() {
+        let b64 = |data: &[u8]| -> String {
+            const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            data.chunks(3)
+                .flat_map(|c| {
+                    let n = c
+                        .iter()
+                        .enumerate()
+                        .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+                    (0..4).map(move |i| match i <= c.len() {
+                        true => ABC[(n >> (18 - 6 * i) & 63) as usize] as char,
+                        false => '=',
+                    })
+                })
+                .collect()
+        };
+        let mut body = String::from("{\"x\":[");
+        for n in 0u32..20_000 {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10".to_vec();
+            png.extend_from_slice(&n.to_be_bytes());
+            body.push_str(&format!("\"{}\",", b64(&png)));
+        }
+        body.push_str("1]}");
+        // Linear: no slower than a few times reading the body's views once (which it does
+        // too), whatever the machine's load.
+        let started = std::time::Instant::now();
+        views_of(body.as_bytes()).unwrap();
+        let views = started.elapsed();
+        let started = std::time::Instant::now();
+        let blobs = media_blobs(body.as_bytes(), 12 << 20).unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < views * 4 + std::time::Duration::from_millis(500),
+            "{took:?}, the views alone {views:?}"
+        );
+        assert_eq!(blobs.len(), MAX_BLOBS);
+        let small = media_blobs(body.as_bytes(), 1000).unwrap();
+        assert!(kept(&small) <= 1000);
+        assert!(!small.is_empty());
     }
 
     #[test]

@@ -215,6 +215,27 @@ impl Reservation {
         }
     }
 
+    /// Gives back `n` of the bytes held (at most all of them), as they are no longer needed.
+    pub(crate) fn give_back(&mut self, n: usize) {
+        let n = n.min(self.held);
+        if n == 0 {
+            return;
+        }
+        self.held -= n;
+        let mut st = self.buffers.lock();
+        st.held -= n;
+        match self.reading {
+            true => {
+                if let Some(r) = st.reading.get_mut(&self.id) {
+                    r.held -= n;
+                }
+            }
+            false => st.read_whole -= n,
+        }
+        drop(st);
+        self.buffers.changed.notify_waiters();
+    }
+
     /// The body is read whole: its bytes now wait for its scan.
     pub(crate) fn read_whole(&mut self) {
         if !self.reading {
