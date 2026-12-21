@@ -2773,6 +2773,30 @@ mod tests {
         );
     }
 
+    /// The declined path learns a base64 run whose decoded text holds a secret, besides the
+    /// secret itself, as 0.6.0's Python engine does: its `_redact` puts the encoded hits in
+    /// `found` (`hits | encoded`), and `_remember` learns what is learnable of it
+    /// (final review, the "plausible" note: parity, kept).
+    #[cfg(feature = "test-harness")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_declined_path_learns_encoded_runs_as_0_6_0() {
+        let (scanner, _dir) = scanner_in("declined-encoded");
+        let value = password(5);
+        let run = base64(format!("run PGPASSWORD='{value}' psql").as_bytes());
+        let body = sent(
+            &scanner,
+            request(&format!("attached {run} here"), Some(7), b"decline"),
+        )
+        .await;
+        assert!(!body.contains(&run), "the run left");
+        let learned = scanner.learned.current(Some(7));
+        assert!(learned.iter().any(|(_, v)| v == value.as_bytes()));
+        assert!(
+            learned.iter().any(|(_, v)| v == run.as_bytes()),
+            "the encoded run is learned, as in 0.6.0"
+        );
+    }
+
     /// A scanner whose OCR runs a fake tesseract (`script`, sh) with a tool timeout of
     /// `timeout`; the folder's `bin/` is its PATH.
     fn scanner_with_tesseract(
