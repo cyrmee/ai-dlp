@@ -61,12 +61,17 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", "home/.config"),
     ("XDG_CACHE_HOME", "home/.cache"),
     ("PASSWORD_STORE_DIR", "home/.password-store"),
+    // A test harness build's report of the environment `ai-dlp admin` read: off.
+    ("AIDLP_TEST_ENV_READS", "="),
     // The team service's state folder (systemd's StateDirectory=).
     ("STATE_DIRECTORY", "team-state"),
     ("TMPDIR", "tmp"),
     // Only the fakes: no host program is ever found on PATH.
     ("PATH", "bin"),
     ("TZ", "=UTC"),
+    // The C library's own default (ai-dlp admin removes TZDIR; the host's never reaches a
+    // child).
+    ("TZDIR", "=/usr/share/zoneinfo"),
     ("LC_ALL", "=C.UTF-8"),
 ];
 
@@ -288,6 +293,51 @@ impl Sandbox {
             })
             .collect()
     }
+}
+
+/// The variable that makes a test harness build's `ai-dlp admin` report, as its last line
+/// on stderr, every environment variable it read through `env::var`.
+pub const ENV_READS_VAR: &str = "AIDLP_TEST_ENV_READS";
+
+/// How that report line starts; the names follow, sorted, separated by spaces.
+pub const ENV_READS_PREFIX: &str = "ai-dlp test harness: environment read:";
+
+/// Every variable a root helper may read: the test root (a harness build's only path
+/// source) and TZ (only to drop one that names a file). Nothing else, ever.
+pub const ADMIN_ENV_READS: &[&str] = &["AIDLP_TEST_ROOT", "TZ"];
+
+/// Runs `cmd` (an `ai-dlp admin ...` of a test harness build) with the report of
+/// environment reads on; returns what it printed, without the report line, and the names
+/// it read.
+pub fn run_admin_reporting_env(mut cmd: Command, stdin: Option<&[u8]>) -> (Ran, Vec<String>) {
+    cmd.env(ENV_READS_VAR, "1");
+    let mut ran = run(cmd, stdin);
+    let err = ran.stderr();
+    let (rest, report) = match err.trim_end_matches('\n').rsplit_once('\n') {
+        Some((rest, last)) => (format!("{rest}\n"), last.to_string()),
+        None => (String::new(), err.trim_end_matches('\n').to_string()),
+    };
+    let names = report
+        .strip_prefix(ENV_READS_PREFIX)
+        .unwrap_or_else(|| panic!("no report of environment reads on stderr: {err}"))
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    ran.stderr = rest.into_bytes();
+    (ran, names)
+}
+
+/// [`run_admin_reporting_env`], checking that the helper read exactly [`ADMIN_ENV_READS`]:
+/// one line in a helper's test pins that it takes nothing else from the environment.
+pub fn run_admin_checking_env(cmd: Command, stdin: Option<&[u8]>) -> Ran {
+    let (ran, names) = run_admin_reporting_env(cmd, stdin);
+    assert_eq!(
+        names,
+        ADMIN_ENV_READS,
+        "the helper read other variables (stderr: {})",
+        ran.stderr()
+    );
+    ran
 }
 
 /// Which stream of a command [`run_on_pty`] puts on a terminal.

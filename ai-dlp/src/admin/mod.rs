@@ -136,6 +136,13 @@ impl AdminPaths {
 pub fn run(args: &[OsString]) -> i32 {
     // Before anything reads the time: a TZ that names a file is not opened as root.
     crate::env::drop_file_time_zone();
+    let code = helper(args);
+    crate::env::report_reads();
+    code
+}
+
+/// [`run`] once the time zone is safe.
+fn helper(args: &[OsString]) -> i32 {
     if let Err(code) = require_root() {
         return code;
     }

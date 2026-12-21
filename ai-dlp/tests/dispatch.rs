@@ -579,10 +579,16 @@ fn drift_every_variable_is_set_by_the_sandbox() {
 /// reads it, and its name is not in the binary.
 #[test]
 fn test_root_is_only_in_harness_builds() {
-    let name = b"AIDLP_TEST_ROOT";
     let bytes = std::fs::read(env!("CARGO_BIN_EXE_ai-dlp")).expect("the ai-dlp binary");
-    let has = bytes.windows(name.len()).any(|w| w == name);
-    assert_eq!(has, cfg!(feature = "test-harness"));
+    // The test root, and the report of the environment a helper read.
+    for name in [
+        "AIDLP_TEST_ROOT",
+        common::ENV_READS_VAR,
+        common::ENV_READS_PREFIX,
+    ] {
+        let has = bytes.windows(name.len()).any(|w| w == name.as_bytes());
+        assert_eq!(has, cfg!(feature = "test-harness"), "{name}");
+    }
 }
 
 /// A test harness build runs no command but `proxy` without a test root: unset, empty,
@@ -630,37 +636,205 @@ fn harness_build_refuses_commands_without_a_test_root() {
 }
 
 /// The one way the root helpers (ai-dlp/src/admin/**) may touch the environment:
-/// `paths::check_test_root(&crate::env::var)` (a test harness build's test root, which
-/// `paths::test_root`, behind `AdminPaths::get`, also reads), and
-/// `crate::env::drop_file_time_zone()` (which only removes a TZ that names a file).
+/// - `paths::check_test_root(&crate::env::var)` and `paths::test_root()` (a test harness
+///   build's test root; a packaged build has none, by `cfg`);
+/// - `crate::env::drop_file_time_zone()` (it reads TZ only to drop one that names a file,
+///   and drops TZDIR);
+/// - `crate::env::report_reads()` (the test harness build's report of what was read).
 const ADMIN_ENV_CALLS: &[&str] = &[
     "paths::check_test_root(&crate::env::var)",
+    "paths::test_root()",
     "crate::env::drop_file_time_zone()",
+    "crate::env::report_reads()",
 ];
 
-/// What in the admin source `source` (outside its tests module and comments) reads the
-/// environment, other than [`ADMIN_ENV_CALLS`]: any other `env::` or `getenv`, a
-/// `var(`/`var_os(` call, or the user commands' paths (`UserPaths`, which follow the
-/// `AI_DLP_*` variables).
-fn admin_env_problems(rel: &str, source: &str) -> Vec<String> {
+/// Functions outside admin/ that read the environment, which a helper must not call
+/// whatever [`env_reading_fns`] finds: PATH lookups (a helper uses `system_tool`), HOME,
+/// and the user side's elevation.
+const ADMIN_FORBIDDEN_WORDS: &[&str] = &[
+    "which",
+    "which_on_path",
+    "expanduser",
+    "elevate",
+    "UserPaths",
+    "from_process_env",
+    "from_env",
+];
+
+/// `source` with every comment, string literal (raw ones too) and char literal emptied
+/// (their quotes kept, their text gone), line breaks kept: what is left is code.
+fn code_only(source: &str) -> String {
+    let b: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let keep_breaks = |out: &mut String, text: &[char]| {
+        out.extend(text.iter().filter(|c| **c == '\n'));
+    };
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let start = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            keep_breaks(&mut out, &b[start..i]);
+        } else if c == 'r'
+            && (next == Some('"') || next == Some('#'))
+            && !b[..i]
+                .last()
+                .is_some_and(|p| p.is_alphanumeric() || *p == '_')
+        {
+            // r"..." or r#"..."#: ends at a quote followed by as many #.
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while b.get(j) == Some(&'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if b.get(j) != Some(&'"') {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            let start = j + 1;
+            let mut k = start;
+            while k < b.len() {
+                if b[k] == '"' && (0..hashes).all(|h| b.get(k + 1 + h) == Some(&'#')) {
+                    break;
+                }
+                k += 1;
+            }
+            out.push_str("r\"\"");
+            keep_breaks(&mut out, &b[start..k.min(b.len())]);
+            i = (k + 1 + hashes).min(b.len());
+        } else if c == '"' {
+            let start = i + 1;
+            let mut k = start;
+            while k < b.len() && b[k] != '"' {
+                if b[k] == '\\' {
+                    k += 1;
+                }
+                k += 1;
+            }
+            out.push_str("\"\"");
+            keep_breaks(&mut out, &b[start..k.min(b.len())]);
+            i = (k + 1).min(b.len());
+        } else if c == '\'' && next == Some('\\') {
+            // An escaped char literal: '\n', '\'', '\u{..}'.
+            let mut k = i + 2;
+            while k < b.len() && b[k] != '\'' {
+                k += 1;
+            }
+            if k == i + 2 {
+                k += 1; // '\''
+                while k < b.len() && b[k] != '\'' {
+                    k += 1;
+                }
+            }
+            out.push_str("' '");
+            i = (k + 1).min(b.len());
+        } else if c == '\'' && b.get(i + 2) == Some(&'\'') {
+            out.push_str("' '");
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The functions of the program outside admin/, env.rs and the dispatch (lib.rs, main.rs)
+/// whose code reads the environment (`env::var`, `var_os(`, `getenv`, `temp_dir()`): the
+/// drift scan's call sites, by enclosing function.
+fn env_reading_fns() -> Vec<String> {
+    let mut names = Vec::new();
+    for (rel, source) in program_sources() {
+        if rel.starts_with("ai-dlp/src/admin/")
+            || [
+                "ai-dlp/src/env.rs",
+                "ai-dlp/src/lib.rs",
+                "ai-dlp/src/main.rs",
+            ]
+            .contains(&rel.as_str())
+        {
+            continue;
+        }
+        let mut current: Option<String> = None;
+        for line in code_only(without_tests(&source)).lines() {
+            if let Some(at) = line.find("fn ") {
+                let ident: String = line[at + 3..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty()
+                    && (at == 0 || !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+                {
+                    current = Some(ident);
+                }
+            }
+            let reads = ["env::var", "var_os(", "getenv", "temp_dir()"]
+                .iter()
+                .any(|r| line.contains(r));
+            if reads
+                && let Some(name) = &current
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// What in the admin source `source` reads the environment, other than through
+/// [`ADMIN_ENV_CALLS`]. Comments and literals are taken out first. Refused:
+/// - any other `env::` (`std::env`, `crate::env`, a `use ... env::...`), `env as`, `getenv`,
+///   or a `var(`/`var_os(` call;
+/// - the words of [`ADMIN_FORBIDDEN_WORDS`] and `readers` (functions that read it, called
+///   or named);
+/// - code after the tests module (which the other checks skip).
+fn admin_env_problems(rel: &str, source: &str, readers: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
-    for (n, line) in without_tests(source).lines().enumerate() {
-        let code = line.split("//").next().unwrap_or_default();
-        let mut rest = code.to_string();
+    let mut parts = source.splitn(2, "#[cfg(test)]\nmod tests {");
+    let head = parts.next().unwrap_or_default();
+    if let Some(tests) = parts.next() {
+        let lines: Vec<&str> = tests.lines().filter(|l| !l.trim().is_empty()).collect();
+        let top: Vec<&&str> = lines
+            .iter()
+            .filter(|l| !l.starts_with(char::is_whitespace))
+            .collect();
+        if top != [&"}"] || lines.last() != Some(&"}") {
+            problems.push(format!(
+                "{rel}: code after the tests module, or a tests module that does not end the file"
+            ));
+        }
+    }
+    for (n, line) in code_only(head).lines().enumerate() {
+        let mut rest = line.to_string();
         for allowed in ADMIN_ENV_CALLS {
             rest = rest.replace(allowed, "");
         }
-        for bad in [
-            "env::",
-            "getenv",
-            "var(",
-            "var_os(",
-            "UserPaths",
-            "from_process_env",
-            "from_env",
-        ] {
+        for bad in ["env::", "env as", "getenv", "var(", "var_os("] {
             if rest.contains(bad) {
                 problems.push(format!("{rel}:{}: `{bad}` in `{}`", n + 1, line.trim()));
+            }
+        }
+        for word in ADMIN_FORBIDDEN_WORDS
+            .iter()
+            .copied()
+            .chain(readers.iter().map(String::as_str))
+        {
+            if has_word(&rest, word) {
+                problems.push(format!("{rel}:{}: `{word}` in `{}`", n + 1, line.trim()));
             }
         }
     }
@@ -676,12 +850,27 @@ fn admin_sources() -> Vec<(String, String)> {
 }
 
 /// The root helpers take no path, and nothing else, from the environment: in
-/// src/admin/**, the only reads are [`ADMIN_ENV_CALLS`], and the user commands' paths
-/// (`UserPaths`) are never used. With the packaged-build unit test
-/// `paths::tests::a_packaged_build_never_reads_the_test_root`, this pins that a packaged
-/// helper's paths are the compiled-in constants.
+/// src/admin/**, the only reads are [`ADMIN_ENV_CALLS`]; no function that reads it
+/// elsewhere is called; the user commands' paths (`UserPaths`) are never used. With the
+/// packaged-build unit test `paths::tests::a_packaged_build_never_reads_the_test_root` and
+/// the run-time record (ai-dlp/tests/admin_allow.rs
+/// `allow_values_reads_only_the_test_root_and_tz`), this pins that a helper's paths are the
+/// compiled-in constants.
 #[test]
 fn admin_reads_no_environment() {
+    let readers = env_reading_fns();
+    for known in [
+        "which_on_path",
+        "expanduser",
+        "elevate",
+        "from_process_env",
+        "test_root",
+    ] {
+        assert!(
+            readers.iter().any(|r| r == known),
+            "env_reading_fns misses {known}: {readers:?}"
+        );
+    }
     let sources = admin_sources();
     assert!(
         sources
@@ -691,10 +880,11 @@ fn admin_reads_no_environment() {
     );
     let problems: Vec<String> = sources
         .iter()
-        .flat_map(|(rel, source)| admin_env_problems(rel, source))
+        .flat_map(|(rel, source)| admin_env_problems(rel, source, &readers))
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // The check itself catches each way a helper could read the environment.
+    let tail = "fn ok() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
     for bad in [
         "let p = crate::env::var(\"AI_DLP_ALLOW\");",
         "let p = std::env::var_os(\"X\");",
@@ -703,21 +893,45 @@ fn admin_reads_no_environment() {
         "let p = crate::paths::UserPaths::from_process_env().allow;",
         "let p = libc::getenv(c);",
         "let p = paths::check_test_root(&crate::env::var); let q = crate::env::var(\"X\");",
+        // One call away, outside admin/.
+        "let sudo = crate::run::which_on_path(\"sudo\");",
+        "let sudo = crate::run::which(\"sudo\", None);",
+        "let f = crate::run::which_on_path; f(\"sudo\");",
+        "let home = crate::py::expanduser(\"~/x\");",
+        "let s = crate::elevate::elevate(&a, None, Tty::Stdin);",
+        "let c = proxy::config::Config::from_env();",
+        "let r = crate::paths::test_root_from(&|n| std::env::var_os(n));",
+        // A `//` inside a string does not hide the rest of the line.
+        "let u = \"file://x\"; let p = crate::env::var(\"X\");",
+        "let u = r#\"a//b\"#; let p = crate::env::var(\"X\");",
+        // Renamed.
+        "use crate::env as e; let f = e::var; f(\"X\");",
+        "use crate::{env as e};",
+        // Code after the tests module.
+        &format!("{tail}fn after() {{ let x = 1; }}\n"),
+        // A block comment does not end the line's check early.
+        "/* note */ let p = crate::env::var(\"X\");",
     ] {
         assert!(
-            !admin_env_problems("x.rs", bad).is_empty(),
+            !admin_env_problems("x.rs", bad, &readers).is_empty(),
             "the admin check misses: {bad}"
         );
     }
     for fine in [
         "if let Err(why) = paths::check_test_root(&crate::env::var) {",
         "crate::env::drop_file_time_zone();",
+        "crate::env::report_reads();",
+        "AdminPaths::under(paths::test_root().as_deref())",
         "// UserPaths are the user commands', never read here",
-        "#[cfg(test)]\nmod tests {\nfn t() { crate::env::var(\"X\"); }\n}",
+        "/// elevate: never called from a helper",
+        "let msg = \"which elevate expanduser env::var\";",
+        "let c = '\"'; let d = '\\''; let e = 'x';",
+        tail,
     ] {
         assert!(
-            admin_env_problems("x.rs", fine).is_empty(),
-            "the admin check refuses: {fine}"
+            admin_env_problems("x.rs", fine, &readers).is_empty(),
+            "the admin check refuses: {fine}: {:?}",
+            admin_env_problems("x.rs", fine, &readers)
         );
     }
 }

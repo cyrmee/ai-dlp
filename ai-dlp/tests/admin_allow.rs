@@ -805,4 +805,37 @@ fn a_time_zone_naming_a_file_is_dropped() {
         assert_eq!(got.stdout(), "Marked 1 value(s) as not secret.\n");
         let _ = std::fs::remove_file(allow_txt(&sandbox));
     }
+    // A relative TZ is looked up under TZDIR: TZDIR is always dropped.
+    let zones = sandbox.path("zones");
+    std::fs::create_dir(&zones).unwrap();
+    let evil = std::ffi::CString::new(zones.join("Evil").as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo reads the NUL-terminated path only.
+    assert_eq!(unsafe { libc::mkfifo(evil.as_ptr(), 0o600) }, 0);
+    let mut cmd = sandbox.ai_dlp(&["admin", "allow-values"]);
+    cmd.env("TZ", "Evil").env("TZDIR", &zones);
+    let got = run_within(cmd, Some(b"tz-value\n"), Duration::from_secs(10));
+    assert_eq!(got.code, 0, "TZ=Evil TZDIR=<fifo dir>: {}", got.stderr());
+    assert_eq!(got.stdout(), "Marked 1 value(s) as not secret.\n");
+}
+
+/// The environment a helper reads, at run time (the test harness build's record of every
+/// `env::var` call, `common::run_admin_checking_env`): a full `admin allow-values` run, with
+/// a key, an allow.txt, values on stdin and an argument, reads the test root and TZ only.
+#[cfg(feature = "test-harness")]
+#[test]
+fn allow_values_reads_only_the_test_root_and_tz() {
+    let sandbox = sandbox("allow-env");
+    std::fs::write(
+        allow_txt(&sandbox),
+        "0000000000000000000000000000000000000000000000000000000000000000  # 2020-01-01\n",
+    )
+    .unwrap();
+    let hex = "cd".repeat(32);
+    let got = common::run_admin_checking_env(
+        sandbox.ai_dlp(&["admin", "allow-values", "--fp", &hex]),
+        Some(b"env-value-one\nenv-value-two\n"),
+    );
+    assert_eq!(got.code, 0, "{}", got.stderr());
+    assert_eq!(got.stdout(), "Marked 3 value(s) as not secret.\n");
+    assert_eq!(got.stderr(), "");
 }
