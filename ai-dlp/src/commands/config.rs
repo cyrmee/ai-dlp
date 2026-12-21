@@ -7,9 +7,12 @@
 //! - `ai-dlp pii` (aidlp_tool.py `cmd_pii` on /etc/ai-dlp/options.conf): each personal-data
 //!   category on or off, and the email domains never redacted.
 //!
-//! Both read the config folder (`AI_DLP_CONFIG_DIR`, default /etc/ai-dlp) as 0.6.0's
-//! wrapper names it. Where 0.6.0 stops with a traceback (a file it cannot read), the
-//! command prints one `ai-dlp: ...` line on stderr instead, with the same exit code (1).
+//! Both read the files the proxy reads ([`UserPaths`]: `AI_DLP_OPTIONS`, `AI_DLP_DOMAINS`,
+//! `AI_DLP_CA`, `AI_DLP_ALLOW`, `AI_DLP_GITLEAKS_CONFIG`, each defaulting under
+//! `AI_DLP_CONFIG_DIR`, /etc/ai-dlp), where 0.6.0's wrapper hard-codes /etc/ai-dlp: the
+//! same files unless a variable is set. Where 0.6.0 stops with a traceback (a file it
+//! cannot read), the command prints one `ai-dlp: ...` line on stderr instead, with the same
+//! exit code (1).
 
 use crate::out::Out;
 use crate::paths::UserPaths;
@@ -42,7 +45,7 @@ impl Level {
 
 /// `ai-dlp check-config`.
 pub fn check_config(paths: &UserPaths) -> i32 {
-    let problems = match config_problems(&paths.config_dir, Some(&paths.harvest_conf)) {
+    let problems = match config_problems(paths) {
         Ok(problems) => problems,
         Err(why) => {
             // 0.6.0: a traceback, exit 1.
@@ -61,30 +64,29 @@ pub fn check_config(paths: &UserPaths) -> i32 {
 }
 
 /// 0.6.0's `config_problems(conf, harvest)`: (level, message) for every problem in the
-/// settings files under `conf`, and in the harvest list; the level is WARN or FAIL. Err
+/// settings files (`paths.options`, `domains`, `ca`, `allow`, `gitleaks_config`), and in
+/// the harvest list (`paths.harvest_conf`, which the wrapper always passes); the level is
+/// WARN or FAIL. Err
 /// (one line) where 0.6.0 raises: domains.txt, allow.txt or the harvest list exists but
 /// cannot be read, or a harvest line's `~` names no home folder.
-pub fn config_problems(
-    conf: &Path,
-    harvest: Option<&Path>,
-) -> Result<Vec<(Level, String)>, String> {
+pub fn config_problems(paths: &UserPaths) -> Result<Vec<(Level, String)>, String> {
     let mut out = Vec::new();
     // options.conf: read as `Options._read` reads it, nothing when it cannot be read.
-    let options = conf.join("options.conf");
-    if exists(&options) {
-        let values = std::fs::read(&options)
+    let options = &paths.options;
+    if exists(options) {
+        let values = std::fs::read(options)
             .map(|raw| parse_options_ordered(&String::from_utf8_lossy(&raw)))
             .unwrap_or_default();
-        let shown = py::path(&options);
+        let shown = py::path(options);
         for problem in option_problems(&values) {
             out.push((Level::Warn, format!("{shown}: {problem}")));
         }
     }
-    domain_problems(conf, &mut out)?;
-    let allow = conf.join("allow.txt");
-    if exists(&allow) {
-        let text = read_text(&allow)?;
-        let shown = py::path(&allow);
+    domain_problems(&paths.domains, &paths.ca, &mut out)?;
+    let allow = &paths.allow;
+    if exists(allow) {
+        let text = read_text(allow)?;
+        let shown = py::path(allow);
         for (n, line) in py_splitlines_str(&text).into_iter().enumerate() {
             let first = first_word(line.split('#').next().unwrap_or_default());
             if first.is_some_and(|word| !is_fingerprint(word)) {
@@ -98,11 +100,11 @@ pub fn config_problems(
             }
         }
     }
-    let rules = conf.join("gitleaks.toml");
-    if exists(&rules) {
-        gitleaks_problems(&rules, &mut out);
+    if exists(&paths.gitleaks_config) {
+        gitleaks_problems(&paths.gitleaks_config, &mut out);
     }
-    if let Some(harvest) = harvest.filter(|h| exists(h)) {
+    let harvest = &paths.harvest_conf;
+    if exists(harvest) {
         let text = read_text(harvest)?;
         let shown = py::path(harvest);
         for line in py_splitlines_str(&text) {
@@ -124,18 +126,21 @@ pub fn config_problems(
 
 /// domains.txt's problems: entries that are not domain names (the inspected list's, then
 /// the relay list's, each once, cut to 80 characters), no domain listed, and the listed
-/// domains the CA in `<conf>/ca.pem` does not cover (the first 8).
-fn domain_problems(conf: &Path, out: &mut Vec<(Level, String)>) -> Result<(), String> {
-    let domains = conf.join("domains.txt");
-    let shown = py::path(&domains);
-    if !exists(&domains) {
+/// domains the CA in `ca` does not cover (the first 8).
+fn domain_problems(
+    domains: &Path,
+    ca: &Path,
+    out: &mut Vec<(Level, String)>,
+) -> Result<(), String> {
+    let shown = py::path(domains);
+    if !exists(domains) {
         out.push((
             Level::Warn,
             format!("{shown} is missing: only the built-in Anthropic domains are inspected"),
         ));
         return Ok(());
     }
-    let text = read_text(&domains)?;
+    let text = read_text(domains)?;
     let (mut bad, mut bad_relay) = (Vec::new(), Vec::new());
     let lists = Lists::parse(&text, |entry, relay| {
         let list: &mut Vec<String> = if relay { &mut bad_relay } else { &mut bad };
@@ -161,9 +166,8 @@ fn domain_problems(conf: &Path, out: &mut Vec<(Level, String)>) -> Result<(), St
             format!("{shown}: no domains listed: nothing is inspected"),
         ));
     }
-    let ca = conf.join("ca.pem");
-    let permitted = if exists(&ca) {
-        proxy::ca::permitted_names_of(&ca).unwrap_or(None)
+    let permitted = if exists(ca) {
+        proxy::ca::permitted_names_of(ca).unwrap_or(None)
     } else {
         None
     };
@@ -207,13 +211,20 @@ fn gitleaks_problems(rules: &Path, out: &mut Vec<(Level, String)>) {
         Ok(raw) => raw,
         Err(e) => return out.push(fail_toml(py::os_error(&e, rules))),
     };
+    // `read_text(encoding="utf-8")`: strict UTF-8, then universal newlines (`\r\n` and a
+    // lone `\r` read as `\n`). A byte order mark stays a character, which tomllib refuses.
     let text = match std::str::from_utf8(&raw) {
-        Ok(text) => text,
+        Ok(text) => text.replace("\r\n", "\n").replace('\r', "\n"),
         Err(e) => return out.push(fail_toml(utf8_error(&raw, &e))),
     };
+    if text.starts_with('\u{feff}') {
+        return out.push(fail_toml(
+            "Invalid statement (at line 1, column 1)".to_string(),
+        ));
+    }
     let doc = match text.parse::<toml::Table>() {
         Ok(doc) => doc,
-        Err(e) => return out.push(fail_toml(toml_error(text, &e))),
+        Err(e) => return out.push(fail_toml(toml_error(&text, &e))),
     };
     let rules_list = match rule_tables(&doc) {
         Ok(list) => list,
@@ -538,17 +549,27 @@ fn datetime_repr(d: &toml::value::Datetime) -> String {
 }
 
 /// Python's `UnicodeDecodeError` text for `raw`, which is not UTF-8.
+/// The bad sequence is the start byte and the continuation bytes that fit it (Rust's
+/// `error_len`, or what is left at the end): one byte is named by its value, more by their
+/// positions (`bytes in position 1-2`).
 fn utf8_error(raw: &[u8], e: &std::str::Utf8Error) -> String {
     let at = e.valid_up_to();
-    let reason = match e.error_len() {
-        None => "unexpected end of data",
-        Some(_) if matches!(raw[at], 0x80..=0xc1 | 0xf5..=0xff) => "invalid start byte",
-        Some(_) => "invalid continuation byte",
+    let (len, reason) = match e.error_len() {
+        None => (raw.len() - at, "unexpected end of data"),
+        Some(n) if matches!(raw[at], 0x80..=0xc1 | 0xf5..=0xff) => (n, "invalid start byte"),
+        Some(n) => (n, "invalid continuation byte"),
     };
-    format!(
-        "'utf-8' codec can't decode byte 0x{:02x} in position {at}: {reason}",
-        raw[at]
-    )
+    if len > 1 {
+        format!(
+            "'utf-8' codec can't decode bytes in position {at}-{}: {reason}",
+            at + len - 1
+        )
+    } else {
+        format!(
+            "'utf-8' codec can't decode byte 0x{:02x} in position {at}: {reason}",
+            raw[at]
+        )
+    }
 }
 
 /// A TOML parser error on one line, as `tomllib` words its own: the message, then where
@@ -611,7 +632,7 @@ fn pii_what(category: &str) -> &'static str {
     }
 }
 
-/// `ai-dlp pii` (no arguments): the categories of `options` (options.conf alone, as
+/// `ai-dlp pii` (no arguments): the categories of `options` (`UserPaths::options` alone, as
 /// 0.6.0's `Options(path)` without the team policy), each `  {category:<13} {on |off}
 /// {what}`, then the email domains never redacted. Its option problems go to stderr, as
 /// 0.6.0's `Options.get` logs them (`ai-dlp: <path>: <problem>`).
@@ -721,7 +742,23 @@ mod tests {
         );
         assert_eq!(
             msg(b"a\xe2\x82"),
-            "'utf-8' codec can't decode byte 0xe2 in position 1: unexpected end of data"
+            "'utf-8' codec can't decode bytes in position 1-2: unexpected end of data"
+        );
+        assert_eq!(
+            msg(b"\xe2\x82("),
+            "'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte"
+        );
+        assert_eq!(
+            msg(b"\xf0\x9f\x98x"),
+            "'utf-8' codec can't decode bytes in position 0-2: invalid continuation byte"
+        );
+        assert_eq!(
+            msg(b"ab\xe2"),
+            "'utf-8' codec can't decode byte 0xe2 in position 2: unexpected end of data"
+        );
+        assert_eq!(
+            msg(b"\xed\xa0\x80"),
+            "'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte"
         );
     }
 }

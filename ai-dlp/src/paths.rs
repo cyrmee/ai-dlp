@@ -40,6 +40,15 @@ pub struct UserPaths {
     /// `AI_DLP_CA`, default `<config_dir>/ca.pem`: the CA certificate the system trusts, the
     /// one the proxy checks coverage with (the wrapper's `$CA`, /etc/ai-dlp/ca.pem).
     pub ca: PathBuf,
+    /// `AI_DLP_OPTIONS`, default `<config_dir>/options.conf`: the options the proxy reads
+    /// (linux/ai-dlp hard-codes /etc/ai-dlp/options.conf).
+    pub options: PathBuf,
+    /// `AI_DLP_ALLOW`, default `<config_dir>/allow.txt`: the fingerprints of values marked
+    /// as not secret.
+    pub allow: PathBuf,
+    /// `AI_DLP_GITLEAKS_CONFIG`, default `<config_dir>/gitleaks.toml`: the extra gitleaks
+    /// rules.
+    pub gitleaks_config: PathBuf,
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf` (the wrapper's
     /// `HARVEST_CONF`).
     pub harvest_conf: PathBuf,
@@ -76,6 +85,9 @@ impl UserPaths {
         UserPaths {
             domains: path("AI_DLP_DOMAINS", config_dir.join("domains.txt")),
             ca: path("AI_DLP_CA", config_dir.join("ca.pem")),
+            options: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
+            allow: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
+            gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             config_dir,
             state_dir,
             log_dir,
@@ -168,6 +180,9 @@ mod tests {
         assert_eq!(p.config_dir, Path::new("/etc/ai-dlp"));
         assert_eq!(p.domains, Path::new("/etc/ai-dlp/domains.txt"));
         assert_eq!(p.ca, Path::new("/etc/ai-dlp/ca.pem"));
+        assert_eq!(p.options, Path::new("/etc/ai-dlp/options.conf"));
+        assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
+        assert_eq!(p.gitleaks_config, Path::new("/etc/ai-dlp/gitleaks.toml"));
         assert_eq!(p.state_dir, Path::new("/var/lib/ai-dlp"));
         assert_eq!(p.events, Path::new("/var/log/ai-dlp/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/var/log/ai-dlp/requests"));
@@ -194,6 +209,9 @@ mod tests {
         ]));
         assert_eq!(p.ca, Path::new("/c/ca.pem"));
         assert_eq!(p.domains, Path::new("/c/domains.txt"));
+        assert_eq!(p.options, Path::new("/c/options.conf"));
+        assert_eq!(p.allow, Path::new("/c/allow.txt"));
+        assert_eq!(p.gitleaks_config, Path::new("/c/gitleaks.toml"));
         assert_eq!(p.events, Path::new("/l/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/r"));
         assert_eq!(p.harvest_conf, Path::new("/x/ai-dlp/harvest.conf"));
@@ -202,9 +220,15 @@ mod tests {
             ("AI_DLP_CONFIG_DIR", "/c"),
             ("AI_DLP_DOMAINS", "/d/list.txt"),
             ("AI_DLP_CA", "/k/ca.pem"),
+            ("AI_DLP_OPTIONS", "/o/opts"),
+            ("AI_DLP_ALLOW", "/a/allow"),
+            ("AI_DLP_GITLEAKS_CONFIG", "/g/rules.toml"),
         ]));
         assert_eq!(p.domains, Path::new("/d/list.txt"));
         assert_eq!(p.ca, Path::new("/k/ca.pem"));
+        assert_eq!(p.options, Path::new("/o/opts"));
+        assert_eq!(p.allow, Path::new("/a/allow"));
+        assert_eq!(p.gitleaks_config, Path::new("/g/rules.toml"));
         // An empty XDG_CONFIG_HOME is bash's unset; an empty STATE_DIRECTORY is Python's
         // "" (the current folder).
         let p = UserPaths::from_env(&vars(&[

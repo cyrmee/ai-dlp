@@ -88,10 +88,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("check-config") => {
             commands::config::check_config(&paths::UserPaths::from_process_env())
         }
-        // linux/ai-dlp: `pii` lists /etc/ai-dlp/options.conf.
-        Some("pii") if rest.is_empty() => {
-            let paths = paths::UserPaths::from_process_env();
-            commands::config::pii(&paths.config_dir.join("options.conf"))
+        // linux/ai-dlp: `pii` with no first argument (`${1:-}` is empty: none, or "")
+        // lists the options; Task 9's setters must keep that.
+        Some("pii") if rest.first().is_none_or(|a| a.is_empty()) => {
+            commands::config::pii(&paths::UserPaths::from_process_env().options)
         }
         Some("pii") => commands::config::pii_set(&rest),
         // linux/ai-dlp: anything else is the usage, exit 0.

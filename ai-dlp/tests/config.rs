@@ -339,7 +339,40 @@ const GITLEAKS_CASES: &[(&str, &[u8], bool, bool)] = &[
     ("rules is an empty table", b"[rules]\n", false, false),
     ("not TOML", b"[[rules]\nid = \"x\"\n", false, true),
     ("a duplicate key", b"a = 1\na = 2\n", false, true),
-    ("not UTF-8", b"title = \"\xff\"\n", false, true),
+    // Not UTF-8: Python's own message, compared in full.
+    ("not UTF-8", b"title = \"\xff\"\n", false, false),
+    (
+        "a sequence cut short",
+        b"title = \"\xe2\x82(\"\n",
+        false,
+        false,
+    ),
+    (
+        "not UTF-8 at the end",
+        b"title = 1\n#\xf0\x9f\x98",
+        false,
+        false,
+    ),
+    // read_text's universal newlines: a lone CR ends a line, CRLF too.
+    (
+        "bare CR line endings",
+        b"[[rules]]\rid = 'a'\rregex = 'x'\r",
+        false,
+        false,
+    ),
+    (
+        "CRLF line endings",
+        b"[[rules]]\r\nid = 'a'\r\nregex = 'x'\r\n",
+        false,
+        false,
+    ),
+    // A byte order mark is a character tomllib refuses.
+    (
+        "a byte order mark",
+        b"\xef\xbb\xbf[[rules]]\nid = 'a'\nregex = 'x'\n",
+        false,
+        true,
+    ),
 ];
 
 #[test]
@@ -467,6 +500,9 @@ fn pii_matches_0_6_0() {
         same(&got, &python_pii(&sandbox), &format!("pii case {i}"));
         assert_eq!(got.stdout().lines().count(), 9);
     }
+    // `ai-dlp pii ""`: the wrapper's `${1:-}` is empty, so it lists.
+    let got = sandbox.run(&["pii", ""]);
+    same(&got, &python_pii(&sandbox), "pii \"\"");
     std::fs::remove_file(&options).unwrap();
     std::fs::create_dir(&options).unwrap();
     same(
@@ -494,5 +530,81 @@ fn check_config_clean_then_bad() {
             "  WARN  {}: unknown option 'scan-wrkers' (ignored)\n",
             sandbox.etc().join("options.conf").display()
         )
+    );
+}
+
+/// check-config and pii read the files the proxy reads: `AI_DLP_OPTIONS`, `AI_DLP_DOMAINS`,
+/// `AI_DLP_CA`, `AI_DLP_ALLOW` and `AI_DLP_GITLEAKS_CONFIG`, not the config folder's when
+/// they point elsewhere. 0.6.0's tool is run on a folder holding those files under their
+/// usual names, which the variables name.
+#[test]
+fn check_config_and_pii_honour_the_proxys_variables() {
+    let sandbox = Sandbox::new("config-vars");
+    // The config folder's own files, clean or not, must not be read.
+    clean_config(&sandbox);
+    sandbox.write("etc/options.conf", "reveal = on\n");
+    sandbox.write("etc/allow.txt", "");
+    sandbox.write("etc/gitleaks.toml", "title = 'x'\n");
+    // The files the variables name, each with a problem of its own.
+    let other = sandbox.path("elsewhere");
+    sandbox.write(
+        "elsewhere/options.conf",
+        "pii-names = on\nscan-wrkers = 2\n",
+    );
+    sandbox.write(
+        "elsewhere/domains.txt",
+        "openai.com\nnot a domain\nrelay google.com\n",
+    );
+    sandbox.make_ca("elsewhere", "openai.com\n", &other.join("ca.pem"));
+    sandbox.write("elsewhere/allow.txt", "not-a-fingerprint\n");
+    sandbox.write("elsewhere/gitleaks.toml", "[[rules]]\nregex = 'x'\n");
+    let with_vars = |args: &[&str]| {
+        let mut cmd = sandbox.ai_dlp(args);
+        for (name, file) in [
+            ("AI_DLP_OPTIONS", "options.conf"),
+            ("AI_DLP_DOMAINS", "domains.txt"),
+            ("AI_DLP_CA", "ca.pem"),
+            ("AI_DLP_ALLOW", "allow.txt"),
+            ("AI_DLP_GITLEAKS_CONFIG", "gitleaks.toml"),
+        ] {
+            cmd.env(name, other.join(file));
+        }
+        common::run(cmd, None)
+    };
+    let want = sandbox.run_python(
+        "aidlp_tool.py",
+        &[
+            &OsString::from("check-config"),
+            &other.clone().into_os_string(),
+            &OsString::from("--harvest"),
+            &harvest_conf(&sandbox).into_os_string(),
+        ],
+    );
+    let got = with_vars(&["check-config"]);
+    same(&got, &want, "check-config with the variables");
+    let out = got.stdout();
+    for what in [
+        "options.conf: unknown option 'scan-wrkers'",
+        "domains.txt: not a domain name",
+        "the CA does not cover google.com",
+        "allow.txt:1: not a fingerprint",
+        "gitleaks.toml: a rule without an id",
+    ] {
+        assert!(out.contains(what), "{what}: {out}");
+    }
+    assert!(!out.contains("/etc/"), "{out}");
+    let want = sandbox.run_python(
+        "aidlp_tool.py",
+        &[
+            &OsString::from("pii"),
+            &other.join("options.conf").into_os_string(),
+        ],
+    );
+    let got = with_vars(&["pii"]);
+    same(&got, &want, "pii with AI_DLP_OPTIONS");
+    assert!(
+        got.stdout().contains("  names         on "),
+        "{}",
+        got.stdout()
     );
 }
