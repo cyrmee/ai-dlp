@@ -17,7 +17,7 @@ use crate::lru::Ordered;
 use aidlp_scan::marker::MarkerKey;
 use aidlp_scan::pypatterns as pp;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Markers remembered per account.
 pub(crate) const VAULT_MAX: usize = pp::VAULT_MAX as usize;
@@ -35,12 +35,17 @@ fn cost(marker: &[u8], value: &[u8]) -> usize {
 struct Markers {
     map: Ordered<Vec<u8>, (Vec<u8>, u64)>,
     bytes: usize,
+    /// What [`Vault::get`] hands out, made at the first call after a change and shared
+    /// until the next (as the learned values' snapshot): a revealed response holds an Arc,
+    /// not a copy of up to VAULT_MAX values.
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 impl Markers {
     fn pop_first(&mut self) {
         if let Some((marker, (value, _))) = self.map.pop_first() {
             self.bytes -= cost(&marker, &value);
+            self.snapshot = None;
         }
     }
 
@@ -101,6 +106,7 @@ impl Vault {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut *s;
         let markers = s.accounts.entry(account_key(uid), Markers::default, true);
+        markers.snapshot = None;
         for (rule, value) in found {
             s.tick += 1;
             let marker = self.key.placeholder(rule, Some(value));
@@ -134,20 +140,27 @@ impl Vault {
         }
     }
 
-    /// `dict(vault[uid]) if vault[uid] else None`: the account's markers and values now.
-    pub(crate) fn get(&self, uid: Option<u32>) -> Option<Snapshot> {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let markers = s.accounts.get(&account_key(uid))?;
-        match markers.map.is_empty() {
-            true => None,
-            false => Some(
-                markers
-                    .map
-                    .iter()
-                    .map(|(m, (v, _))| (m.clone(), v.clone()))
-                    .collect(),
-            ),
+    /// `dict(vault[uid]) if vault[uid] else None`: the account's markers and values now,
+    /// shared until they change (made again only then).
+    pub(crate) fn get(&self, uid: Option<u32>) -> Option<Arc<Snapshot>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let markers = s.accounts.get_mut(&account_key(uid))?;
+        if markers.map.is_empty() {
+            return None;
         }
+        let map = &markers.map;
+        Some(
+            markers
+                .snapshot
+                .get_or_insert_with(|| {
+                    Arc::new(
+                        map.iter()
+                            .map(|(m, (v, _))| (m.clone(), v.clone()))
+                            .collect(),
+                    )
+                })
+                .clone(),
+        )
     }
 }
 
@@ -215,6 +228,34 @@ mod tests {
         let held = |n: usize| snap.values().any(|x| *x == value(n));
         assert!(held(0) && held(VAULT_MAX) && held(VAULT_MAX + 1));
         assert!(!held(1) && !held(2) && held(3));
+    }
+
+    /// A snapshot is shared, not copied, until the account's markers change (final review
+    /// M-1: each revealed response cloned the whole vault); one taken before a change stays
+    /// as it was.
+    #[test]
+    fn snapshots_are_shared_until_a_change() {
+        let v = vault();
+        v.remember(Some(1), &[("rule-a".into(), value(1))]);
+        let first = v.get(Some(1)).unwrap();
+        let again = v.get(Some(1)).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "copied without a change");
+        v.remember(Some(2), &[("rule-a".into(), value(2))]);
+        assert!(
+            Arc::ptr_eq(&first, &v.get(Some(1)).unwrap()),
+            "another account"
+        );
+        v.remember(Some(1), &[("rule-b".into(), value(3))]);
+        let changed = v.get(Some(1)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!((first.len(), changed.len()), (1, 2));
+        // Pushed out by the bounds: a change too.
+        for n in 0..VAULT_MAX {
+            v.remember(Some(1), &[(format!("r{n}"), value(100 + n))]);
+        }
+        let pushed = v.get(Some(1)).unwrap();
+        assert_eq!(pushed.len(), VAULT_MAX);
+        assert!(!pushed.values().any(|x| *x == value(1)));
     }
 
     /// Accounts: -1 first, then the least recently used; the installer's never.

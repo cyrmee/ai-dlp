@@ -215,7 +215,7 @@ struct Held {
 /// 0.6.0's `RevealStream`: rewrites a server-sent event stream as it comes ([`Rewriter::feed`]
 /// each chunk, [`Rewriter::finish`] at its end), filling markers inside tool-call input.
 pub(crate) struct Rewriter {
-    vault: Snapshot,
+    vault: Arc<Snapshot>,
     /// The events not yet whole, CRLF already LF.
     buf: Vec<u8>,
     /// `buf[..searched]` holds no event end.
@@ -233,7 +233,7 @@ pub(crate) struct Rewriter {
 }
 
 impl Rewriter {
-    pub(crate) fn new(vault: Snapshot) -> Rewriter {
+    pub(crate) fn new(vault: Arc<Snapshot>) -> Rewriter {
         Rewriter {
             vault,
             buf: Vec::new(),
@@ -562,16 +562,17 @@ fn joined(headers: &HeaderMap, name: &header::HeaderName) -> Option<Vec<u8>> {
 }
 
 /// `_reveal_vault`'s remaining checks, as of now: `reveal` is on and the account's vault
-/// is not empty (the account is the installer's: [`Ask`]).
-async fn vault_for(scanner: &Arc<Scanner>, uid: u32) -> Option<Snapshot> {
+/// is not empty (the account is the installer's: [`Ask`]). The vault's snapshot is shared,
+/// not copied (made again, off the runtime, only after a change).
+async fn vault_for(scanner: &Arc<Scanner>, uid: u32) -> Option<Arc<Snapshot>> {
     let s = scanner.clone();
-    let on = tokio::task::spawn_blocking(move || s.option_on("reveal"))
-        .await
-        .unwrap_or(false);
-    match on {
-        true => scanner.vault().get(Some(uid)),
+    tokio::task::spawn_blocking(move || match s.option_on("reveal") {
+        true => s.vault().get(Some(uid)),
         false => None,
-    }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The response to an inspected request of the installer's account (`responseheaders()`
@@ -945,7 +946,7 @@ mod tests {
 
     /// The stream through a rewriter, fed in pieces cut at `cuts`: (output, filled).
     fn run(vault: &Snapshot, stream: &[u8], cuts: &[usize]) -> (Vec<u8>, usize) {
-        let mut rw = Rewriter::new(vault.clone());
+        let mut rw = Rewriter::new(Arc::new(vault.clone()));
         let mut out = Vec::new();
         let mut at = 0;
         for &cut in cuts.iter().chain([stream.len()].iter()) {
@@ -1194,7 +1195,7 @@ mod tests {
         assert!(out.ends_with(&held));
         // Over HOLD characters after the last `[`: nothing held.
         let long = [&m[..10], "x".repeat(HOLD).as_bytes()].concat();
-        let mut rw = Rewriter::new(vault.clone());
+        let mut rw = Rewriter::new(Arc::new(vault.clone()));
         rw.feed(&start(
             0,
             r#"{"type":"tool_use","id":"t","name":"x","input":{}}"#,
@@ -1242,7 +1243,7 @@ mod tests {
             stop(0),
         ]
         .concat();
-        let mut rw = Rewriter::new(vault.clone());
+        let mut rw = Rewriter::new(Arc::new(vault.clone()));
         let mut out = Vec::new();
         for chunk in s.chunks(16 << 10) {
             out.extend(rw.feed(chunk));
@@ -1265,7 +1266,7 @@ mod tests {
     fn long_indices_are_never_tracked() {
         let m = marker("password-like", "3f9a");
         let vault = vault_of(&[(&m, b"v")]);
-        let mut rw = Rewriter::new(vault.clone());
+        let mut rw = Rewriter::new(Arc::new(vault.clone()));
         let tracked = |rw: &Rewriter| -> usize {
             rw.tool_blocks.iter().map(Vec::len).sum::<usize>()
                 + rw.pending
@@ -1317,7 +1318,7 @@ mod tests {
         assert_eq!(rw.tool_blocks.len(), TOOL_BLOCKS_MAX);
         assert!(tracked(&rw) <= TOOL_BLOCKS_MAX * INDEX_KEY_MAX);
         // A 1e300 float index (an integral float, 301 digits as a key): not tracked.
-        let mut rw = Rewriter::new(vault);
+        let mut rw = Rewriter::new(Arc::new(vault));
         let s = [
             ev(
                 "content_block_start",
@@ -1369,7 +1370,7 @@ mod tests {
     fn held_blocks_are_bounded() {
         let m = marker("password-like", "3f9a");
         let vault = vault_of(&[(&m, b"v")]);
-        let mut rw = Rewriter::new(vault);
+        let mut rw = Rewriter::new(Arc::new(vault));
         let mut out = Vec::new();
         for i in 0..PENDING_MAX + 10 {
             out.extend(rw.feed(&start(
@@ -1536,7 +1537,7 @@ mod tests {
                 let Some(Node::Array(chunks)) = get(c, b"chunks") else {
                     panic!("chunks")
                 };
-                let mut rw = Rewriter::new(vault);
+                let mut rw = Rewriter::new(Arc::new(vault));
                 let mut out = Vec::new();
                 for chunk in chunks {
                     out.extend(rw.feed(&unhex(chunk)));
