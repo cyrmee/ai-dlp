@@ -125,12 +125,13 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
         }
     }
     let (list, count) = value_list(&scan.stdout);
+    let lock = super::lock().map_err(|code| (code, "the list is unchanged".to_string()))?;
     // An existing list keeps its owner and mode; a new one is the proxy's to read.
     let as_whose = match std::fs::symlink_metadata(&admin.harvested) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Owner::RootGroup("ai-dlp"),
         _ => Owner::Keep,
     };
-    super::write_atomic(&admin.harvested, &list, 0o640, as_whose).map_err(|e| {
+    super::write_atomic(&lock, &admin.harvested, &list, 0o640, as_whose).map_err(|e| {
         let why = super::error_text(&e, &admin.harvested);
         fail(format!("cannot write the list: {why}"))
     })?;

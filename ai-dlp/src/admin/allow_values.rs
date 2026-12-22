@@ -17,7 +17,7 @@
 //! arguments are checked before marker.key is read; marker.key and allow.txt are read only
 //! as regular files with one link, never through a link; stdin is read up to 64 MiB.
 
-use super::{AdminPaths, MARKER_KEY_LIMIT, Owner};
+use super::{AdminPaths, MARKER_KEY_LIMIT, Owner, fail};
 use crate::out::Out;
 use proxy::pytext::{first_word, py_splitlines, py_splitlines_str};
 use std::collections::HashSet;
@@ -82,6 +82,10 @@ pub fn run(args: &[OsString]) -> i32 {
             fps.push(aidlp_scan::marker::fingerprint(&key, &text));
         }
     }
+    let lock = match super::lock() {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     let raw = match super::read_private(&paths.allow, super::INPUT_LIMIT) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -113,18 +117,12 @@ pub fn run(args: &[OsString]) -> i32 {
     for fp in &new {
         data.extend_from_slice(format!("{fp}  # {today}\n").as_bytes());
     }
-    if let Err(e) = super::write_atomic(&paths.allow, &data, 0o644, Owner::Keep) {
+    if let Err(e) = super::write_atomic(&lock, &paths.allow, &data, 0o644, Owner::Keep) {
         return fail("cannot write the allow list", &e, &paths.allow);
     }
     let mut out = Out::stdout();
     out.line(format!("Marked {} value(s) as not secret.", new.len()));
     out.exit_code(0)
-}
-
-/// One line for an error about `path` (never what it holds), exit 1.
-fn fail(what: &str, e: &io::Error, path: &std::path::Path) -> i32 {
-    eprintln!("ai-dlp: {what}: {}", super::error_text(e, path));
-    1
 }
 
 #[cfg(test)]

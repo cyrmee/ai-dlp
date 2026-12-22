@@ -610,7 +610,21 @@ fn containers() {
     sandbox.fake("docker", "exit 9");
     has(&quiet(&sandbox), &off("docker"));
     let on = "  PASS  container networks inspected (Docker/Podman; containers must trust the CA)";
-    for value in ["on", "TRUE", "yes", "1"] {
+    sandbox.write("etc/options.conf", "containers = on\n");
+    let rules = sandbox.path("etc/ai-dlp-containers.nft");
+    let missing = format!(
+        "  FAIL  container networks NOT inspected: containers is on, but {} is missing or empty \
+         (run the installer again)",
+        rules.display()
+    );
+    // 0.6.0 does not look at the rules.
+    let alone = || sandbox.run(&["doctor", "--no-live"]);
+    has(&alone().stdout(), &missing);
+    assert_eq!(alone().code, 1);
+    std::fs::write(&rules, "# nothing\n").unwrap();
+    has(&alone().stdout(), &missing);
+    std::fs::write(&rules, "table inet ai_dlp {\n}\n").unwrap();
+    for value in ["on", "true", "yes", "1"] {
         sandbox.write("etc/options.conf", format!("containers = {value}\n"));
         has(&quiet(&sandbox), on);
     }
@@ -973,6 +987,7 @@ fn doctor_matches_0_6_0_where_host_independent() {
         "etc/options.conf",
         "colour = red\ncontainers = on\nscan-workers = 2\n",
     );
+    sandbox.write("etc/ai-dlp-containers.nft", "table inet ai_dlp {\n}\n");
     sandbox.write("etc/allow.txt", "not-a-fingerprint\n");
     sandbox.write("etc/team.conf", "policy-url = https://p.example/p.json\n");
     sandbox.write(
