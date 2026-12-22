@@ -170,7 +170,7 @@ Skipped on the python targets because 0.6.0 has the bug; each matches a bullet i
 
 ## The rust target: the phase 3 gate, and what phases 4 and 5 add
 
-Phases 2 and 3 are done: the Rust proxy passes every unprivileged test (the six command tests since phase 4 Task 7), `engine_cases` replays 1,008 of 1,008 cases, and the full-tier tests are wired to run on rust once phase 5 packages the binary. That holds locally and in CI (the `e2e-rust` job in .github/workflows/ci.yml builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only). What the harness does for rust:
+Phases 2 and 3 are done: the Rust proxy passes every unprivileged test (the six command tests since phase 4 Task 7), `engine_cases` replays 1,008 of 1,008 cases, and the full-tier tests run on rust on Arch (phase 5 Task 7). That holds locally and in CI (the `e2e-rust` job in .github/workflows/ci.yml builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only). What the harness does for rust:
 
 - **The rust-ready list.** `target_or_skip!` (src/target.rs) names the test it is expanded in, and on rust runs it only if that name is a line of `rust-ready.txt` (one `#[test]` function name per line, `#` comments; the file's tail says which phase each unlisted test waits for). Otherwise the test prints "skipped: rust target: not ready yet" and returns, an expected skip that strict mode lets through. A unit test (`target::tests::rust_ready_names_real_tests`) fails on a name that is no test, or one defined in more than one file. Start every test with `target_or_skip!()` in the test function itself. The no-addon twins (`World::expect_fails_without_addon`) are never listed; on rust they print "skipped: no-addon twins run on the python targets only", also an expected skip.
 - **The launch.** On rust, `ProxyProcess::spawn` (src/world.rs) runs `$AIDLP_E2E_RUST_BIN proxy --confdir=<state> --connect-listen=127.0.0.1:<port> --trust-upstream-ca=<upstream CA PEM> --no-address-lookup` with the same `proxy_env`, including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`. Its stderr goes to proxy.log, where it writes `listening at <addr>` (see "Log contracts"). `--no-address-lookup` turns off the lookup of the listed domains' addresses (every proxy a test starts has it off, or lists no domain, so no test asks a name server for a real name; proxy/tests/transparent.rs `packaged_proxy_looks_up_the_listed_domains` checks that a packaged proxy does look them up, with a preloaded `getaddrinfo`, for which it needs a C compiler). The three flags exist only in an ai-dlp built with `--features test-harness`; without it they are unknown arguments (exit 2). proxy/tests/flags.rs checks that, and CI's `e2e-rust` job runs the packaged-style build (no features) with `proxy --connect-listen=127.0.0.1:1` and expects exit 2.
@@ -197,17 +197,17 @@ All 70 unprivileged tests run on rust (the 71st listed name is the interrupt hel
 
 ### Waiting tests, and the phase each waits for
 
-Nothing waits for the proxy any more: phase 3 added the last of what the unprivileged tests need. Reveal, the request store and per-account learning are pinned meanwhile by proxy/tests/never_unscanned.rs (`account::*`, through a synthetic socket table) until the full tier runs them on rust.
+Nothing waits for the proxy any more: phase 3 added the last of what the unprivileged tests need. Reveal, the request store and per-account learning are pinned by the full tier and, without a container, by proxy/tests/never_unscanned.rs (`account::*`, through a synthetic socket table).
 
 - Phase 4 (the commands): nothing. `domains_lists_the_inspected_names` runs on rust since phase 4 Task 1, `check_config_names_a_bad_option_and_passes_a_clean_config` and `pii_lists_the_categories_and_email_allow` since Task 2, `allow_writes_the_fingerprints_the_proxy_uses` since Task 3, `stats_counts_requests_and_redactions` since Task 4, `team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong` and `team_status_reports_the_settings` since Task 5, `doctor_reports_the_world_without_systemd` since Task 7.
-- Phase 5 (the full tier, tests/system.rs, in a container; `system_commands`, `system_learning_is_per_account`, `system_proxy_restart_keeps_traffic_safe`, `system_redirect_redacts_listed_and_passes_unlisted`, `request_store_keeps_redacted_body`, `reveal_fills_marker_in_streamed_tool_call`, `reveal_never_fills_text_blocks`): the unit with `User=ai-dlp` and the nft exemption for it, `LimitNOFILE`, and the full tier on IPv6 and the LAN. container/run.sh also has two mitmproxy-specific steps that need a Rust equivalent: it writes mitmproxy's config.yaml (`ssl_verify_upstream_trusted_ca`) into /var/lib/ai-dlp, and `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
+- Phase 5 (the full tier): nothing. Its seven tests run on rust with `container/run-arch.sh system-rust` since phase 5 Task 7. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
 
 ## Not covered
 
 - `target_or_skip!` skips (tests not yet in `rust-ready.txt` on the rust target, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart, or set `AIDLP_E2E_STRICT=1` (as CI does): then a skip fails, except the expected ones.
 - ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
 - Subcommands not run on python, nor in the full tier: `log` and `containers` (on rust, ai-dlp/tests/services.rs and options.rs run them against 0.6.0's wrapper). Not run anywhere: `harvest`, `team policy|report|sync`, and the root helpers `team-set` and `renew-ca`; `test` (selftest) runs only as `doctor`'s live test. Reasons are in the subcommand list above.
-- QUIC/HTTP3 and the firewall rules themselves: a non-goal of the design (UDP 443 is rejected today); the full tier exercises only the TCP redirect.
+- The contents of QUIC/HTTP3: it is refused, not inspected. The firewall rules (the refusal of QUIC and IPv6 HTTPS, the local network, the proxy's account, containers) are tested on Arch by tests/installer.rs `mod routes`; Docker's and Podman's own networks are not: a tun device named `podman9` stands in for their bridge.
 - macOS and Windows: not in scope for Linux phase 0.
 
 ## Last run
@@ -392,8 +392,12 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   one command. The packaged proxy trusts public CAs only, so where requests must arrive at the fake
   service the script runs the test-harness proxy instead. `mod uninstall` compares every file under
   /etc, /usr and /var, the nft rules and the accounts before an install and after `linux/uninstall.sh`,
-  from a new install, an upgrade, 0.6.0 itself and broken states.
-- `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
+  from a new install, an upgrade, 0.6.0 itself and broken states. `mod routes` sends IPv6, UDP 443,
+  local-network and container traffic. A container is a network namespace behind an interface named
+  `podman9`, a tun device whose packets `e2e-helper tun-pair` copies: a veth pair or a bridge would
+  make the host load a module. It needs /dev/net/tun, which run-arch.sh passes in when the host has it.
+- `system-python`: tests/system.rs against 0.6.0.
+- `system-rust`: the same tests against the Rust version, see "The full tier on rust".
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,
   with this machine's Rust 1.100.0 and crate cache. `AIDLP_E2E_JOBS` is cargo's `-j` (6);
@@ -403,30 +407,31 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
 - 203.0.113.10 and 2001:db8::10 are on lo, and api.anthropic.com, example.com and example.org name
   the first. For `installer`, the fake service is a boot unit (`e2e-upstream.service`, `e2e-helper
   serve`) that writes each body it receives as a line of /run/e2e-upstream.log.
-- Rootless podman only. The container is not `--privileged`: it gets no host device, and only
-  read-only host folders.
+- Rootless podman only. The container is not `--privileged`: it gets no host device but
+  /dev/net/tun, and only read-only host folders.
 - It is not part of CI.
 
-### The full tier on rust (TODO, phase 5)
+### The full tier on rust
 
-The tests themselves are target-neutral: they drive the installed unit through systemd, the
-firewall and the accounts, and check 0.6.0-only output (the doctor's Python line, the
-engine and worker journal lines) on the python target only. The Rust proxy writes the
-readiness line they wait for (`ai-dlp <version> running`, see "Log contracts"). On the rust
-target they skip today, cleanly: they are not in rust-ready.txt ("rust target: not ready
-yet"), and a rust run against a package whose unit still runs mitmdump is refused as a setup
-error (src/system.rs `skip_reason`). When phase 5 packages the Rust binary:
+`container/run-arch.sh system-rust [TEST-FILTER...]` installs the packaged build with
+`linux/install.sh`, as alice, and turns routing on. A drop-in then makes the proxy's unit run the
+test-harness build with the unit's own listeners, `--trust-upstream-ca` for the fake service's CA
+(the packaged proxy trusts Mozilla's roots only, ruling R-P2c) and `--no-address-lookup`. The
+commands stay the packaged build's.
 
-1. Build the package with the Rust `ai-dlp` (the unit's `ExecStart` is `ai-dlp proxy`) and
-   pass it to `container/run.sh` with `AIDLP_E2E_TARGET=rust`.
-2. Replace run.sh's two mitmproxy steps: the fake service's CA is trusted by mitmproxy
-   through `/var/lib/ai-dlp/config.yaml` (`ssl_verify_upstream_trusted_ca`), and the Rust
-   proxy trusts Mozilla's roots only (ruling R-P2c); its `--trust-upstream-ca` exists in
-   test harness builds only. Either the full tier installs a test-harness build with a unit
-   drop-in, or the packaged proxy learns the system trust store (the spec's wording).
-   `AIDLP_E2E_NO_SCAN=1` patches the installed ai_dlp.py; the Rust package needs its own
-   way to scan nothing (a harness-only switch), or the no-scan proof stays python-only.
-3. Add the seven full-tier test names to rust-ready.txt, and run the tier on each platform.
+The tests are target-neutral: they drive the unit through systemd, the firewall and the accounts, and
+check 0.6.0-only output (the doctor's Python line, the engine and worker journal lines) on python
+only. Every request trusts both the ai-dlp CA and the fake service's, so one that goes past the proxy
+arrives at the service and is seen there; it does not look like a refused one.
+
+`AIDLP_E2E_NO_SCAN=1` proves that they can fail: each test then runs with the firewall's unit stopped
+once it is set up, and all seven must fail. With `installer routes::` the routing table is deleted
+after the setup and after each `ai-dlp containers`; every test but
+`port_18444_refuses_direct_connections`, whose guard is another table, must fail.
+
+A rust run on a machine whose unit still runs mitmdump is refused as a setup error
+(src/system.rs `skip_reason`). `container/run.sh` (the .deb and .rpm) is python-only until the
+packages ship the Rust program.
 
 ## KNOWN_0_6_0_BUGS
 

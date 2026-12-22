@@ -3,7 +3,9 @@
 # and a real ai-dlp 0.6.0 (the v0.6.0 tag, installed by its own linux/install.sh as alice):
 #   tests/e2e/container/run-arch.sh installer [FILTER...]      tests/installer.rs
 #   tests/e2e/container/run-arch.sh system-python [FILTER...]  tests/system.rs on 0.6.0
-#   tests/e2e/container/run-arch.sh system-rust [FILTER...]    not yet: phase 5 Task 7
+#   tests/e2e/container/run-arch.sh system-rust [FILTER...]    tests/system.rs on the Rust version
+# AIDLP_E2E_NO_SCAN=1 (system-rust, and installer routes::) takes the routing away after the
+# setup: every test that says something is redacted or refused must then fail.
 # installer gives each test a container of its own; a test whose name ends in _reboot runs
 # twice in it, with `podman restart` between, as AIDLP_E2E_PHASE=1 and then 2.
 #
@@ -11,7 +13,9 @@
 # it). Inside: /src (this checkout), /src060 (v0.6.0) and /e2e (the programs), all
 # read-only, and /home/alice/ai-dlp, alice's own copy of this checkout.
 #
-# Isolation: rootless podman, `--network none`, no host device and no writable host folder.
+# Isolation: rootless podman, `--network none`, no writable host folder, and of the host's
+# devices only /dev/net/tun when it is there: a tun device made in the container is in the
+# container's own network namespace, and is gone with it.
 # The nftables rules and ports 18443 and 18444 are those of the container's own network
 # namespace. The fake AI service's addresses, 203.0.113.10 and 2001:db8::10, are on lo; a
 # dummy interface would make the host load a module. The container is removed at the end,
@@ -22,8 +26,7 @@ usage() { echo "usage: run-arch.sh installer|system-python|system-rust [TEST-FIL
 suite=${1:-}; [[ -n $suite ]] || usage
 shift
 case $suite in
-  installer|system-python) ;;
-  system-rust) echo "system-rust needs the Rust installer: phase 5 Task 7 adds it" >&2; exit 2 ;;
+  installer|system-python|system-rust) ;;
   *) usage ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -63,7 +66,9 @@ machine() {
   podman rm -f -t 0 "$name" >/dev/null 2>&1 || true
   # Not --privileged, which would pass the host's devices in: all capabilities (of the
   # user namespace) and unmasked /proc and /sys, for systemd, its units' sandboxes and nft.
-  podman run -d --name "$name" --network none --systemd=always --cap-add all \
+  local tun=()
+  if [[ -c /dev/net/tun ]]; then tun=(--device /dev/net/tun); fi
+  podman run -d --name "$name" "${tun[@]}" --network none --systemd=always --cap-add all \
     --security-opt label=disable --security-opt seccomp=unconfined --security-opt unmask=all \
     --add-host api.anthropic.com:203.0.113.10 --add-host example.com:203.0.113.10 \
     --add-host example.org:203.0.113.10 \
@@ -111,6 +116,7 @@ journalctl -u e2e-upstream --no-pager; exit 1'
 # run_tests PROGRAM ARGS...: as root in the container.
 run_tests() {
   podman exec -e AIDLP_E2E_SYSTEM=1 -e AIDLP_E2E_TARGET="${target:-}" -e AIDLP_E2E_PHASE="${phase:-}" \
+    -e AIDLP_E2E_NO_SCAN="${AIDLP_E2E_NO_SCAN:-0}" \
     -e RUST_BACKTRACE=1 -w /src/tests/e2e "$name" "/e2e/$1" --ignored --test-threads=1 "${@:2}"
 }
 proxy_log() {
@@ -128,6 +134,26 @@ printf "ssl_verify_upstream_trusted_ca: /etc/aidlp-e2e/upstream-ca.pem\n" \
 systemctl enable -q --now ai-dlp-firewall'
   step "tests/system.rs on 0.6.0"
   target=python
+  run_tests system "$@" || { proxy_log; exit 1; }
+  exit 0
+fi
+
+if [[ $suite == system-rust ]]; then
+  step "the Rust version installed by alice; its proxy is the test-harness build, which trusts the fake service's CA"
+  machine
+  run_in 'set -e
+systemctl stop e2e-upstream 2>/dev/null || true
+cd /home/alice/ai-dlp && SUDO_USER=alice ./linux/install.sh --binary /e2e/ai-dlp
+cat > /etc/systemd/system/ai-dlp-proxy.service.d/e2e.conf <<UNIT
+[Service]
+ExecStart=
+ExecStart=/e2e/ai-dlp-harness proxy --confdir=/var/lib/ai-dlp --listen=127.0.0.1:18443 --listen=0.0.0.0:18444 --trust-upstream-ca=/etc/aidlp-e2e/upstream-ca.pem --no-address-lookup
+UNIT
+systemctl daemon-reload
+systemctl restart ai-dlp-proxy
+systemctl enable -q --now ai-dlp-firewall'
+  step "tests/system.rs on the Rust version"
+  target=rust
   run_tests system "$@" || { proxy_log; exit 1; }
   exit 0
 fi

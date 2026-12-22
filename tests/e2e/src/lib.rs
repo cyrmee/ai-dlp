@@ -22,6 +22,7 @@ pub mod gen;
 pub mod sse;
 pub mod system;
 pub mod target;
+pub mod tun;
 pub mod upstream;
 pub mod world;
 

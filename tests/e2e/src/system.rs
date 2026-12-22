@@ -82,6 +82,11 @@ pub fn enabled() -> bool {
     std::env::var("AIDLP_E2E_SYSTEM").is_ok_and(|v| v == "1")
 }
 
+/// Whether nothing is to be scanned (`AIDLP_E2E_NO_SCAN=1`): every test must then fail.
+pub fn no_scan() -> bool {
+    std::env::var("AIDLP_E2E_NO_SCAN").is_ok_and(|v| v == "1")
+}
+
 /// Starts a full-tier test: on a target that cannot run yet, or outside the container
 /// (`AIDLP_E2E_SYSTEM` unset), prints why and returns from the calling test. Otherwise
 /// evaluates to a fresh [`SystemWorld`]:
@@ -130,22 +135,23 @@ fn require_container(what: &str) {
 
 /// Why a full-tier test does not run here, if it does not.
 ///
-/// The rust target runs the same tests on the Rust package (phase 5 builds it): the unit's
-/// `ExecStart` is then `ai-dlp proxy`, and the proxy writes the same readiness line
-/// ("ai-dlp <version> running", [`SystemWorld::wait_ready`]). Until then the full-tier
-/// tests are not in rust-ready.txt, so `target_or_skip!` skips them on rust first; a rust
-/// run against a package whose unit still runs mitmproxy is a setup error, and says so.
+/// The rust target runs the same tests on the Rust version (run-arch.sh system-rust): the
+/// unit's `ExecStart` is then `ai-dlp proxy`, and the proxy writes the same readiness line
+/// ("ai-dlp <version> running", [`SystemWorld::wait_ready`]). A rust run on a machine whose
+/// unit still runs mitmproxy is a setup error, and says so.
 pub fn skip_reason(kind: TargetKind) -> Option<&'static str> {
     if !enabled() {
-        return Some("the full tier runs in its container: tests/e2e/container/run.sh");
+        return Some(
+            "the full tier runs in its container: tests/e2e/container/run.sh or run-arch.sh",
+        );
     }
     if kind == TargetKind::PythonNoAddon {
         return Some("the full tier runs the installed package: there is no no-addon variant");
     }
     if kind == TargetKind::Rust && installed_proxy_runs_mitmproxy() {
         return Some(
-            "rust target: the installed package's proxy unit runs mitmproxy (0.6.0); the full \
-             tier on rust needs the Rust package (phase 5)",
+            "rust target: the installed proxy unit runs mitmproxy (0.6.0): use run-arch.sh \
+             system-rust",
         );
     }
     None
@@ -223,6 +229,36 @@ pub fn install_060() -> String {
     ));
     wait_ready(READY_TIMEOUT);
     out
+}
+
+/// e2e-helper's `probe`: what comes of a TCP connection, or of a UDP datagram, to `address`.
+pub fn run_probe(protocol: &str, address: &str) -> String {
+    use std::io::ErrorKind;
+    const PATIENCE: Duration = Duration::from_secs(3);
+    let to: SocketAddr = address.parse().expect("an address and port");
+    let udp = || {
+        let any: SocketAddr = match to {
+            SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+            SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let socket = std::net::UdpSocket::bind(any)?;
+        socket.set_read_timeout(Some(PATIENCE))?;
+        socket.connect(to)?;
+        socket.send(b"probe")?;
+        socket.recv(&mut [0; 16])
+    };
+    let result = match protocol {
+        "tcp" => std::net::TcpStream::connect_timeout(&to, PATIENCE).map(|_| 0),
+        _ => udp(),
+    };
+    match result.map_err(|e| e.kind()) {
+        Ok(_) => "ok".into(),
+        // EPERM: the firewall refused this machine's own datagram as it was sent.
+        Err(ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied) => "refused".into(),
+        Err(ErrorKind::ConnectionReset) => "reset".into(),
+        Err(ErrorKind::TimedOut | ErrorKind::WouldBlock) => "timeout".into(),
+        Err(other) => format!("{other:?}"),
+    }
 }
 
 // ---- the request a test hands to e2e-helper, and the answer ----
@@ -400,8 +436,13 @@ pub fn helper() -> PathBuf {
 /// Starts sending `req` to `UPSTREAM` with TLS name `sni`, as `user`, trusting `roots` only.
 pub fn spawn_send_as(helper: &Path, user: &str, roots: &[String], sni: &str, req: &Req) -> Pending {
     let job = job_json(roots, sni, UPSTREAM, req, SEND_TIMEOUT);
-    let mut child = Command::new("runuser")
-        .args(["-u", user, "--"])
+    spawn_job(helper, &["runuser", "-u", user, "--"], &job)
+}
+
+/// Starts `helper send` with `job` ([`job_json`]), through the command `prefix`.
+pub fn spawn_job(helper: &Path, prefix: &[&str], job: &str) -> Pending {
+    let mut child = Command::new(prefix[0])
+        .args(&prefix[1..])
         .arg(helper)
         .arg("send")
         .env_clear()
@@ -410,7 +451,7 @@ pub fn spawn_send_as(helper: &Path, user: &str, roots: &[String], sni: &str, req
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| panic!("runuser -u {user} e2e-helper: {e}"));
+        .unwrap_or_else(|e| panic!("{prefix:?} e2e-helper: {e}"));
     child
         .stdin
         .take()
@@ -507,6 +548,11 @@ impl SystemWorld {
             helper: helper(),
         };
         sw.wait_ready(READY_TIMEOUT);
+        // The proof that the tests can fail: nothing is scanned any more. (The python target's
+        // is run.sh's, which patches the addon.)
+        if no_scan() && kind == TargetKind::Rust {
+            root_ok(&format!("systemctl stop {FIREWALL_UNIT}"));
+        }
         sw
     }
 

@@ -74,8 +74,8 @@ impl FakeUpstream {
 
     /// Like `start`, on a fixed address: for the full tier only, which runs inside a
     /// container and puts the fake AI service on 203.0.113.10:443 (TEST-NET-3, an address
-    /// the firewall redirects), or on 2001:db8::/32. Panics on any other address outside
-    /// 127.0.0.0/8.
+    /// the firewall redirects), or on 2001:db8::/32, and a service of the local network on
+    /// 192.168.77.0/24 or fd77::/16. Panics on any other address but loopback ones.
     pub fn start_at(addr: SocketAddr, names: &[&str], ca: &TestCa, reply: Reply) -> FakeUpstream {
         FakeUpstream::start_checked(addr, names, ca, reply, None)
     }
@@ -101,12 +101,19 @@ impl FakeUpstream {
         log: Option<std::fs::File>,
     ) -> FakeUpstream {
         let ok = match addr.ip() {
-            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[..3] == [203, 0, 113],
-            std::net::IpAddr::V6(ip) => ip.segments()[..2] == [0x2001, 0xdb8],
+            std::net::IpAddr::V4(ip) => {
+                ip.is_loopback()
+                    || [[203, 0, 113], [192, 168, 77]].contains(&[0, 1, 2].map(|i| ip.octets()[i]))
+            }
+            std::net::IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.segments()[..2] == [0x2001, 0xdb8]
+                    || ip.segments()[0] == 0xfd77
+            }
         };
         assert!(
             ok,
-            "fake upstreams listen only on 127.0.0.0/8 (or 203.0.113.0/24 and 2001:db8::/32 in the full tier's containers), not {addr}"
+            "fake upstreams listen only on this machine (or, in the full tier's containers, on 203.0.113.0/24, 2001:db8::/32, 192.168.77.0/24 and fd77::/16), not {addr}"
         );
         FakeUpstream::listen(addr, names, ca, reply, log)
     }

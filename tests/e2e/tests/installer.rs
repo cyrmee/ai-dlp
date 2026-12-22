@@ -1365,3 +1365,400 @@ mod uninstall {
         assert_as_before(&before);
     }
 }
+
+/// Which traffic is routed to the proxy, on the installed Rust version (the packaged build):
+/// IPv6, QUIC, the local network, the proxy's own account and container networks. Every
+/// client here trusts the fake service's CA too, so a request that goes past the proxy
+/// arrives, and is seen to.
+mod routes {
+    use super::*;
+    use aidlp_e2e::ca::TestCa;
+    use aidlp_e2e::client::Resp;
+    use aidlp_e2e::system::{
+        job_json, spawn_job, OPTIONS, SEND_TIMEOUT, UPSTREAM, UPSTREAM6, UPSTREAM_CA_CN,
+    };
+    use aidlp_e2e::upstream::{FakeUpstream, Reply};
+    use std::io::{BufRead, BufReader};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::process::{Child, Command, Stdio};
+
+    /// Another machine's address, which a container's traffic is forwarded to: 198.51.100.10
+    /// and 2001:db8:1::10, documentation addresses.
+    const FAR4: &str = "198.51.100.10:443";
+    const FAR6: &str = "[2001:db8:1::10]:443";
+
+    /// The Rust version, with routing on.
+    fn routed() {
+        assert_eq!(install_rust(&[]).code, 0);
+        let on = ai_dlp(None, &["on"], "");
+        assert_eq!(on.code, 0, "{}{}", on.stdout, on.stderr);
+        without_rules();
+    }
+
+    /// The proof that these tests can fail: the rules are taken away again.
+    fn without_rules() {
+        if system::no_scan() {
+            root_ok("nft delete table inet ai_dlp");
+        }
+    }
+
+    fn as_user(user: &str) -> Vec<&str> {
+        vec!["runuser", "-u", user, "--"]
+    }
+
+    /// `e2e-helper probe` through the command `prefix`.
+    fn probe(prefix: &[&str], protocol: &str, address: impl ToString) -> String {
+        root_ok(&format!(
+            "{} /e2e/e2e-helper probe {protocol} '{}'",
+            prefix.join(" "),
+            address.to_string()
+        ))
+        .trim()
+        .to_string()
+    }
+
+    fn upstream_ca() -> String {
+        std::fs::read_to_string(format!("{E2E_DIR}/upstream-ca.pem")).unwrap()
+    }
+
+    /// Sends `text` to a listed name at `to` through `prefix`, trusting the ai-dlp CA, the
+    /// fake service's and `also`; with `echo`, the proxy answers with the body itself.
+    fn send_to(
+        prefix: &[&str],
+        to: SocketAddr,
+        text: &str,
+        echo: bool,
+        also: &[String],
+    ) -> Result<Resp, String> {
+        let body = serde_json::json!({"messages": [{"role": "user", "content": text}]});
+        let mut req = Req::post_json(LISTED, "/v1/messages", body.to_string().into_bytes());
+        if echo {
+            req = req.with_header("x-ai-dlp-echo", "1");
+        }
+        let mut roots = vec![std::fs::read_to_string(CA_PEM).unwrap(), upstream_ca()];
+        roots.extend_from_slice(also);
+        let job = job_json(&roots, LISTED, to, &req, SEND_TIMEOUT);
+        spawn_job(&helper(), prefix, &job).wait()
+    }
+
+    /// A new key sent to the listed name through `prefix` comes back redacted, from the proxy.
+    fn redacted(prefix: &[&str], to: SocketAddr) -> bool {
+        let key = new_key();
+        let resp = send_to(prefix, to, &format!("key {key}"), true, &[]).expect("an answer");
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        let by_proxy = resp.peer_cert_issuer_cn.contains("ai-dlp");
+        assert_eq!(by_proxy, !body.contains(&key) && body.contains("key ["));
+        // Past the proxy, the service has it.
+        assert_eq!(upstream_log().contains(&key), !by_proxy);
+        by_proxy
+    }
+
+    /// A UDP service at each address, which answers every datagram.
+    fn udp_echo(addresses: &[SocketAddr]) {
+        for address in addresses {
+            let socket = UdpSocket::bind(address).expect("the UDP address");
+            std::thread::spawn(move || {
+                let mut data = [0; 1500];
+                while let Ok((n, from)) = socket.recv_from(&mut data) {
+                    let _ = socket.send_to(&data[..n], from);
+                }
+            });
+        }
+    }
+
+    /// IPv6 HTTPS is refused at once, so apps go on with IPv4. Root's gets through, and so
+    /// does anything to this machine itself.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn ipv6_https_is_refused() {
+        container_or_skip!();
+        let ca = TestCa::new("e2e local CA");
+        let _local = FakeUpstream::start_at(
+            "[::1]:443".parse().unwrap(),
+            &[LISTED],
+            &ca,
+            Reply::Status(204),
+        );
+        assert_eq!(probe(&as_user(INSTALLER), "tcp", UPSTREAM6), "ok");
+        routed();
+        for user in [INSTALLER, "bob"] {
+            assert_eq!(probe(&as_user(user), "tcp", UPSTREAM6), "refused", "{user}");
+            assert_eq!(probe(&as_user(user), "tcp", "[::1]:443"), "ok", "{user}");
+        }
+        assert_eq!(probe(&[], "tcp", UPSTREAM6), "ok", "root");
+    }
+
+    /// QUIC (UDP 443) is refused on both, so browsers go on with TCP.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn quic_is_refused() {
+        container_or_skip!();
+        udp_echo(&[UPSTREAM, UPSTREAM6]);
+        let alice = as_user(INSTALLER);
+        for address in [UPSTREAM, UPSTREAM6] {
+            assert_eq!(probe(&alice, "udp", address), "ok", "before: {address}");
+        }
+        routed();
+        for address in [UPSTREAM, UPSTREAM6] {
+            assert_eq!(probe(&alice, "udp", address), "refused", "{address}");
+            assert_eq!(probe(&[], "udp", address), "ok", "root: {address}");
+        }
+    }
+
+    /// HTTPS to a private address goes straight there: its own certificate, and no event.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn lan_https_is_direct() {
+        container_or_skip!();
+        root_ok("ip addr add 192.168.77.1/32 dev lo; ip addr add fd77::1/128 dev lo nodad");
+        let ca = TestCa::new("e2e LAN CA");
+        let reply = || Reply::Json(b"{}".to_vec());
+        let lan: [SocketAddr; 2] = [
+            "192.168.77.1:443".parse().unwrap(),
+            "[fd77::1]:443".parse().unwrap(),
+        ];
+        let servers = lan.map(|to| FakeUpstream::start_at(to, &[LISTED], &ca, reply()));
+        routed();
+        let events = std::fs::read_to_string("/var/log/ai-dlp/events.jsonl").unwrap_or_default();
+        for (to, server) in lan.iter().zip(&servers) {
+            let key = new_key();
+            let resp = send_to(&as_user(INSTALLER), *to, &key, false, &[ca.pem()]).unwrap();
+            assert_eq!(
+                (resp.status, resp.peer_cert_issuer_cn.as_str()),
+                (200, "e2e LAN CA")
+            );
+            let got = &server.requests()[0].body;
+            assert!(String::from_utf8_lossy(got).contains(&key), "{to}: changed");
+        }
+        // The control, through the proxy; its event is the only new one.
+        assert!(redacted(&as_user(INSTALLER), UPSTREAM));
+        let after = system::wait_for("the control's event", READY_TIMEOUT, || {
+            std::fs::read_to_string("/var/log/ai-dlp/events.jsonl")
+                .ok()
+                .filter(|now| now.len() > events.len())
+        });
+        assert_eq!(after.lines().count(), events.lines().count() + 1, "{after}");
+    }
+
+    /// The proxy's own account goes straight to the service, or the proxy would be sent to
+    /// itself; so does root.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn proxy_user_is_exempt() {
+        container_or_skip!();
+        routed();
+        for user in ["ai-dlp", "root"] {
+            let key = new_key();
+            let resp = send_to(&as_user(user), UPSTREAM, &key, false, &[]).unwrap();
+            assert_eq!(resp.peer_cert_issuer_cn, UPSTREAM_CA_CN, "{user}");
+            assert!(upstream_log().contains(&key), "{user}");
+            assert_eq!(probe(&as_user(user), "tcp", UPSTREAM6), "ok", "{user}");
+        }
+        assert!(redacted(&as_user(INSTALLER), UPSTREAM));
+    }
+
+    /// A network namespace with a link to this machine. Both go when it is dropped.
+    struct Linked {
+        pid: String,
+        processes: [Child; 2],
+    }
+
+    impl Linked {
+        /// `interface` here has `v4`.1/24 and `v6`::1/64; `eth0` there `.2` and `::2`, and
+        /// everything goes through it.
+        fn new(interface: &str, v4: &str, v6: &str) -> Linked {
+            let there = Command::new("unshare")
+                .args(["--net", "sleep", "infinity"])
+                .spawn()
+                .expect("unshare");
+            let pid = there.id().to_string();
+            // unshare becomes sleep once the namespace is made.
+            system::wait_for("the namespace", READY_TIMEOUT, || {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+                (comm == "sleep\n").then_some(())
+            });
+            let mut link = Command::new(helper())
+                .args(["tun-pair", interface, &pid])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("tun-pair");
+            let mut said = String::new();
+            BufReader::new(link.stdout.take().unwrap())
+                .read_line(&mut said)
+                .unwrap();
+            assert_eq!(said, "ready\n", "tun-pair (/dev/net/tun is needed)");
+            root_ok(&format!(
+                "set -e
+                 ip addr add {v4}.1/24 dev {interface}
+                 ip -6 addr add {v6}::1/64 dev {interface} nodad
+                 ip link set {interface} up
+                 in_ns() {{ nsenter --net=/proc/{pid}/ns/net \"$@\"; }}
+                 in_ns ip link set lo up
+                 in_ns ip addr add {v4}.2/24 dev eth0
+                 in_ns ip -6 addr add {v6}::2/64 dev eth0 nodad
+                 in_ns ip link set eth0 up
+                 in_ns ip route add default via {v4}.1
+                 in_ns ip -6 route add default via {v6}::1"
+            ));
+            Linked {
+                pid,
+                processes: [link, there],
+            }
+        }
+
+        fn enter(&self) -> String {
+            format!("--net=/proc/{}/ns/net", self.pid)
+        }
+    }
+
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            for process in &mut self.processes {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+        }
+    }
+
+    /// A container on the network `podman9`, and another machine it reaches through this one,
+    /// which answers on [`FAR4`] and [`FAR6`], TCP and UDP.
+    fn container_and_far() -> [Linked; 2] {
+        let far = Linked::new("wan9", "198.51.100", "2001:db8:1");
+        root_ok(&format!(
+            "set -e
+             nsenter {0} ip addr add 198.51.100.10/32 dev lo
+             nsenter {0} ip -6 addr add 2001:db8:1::10/128 dev lo nodad
+             ip route add 198.51.100.10/32 via 198.51.100.2
+             ip -6 route add 2001:db8:1::10/128 via 2001:db8:1::2
+             sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1",
+            far.enter()
+        ));
+        // In the far namespace, in a thread of its own: sockets stay where they were made.
+        let ns = std::fs::File::open(format!("/proc/{}/ns/net", far.pid)).unwrap();
+        std::thread::spawn(move || {
+            use std::os::fd::AsRawFd;
+            // SAFETY: setns moves only this thread, to a namespace we hold open.
+            assert_eq!(
+                unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) },
+                0
+            );
+            let far = [FAR4, FAR6].map(|a| a.parse::<SocketAddr>().unwrap());
+            udp_echo(&far);
+            for address in far {
+                let listener = std::net::TcpListener::bind(address).unwrap();
+                std::thread::spawn(move || listener.incoming().for_each(drop));
+            }
+        })
+        .join()
+        .unwrap();
+        let container = Linked::new("podman9", "10.88.9", "fd09");
+        [container, far]
+    }
+
+    fn containers(setting: &str) {
+        let out = ai_dlp(None, &["containers", setting], "");
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let options = std::fs::read_to_string(OPTIONS).unwrap();
+        assert!(options.contains(&format!("containers = {setting}")));
+        without_rules();
+    }
+
+    /// A container's HTTPS is inspected with `containers = on`, and its IPv6 and QUIC
+    /// refused; with `off` all of it goes straight out.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn container_traffic_follows_the_option() {
+        container_or_skip!();
+        let links = container_and_far();
+        let enter = links[0].enter();
+        let container = ["nsenter", enter.as_str()];
+        let paths = || {
+            [("tcp", FAR6), ("udp", FAR4), ("udp", FAR6)]
+                .map(|(protocol, to)| probe(&container, protocol, to))
+        };
+        routed();
+        assert!(!redacted(&container, UPSTREAM), "inspected by default");
+        assert_eq!(paths(), ["ok"; 3], "by default");
+        containers("on");
+        assert!(redacted(&container, UPSTREAM), "on: not inspected");
+        assert_eq!(paths(), ["refused"; 3], "on");
+        // Not HTTPS: left alone.
+        assert_eq!(probe(&container, "tcp", "10.88.9.1:9"), "refused");
+        containers("off");
+        assert!(!redacted(&container, UPSTREAM), "off: inspected");
+        assert_eq!(paths(), ["ok"; 3], "off");
+    }
+
+    /// The containers' listener, on every interface, takes redirected connections only.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn port_18444_refuses_direct_connections() {
+        container_or_skip!();
+        let links = container_and_far();
+        let enter = links[0].enter();
+        let container = ["nsenter", enter.as_str()];
+        routed();
+        for setting in ["on", "off"] {
+            containers(setting);
+            for (from, to) in [
+                (&container[..], "10.88.9.1:18444"),
+                (&container[..], "203.0.113.10:18444"),
+                (&as_user(INSTALLER)[..], "127.0.0.1:18444"),
+                (&as_user(INSTALLER)[..], "203.0.113.10:18444"),
+                (&[], "127.0.0.1:18444"),
+            ] {
+                assert_eq!(
+                    probe(from, "tcp", to),
+                    "timeout",
+                    "{setting}: {from:?} {to}"
+                );
+            }
+        }
+        // It does listen: without the guard, the same connection opens.
+        root_ok("nft delete table inet ai_dlp_guard");
+        assert_eq!(probe(&container, "tcp", "10.88.9.1:18444"), "ok");
+    }
+
+    /// Changing `containers` leaves the host's own rules in place.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn containers_toggle_keeps_the_host_rules() {
+        container_or_skip!();
+        routed();
+        for setting in ["on", "off"] {
+            containers(setting);
+            for user in [INSTALLER, "bob"] {
+                assert!(redacted(&as_user(user), UPSTREAM), "{setting}: {user}");
+                assert_eq!(probe(&as_user(user), "tcp", UPSTREAM6), "refused");
+            }
+            assert!(unit_active(FIREWALL_UNIT));
+        }
+    }
+
+    /// `ai-dlp off` clears the rules of a unit that failed with them loaded, for which
+    /// systemd runs no ExecStop. Only root can make files where the helpers' lock is.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn off_clears_the_rules_of_a_failed_unit() {
+        container_or_skip!();
+        routed();
+        root_ok(
+            "systemctl stop ai-dlp-firewall
+             mkdir /run/systemd/system/ai-dlp-firewall.service.d
+             printf '[Service]\nExecStart=/bin/false\n' \
+               > /run/systemd/system/ai-dlp-firewall.service.d/fails.conf
+             systemctl daemon-reload; ! systemctl start ai-dlp-firewall
+             systemctl is-failed -q ai-dlp-firewall && nft list table inet ai_dlp",
+        );
+        assert!(redacted(&as_user(INSTALLER), UPSTREAM), "not routed");
+        let off = ai_dlp(None, &["off"], "");
+        assert_eq!(off.code, 0, "{}{}", off.stdout, off.stderr);
+        assert_ne!(root("nft list table inet ai_dlp").code, 0);
+        assert_eq!(unit_property(FIREWALL_UNIT, "ActiveState"), "inactive");
+        assert!(!redacted(&as_user(INSTALLER), UPSTREAM));
+        assert_eq!(
+            root_ok("stat -c '%a %U:%G' /run /run/ai-dlp-admin.lock"),
+            "755 root:root\n600 root:root\n"
+        );
+    }
+}
