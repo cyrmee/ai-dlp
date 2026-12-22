@@ -1415,6 +1415,12 @@ fn an_unmounted_folder_takes_nothing_off() {
             let said = doctor(&sandbox);
             let line = format!("  WARN  the last harvest was not complete ({reason})");
             assert!(said.contains(&line), "{said}");
+            // `harvest-values` cannot know which folder gave values before; the way out can
+            // be told.
+            let guess = reason == gave;
+            assert_eq!(said.contains("ai-dlp harvest-values"), !guess, "{said}");
+            let way = "if its secrets are really gone, take the folder out of harvest.conf";
+            assert_eq!(said.contains(way), guess, "{said}");
         }
         // Back again; then no longer listed.
         let _ = std::fs::remove_file(sandbox.path("home/disk/notes.txt"));
@@ -1428,6 +1434,71 @@ fn an_unmounted_folder_takes_nothing_off() {
     // The status holds no path and no value.
     let text = std::fs::read_to_string(&status).unwrap();
     assert!(text.len() < 40 && !text.contains('/'), "{text:?}");
+}
+
+/// With nothing to do any more (no harvest.conf, or no owner), what the last scan missed is
+/// no longer said, and the list stays. Where there was no status, none is made.
+#[cfg(feature = "test-harness")]
+#[test]
+fn nothing_to_do_ends_the_warning() {
+    let sandbox = admin_sandbox("harvest-stale", AS_OWNER);
+    let status = sandbox.path("etc/harvest-status");
+    let doctor = || sandbox.run(&["doctor", "--no-live"]).stdout();
+    assert_eq!(admin_harvest(&sandbox).code, 0);
+    assert!(!status.exists());
+    for file in [OWNER_CONF, "etc/owner"] {
+        sandbox.write("etc/owner", format!("{OWNER}\n"));
+        std::fs::write(harvested(&sandbox), "before\n").unwrap();
+        sandbox.write(OWNER_CONF, "~/gone\n");
+        assert!(admin_harvest(&sandbox).stderr().contains(NOT_COMPLETE));
+        let text = std::fs::read_to_string(&status).unwrap() + "full\nfolders 1 2\n";
+        std::fs::write(&status, text).unwrap();
+        assert!(doctor().contains("the last harvest was not complete"));
+        assert!(doctor().contains("the harvested list is full"));
+        std::fs::remove_file(sandbox.path(file)).unwrap();
+        let got = admin_harvest(&sandbox);
+        assert_eq!((got.code, got.stderr().as_str()), (0, ""), "{file}");
+        let said = doctor();
+        assert!(
+            !said.contains("the last harvest was not complete"),
+            "{file}: {said}"
+        );
+        assert!(
+            !said.contains("the harvested list is full"),
+            "{file}: {said}"
+        );
+        // What the folders gave is still known when they are listed again.
+        let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.ends_with("folders 1 2\n"), "{text:?}");
+        assert_eq!(std::fs::read(harvested(&sandbox)).unwrap(), b"before\n");
+    }
+}
+
+/// A child that says more folders gave values than are listed has not told how it went: the
+/// scan failed. A status that says so is passed over, so it cannot hold every later scan back.
+#[cfg(feature = "test-harness")]
+#[test]
+fn impossible_folder_numbers_are_refused() {
+    let sandbox = admin_sandbox(
+        "harvest-numbers",
+        "printf 'line-1\\n\\0harvest done: 9 0\\n'",
+    );
+    std::fs::write(harvested(&sandbox), "before\n").unwrap();
+    let got = admin_harvest(&sandbox);
+    assert_eq!(got.code, 1);
+    assert!(
+        got.stderr().contains("did not come to its end"),
+        "{}",
+        got.stderr()
+    );
+    assert_eq!(std::fs::read(harvested(&sandbox)).unwrap(), b"before\n");
+    assert!(!sandbox.path("etc/harvest-status").exists());
+
+    let sandbox = admin_sandbox("harvest-numbers", AS_OWNER);
+    sandbox.write(OWNER_CONF, "");
+    sandbox.write("etc/harvest-status", "gaps \nfolders 9 0\n");
+    let got = admin_harvest(&sandbox);
+    assert!(!got.stderr().contains("not complete"), "{}", got.stderr());
 }
 
 /// Run by hand, the scan names what it could not look at; as the root helper's child, never.

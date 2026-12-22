@@ -170,13 +170,21 @@ fn check_harvest(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     let status = harvest::Status::parse(&std::fs::read(&paths.harvest_status).unwrap_or_default());
     if !status.gaps.is_empty() {
         let why = harvest::gap_words(&status.gaps);
-        say(
-            Level::Warn,
-            format!(
-                "the last harvest was not complete ({why}): it took no value off its list. See \
-                 where with: ai-dlp harvest-values ~/.config/ai-dlp/harvest.conf > /dev/null"
-            ),
-        );
+        let mut line =
+            format!("the last harvest was not complete ({why}): it took no value off its list.");
+        // Only the root helper knows how many folders gave values before.
+        if status.gaps.contains(&harvest::Gap::Gave) {
+            line.push_str(
+                " Mount the folder's disk; or, if its secrets are really gone, take the folder \
+                 out of harvest.conf (ai-dlp harvest remove DIR).",
+            );
+        }
+        if status.gaps.iter().any(|gap| *gap != harvest::Gap::Gave) {
+            line.push_str(
+                " See where with: ai-dlp harvest-values ~/.config/ai-dlp/harvest.conf > /dev/null",
+            );
+        }
+        say(Level::Warn, line);
     }
     if status.full {
         say(
