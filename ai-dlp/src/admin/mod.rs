@@ -24,6 +24,7 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod firewall_down;
 pub mod firewall_up;
 pub mod lock;
 pub mod merge_secrets;
@@ -45,7 +46,7 @@ use std::time::Duration;
 /// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
 pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
 
-/// The helpers, by 0.6.0's file names.
+/// The helpers, by 0.6.0's file names (`firewall-down` is new).
 pub const HELPERS: &[&str] = &[
     "allow-values",
     "set-option",
@@ -55,10 +56,11 @@ pub const HELPERS: &[&str] = &[
     "harvest",
     "team-sync",
     "firewall-up",
+    "firewall-down",
 ];
 
 /// The usage line for a name that is not a helper (exit 2).
-pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up ...";
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up|firewall-down ...";
 
 /// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
 /// bound).
@@ -177,6 +179,7 @@ fn helper(args: &[OsString]) -> i32 {
         "set-option" => set_option::run(rest),
         "merge-secrets" => merge_secrets::run(&AdminPaths::get()),
         "firewall-up" => firewall_up::run(&AdminPaths::get()),
+        "firewall-down" => firewall_down::run(),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
             2

@@ -30,7 +30,7 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_IN: &str = "/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf";
 
 /// The system's CA bundles: Arch, Fedora, Debian.
-const BUNDLES: [&str; 3] = [
+pub(super) const BUNDLES: [&str; 3] = [
     "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/ssl/certs/ca-certificates.crt",
@@ -242,7 +242,7 @@ fn expiry(pem: &[u8]) -> Result<i64, String> {
 
 /// `_ca_in_bundles`: whether one of `bundles` holds the certificate `pem`, looked up as
 /// text: its lines but the first and the last, joined.
-fn in_bundles(pem: &[u8], bundles: &[PathBuf]) -> bool {
+pub(super) fn in_bundles(pem: &[u8], bundles: &[PathBuf]) -> bool {
     let text = newlines(&String::from_utf8_lossy(pem));
     let lines: Vec<&str> = text.split('\n').collect();
     // `[1:-2]`: the text after the last line end is a line too.

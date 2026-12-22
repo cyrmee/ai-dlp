@@ -51,6 +51,11 @@ impl Lock {
     }
 }
 
+/// The helpers' lock, for a helper that goes on without it when it cannot be had.
+pub fn try_lock() -> Option<Lock> {
+    Lock::at(&AdminPaths::get().lock, WAIT).ok().flatten()
+}
+
 /// The helpers' lock; or one line on stderr, and the exit code.
 pub fn lock() -> Result<Lock, i32> {
     let path = AdminPaths::get().lock;
