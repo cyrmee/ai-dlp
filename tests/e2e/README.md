@@ -387,6 +387,10 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   in its container, `podman restart` between, with `AIDLP_E2E_PHASE=1` and then `2`.
   `check_changes_nothing` compares every file of the machine before and after `install.sh --check`,
   with a stand-in for cargo. `tests/test_install_lib.sh` covers the build and each check with fakes.
+  `mod install` is the real installer with the packaged program: a new install, the switch from 0.6.0,
+  and what a failure leaves. A broken program for them is a script that runs /e2e/ai-dlp for all but
+  one command. The packaged proxy trusts public CAs only, so where requests must arrive at the fake
+  service the script runs the test-harness proxy instead.
 - `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,

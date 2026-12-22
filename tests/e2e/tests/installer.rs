@@ -516,7 +516,9 @@ mod install {
              nft list ruleset",
         );
         let mut data = data();
-        data.0.retain(|path, _| !path.starts_with("/var/log/")); // the live test's own events
+        // 0.6.0's own live test, which the installer runs, is logged and learned from.
+        data.0
+            .retain(|path, _| !path.starts_with("/var/log/") && !path.ends_with("/learned.json"));
         (data, files, pid())
     }
 
@@ -757,10 +759,13 @@ mod install {
             }
         }
         let failed = sent.iter().filter(|(.., failed)| failed.is_some()).count();
-        println!(
+        let summary = format!(
             "{} sent, {failed} failed, {live} arrived redacted; longest gap {longest:?}",
             sent.len()
         );
+        // Past the test harness's capture: the number belongs in the run's log.
+        use std::io::Write;
+        writeln!(std::io::stderr(), "\n{summary}").unwrap();
         assert!(
             live > 50 && longest < Duration::from_secs(10),
             "{longest:?}"
