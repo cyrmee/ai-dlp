@@ -10,7 +10,7 @@
 //! `admin::write_atomic`, the user commands read them as they are. One thing depends on the
 //! environment: `policy::validate` compares `expires` with today's local date
 //! ([`crate::isodate::today`]), for which the C library reads `TZ`. `ai-dlp admin` drops a
-//! `TZ` that names a file first (`env::drop_file_time_zone`).
+//! `TZ` that names a file first (`env::drop_unsafe_variables`).
 
 pub mod conf;
 pub mod policy;

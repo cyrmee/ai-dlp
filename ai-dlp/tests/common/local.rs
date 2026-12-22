@@ -74,14 +74,22 @@ impl TestCa {
         params.use_authority_key_identifier_extension = true;
         let cert = params.signed_by(&key, &self.issuer).expect("a certificate");
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
-        let config = rustls::ServerConfig::builder_with_provider(proxy::ca::provider())
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key.into())
-            .expect("a server certificate");
-        Arc::new(config)
+        server_config(cert.der().clone(), key.into())
     }
+}
+
+/// A TLS server's settings with the certificate `cert` alone and its key.
+pub fn server_config(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Arc<rustls::ServerConfig> {
+    let config = rustls::ServerConfig::builder_with_provider(proxy::ca::provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server certificate");
+    Arc::new(config)
 }
 
 /// Serves each connection to a new port of 127.0.0.1 on a thread of its own.

@@ -40,8 +40,18 @@ mod reads {
         }
     }
 
+    /// The same, for the names still set.
+    const LEFT_PREFIX: &str = "ai-dlp test harness: environment left:";
+
     pub fn report() {
-        if std::env::var_os(REPORT_VAR).is_none_or(|v| v != "1") {
+        let asked = std::env::var_os(REPORT_VAR);
+        if asked.as_ref().is_some_and(|v| v == "left") {
+            let mut names: Vec<_> = std::env::vars_os().map(|(name, _)| name).collect();
+            names.sort_unstable();
+            let names: Vec<_> = names.iter().map(|n| n.to_string_lossy()).collect();
+            eprintln!("{LEFT_PREFIX} {}", names.join(" "));
+        }
+        if asked.is_none_or(|v| v != "1") {
             return;
         }
         let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -56,28 +66,54 @@ mod reads {
 }
 
 /// In a test harness build with `AIDLP_TEST_ENV_READS=1`: one last line on stderr, the
-/// names [`var`] was asked for so far. Nothing otherwise, and nothing at all in a packaged
-/// build. `ai-dlp admin` calls it as it ends.
+/// names [`var`] was asked for so far (with `left`: the names still set). Nothing otherwise,
+/// and nothing at all in a packaged build. `ai-dlp admin` calls it as it ends.
 pub fn report_reads() {
     #[cfg(feature = "test-harness")]
     reads::report();
 }
 
-/// Removes `TZ` from this process's environment when it names a file: it starts with `/`
-/// or `:`, or holds `..` (sudo's rule for a safe TZ). Removes `TZDIR` always: a relative
-/// `TZ` is looked up under it. The C library would open that file when the time is first
-/// read, and a root helper must not open a path from its caller (a FIFO there blocks the
-/// open). Called first thing in `ai-dlp admin`, before any thread is started.
-pub fn drop_file_time_zone() {
+/// The variables that make the C library open a file or look a name up elsewhere: those it
+/// ignores in a setuid program (glibc's `unsecvars.h`), and its other `RESOLV_*` ones.
+/// `ai-dlp admin` is started by sudo or pkexec, so to the C library it is no such program.
+/// Left out: the loader's `LD_*`, `GLIBC_TUNABLES` and `MALLOC_*`, which have had their
+/// effect before the first line here runs.
+const UNSAFE: &[&str] = &[
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "NIS_PATH",
+    "NLSPATH",
+    "RESOLV_ADD_TRIM_DOMAINS",
+    "RESOLV_HOST_CONF",
+    "RESOLV_MULTI",
+    "RESOLV_OVERRIDE_TRIM_DOMAINS",
+    "RESOLV_REORDER",
+    "RES_OPTIONS",
+    "TMPDIR",
+    // A relative `TZ` is looked up under it.
+    "TZDIR",
+];
+
+/// Removes from this process's environment what a root helper's caller could steer the C
+/// library with: the [`UNSAFE`] variables, and `TZ` when it names a file (it starts with `/`
+/// or `:`, or holds `..`, sudo's rule for a safe TZ). A root helper must not open a path
+/// from its caller (a FIFO there blocks the open), nor ask for names its caller chose.
+/// Called first thing in `ai-dlp admin`, before any thread is started.
+pub fn drop_unsafe_variables() {
     // SAFETY (both removals): called at the start of `admin::run`, while this process has
     // one thread, so nothing reads the environment at the same time.
-    unsafe { std::env::remove_var("TZDIR") };
+    for name in UNSAFE {
+        unsafe { std::env::remove_var(name) };
+    }
     if var("TZ").is_some_and(|tz| names_a_file(&tz)) {
         unsafe { std::env::remove_var("TZ") };
     }
 }
 
-/// Whether the time zone `tz` names a file (see [`drop_file_time_zone`]).
+/// Whether the time zone `tz` names a file (see [`drop_unsafe_variables`]).
 fn names_a_file(tz: &std::ffi::OsStr) -> bool {
     let tz = tz.as_encoded_bytes();
     tz.starts_with(b"/") || tz.starts_with(b":") || tz.windows(2).any(|w| w == b"..")

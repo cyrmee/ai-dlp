@@ -87,8 +87,9 @@ fn a_response_is_bounded() {
             Err(Error::TooLarge(LIMIT)),
             "{path}"
         );
-        let posted = client.post(&url(path), &[], b"", LIMIT);
-        assert_eq!(posted, Err(Error::TooLarge(LIMIT)), "{path}");
+        // The server has taken the request: a long answer does not undo that.
+        let posted = client.post(&url(path), &[], b"", LIMIT).unwrap();
+        assert_eq!(posted.len(), LIMIT, "{path}");
     }
     assert_eq!(Error::TooLarge(LIMIT).to_string(), "larger than 1000 bytes");
     for path in ["/head", "/headers"] {
@@ -439,7 +440,12 @@ fn trust() {
 
     let sandbox = Sandbox::new("net-trust");
     let file = sandbox.write("ca/file.pem", &ca.cert_pem);
-    sandbox.write("dir/ca.pem", format!("junk\n{}", ca.cert_pem));
+    sandbox.write("dir/89abcdef.0", format!("junk\n{}", ca.cert_pem));
+    sandbox.write("names/ca.pem", &ca.cert_pem);
+    sandbox.write("names/89ABCDEF.0", &ca.cert_pem);
+    sandbox.write("names/89abcdef.r0", &ca.cert_pem);
+    sandbox.write("names/89abcdef.", &ca.cert_pem);
+    sandbox.write("names/089abcdef.0", &ca.cert_pem);
     let other = sandbox.write("other/ca.pem", &another.cert_pem);
     let path = |p: &std::path::Path| p.display().to_string();
     let (file, other) = (path(&file), path(&other));
@@ -453,6 +459,8 @@ fn trust() {
     assert_eq!(system(&file, &none).unwrap(), b"in");
     assert_eq!(system(&none, &format!("{none}:{dir}")).unwrap(), b"in");
     refused(system(&other, &none));
+    // Only a hash-named file of a folder is a CA of the system's, as in OpenSSL.
+    refused(system(&other, &path(&sandbox.path("names"))));
     assert_eq!(
         system(&none, &none),
         Err(Error::Other("no trusted CA certificate found".into()))
@@ -473,4 +481,160 @@ fn trust() {
         off,
         Err(Error::Other("[Errno 111] Connection refused".into()))
     );
+}
+
+/// Runs as a child of [`system_store`], with that test's environment: GETs
+/// `AIDLP_CHILD_URL` with the system's CAs and nothing from the environment.
+#[test]
+#[ignore = "the child process of system_store"]
+fn child_system_get() {
+    let Ok(url) = std::env::var("AIDLP_CHILD_URL") else {
+        return;
+    };
+    let got = Client::new(Roots::System, Environment::none(), Duration::from_secs(20))
+        .and_then(|client| client.get(&url, LIMIT));
+    println!("child: {got:?}");
+}
+
+/// The system's store as root uses it: its bundle and the hash-named files of its folders,
+/// found under the test root, whatever `SSL_CERT_FILE` and `SSL_CERT_DIR` say; and of these
+/// only certificates of CAs.
+#[test]
+fn system_store() {
+    let (ca, server) = server(|_, to| send(to, &answer("200 OK", "", b"in")));
+    let url = format!("https://localhost:{}/", server.addr.port());
+    // The files under etc/ssl, and whether the server's CA is then trusted.
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let another = TestCa::named("another CA");
+    let (good, bad) = (&ca.cert_pem[..], &another.cert_pem[..]);
+    let cases: [(Files, bool); 6] = [
+        (&[("certs/ca-certificates.crt", good)], true),
+        (&[("cert.pem", good)], true),
+        (&[("cert.pem", bad), ("certs/0123abcd.0", good)], true),
+        (&[("cert.pem", bad), ("certs/0123abcd.12", good)], true),
+        (&[("cert.pem", bad), ("certs/localhost.crt", good)], false),
+        (&[("cert.pem", bad)], false),
+    ];
+    for (files, trusted) in cases {
+        let sandbox = Sandbox::new("net-system");
+        for (name, pem) in files {
+            sandbox.write(&format!("sysroot/etc/ssl/{name}"), pem);
+        }
+        // The process's own variables name the server's CA: root must not see them.
+        sandbox.write("etc/system-ca.pem", good);
+        sandbox.write("etc/system-ca/0123abcd.0", good);
+        let mut child = sandbox.command(std::env::current_exe().unwrap());
+        child
+            .args(["child_system_get", "--exact", "--ignored", "--nocapture"])
+            .env("AIDLP_CHILD_URL", &url);
+        let ran = common::run(child, None);
+        let out = ran.stdout();
+        let line = out.lines().find(|l| l.contains("child: ")).expect(&out);
+        assert_eq!(line.contains("child: Ok("), trusted, "{files:?}: {line}");
+        assert!(trusted || line.contains("UnknownIssuer"), "{line}");
+    }
+}
+
+/// A web server's certificate (`CA:FALSE`), or any other that is not a CA's, signs nothing,
+/// wherever it is found: OpenSSL refuses the chain, and so does Python here. A CA without
+/// the extension (an old v1 root) still counts.
+#[test]
+fn only_cas_are_anchors() {
+    // openssl makes these: rcgen makes no v1 certificate and signs with no leaf.
+    const MAKE: &str = r#"
+set -e
+cd "$1"
+new() { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "$@" 2>/dev/null; }
+# An anchor NAME of each kind: its own certificate, self-signed or from another CA.
+new -x509 -days 30 -subj /CN=top -keyout top.key -out top.pem -addext keyUsage=critical,keyCertSign
+kind() { # NAME, then the lines of its extensions
+    new -subj "/CN=$1" -keyout "$1.key" -out "$1.csr"
+    printf '%b' "$2" > "$1.ext"
+    openssl x509 -req -days 30 -in "$1.csr" -CA top.pem -CAkey top.key -extfile "$1.ext" -out "$1.pem" 2>/dev/null
+}
+kind leaf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:www.test\n'
+kind plain 'subjectAltName=DNS:www.test\n'
+kind nosign 'basicConstraints=CA:TRUE\nkeyUsage=digitalSignature\n'
+kind ca 'basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign\n'
+kind usage 'keyUsage=keyCertSign\n'
+# Version 1, self-signed, no extensions: asked for by name, or (OpenSSL 3.0) the default.
+new -subj /CN=v1 -keyout v1.key -out v1.csr
+openssl req -x509 -x509v1 -days 30 -in v1.csr -key v1.key -out v1.pem 2>/dev/null \
+    || openssl x509 -req -days 30 -in v1.csr -signkey v1.key -out v1.pem
+openssl x509 -in v1.pem -noout -text | grep -q 'Version: 1 '
+printf 'basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\n' > site.ext
+for by in leaf plain nosign ca usage v1; do
+    new -subj /CN=localhost -keyout "$by-site.key" -out site.csr
+    openssl x509 -req -days 30 -in site.csr -CA $by.pem -CAkey $by.key -extfile site.ext -out "$by-site.pem" 2>/dev/null
+    openssl pkcs8 -topk8 -nocrypt -in "$by-site.key" -out "$by-site.p8"
+done
+"#;
+    const PYTHON: &str = "
+import socket, ssl
+host, port = sys.argv[2].split(':')
+ctx = ssl.create_default_context(cafile=sys.argv[1])
+ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT  # 3.13's extra checks; 0.6.0 ran on 3.12
+try:
+    with socket.create_connection((host, int(port))) as s, ctx.wrap_socket(s, server_hostname='localhost'):
+        print('trusted')
+except ssl.SSLCertVerificationError as e:
+    print(e.verify_message)
+";
+    let sandbox = Sandbox::new("net-anchors");
+    let made = sandbox.path("made");
+    std::fs::create_dir(&made).unwrap();
+    let mut make = sandbox.command("/bin/bash");
+    make.args(["-c", MAKE, "make"])
+        .arg(&made)
+        .env("PATH", "/usr/bin:/bin");
+    let ran = common::run(make, None);
+    assert_eq!(ran.code, 0, "{}{}", ran.stdout(), ran.stderr());
+    for (by, trusted) in [
+        ("leaf", false),
+        ("plain", false),
+        ("nosign", false),
+        ("ca", true),
+        ("usage", true),
+        ("v1", true),
+    ] {
+        let read = |name: String| std::fs::read(made.join(name)).unwrap();
+        let cert = CertificateDer::from_pem_slice(&read(format!("{by}-site.pem"))).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&read(format!("{by}-site.p8")));
+        let server = https(local::server_config(cert, key.unwrap()), |_, to| {
+            send(to, &answer("200 OK", "", b"in"))
+        });
+        let anchor = made.join(format!("{by}.pem"));
+        // Python needs the whole chain, up to `top`, unless the anchor is a root.
+        let bundle = sandbox.write(
+            &format!("bundle-{by}.pem"),
+            [read(format!("{by}.pem")), read("top.pem".into())].concat(),
+        );
+        let site = format!("127.0.0.1:{}", server.addr.port());
+        let python = sandbox.python_code(PYTHON, &[bundle.as_os_str(), site.as_ref()]);
+        let python = common::run(python, None);
+        assert_eq!(
+            python.stdout() == "trusted\n",
+            trusted,
+            "{by}: {}",
+            python.stdout()
+        );
+
+        let hashed = sandbox.path(&format!("hashed-{by}"));
+        std::fs::create_dir(&hashed).unwrap();
+        std::fs::copy(&anchor, hashed.join("0123abcd.0")).unwrap();
+        let path = |p: &std::path::Path| p.display().to_string();
+        let none = path(&sandbox.path("none"));
+        let given = CertificateDer::from_pem_slice(&read(format!("{by}.pem"))).unwrap();
+        let url = format!("https://localhost:{}/", server.addr.port());
+        for (how, roots, file, dir) in [
+            ("given", Roots::Only(vec![given]), &none, &none),
+            ("file", Roots::System, &path(&anchor), &none),
+            ("folder", Roots::System, &none, &path(&hashed)),
+        ] {
+            let vars = env(&[("SSL_CERT_FILE", file), ("SSL_CERT_DIR", dir)]);
+            let got = Client::new(roots, vars, Duration::from_secs(20))
+                .and_then(|client| client.get(&url, LIMIT));
+            assert_eq!(got.is_ok(), trusted, "{by}, {how}: {got:?}");
+        }
+    }
 }

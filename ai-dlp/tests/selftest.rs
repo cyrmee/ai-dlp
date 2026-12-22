@@ -92,11 +92,11 @@ struct ProxyChild {
 }
 
 impl ProxyChild {
-    /// Starts it with `ca` as its CA. The domain list is empty until it has started: it
-    /// looks the listed names up as it starts, and no test asks a name server for them.
+    /// Starts it with `ca` as its CA. It looks no listed name up: no test asks a name
+    /// server for one.
     fn start(sandbox: &Sandbox, ca: &TestCa) -> ProxyChild {
         const LISTENING: &str = "ai-dlp: CONNECT proxy (test harness) listening at ";
-        sandbox.write("etc/domains.txt", "# none yet\n");
+        sandbox.write("etc/domains.txt", "anthropic.com\n");
         sandbox.write("etc/ca.pem", &ca.cert_pem);
         let both = format!("{}{}", ca.key_pem, ca.cert_pem);
         sandbox.write("state/mitmproxy-ca.pem", both);
@@ -104,7 +104,12 @@ impl ProxyChild {
         sandbox.write("etc/gitleaks.toml", rules);
         let confdir = format!("--confdir={}", sandbox.path("state").display());
         let mut child = sandbox
-            .ai_dlp(&["proxy", &confdir, "--connect-listen=127.0.0.1:0"])
+            .ai_dlp(&[
+                "proxy",
+                &confdir,
+                "--connect-listen=127.0.0.1:0",
+                "--no-address-lookup",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -125,8 +130,6 @@ impl ProxyChild {
         };
         // Reads the rest, so the proxy is never blocked on a full pipe.
         std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
-        std::thread::sleep(Duration::from_millis(300));
-        sandbox.write("etc/domains.txt", "anthropic.com\n");
         ProxyChild { child, addr }
     }
 }
@@ -441,7 +444,9 @@ names += [[R([A(N.ORGANIZATION_NAME, t, k)])] for t in ("Ab", "é中", " #") for
 names += [[R([A(N.ORGANIZATION_NAME, "\U0001f600", T.UniversalString)])]]
 names += [[R([A(N.X500_UNIQUE_IDENTIFIER, b, T.BitString)])] for b in (b"", b"\x00", b"\x01\xff")]
 oids = [getattr(N, n) for n in dir(N) if n.isupper() and n != "X500_UNIQUE_IDENTIFIER"]
-names += [[R([A(o, "ET")])] for o in oids + [ObjectIdentifier("1.2.3.4.5")]]
+names += [[R([A(o, "ET")])] for o in oids + [ObjectIdentifier(i) for i in
+          ("1.2.3.4.5", "0.0", "0.39.1", "1.0", "1.39.7", "2.0", "2.39", "2.40.1", "2.47.128", "2.48.1", "2.100.3",
+           "2.999.1", "2.16383.16384.2097152", "2.25.329800735698586629295641978511506172918")]]
 names += [[R([A(N.COUNTRY_NAME, "ET")]), R([A(N.COMMON_NAME, "z"), A(N.USER_ID, "a"), A(N.LOCALITY_NAME, "m")]),
            R([A(N.ORGANIZATION_NAME, "o,o")])], []]
 out = sys.stdout.buffer

@@ -839,3 +839,45 @@ fn allow_values_reads_only_the_test_root_and_tz() {
     assert_eq!(got.stdout(), "Marked 3 value(s) as not secret.\n");
     assert_eq!(got.stderr(), "");
 }
+
+/// The variables that make the C library read a file, or look a name up elsewhere, are
+/// gone before a helper does anything (glibc drops them itself only for setuid programs).
+#[cfg(feature = "test-harness")]
+#[test]
+fn a_helper_drops_the_c_librarys_variables() {
+    let sandbox = sandbox("allow-libc-env");
+    let mut cmd = sandbox.ai_dlp(&["admin", "allow-values"]);
+    for name in [
+        "GCONV_PATH",
+        "GETCONF_DIR",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "LOCPATH",
+        "NIS_PATH",
+        "NLSPATH",
+        "RESOLV_ADD_TRIM_DOMAINS",
+        "RESOLV_HOST_CONF",
+        "RESOLV_MULTI",
+        "RESOLV_OVERRIDE_TRIM_DOMAINS",
+        "RESOLV_REORDER",
+        "RES_OPTIONS",
+        "TMPDIR",
+        "TZDIR",
+    ] {
+        cmd.env(name, "x");
+    }
+    cmd.env("TZ", "UTC").env(common::ENV_READS_VAR, "left");
+    let got = run_within(cmd, Some(b"env-value\n"), Duration::from_secs(10));
+    assert_eq!(got.code, 0, "{}", got.stderr());
+    // What the sandbox sets and nothing of the above, at the helper's end.
+    let mut want: Vec<&str> = common::set_var_names()
+        .filter(|name| !["TMPDIR", "TZDIR"].contains(name))
+        .collect();
+    want.sort_unstable();
+    let line = got.stderr();
+    let left = line
+        .trim_end()
+        .strip_prefix("ai-dlp test harness: environment left: ")
+        .expect(&line);
+    assert_eq!(left.split(' ').collect::<Vec<_>>(), want);
+}

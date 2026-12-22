@@ -42,9 +42,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 hyper = { version = "1.13", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
-# Reads the system's CA files for those requests, as 0.6.0's urllib and curl trust them.
-rustls-native-certs = "0.8"
-# Who issued a certificate (src/x509name.rs); already built for the proxy.
+# Who issued a certificate (src/x509name.rs), and whether one is a CA's (src/net.rs);
+# already built for the proxy.
 x509-parser = "0.18"
 
 [dev-dependencies]

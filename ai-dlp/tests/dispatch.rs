@@ -305,6 +305,21 @@ const NOT_VARIABLES: &[&str] = &[
     // ai-dlp/src/x509name.rs: RFC 4514's short names.
     "STREET",
     "UID",
+    // ai-dlp/src/env.rs: what `ai-dlp admin` removes, and nothing reads (with TMPDIR and
+    // TZDIR, which the sandbox sets).
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "NIS_PATH",
+    "NLSPATH",
+    "RESOLV_ADD_TRIM_DOMAINS",
+    "RESOLV_HOST_CONF",
+    "RESOLV_MULTI",
+    "RESOLV_OVERRIDE_TRIM_DOMAINS",
+    "RESOLV_REORDER",
+    "RES_OPTIONS",
     // Image signatures: proxy/src/lastresort.rs, proxy/src/ocr.rs, scan/src/extract.rs.
     "RIFF",
     "WEBP",
@@ -590,6 +605,7 @@ fn test_root_is_only_in_harness_builds() {
         "AIDLP_TEST_PASSTHROUGH",
         "AIDLP_TEST_CLAUDE_TIMEOUT",
         "a test harness build connects only to this machine",
+        "--no-address-lookup",
         common::ENV_READS_VAR,
         common::ENV_READS_PREFIX,
     ] {
@@ -645,13 +661,13 @@ fn harness_build_refuses_commands_without_a_test_root() {
 /// The one way the root helpers (ai-dlp/src/admin/**) may touch the environment:
 /// - `paths::check_test_root(&crate::env::var)` and `paths::test_root()` (a test harness
 ///   build's test root; a packaged build has none, by `cfg`);
-/// - `crate::env::drop_file_time_zone()` (it reads TZ only to drop one that names a file,
-///   and drops TZDIR);
+/// - `crate::env::drop_unsafe_variables()` (it reads TZ only to drop one that names a file,
+///   and drops TZDIR and the C library's other variables);
 /// - `crate::env::report_reads()` (the test harness build's report of what was read).
 const ADMIN_ENV_CALLS: &[&str] = &[
     "paths::check_test_root(&crate::env::var)",
     "paths::test_root()",
-    "crate::env::drop_file_time_zone()",
+    "crate::env::drop_unsafe_variables()",
     "crate::env::report_reads()",
 ];
 
@@ -1275,7 +1291,7 @@ fn admin_reads_no_environment() {
     }
     for fine in [
         "if let Err(why) = paths::check_test_root(&crate::env::var) {",
-        "crate::env::drop_file_time_zone();",
+        "crate::env::drop_unsafe_variables();",
         "crate::env::report_reads();",
         "AdminPaths::under(paths::test_root().as_deref())",
         "// UserPaths are the user commands', never read here",

@@ -5,7 +5,9 @@
 //! - **The caller chooses what the environment may decide.** [`Environment`] holds the
 //!   proxy and trust-store variables: a user command takes them from its process
 //!   ([`Environment::of_process`]), a root helper passes [`Environment::none`], and then
-//!   nothing here reads the environment.
+//!   nothing here reads the environment. The C library's resolver still does (LOCALDOMAIN,
+//!   RES_OPTIONS, ...): `ai-dlp admin` removes its variables before it runs a helper
+//!   (`crate::env::drop_unsafe_variables`).
 //! - **Everything is bounded:** one deadline for the whole call (connecting, the TLS
 //!   handshake, every redirect, the body), the size of a response's head and body, and the
 //!   number of redirects.
@@ -17,16 +19,18 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use rustls::{ClientConfig, RootCertStore};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 /// The most bytes of a response's head (its status line and headers) read, the proxy's
 /// answer to CONNECT included.
@@ -39,9 +43,7 @@ const MAX_HEADERS: usize = 100;
 pub const MAX_REDIRECTS: usize = 10;
 
 /// Where the system keeps its trusted CA certificates: the first of these files that
-/// exists, and every one of the folders that does. (`rustls-native-certs` has the same
-/// lists, but its own search reads SSL_CERT_FILE and SSL_CERT_DIR, which is the caller's
-/// choice here.)
+/// exists, and every one of the folders that does (their hash-named files, [`is_hashed`]).
 const CA_FILES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
@@ -221,8 +223,8 @@ impl Proxy {
     }
 
     /// Connects to the proxy and has it open a tunnel to `url`'s host.
-    async fn tunnel(&self, url: &Url) -> Result<TcpStream, Error> {
-        let mut conn = tcp(&self.host, self.port).await?;
+    async fn tunnel(&self, url: &Url, deadline: Instant) -> Result<TcpStream, Error> {
+        let mut conn = tcp(&self.host, self.port, deadline).await?;
         let to = match url.host.contains(':') {
             true => format!("[{}]:{}", url.host, url.port),
             false => format!("{}:{}", url.host, url.port),
@@ -275,6 +277,9 @@ impl Roots {
         match self {
             Roots::Only(certs) => {
                 for cert in certs {
+                    if !is_ca(&cert) {
+                        return Err(other("not a CA certificate"));
+                    }
                     store
                         .add(cert)
                         .map_err(|e| Error::Other(format!("not a CA certificate: {e}")))?;
@@ -282,14 +287,13 @@ impl Roots {
             }
             Roots::System => {
                 let (file, dirs) = system_paths(env, crate::paths::test_root().as_deref());
-                // Given its paths, the crate reads no variable. A file it cannot read or
-                // parse is skipped, as OpenSSL does.
-                let mut certs = rustls_native_certs::load_certs_from_paths(file.as_deref(), None);
-                for dir in &dirs {
-                    let more = rustls_native_certs::load_certs_from_paths(None, Some(dir));
-                    certs.certs.extend(more.certs);
-                }
-                store.add_parsable_certificates(certs.certs);
+                // A file that cannot be read or parsed is skipped, as OpenSSL does.
+                let hashed = dirs.iter().flat_map(|dir| hashed_files(dir));
+                let certs = file
+                    .into_iter()
+                    .chain(hashed)
+                    .flat_map(|f| certificates(&f));
+                store.add_parsable_certificates(certs.filter(is_ca));
             }
         }
         if store.is_empty() {
@@ -323,6 +327,61 @@ fn system_paths(env: &Environment, root: Option<&Path>) -> (Option<PathBuf>, Vec
         None => system(CA_DIRS),
     };
     (file, dirs)
+}
+
+/// Whether `name` is one OpenSSL looks up in a folder of CAs: the hash of the CA's name,
+/// a dot and a number (`0a1b2c3d.0`). Any other file there is not a CA the system trusts:
+/// RHEL's servers keep their own certificates in /etc/pki/tls/certs.
+fn is_hashed(name: &OsStr) -> bool {
+    match name.as_bytes().split_at_checked(8) {
+        Some((hash, [b'.', number @ ..])) => {
+            hash.iter().all(|b| b"0123456789abcdef".contains(b))
+                && !number.is_empty()
+                && number.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// The hash-named files of the folder `dir`; none when it cannot be read.
+fn hashed_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| is_hashed(&entry.file_name()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The certificates in the PEM file `path`, those that can be read.
+fn certificates(path: &Path) -> Vec<CertificateDer<'static>> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let pem = std::fs::read(path).unwrap_or_default();
+    CertificateDer::pem_slice_iter(&pem).flatten().collect()
+}
+
+/// Whether `cert` may sign others, as OpenSSL decides it (`check_ca`), which rustls does not
+/// ask of a certificate it is told to trust: its key usage, if it says, has keyCertSign; and
+/// it says it is a CA (basicConstraints), or is an old root without extensions (version 1,
+/// self-signed), or has a key usage and no basicConstraints.
+fn is_ca(cert: &CertificateDer<'_>) -> bool {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(cert) else {
+        return false;
+    };
+    let (Ok(basic), Ok(usage)) = (cert.basic_constraints(), cert.key_usage()) else {
+        return false;
+    };
+    if usage.as_ref().is_some_and(|u| !u.value.key_cert_sign()) {
+        return false;
+    }
+    match basic {
+        Some(basic) => basic.value.ca,
+        None => {
+            let v1 = cert.version() == x509_parser::x509::X509Version::V1;
+            usage.is_some() || (v1 && cert.subject().as_raw() == cert.issuer().as_raw())
+        }
+    }
 }
 
 /// An `https://` URL.
@@ -508,9 +567,10 @@ fn split_port(authority: &str, default: u16) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// A TCP connection to `host`. The one place this crate connects from: a test harness build
-/// refuses any host but this machine's loopback, before it looks the name up.
-pub(crate) async fn tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
+/// A TCP connection to `host`, looked up once, by `deadline` ([`connect_any`]). The one place
+/// this crate connects from: a test harness build refuses any host but this machine's
+/// loopback, before it looks the name up.
+pub(crate) async fn tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, Error> {
     #[cfg(feature = "test-harness")]
     if host != "localhost"
         && !host
@@ -519,21 +579,41 @@ pub(crate) async fn tcp(host: &str, port: u16) -> Result<TcpStream, Error> {
     {
         return Err(other("a test harness build connects only to this machine"));
     }
-    TcpStream::connect((host, port)).await.map_err(io_error)
+    let found = tokio::net::lookup_host((host, port)).await;
+    let addresses: Vec<SocketAddr> = found.map_err(io_error)?.collect();
+    connect_any(&addresses, deadline).await
 }
 
-/// Runs `work` to its end, or to [`Error::TimedOut`] after `timeout`. A name lookup still
-/// under way then is left behind, not waited for.
-pub(crate) fn within<T>(
+/// A connection to the first of `addresses` that takes one. Each gets an equal share of the
+/// time left when its turn comes, so one that never answers (an IPv6 address on a network
+/// without IPv6) leaves time for the next. The error is the last address's.
+async fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, Error> {
+    let mut failed = other("the name has no address");
+    for (n, address) in addresses.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / (addresses.len() - n) as u32;
+        failed = match tokio::time::timeout(share, TcpStream::connect(address)).await {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(e)) => io_error(e),
+            Err(_) => Error::TimedOut,
+        };
+    }
+    Err(failed)
+}
+
+/// Runs `work` to its end, or to [`Error::TimedOut`] at the deadline it is given, `timeout`
+/// from now. A name lookup still under way then is left behind, not waited for.
+pub(crate) fn within<T, F: Future<Output = Result<T, Error>>>(
     timeout: Duration,
-    work: impl Future<Output = Result<T, Error>>,
+    work: impl FnOnce(Instant) -> F,
 ) -> Result<T, Error> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(io_error)?;
     let result = runtime.block_on(async {
-        tokio::time::timeout(timeout, work)
+        let deadline = Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, work(deadline))
             .await
             .unwrap_or(Err(Error::TimedOut))
     });
@@ -564,8 +644,9 @@ impl Client {
         })
     }
 
-    /// POSTs `body`; the answer's body, at most `limit` bytes. Any status but 2xx is an
-    /// error, a redirect too: urllib follows one with a GET, without the body, and would
+    /// POSTs `body`; the first `limit` bytes of the answer's body: the server has taken the
+    /// request, so a longer answer, whose rest is not read, is no error. Any status but 2xx is
+    /// an error, a redirect too: urllib follows one with a GET, without the body, and would
     /// take that answer for success.
     pub fn post(
         &self,
@@ -574,27 +655,33 @@ impl Client {
         body: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>, Error> {
-        within(self.timeout, async {
+        within(self.timeout, |deadline| async move {
             let url = Url::parse(url)?;
             let body = Bytes::copy_from_slice(body);
-            read(
-                self.send(Method::POST, &url, headers, body).await?.answer,
-                limit,
-            )
-            .await
+            let sent = self
+                .send(Method::POST, &url, headers, body, deadline)
+                .await?;
+            read(sent.answer, limit).await.map(|(body, _)| body)
         })
     }
 
     /// GETs `url`, following at most [`MAX_REDIRECTS`] redirects, to https only; the
     /// answer's body, at most `limit` bytes.
     pub fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
-        within(self.timeout, async {
+        within(self.timeout, |deadline| async move {
             let mut url = Url::parse(url)?;
             for _ in 0..=MAX_REDIRECTS {
-                let sent = self.send(Method::GET, &url, &[], Bytes::new()).await?;
+                let sent = self
+                    .send(Method::GET, &url, &[], Bytes::new(), deadline)
+                    .await?;
                 match redirect(&sent.answer) {
                     Some(to) => url = url.join(to)?,
-                    None => return read(sent.answer, limit).await,
+                    None => {
+                        return match read(sent.answer, limit).await? {
+                            (body, true) => Ok(body),
+                            (_, false) => Err(Error::TooLarge(limit)),
+                        };
+                    }
                 }
             }
             Err(other(format!("more than {MAX_REDIRECTS} redirects")))
@@ -603,9 +690,11 @@ impl Client {
 
     /// The URL `url` redirects to (HEAD), not followed; None when it does not redirect.
     pub fn head_location(&self, url: &str) -> Result<Option<String>, Error> {
-        within(self.timeout, async {
+        within(self.timeout, |deadline| async move {
             let url = Url::parse(url)?;
-            let sent = self.send(Method::HEAD, &url, &[], Bytes::new()).await?;
+            let sent = self
+                .send(Method::HEAD, &url, &[], Bytes::new(), deadline)
+                .await?;
             match redirect(&sent.answer) {
                 Some(to) => Ok(Some(url.join(to)?.to_string())),
                 None => refuse_status(sent.answer.status()).map(|()| None),
@@ -620,6 +709,7 @@ impl Client {
         url: &Url,
         headers: &[(&str, &str)],
         body: Bytes,
+        deadline: Instant,
     ) -> Result<Sent, Error> {
         let mut request = Request::new(Full::new(body));
         *request.method_mut() = method;
@@ -644,8 +734,8 @@ impl Client {
             );
         }
         let conn = match self.env.proxy_for(&url.authority)? {
-            Some(proxy) => proxy.tunnel(url).await?,
-            None => tcp(&url.host, url.port).await?,
+            Some(proxy) => proxy.tunnel(url, deadline).await?,
+            None => tcp(&url.host, url.port, deadline).await?,
         };
         let name = ServerName::try_from(url.host.clone()).map_err(other)?;
         let conn = tokio_rustls::TlsConnector::from(self.tls.clone())
@@ -698,20 +788,22 @@ fn refuse_status(status: StatusCode) -> Result<(), Error> {
     Err(Error::Status(status.as_u16(), reason.to_string()))
 }
 
-/// The body of a 2xx answer, at most `limit` bytes; the rest is not read.
-async fn read(answer: Response<Incoming>, limit: usize) -> Result<Vec<u8>, Error> {
+/// The first `limit` bytes of a 2xx answer's body, and whether that is all of it; the rest
+/// is not read.
+async fn read(answer: Response<Incoming>, limit: usize) -> Result<(Vec<u8>, bool), Error> {
     refuse_status(answer.status())?;
     let mut body = answer.into_body();
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(http_error)?.into_data() {
-            if data.len() > limit - out.len() {
-                return Err(Error::TooLarge(limit));
+            let room = limit - out.len();
+            out.extend_from_slice(&data[..data.len().min(room)]);
+            if data.len() > room {
+                return Ok((out, false));
             }
-            out.extend_from_slice(&data);
         }
     }
-    Ok(out)
+    Ok((out, true))
 }
 
 #[cfg(test)]
@@ -811,5 +903,56 @@ mod tests {
             system_paths(&env(Some(""), Some("")), Some(root.path())),
             (None, vec![])
         );
+    }
+
+    /// A listener that takes no connection: its queue (of one) is full, so Linux drops
+    /// every further SYN, as a network that swallows them does.
+    fn dead() -> (std::net::TcpListener, Vec<std::net::TcpStream>, SocketAddr) {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: listen(2) on a listening socket only changes its queue's length.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let address = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(conn) =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200))
+        {
+            queued.push(conn);
+            assert!(queued.len() < 10, "the queue does not fill up");
+        }
+        (listener, queued, address)
+    }
+
+    /// An address that never answers does not use up the time of the ones after it, and all
+    /// of them together stay within the deadline.
+    #[test]
+    fn one_dead_address_leaves_time_for_the_next() {
+        const TIMEOUT: Duration = Duration::from_millis(900);
+        let (_listener, _queued, dead) = dead();
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = live.local_addr().map(|addr| (live, addr)).unwrap();
+        let connect = |addresses: &[SocketAddr]| {
+            let start = std::time::Instant::now();
+            let got = within(TIMEOUT, |deadline| async move {
+                connect_any(addresses, deadline)
+                    .await?
+                    .peer_addr()
+                    .map_err(other)
+            });
+            (got, start.elapsed())
+        };
+        let (got, took) = connect(&[dead, live.1]);
+        assert_eq!(got, Ok(live.1));
+        assert!(took >= TIMEOUT / 3 && took < TIMEOUT * 2 / 3, "{took:?}");
+        let (got, took) = connect(&[dead, dead, live.1]);
+        assert_eq!(got, Ok(live.1));
+        assert!(took < TIMEOUT, "{took:?}");
+        // A refused address costs nothing.
+        let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(connect(&[closed, live.1]).1 < TIMEOUT / 3);
+        let (got, took) = connect(&[dead, dead]);
+        assert_eq!(got, Err(Error::TimedOut));
+        assert!(took >= TIMEOUT && took < TIMEOUT * 3 / 2, "{took:?}");
+        assert!(matches!(connect(&[]).0, Err(Error::Other(_))));
     }
 }

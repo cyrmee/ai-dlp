@@ -352,8 +352,8 @@ fn peer_certificate(
         .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
         .with_no_client_auth();
     let name = ServerName::try_from(host.to_string()).map_err(|e| failed(&e))?;
-    net::within(Duration::from_secs(15), async {
-        let conn = net::tcp(address, port).await?;
+    net::within(Duration::from_secs(15), |deadline| async move {
+        let conn = net::tcp(address, port, deadline).await?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, conn)
             .await

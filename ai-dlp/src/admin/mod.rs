@@ -16,7 +16,7 @@
 //!   ([`AdminPaths::state_dir`], [`AdminPaths::log_dir`]), and never a file over
 //!   [`INPUT_LIMIT`].
 //! - **No time zone file.** A `TZ` that names a file is dropped before anything reads the
-//!   time ([`crate::env::drop_file_time_zone`]).
+//!   time ([`crate::env::drop_unsafe_variables`]).
 //! - **Groups** come from the system's group database (`getgrnam_r`); only under a test
 //!   root from `<root>/etc/group`. A missing group, or gid 4294967295, fails the write.
 //! - **Bounded input.** stdin is read up to [`INPUT_LIMIT`] ([`read_stdin`]).
@@ -134,14 +134,14 @@ impl AdminPaths {
 
 /// `ai-dlp admin <args>`: the root check, then the helper `args[0]` with the rest.
 pub fn run(args: &[OsString]) -> i32 {
-    // Before anything reads the time: a TZ that names a file is not opened as root.
-    crate::env::drop_file_time_zone();
+    // Before anything reads the time or looks a name up: no file or name of the caller's.
+    crate::env::drop_unsafe_variables();
     let code = helper(args);
     crate::env::report_reads();
     code
 }
 
-/// [`run`] once the time zone is safe.
+/// [`run`] once the environment is safe.
 fn helper(args: &[OsString]) -> i32 {
     if let Err(code) = require_root() {
         return code;
