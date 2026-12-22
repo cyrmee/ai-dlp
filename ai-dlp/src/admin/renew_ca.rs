@@ -20,13 +20,20 @@
 //! in /etc/ai-dlp/.ca.pem.old from before ca.pem is replaced until it is removed, so a run
 //! that is killed in between is finished by the next one ([`finish_removal`]). The new CA is
 //! stored before the old one goes: a CA that is kept is never untrusted on the way.
+//!
+//! One certificate that OpenSSL cannot read makes it refuse the system's whole bundle, and
+//! every site with it. So the bundle is looked at before and after the new CA is stored
+//! ([`Bundle`]), and when it does not load any more, or does not have the CA, everything is
+//! put back ([`undo`]).
 
 use super::{
-    ACCOUNT, AdminPaths, Lock, Owner, group_id, is_root, status_code, system_tool, user_id,
-    write_atomic,
+    ACCOUNT, AdminPaths, INPUT_LIMIT, Lock, Owner, group_id, is_root, status_code, system_tool,
+    user_id, write_atomic,
 };
 use crate::ca;
 use crate::out::Out;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, fchown};
@@ -73,8 +80,9 @@ fn renew(p: &AdminPaths) -> Result<i32, Stop> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(failed("cannot read the CA certificate", &e, &p.ca)),
     };
+    let old = ca::ours(&current);
     if let Tools::P11 { .. } = tools {
-        finish_removal(p, &tools, &current)?;
+        finish_removal(p, &tools, old.as_ref())?;
     }
     own_state_dir(&p.state_dir)
         .map_err(|e| failed("cannot set up the folder", &e, &p.state_dir))?;
@@ -90,7 +98,6 @@ fn renew(p: &AdminPaths) -> Result<i32, Stop> {
         stop("Refusing to trust the certificate returned for the proxy (see above).")
     })?;
     let pem = ca::to_pem(&cert);
-    let old = ca::ours(&current);
     let new = old.as_ref() != Some(&cert);
     let mut out = Out::stdout();
     out.line(format!("domains: {}", domains.join(" ")));
@@ -109,14 +116,140 @@ fn renew(p: &AdminPaths) -> Result<i32, Stop> {
             None => {}
         }
     }
+    let before = Bundle::read(p, &cert);
+    let installed = fs::read(&p.ca_install).ok();
     write_atomic(lock, &p.ca, pem.as_bytes(), 0o644, Owner::Root)
         .map_err(|e| failed("cannot write the CA certificate", &e, &p.ca))?;
     tools.trust(lock, p, &pem)?;
+    if before.loads
+        && let Err(why) = Bundle::read(p, &cert).good()
+    {
+        eprintln!("ai-dlp: with the new CA added, {why}");
+        // The CA was in the bundle already: this run has added nothing.
+        if !before.has_ca {
+            undo(lock, p, &tools, &current, installed)?;
+        }
+        let bundle = Bundle::read(p, &cert);
+        return Err(stop(match (before.has_ca, bundle.loads) {
+            (false, true) => {
+                "ai-dlp: the new CA was taken out again: everything is as it was before, and \
+                     listed sites fail until a renewal succeeds"
+            }
+            (true, true) => "ai-dlp: nothing was changed; run it again",
+            (_, false) => {
+                "ai-dlp: programs that read it cannot reach any site: run the system's own \
+                     update-ca-trust or update-ca-certificates"
+            }
+        }));
+    }
     if remove_old {
         remove(p, &tools)?;
     }
+    if !before.loads
+        && let Err(why) = Bundle::read(p, &cert).good()
+    {
+        return Err(stop(format!(
+            "ai-dlp: {why}. It was already so before this run, which only replaced the ai-dlp \
+             CA in it"
+        )));
+    }
     Ok(out.exit_code(0))
 }
+
+/// The system's CA bundle, as the programs that read it find it.
+struct Bundle {
+    file: PathBuf,
+    /// Whether it can be read: here, and by OpenSSL when that is installed.
+    loads: bool,
+    /// Whether it has the CA looked for.
+    has_ca: bool,
+}
+
+impl Bundle {
+    /// Reads the system's bundle, looking for `cert`.
+    fn read(p: &AdminPaths, cert: &CertificateDer) -> Bundle {
+        let file = p.bundles.iter().find(|file| file.exists());
+        let file = file.unwrap_or(&p.bundles[0]).clone();
+        let text = File::open(&file).and_then(|f| super::read_bounded(f, INPUT_LIMIT));
+        let certs: Result<Vec<_>, _> =
+            CertificateDer::pem_slice_iter(&text.unwrap_or_default()).collect();
+        let certs = certs.unwrap_or_default();
+        Bundle {
+            loads: !certs.is_empty() && openssl_reads(&file),
+            has_ca: certs.contains(cert),
+            file,
+        }
+    }
+
+    /// Nothing when it loads and has the CA; else what is wrong.
+    fn good(&self) -> Result<(), String> {
+        let file = self.file.display();
+        match (self.loads, self.has_ca) {
+            (false, _) => Err(format!("the system's CA bundle ({file}) cannot be read")),
+            (_, false) => Err(format!("the system's CA bundle ({file}) does not have it")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether `openssl` reads every certificate in `bundle`. Its own reader is asked because no
+/// other is as strict. True when there is no openssl, or it gives no answer.
+fn openssl_reads(bundle: &Path) -> bool {
+    let Some(openssl) = system_tool("openssl") else {
+        return true;
+    };
+    let mut cmd = Command::new(openssl);
+    // None of the caller's settings for OpenSSL.
+    cmd.env_clear().env("PATH", SAFE_PATH);
+    cmd.args(["crl2pkcs7", "-nocrl", "-certfile"])
+        .arg(bundle)
+        .args(["-out", "/dev/null"]);
+    match crate::run::capture(&mut cmd, None, super::ANSWER_TIMEOUT) {
+        Ok(ran) => ran.status.is_none_or(|status| status.success()),
+        Err(_) => true,
+    }
+}
+
+/// Takes the CA in ca.pem out of the trust store again, and puts back `ca_pem` and
+/// `installed`, what ca.pem and update-ca-certificates' file held before (nothing: no file).
+/// The old CA, not removed yet, is still in p11-kit's store. A run killed in here is
+/// finished by the next one, as any other.
+fn undo(
+    lock: &Lock,
+    p: &AdminPaths,
+    tools: &Tools,
+    ca_pem: &[u8],
+    installed: Option<Vec<u8>>,
+) -> Result<(), Stop> {
+    let put_back = |file: &Path, data: &[u8]| {
+        let done = match data {
+            [] => fs::remove_file(file),
+            data => write_atomic(lock, file, data, 0o644, Owner::Root),
+        };
+        done.map_err(|e| failed("cannot put the file back", &e, file))
+    };
+    if let Tools::Debian { update, .. } = tools {
+        put_back(&p.ca_install, &installed.unwrap_or_default())?;
+        must(
+            command(update).arg("--fresh").stdout(Stdio::null()),
+            NOT_UNDONE,
+        )?;
+    }
+    tools.untrust(&p.ca, NOT_UNDONE)?;
+    put_back(&p.ca, ca_pem)?;
+    match fs::remove_file(old_ca(p)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(failed("cannot remove the file", &e, &old_ca(p)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a program's failure means for the machine, after its name and status.
+const NOT_TRUSTED: &str = "the system may not trust the CA yet: run it again";
+const NOT_REMOVED: &str = "the CA in use is trusted, but the system still trusts the old one \
+                           too: the next renewal tries again";
+const NOT_UNDONE: &str = "the new CA could not be taken out of the trust store again";
 
 /// The old CA's certificate, while it is still to be removed from p11-kit's trust store.
 fn old_ca(p: &AdminPaths) -> PathBuf {
@@ -125,8 +258,13 @@ fn old_ca(p: &AdminPaths) -> PathBuf {
 
 /// Removes the old CA a run that was cut short left behind. When it is still the `current`
 /// one (that run never replaced ca.pem) it is the one in use, and stays trusted: this run
-/// removes it if it replaces it.
-fn finish_removal(p: &AdminPaths, tools: &Tools, current: &[u8]) -> Result<(), Stop> {
+/// removes it if it replaces it. Else the current one is stored first: that run may not have
+/// come to it, and it must be trusted even if the old one cannot be removed.
+fn finish_removal(
+    p: &AdminPaths,
+    tools: &Tools,
+    current: Option<&CertificateDer>,
+) -> Result<(), Stop> {
     let file = old_ca(p);
     let left = match super::read_private(&file, 1 << 20) {
         Ok(pem) => ca::ours(&pem),
@@ -134,7 +272,12 @@ fn finish_removal(p: &AdminPaths, tools: &Tools, current: &[u8]) -> Result<(), S
         Err(_) => None,
     };
     match left {
-        Some(old) if Some(&old) != ca::ours(current).as_ref() => return remove(p, tools),
+        Some(old) if Some(&old) != current => {
+            if current.is_some_and(ca::well_encoded) {
+                tools.store(&p.ca)?;
+            }
+            return remove(p, tools);
+        }
         Some(_) => {}
         None => not_ours(&file),
     }
@@ -144,7 +287,7 @@ fn finish_removal(p: &AdminPaths, tools: &Tools, current: &[u8]) -> Result<(), S
 /// Has p11-kit forget the CA in [`old_ca`]; the file goes only once that is done.
 fn remove(p: &AdminPaths, tools: &Tools) -> Result<(), Stop> {
     let file = old_ca(p);
-    tools.untrust(&file)?;
+    tools.untrust(&file, NOT_REMOVED)?;
     fs::remove_file(&file).map_err(|e| failed("cannot remove the file", &e, &file))
 }
 
@@ -241,10 +384,7 @@ impl Tools {
     /// already stays so throughout (p11-kit takes it a second time without a second copy).
     fn trust(&self, lock: &Lock, p: &AdminPaths, pem: &str) -> Result<(), Stop> {
         match self {
-            Tools::P11 { trust, update, .. } => {
-                must(command(trust).args(["anchor", "--store"]).arg(&p.ca))?;
-                must(&mut command(update))
-            }
+            Tools::P11 { .. } => self.store(&p.ca),
             Tools::Debian { update, .. } => {
                 let install = &p.ca_install;
                 fs::DirBuilder::new()
@@ -253,19 +393,33 @@ impl Tools {
                     .create(install.parent().unwrap_or(Path::new("/")))
                     .and_then(|()| write_atomic(lock, install, pem.as_bytes(), 0o644, Owner::Root))
                     .map_err(|e| failed("cannot install the CA certificate", &e, install))?;
-                must(command(update).arg("--fresh").stdout(Stdio::null()))
+                must(
+                    command(update).arg("--fresh").stdout(Stdio::null()),
+                    NOT_TRUSTED,
+                )
             }
         }
     }
 
+    /// Has p11-kit trust the certificate in `file`.
+    fn store(&self, file: &Path) -> Result<(), Stop> {
+        self.anchor("--store", file, NOT_TRUSTED)
+    }
+
     /// Has p11-kit no longer trust the certificate in `file`: that one alone, and no error
-    /// when it is not there. (update-ca-certificates has one file, which `trust` replaces.)
-    fn untrust(&self, file: &Path) -> Result<(), Stop> {
+    /// when it is not there. `meaning`: what it means when that fails.
+    fn untrust(&self, file: &Path, meaning: &str) -> Result<(), Stop> {
+        self.anchor("--remove", file, meaning)
+    }
+
+    /// `trust anchor ACTION FILE`, then the bundles made again. Nothing with
+    /// update-ca-certificates, which has one file for the CA, replaced by [`Tools::trust`].
+    fn anchor(&self, action: &str, file: &Path, meaning: &str) -> Result<(), Stop> {
         let Tools::P11 { trust, update, .. } = self else {
             return Ok(());
         };
-        must(command(trust).args(["anchor", "--remove"]).arg(file))?;
-        must(&mut command(update))
+        must(command(trust).args(["anchor", action]).arg(file), meaning)?;
+        must(&mut command(update), meaning)
     }
 }
 
@@ -276,15 +430,14 @@ fn command(program: &Path) -> Command {
     cmd
 }
 
-/// Runs `cmd`; its failure is the helper's, with its exit code.
-fn must(cmd: &mut Command) -> Result<(), Stop> {
+/// Runs `cmd`; its failure is the helper's, with its exit code, and `meaning` says what it
+/// leaves behind.
+fn must(cmd: &mut Command, meaning: &str) -> Result<(), Stop> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     match cmd.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
-            eprintln!(
-                "ai-dlp: {program} failed ({status}); run it again: the system may not trust the CA yet"
-            );
+            eprintln!("ai-dlp: {program} failed ({status}); {meaning}");
             Err(Stop(status_code(status)))
         }
         Err(e) => Err(stop(format!("ai-dlp: cannot run {program}: {e}"))),

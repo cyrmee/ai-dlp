@@ -154,52 +154,8 @@ fn a_ca_whose_files_disagree_is_made_again() {
     assert_eq!(made.stdout(), format!("{DOMAINS_LINE}ca: new\n"));
 }
 
-/// Python: `make(file, ...)` writes a CA for a.test and b.test with the shape of 0.6.0's,
-/// but for what its arguments change.
-const CERT_MAKER: &str = r#"
-import base64
-from cryptography.hazmat.primitives.asymmetric import rsa
-out = Path(sys.argv[1])
-SUBJECT = "ai-dlp local inspection CA (listed AI domains only)"
-def cn(text):
-    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, text)])
-def new_rsa(size=3072, e=65537):
-    return rsa.generate_private_key(public_exponent=e, key_size=size)
-key = new_rsa()
-now = dt.datetime.now(dt.timezone.utc)
-A, B = x509.DNSName("a.test"), x509.DNSName("b.test")
-NC = x509.ObjectIdentifier("2.5.29.30")
-OTHER = x509.ObjectIdentifier("1.2.3.4")
-def nc(permitted, excluded=None):
-    return x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=excluded)
-def ku(sign, crl=True, digital=False):
-    return x509.KeyUsage(digital, False, False, False, False, sign, crl, False, False)
-def raw(oid, hexed):
-    return (x509.UnrecognizedExtension(oid, bytes.fromhex(hexed)), True)
-def ski_of(k):
-    return (x509.SubjectKeyIdentifier.from_public_key(k.public_key()), False)
-def make(file, bc=(x509.BasicConstraints(True, 0), True), usage=(ku(True), True),
-         names=(nc([A, B]), True), ski=0, extra=None, edit=None, twice=False, key=key,
-         signer=None, subject=SUBJECT, issuer=SUBJECT, days=(-1, 3650), hash=hashes.SHA256(),
-         state=False):
-    b = (x509.CertificateBuilder().subject_name(cn(subject)).issuer_name(cn(issuer))
-         .public_key(key.public_key()).serial_number(x509.random_serial_number())
-         .not_valid_before(now + dt.timedelta(days=days[0]))
-         .not_valid_after(now + dt.timedelta(days=days[1])))
-    for ext in (bc, usage, names, ski_of(key) if ski == 0 else ski, extra):
-        if ext:
-            b = b.add_extension(ext[0], critical=ext[1])
-    der = b.sign(signer or key, hash).public_bytes(serialization.Encoding.DER)
-    if edit:
-        assert der.count(edit[0]) == 1
-        der = der.replace(*edit)
-    pem = b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(der) + b"-----END CERTIFICATE-----\n"
-    if state:
-        (out / "mitmproxy-ca-cert.pem").write_bytes(pem)
-        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                serialization.NoEncryption()) + pem
-    (out / file).write_bytes(pem * (2 if twice else 1))
-"#;
+/// Python: `make(file, ...)`, which writes a CA (see the file).
+const CERT_MAKER: &str = include_str!("certs.py");
 
 const BAD_CERTS: &str = r#"
 make("good")
@@ -252,6 +208,12 @@ make("odd-ski-missing", ski=None)
 make("odd-usage", usage=(ku(True, digital=True), True))
 make("odd-usage-no-crl", usage=(ku(True, crl=False), True))
 make("odd-usage-not-critical", usage=(ku(True), False))
+make("odd-der-zero-serial", rebuild=part(1, lambda _: b"\2\1\0"))
+make("odd-der-negative-serial", rebuild=part(1, lambda _: b"\2\1\x85"))
+make("odd-der-long-serial", rebuild=part(1, lambda _: tlv(2, b"\1" * 21)))
+make("odd-der-order", rebuild=part(7, lambda e: tlv(0xa3, join(0x30, split(split(e)[0])[::-1]))))
+make("good-serial", rebuild=part(1, lambda _: b"\2\2\0\x85"))
+make_unreadable()
 "#;
 
 /// Runs [`CERT_MAKER`] and `code`, which write into `dir`.
@@ -298,6 +260,7 @@ fn verify_rejects_like_python() {
                 "odd-usage" | "odd-usage-no-crl" | "odd-usage-not-critical" => {
                     "keyUsage must be critical, keyCertSign and cRLSign alone"
                 }
+                name if name.starts_with("odd-der-") => "it is not encoded as ai-dlp encodes a CA",
                 name => panic!("{name}: no message listed"),
             };
             // An EC key is also signed with ECDSA: its first line.
@@ -316,7 +279,7 @@ fn verify_rejects_like_python() {
         assert_eq!(got.code, i32::from(!good), "{name}: {}", got.stderr());
         counts[usize::from(good)] += 1;
     }
-    assert_eq!(counts, [16, 3, 26]);
+    assert_eq!(counts, [16, 4, 37]);
 
     // No listed domain: nothing can be a CA for that, least of all one with an empty
     // constraint.
@@ -581,6 +544,21 @@ mod renew {
         format!("STORE='{}'\n{TRUST}\n{then}", store.display())
     }
 
+    const BUNDLE: &str = "sysroot/etc/ca-certificates/extracted/tls-ca-bundle.pem";
+
+    /// `update-ca-trust`: writes the bundle from the fake store, then runs `then`.
+    fn update(sandbox: &Sandbox, then: &str) {
+        let store = sandbox.path("fakes/store").display().to_string();
+        let bundle = sandbox.path(BUNDLE);
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        let bundle = bundle.display();
+        tool(
+            sandbox,
+            "update-ca-trust",
+            &format!("cat '{store}'/* > '{bundle}'\n{then}"),
+        );
+    }
+
     /// The certificates the fake p11-kit trusts.
     fn trusted(sandbox: &Sandbox) -> Vec<Vec<u8>> {
         let store = sandbox.path("fakes/store");
@@ -598,9 +576,17 @@ mod renew {
         tool(&sandbox, "runuser", RUNUSER);
         if p11 {
             tool(&sandbox, "trust", &trust_script(&sandbox, ""));
-            tool(&sandbox, "update-ca-trust", "");
+            update(&sandbox, "");
         } else {
-            tool(&sandbox, "update-ca-certificates", "echo noise");
+            let ca = sandbox.path("sysroot/usr/local/share/ca-certificates/ai-dlp.crt");
+            let bundle = sandbox.path("sysroot/etc/ssl/certs/ca-certificates.crt");
+            std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+            let script = format!(
+                "echo noise; cat '{}' > '{}'",
+                ca.display(),
+                bundle.display()
+            );
+            tool(&sandbox, "update-ca-certificates", &script);
         }
         sandbox
     }
@@ -715,20 +701,20 @@ mod renew {
                 "runuser" => tool(&sandbox, "runuser", &format!("{RUNUSER}; {KILL}")),
                 "store" => trust(&format!("[[ $2 != --store ]] || {KILL}")),
                 "remove" => trust(&format!("[[ $2 != --remove ]] || {KILL}")),
-                update => {
+                nth => {
                     let count = sandbox.path("fakes/updates").display().to_string();
                     let script = format!(
                         "echo >> '{count}'; [[ $(wc -l < '{count}') != {} ]] || {KILL}",
-                        &update[7..]
+                        &nth[7..]
                     );
-                    tool(&sandbox, "update-ca-trust", &script);
+                    update(&sandbox, &script);
                 }
             }
             let killed = common::run(sandbox.ai_dlp(&["admin", "renew-ca"]), None);
             assert_eq!(killed.code, -1, "{at}: {}", killed.stderr());
             tool(&sandbox, "runuser", RUNUSER);
             trust("");
-            tool(&sandbox, "update-ca-trust", "");
+            update(&sandbox, "");
             let ran = renew(&sandbox);
             assert_eq!(ran.code, 0, "{at}: {}", ran.stderr());
             let current = read(&sandbox.path("etc/ca.pem"));
@@ -833,6 +819,146 @@ mod renew {
         assert_eq!(trusted(&sandbox).len(), 2);
         tool(&sandbox, "trust", &script);
         assert_eq!(renew(&sandbox).code, 0);
+        assert!(trusted(&sandbox) == [read(&sandbox.path("etc/ca.pem"))]);
+    }
+
+    /// A run was killed after it replaced ca.pem and before it stored the new CA, and the old
+    /// one cannot be removed: the CA in use is stored all the same.
+    #[test]
+    fn the_current_ca_is_stored_before_a_leftover_is_removed() {
+        let sandbox = renewal("renew-stuck", true);
+        ok(&sandbox, "new");
+        let current = read(&sandbox.path("etc/ca.pem"));
+        let (list, old) = (
+            sandbox.path("etc/domains.txt"),
+            sandbox.path("etc/.ca.pem.old"),
+        );
+        assert_eq!(
+            rust(&sandbox, &[&list, &sandbox.path("other"), &old]).code,
+            0
+        );
+        let store = sandbox.path("fakes/store");
+        std::fs::remove_dir_all(&store).unwrap();
+        let script = trust_script(&sandbox, "");
+        std::fs::copy(&old, store.join("old")).unwrap();
+        tool(
+            &sandbox,
+            "trust",
+            &format!("[[ $2 != --remove ]] || exit 4\n{script}"),
+        );
+        let ran = renew(&sandbox);
+        assert_eq!(ran.code, 4);
+        assert!(trusted(&sandbox).contains(&current));
+        assert!(
+            ran.stderr().ends_with(
+                "; the CA in use is trusted, but the system still trusts the old one too: the \
+                 next renewal tries again\n"
+            ),
+            "{}",
+            ran.stderr()
+        );
+    }
+
+    /// `openssl`, which reads the bundle ($4) if `test` holds.
+    fn openssl(sandbox: &Sandbox, test: &str) {
+        tool(sandbox, "openssl", test);
+    }
+
+    /// The bundle does not load, or does not have the new CA, once that is stored: all is as
+    /// it was before the run.
+    #[test]
+    fn a_new_ca_that_breaks_the_bundle_is_taken_out_again() {
+        for (what, p11) in [("breaks", true), ("missing", true), ("breaks", false)] {
+            let sandbox = renewal("renew-bundle", p11);
+            ok(&sandbox, "new");
+            let bundle = sandbox.path(match p11 {
+                true => BUNDLE,
+                false => "sysroot/etc/ssl/certs/ca-certificates.crt",
+            });
+            let (old, before) = (read(&sandbox.path("etc/ca.pem")), read(&bundle));
+            let line = String::from_utf8_lossy(&old)
+                .lines()
+                .nth(3)
+                .unwrap()
+                .to_string();
+            if what == "breaks" {
+                // It reads a bundle that is the old CA and nothing else.
+                let test =
+                    format!("[[ $(grep -c BEGIN \"$4\") == 1 ]] && grep -qF '{line}' \"$4\"");
+                openssl(&sandbox, &test);
+            } else {
+                tool(&sandbox, "update-ca-trust", "");
+            }
+            std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
+            let ran = renew(&sandbox);
+            assert_eq!(ran.code, 1, "{what}: {}", ran.stderr());
+            let err = ran.stderr();
+            assert!(
+                err.contains("everything is as it was before"),
+                "{what}: {err}"
+            );
+            assert!(read(&sandbox.path("etc/ca.pem")) == old, "{what}");
+            assert!(read(&bundle) == before, "{what}");
+            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+            if p11 {
+                assert!(trusted(&sandbox) == [old], "{what}");
+            } else {
+                let installed = "sysroot/usr/local/share/ca-certificates/ai-dlp.crt";
+                assert!(read(&sandbox.path(installed)) == old);
+            }
+        }
+    }
+
+    /// The first CA of a machine, taken out again: no ca.pem is left.
+    #[test]
+    fn a_first_ca_that_breaks_the_bundle_leaves_nothing() {
+        let sandbox = renewal("renew-bundle-first", true);
+        let public = sandbox.path("public.pem");
+        let list = sandbox.path("etc/domains.txt");
+        assert_eq!(
+            rust(&sandbox, &[&list, &sandbox.path("public"), &public]).code,
+            0
+        );
+        std::fs::copy(&public, sandbox.path("fakes/store/public")).unwrap();
+        std::fs::copy(&public, sandbox.path(BUNDLE)).unwrap();
+        openssl(&sandbox, "[[ $(grep -c BEGIN \"$4\") == 1 ]]");
+        let ran = renew(&sandbox);
+        assert_eq!(ran.code, 1);
+        assert_eq!(names(&sandbox.etc()), ["domains.txt", "policy"]);
+        assert!(trusted(&sandbox) == [read(&public)]);
+    }
+
+    /// A bundle nothing could read before the run is not this run's doing: it says so, and
+    /// leaves the CA the proxy signs with as the one that is trusted.
+    #[test]
+    fn a_bundle_that_was_broken_before_is_reported() {
+        let sandbox = renewal("renew-bundle-broken", true);
+        ok(&sandbox, "new");
+        openssl(&sandbox, "exit 1");
+        std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
+        let ran = renew(&sandbox);
+        assert_eq!(ran.code, 1);
+        assert!(
+            ran.stderr().contains("already so before this run"),
+            "{}",
+            ran.stderr()
+        );
+        let ca = read(&sandbox.path("etc/ca.pem"));
+        assert!(ca == read(&sandbox.path("state").join(CERT)));
+        assert!(trusted(&sandbox) == [ca]);
+    }
+
+    /// The old CA is what broke the bundle (0.6.0 took such a one): the renewal repairs it.
+    #[test]
+    fn an_old_ca_that_broke_the_bundle_is_replaced() {
+        let sandbox = renewal("renew-bundle-repair", true);
+        ok(&sandbox, "new");
+        let old = String::from_utf8(read(&sandbox.path("etc/ca.pem"))).unwrap();
+        let line = old.lines().nth(3).unwrap();
+        openssl(&sandbox, &format!("! grep -qF '{line}' \"$4\""));
+        std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
+        let ran = renew(&sandbox);
+        assert_eq!((ran.code, ran.stderr()), (0, String::new()));
         assert!(trusted(&sandbox) == [read(&sandbox.path("etc/ca.pem"))]);
     }
 
