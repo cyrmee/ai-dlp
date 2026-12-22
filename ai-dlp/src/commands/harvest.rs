@@ -23,6 +23,10 @@ const HEADER: &str =
 const SERVICE: &str = "ai-dlp-harvest.service";
 const JOURNAL: &str = "ai-dlp-harvest";
 
+/// How many of its last lines are read: one run prints up to five, and systemd its own (0.6.0
+/// read 4 or 6).
+const JOURNAL_LINES: &str = "10";
+
 /// `ai-dlp harvest-values`'s flag for the root helper: exit [`NO_LIST`] when there is no
 /// list, rather than scan the home folder's two files alone; 1 when it cannot be read; and
 /// end the values, in the order they were found, with the scan's result
@@ -171,7 +175,7 @@ fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
         [
             b"removed ",
             shown,
-            b" (its values are dropped at the next scan)",
+            b" (its values are dropped at the next complete scan)",
         ]
         .concat(),
     );
@@ -219,7 +223,7 @@ fn scan_now() -> i32 {
     if started.is_err() {
         elevate::exit_code(started);
     }
-    let (lines, code) = journal(&["-o", "cat", "--no-pager", "-n", "4"], true);
+    let (lines, code) = journal(&["-o", "cat", "--no-pager", "-n", JOURNAL_LINES], true);
     let mut out = Out::stdout();
     lines.iter().for_each(|line| out.line(line));
     out.exit_code(code)
@@ -249,13 +253,19 @@ fn show_folders(conf: &Path) -> i32 {
     let folders = std::str::from_utf8(&text).ok();
     let folders = folders.and_then(|text| harvest::listed_folders(text).ok());
     for folder in folders.unwrap_or_default() {
-        if let Err(e) = std::fs::read_dir(&folder) {
-            let why = py::os_error(&e, &folder);
+        let why = match std::fs::read_dir(&folder) {
+            Err(e) => Some(py::os_error(&e, &folder)),
+            Ok(mut entries) => entries.next().is_none().then(|| {
+                let shown = py::repr(crate::admin::py_arg(folder.as_os_str()));
+                format!("it is empty (a disk that is not mounted?): {shown}")
+            }),
+        };
+        if let Some(why) = why {
             eprintln!("ai-dlp: cannot scan a folder, so no value is taken off the list: {why}");
         }
     }
     out.line("Last result:");
-    let (lines, code) = journal(&["-o", "short", "--no-pager", "-n", "6"], false);
+    let (lines, code) = journal(&["-o", "short", "--no-pager", "-n", JOURNAL_LINES], false);
     for line in &lines {
         out.line([b"  ", &line[..]].concat());
     }
@@ -342,10 +352,18 @@ pub fn harvest_values(args: &[OsString]) -> i32 {
         text.push(b'\n');
     }
     if need {
-        text.extend(harvest::result_line(&found.gaps));
+        text.extend(harvest::result_line(&found.gaps, found.folders).as_bytes());
     }
     let mut out = Out::stdout();
     out.write(text);
+    // The paths are for the user who runs this by hand; the root helper's child names none.
+    if !need {
+        for (gap, path) in &found.places {
+            let shown = py::repr(crate::admin::py_arg(path.as_os_str()));
+            let why = harvest::gap_words(&std::collections::BTreeSet::from([*gap]));
+            eprintln!("harvest: {why}: {shown}");
+        }
+    }
     if !need && !found.gaps.is_empty() {
         let why = harvest::gap_words(&found.gaps);
         eprintln!("harvest: the scan is not complete ({why})");

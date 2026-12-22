@@ -382,11 +382,14 @@ fn same_harvest_values(sandbox: &Sandbox, conf: &Path) -> Ran {
     let mut cmd = sandbox.ai_dlp(&["harvest-values"]);
     cmd.arg(conf);
     let mut ours = common::run(cmd, None);
-    // The one line 0.6.0 never prints.
+    // 0.6.0 prints the count alone: what comes before it is what the scan missed.
     let err = ours.stderr();
-    if err.starts_with(NOT_COMPLETE) {
-        ours.stderr = err.split_once('\n').expect("a line").1.into();
-    }
+    let count = err.lines().last().unwrap_or_default();
+    ours.stderr = if err.contains(NOT_COMPLETE) {
+        format!("{count}\n").into()
+    } else {
+        err.into()
+    };
     assert_eq!(ours.stderr(), theirs.stderr());
     assert_eq!(ours.code, theirs.code);
     assert_eq!(line_digests(&ours.stdout), line_digests(&theirs.stdout));
@@ -518,7 +521,11 @@ fn fifos_and_sockets_are_passed_over() {
     let want = match is_root() {
         true => "harvest: 2 value(s) from 2 file(s)\n".to_string(),
         false => {
-            format!("{NOT_COMPLETE}a file cannot be read)\nharvest: 1 value(s) from 1 file(s)\n")
+            format!(
+                "harvest: a file cannot be read: '{}'\n\
+                 {NOT_COMPLETE}a file cannot be read)\nharvest: 1 value(s) from 1 file(s)\n",
+                locked.display()
+            )
         }
     };
     assert_eq!(got.stderr(), want);
@@ -955,7 +962,7 @@ fn listed(sandbox: &Sandbox) -> Vec<String> {
 }
 
 /// What a scan that came to its end prints last, as a line of a fake child's script.
-const DONE: &str = "\nprintf '\\0harvest done:\\n'";
+const DONE: &str = "\nprintf '\\0harvest done: 1 1\\n'";
 
 /// The owner controls what the child prints and how it ends: nothing of it is shown, an
 /// unusable answer changes nothing, and memory stays bounded.
@@ -996,11 +1003,11 @@ fn a_hostile_child_gives_nothing_away() {
     same("exec >&-; exit 0", 1, cut);
     same(&format!("echo '{value}'"), 1, cut);
     same(
-        &format!("printf '\\0harvest done:\\n'; echo '{value}'"),
+        &format!("printf '\\0harvest done: 1 1\\n'; echo '{value}'"),
         1,
         cut,
     );
-    same("printf '\\0harvest done:q\\n'", 1, cut);
+    same("printf '\\0harvest done:q 1 1\\n'", 1, cut);
     // Too much of it, once or for ever, on either stream.
     let much = "gave more than 64 MiB; the list is unchanged";
     same("/usr/bin/head -c 67108865 /dev/zero", 1, much);
@@ -1083,7 +1090,7 @@ fn the_lock_is_taken_after_the_scan() {
     let sandbox = admin_sandbox(
         "harvest-lock",
         "/usr/bin/flock -n LOCK /usr/bin/true || exit 9\n\
-         echo during-1 >> LIST; echo found-1; printf '\\0harvest done:d\\n'",
+         echo during-1 >> LIST; echo found-1; printf '\\0harvest done:d 1 1\\n'",
     );
     let lock = sandbox.path("sysroot/run/ai-dlp-admin.lock");
     let list = harvested(&sandbox);
@@ -1331,6 +1338,138 @@ fn a_flood_of_values_pushes_none_off_the_list() {
         listed(&sandbox).contains(&secret),
         "the secret was pushed off"
     );
+    let said = sandbox.run(&["doctor", "--no-live"]).stdout();
+    let line = "  WARN  the harvested list is full: ";
+    assert!(said.contains(line), "{said}");
+}
+
+/// Values made to nest around two real tokens with a long shared beginning (the reviewer's
+/// case: two tokens of one issuer) do not push them off either.
+#[cfg(feature = "test-harness")]
+#[test]
+fn values_made_around_a_token_do_not_push_it_off() {
+    let mut random = Random::fresh();
+    let sandbox = admin_sandbox("harvest-nest", AS_OWNER);
+    let shared: String = (0..12).map(|_| random.secret()).collect();
+    let tokens = [0, 1].map(|_| [shared.as_str(), &random.secret()].concat());
+    let file = tokens.iter().map(|t| ["token=", t, "\n"].concat());
+    sandbox.write("home/z/.env", file.collect::<String>());
+    std::fs::create_dir_all(sandbox.path("home/a/x")).unwrap();
+    sandbox.write(OWNER_CONF, "~/a\n~/z\n");
+    assert_eq!(admin_harvest(&sandbox).code, 0);
+    assert_eq!(listed(&sandbox).len(), 2);
+    let crafted = (4..shared.len()).flat_map(|n| {
+        let start = &shared[..n];
+        [
+            ["pwd=", start, "\n"].concat(),
+            ["pwd=", start, "!1\n"].concat(),
+        ]
+    });
+    sandbox.write("home/a/x.env", crafted.collect::<String>());
+    for _ in 0..2 {
+        let got = admin_harvest(&sandbox);
+        assert_eq!(got.code, 0, "{}", got.stderr());
+        let list = listed(&sandbox);
+        for token in &tokens {
+            assert!(
+                list.contains(&digest(token.as_bytes())),
+                "a token was pushed off"
+            );
+        }
+        let full = "harvest: the list is full: new values were left out\n";
+        assert!(got.stderr().ends_with(full), "{}", got.stderr());
+    }
+}
+
+/// A disk that is not mounted: its folder is there and empty, or holds something else. The
+/// values from it stay, and the doctor says so, until it is back or no longer listed.
+#[cfg(feature = "test-harness")]
+#[test]
+fn an_unmounted_folder_takes_nothing_off() {
+    let mut random = Random::fresh();
+    let sandbox = admin_sandbox("harvest-mount", AS_OWNER);
+    sandbox.write("home/p/.env", env_line(&mut random));
+    let disk = env_line(&mut random);
+    let empty = "a listed folder is empty";
+    let gave = "a listed folder that gave values gives none now";
+    let doctor = |sandbox: &Sandbox| sandbox.run(&["doctor", "--no-live"]).stdout();
+    let status = sandbox.path("etc/harvest-status");
+    for (rest, reason) in [("", empty), ("notes.txt", gave)] {
+        sandbox.write("home/disk/.env", &disk);
+        sandbox.write(OWNER_CONF, "~/p\n~/disk\n");
+        let got = admin_harvest(&sandbox);
+        assert!(!got.stderr().contains("not complete"), "{}", got.stderr());
+        assert_eq!(listed(&sandbox).len(), 2);
+        assert!(!doctor(&sandbox).contains("the last harvest"));
+        assert_eq!(mode(&status), 0o644);
+        std::fs::remove_file(sandbox.path("home/disk/.env")).unwrap();
+        if !rest.is_empty() {
+            sandbox.write(&format!("home/disk/{rest}"), "");
+        }
+        for _ in 0..2 {
+            let got = admin_harvest(&sandbox);
+            assert_eq!(got.code, 0);
+            let warning = format!("{NOT_COMPLETE}{reason}): no value was taken off the list\n");
+            assert!(got.stderr().ends_with(&warning), "{}", got.stderr());
+            assert_eq!(listed(&sandbox).len(), 2, "{reason}");
+            let said = doctor(&sandbox);
+            let line = format!("  WARN  the last harvest was not complete ({reason})");
+            assert!(said.contains(&line), "{said}");
+        }
+        // Back again; then no longer listed.
+        let _ = std::fs::remove_file(sandbox.path("home/disk/notes.txt"));
+        sandbox.write("home/disk/.env", &disk);
+        assert!(!admin_harvest(&sandbox).stderr().contains("not complete"));
+        std::fs::remove_file(sandbox.path("home/disk/.env")).unwrap();
+        sandbox.write(OWNER_CONF, "~/p\n");
+        assert!(!admin_harvest(&sandbox).stderr().contains("not complete"));
+        assert_eq!(listed(&sandbox).len(), 1);
+    }
+    // The status holds no path and no value.
+    let text = std::fs::read_to_string(&status).unwrap();
+    assert!(text.len() < 40 && !text.contains('/'), "{text:?}");
+}
+
+/// Run by hand, the scan names what it could not look at; as the root helper's child, never.
+#[cfg(feature = "test-harness")]
+#[test]
+fn harvest_values_names_what_it_missed() {
+    let sandbox = Sandbox::new("harvest-names");
+    let mut random = Random::fresh();
+    sandbox.write("home/p/below/x.txt", "");
+    std::fs::create_dir(sandbox.path("home/bare")).unwrap();
+    sandbox.write("home/p/big.env", vec![b'#'; (256 << 10) + 1]);
+    let many: String = (0..1001).map(|_| env_line(&mut random)).collect();
+    sandbox.write("home/p/many.env", many);
+    let conf = sandbox.write("conf", "~/p\n~/gone\n~/bare\n");
+    let shut = sandbox.path("home/p/below");
+    let run = |flag: &[&str]| {
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut cmd = sandbox.ai_dlp(&["harvest-values"]);
+        cmd.args(flag).arg(&conf);
+        let got = common::run(cmd, None);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        got.stderr()
+    };
+    let err = run(&[]);
+    for (rel, why) in [
+        ("p/below", "a folder is missing or cannot be read"),
+        ("gone", "a folder is missing or cannot be read"),
+        ("bare", "a listed folder is empty"),
+        ("p/big.env", "a settings file is over 256 KiB"),
+        ("p/many.env", "a file has over"),
+    ] {
+        if rel == "p/below" && is_root() {
+            continue;
+        }
+        let path = sandbox.path(&format!("home/{rel}")).display().to_string();
+        assert!(
+            err.lines()
+                .any(|l| l.contains(why) && l.ends_with(&format!(": '{path}'"))),
+            "{rel}: {err}"
+        );
+    }
+    assert!(!run(&["--need-list"]).contains('/'));
 }
 
 /// Random values of `len` characters, together over what the list may hold.
@@ -1514,7 +1653,7 @@ impl User {
             );
             both.push((ran, file, calls));
         }
-        let (mut ours, theirs) = (both.pop().unwrap(), both.pop().unwrap());
+        let (mut ours, mut theirs) = (both.pop().unwrap(), both.pop().unwrap());
         // What 0.6.0 does not say: a listed folder that is not there.
         let told = "ai-dlp: cannot scan a folder, so no value is taken off the list: ";
         let err = ours.0.stderr();
@@ -1522,7 +1661,10 @@ impl User {
             .split_inclusive('\n')
             .filter(|line| !line.starts_with(told));
         ours.0.stderr = err.collect::<String>().into_bytes();
-        assert_eq!(ours.0.stdout(), theirs.0.stdout(), "{case}");
+        // The rest of 0.6.0's words, and of its journal's lines, are kept.
+        let said = theirs.0.stdout();
+        let said = said.replace("at the next scan)", "at the next complete scan)");
+        assert_eq!(ours.0.stdout(), said, "{case}");
         assert_eq!(ours.0.stderr(), theirs.0.stderr(), "{case}");
         assert_eq!(ours.0.code, theirs.0.code, "{case}");
         assert_eq!(
@@ -1530,6 +1672,10 @@ impl User {
             String::from_utf8_lossy(&theirs.1),
             "{case}: harvest.conf"
         );
+        for call in &mut theirs.2.1 {
+            // 0.6.0 reads 4 or 6 lines, fewer than one scan can print.
+            *call.last_mut().unwrap() = "10".into();
+        }
         assert_eq!(ours.2, theirs.2, "{case}: the programs run");
         (ours.0, ours.1)
     }

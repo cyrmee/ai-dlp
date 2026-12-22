@@ -21,7 +21,7 @@ const _: () = assert!(LISTED_MAX_WEIGHT < MATCHER_MAX_WEIGHT);
 /// secrets.txt and the learned values have the rest.
 pub const HARVESTED_MAX_WEIGHT: usize = LISTED_MAX_WEIGHT / 4 * 3;
 
-/// The deepest a harvested value's branch may nest ([`too_deep`]): half of what the engine
+/// The deepest a harvested value's branch may nest ([`Nesting`]): half of what the engine
 /// takes.
 const HARVESTED_MAX_NESTING: usize = MAX_NESTING / 2;
 
@@ -31,85 +31,183 @@ pub fn weight(value: &[u8]) -> usize {
     bytes * MATCHER_WEIGHT_PER_BYTE
 }
 
-/// Which of `values` (texts) have a form whose branch of the prefix tree nests deeper than
-/// a harvested value may: values that are each other's beginnings, or part from one another
-/// at place after place.
-pub fn too_deep(values: &[Vec<u8>]) -> Vec<bool> {
-    too_deep_at(values, HARVESTED_MAX_NESTING)
+/// The prefix tree of a list as it grows, and how deep the matcher's pattern nests along each
+/// branch (`Trie::build` in present.rs): a group where values part, and one where a value
+/// ends and others go on. Values that are each other's beginnings, or part from one another
+/// at place after place, nest deep.
+///
+/// A value is refused rather than let any branch pass the limit, its own or another's: so
+/// what is in the tree is never the worse for what comes later.
+pub struct Nesting {
+    limit: usize,
+    nodes: Vec<Node>,
+    /// The forms the nodes' texts are parts of.
+    forms: Vec<Vec<u8>>,
 }
 
-/// A node of the prefix tree where words end or part.
+/// A place where forms end or part. Its text, from its parent's end on, is
+/// `forms[form][parent's end..end]`.
 struct Node {
-    parent: usize,
-    depth: usize,
+    form: usize,
+    end: usize,
     ends: bool,
-    children: usize,
+    /// By the first byte of their text.
+    children: BTreeMap<u8, usize>,
+    /// The most groups on the way from a child to the end of a branch.
+    below: usize,
 }
 
-fn too_deep_at(values: &[Vec<u8>], limit: usize) -> Vec<bool> {
-    // form -> the values it is a form of (two values can share one).
-    let mut words: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
-    for (n, value) in values.iter().enumerate() {
-        for form in encodings(value) {
-            words.entry(form).or_default().push(n);
+impl Node {
+    /// The groups the pattern opens here.
+    fn groups(&self) -> usize {
+        usize::from(self.children.len() > 1) + usize::from(self.ends && !self.children.is_empty())
+    }
+
+    /// The most groups from here to the end of a branch.
+    fn height(&self) -> usize {
+        self.groups() + self.below
+    }
+}
+
+/// Where a form leaves the tree.
+struct Place {
+    /// The nodes passed, the root first; the form shares their whole text.
+    path: Vec<usize>,
+    /// The groups at the nodes of `path` but the last.
+    above: usize,
+    /// How much of the form the tree has, and the child it leaves in the middle of.
+    shared: usize,
+    inside: Option<usize>,
+}
+
+impl Default for Nesting {
+    fn default() -> Nesting {
+        Nesting::with_limit(HARVESTED_MAX_NESTING)
+    }
+}
+
+impl Nesting {
+    fn with_limit(limit: usize) -> Nesting {
+        let root = Node {
+            form: 0,
+            end: 0,
+            ends: false,
+            children: BTreeMap::new(),
+            below: 0,
+        };
+        Nesting {
+            limit,
+            nodes: vec![root],
+            forms: vec![Vec::new()],
         }
     }
-    let mut nodes = vec![Node {
-        parent: 0,
-        depth: 0,
-        ends: false,
-        children: 0,
-    }];
-    let mut path = vec![0];
-    let mut leaves = Vec::with_capacity(words.len());
-    let mut before: &[u8] = b"";
-    for word in words.keys() {
-        let shared = before.iter().zip(word).take_while(|(a, b)| a == b).count();
-        let mut last = None;
-        while path.last().is_some_and(|&n| nodes[n].depth > shared) {
-            last = path.pop();
-        }
-        let mut top = *path.last().expect("the root stays");
-        if let (Some(last), true) = (last, nodes[top].depth < shared) {
-            // They part inside a run of characters: a node there, above the last one.
-            nodes.push(Node {
-                parent: top,
-                depth: shared,
-                ends: false,
-                children: 1,
-            });
-            top = nodes.len() - 1;
-            nodes[last].parent = top;
-            path.push(top);
-        }
-        nodes[top].children += 1;
-        nodes.push(Node {
-            parent: top,
-            depth: word.len(),
-            ends: true,
-            children: 0,
-        });
-        leaves.push(nodes.len() - 1);
-        path.push(nodes.len() - 1);
-        before = word;
+
+    /// Adds `value` (a text) in all its forms, unless a branch would then nest too deep;
+    /// whether it did. For values of a list that may be within the limit as a whole: it then
+    /// takes them all, in any order. (Of a value it refuses, some forms may stay counted.)
+    pub fn takes(&mut self, value: &[u8]) -> bool {
+        encodings(value)
+            .into_iter()
+            .all(|form| self.takes_form(form, self.limit))
     }
-    // The groups the pattern opens on the way to each node: one where words part, one where
-    // a word ends and others go on (`Trie::build`). A parent is always less deep.
-    let mut order: Vec<usize> = (1..nodes.len()).collect();
-    order.sort_unstable_by_key(|&n| nodes[n].depth);
-    let groups = |n: &Node| usize::from(n.children > 1) + usize::from(n.ends && n.children > 0);
-    let mut nesting = vec![0; nodes.len()];
-    nesting[0] = groups(&nodes[0]);
-    for n in order {
-        nesting[n] = nesting[nodes[n].parent] + groups(&nodes[n]);
+
+    /// [`Nesting::takes`] for any other value: one it refuses leaves nothing in the tree. A
+    /// form adds one group to a branch at most, so all fit when each fits with that much to
+    /// spare for the others; a value a few groups from the limit is refused though it may fit.
+    pub fn takes_new(&mut self, value: &[u8]) -> bool {
+        let forms = encodings(value);
+        let limit = self.limit.saturating_sub(forms.len() - 1);
+        let fit = forms
+            .iter()
+            .all(|form| self.depth_with(form, &self.place(form)) <= limit);
+        fit && forms
+            .into_iter()
+            .all(|form| self.takes_form(form, self.limit))
     }
-    let mut deep = vec![false; values.len()];
-    for (owners, leaf) in words.values().zip(leaves) {
-        if nesting[leaf] > limit {
-            owners.iter().for_each(|&n| deep[n] = true);
+
+    fn place(&self, form: &[u8]) -> Place {
+        let mut place = Place {
+            path: vec![0],
+            above: 0,
+            shared: 0,
+            inside: None,
+        };
+        let mut at = 0;
+        while let Some(&child) = form
+            .get(place.shared)
+            .and_then(|b| self.nodes[at].children.get(b))
+        {
+            let node = &self.nodes[child];
+            let text = &self.forms[node.form][place.shared..node.end];
+            let rest = &form[place.shared..];
+            let same = text.iter().zip(rest).take_while(|(a, b)| a == b).count();
+            place.shared += same;
+            if same < text.len() {
+                place.inside = Some(child);
+                break;
+            }
+            place.above += self.nodes[at].groups();
+            place.path.push(child);
+            at = child;
         }
+        place
     }
-    deep
+
+    /// The most groups on a branch through where `form` goes, once it is there.
+    fn depth_with(&self, form: &[u8], place: &Place) -> usize {
+        let node = &self.nodes[*place.path.last().expect("the root")];
+        if let Some(child) = place.inside {
+            // A new node before the child, where the form ends or parts from it.
+            return place.above + node.groups() + 1 + self.nodes[child].height();
+        }
+        let more = if place.shared == form.len() {
+            !node.ends && !node.children.is_empty()
+        } else {
+            node.children.len() == 1 || (node.ends && node.children.is_empty())
+        };
+        place.above + usize::from(more) + node.height()
+    }
+
+    fn takes_form(&mut self, form: Vec<u8>, limit: usize) -> bool {
+        let mut place = self.place(&form);
+        if self.depth_with(&form, &place) > limit {
+            return false;
+        }
+        let mut at = *place.path.last().expect("the root");
+        let (number, len) = (self.forms.len(), form.len());
+        let node = |end, ends, children, below| Node {
+            form: number,
+            end,
+            ends,
+            children,
+            below,
+        };
+        if let Some(child) = place.inside {
+            let start = self.nodes[at].end;
+            let next = self.forms[self.nodes[child].form][place.shared];
+            let below = self.nodes[child].height();
+            let split = node(place.shared, false, BTreeMap::from([(next, child)]), below);
+            self.nodes.push(split);
+            let split = self.nodes.len() - 1;
+            self.nodes[at].children.insert(form[start], split);
+            place.path.push(split);
+            at = split;
+        }
+        if place.shared == len {
+            self.nodes[at].ends = true;
+        } else {
+            self.nodes.push(node(len, true, BTreeMap::new(), 0));
+            let leaf = self.nodes.len() - 1;
+            self.nodes[at].children.insert(form[place.shared], leaf);
+        }
+        self.forms.push(form);
+        for pair in place.path.windows(2).rev() {
+            let height = self.nodes[pair[1]].height();
+            let above = &mut self.nodes[pair[0]];
+            above.below = above.below.max(height);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -117,51 +215,77 @@ mod tests {
     use super::*;
     use crate::present::{pattern, Mode};
 
-    /// The nesting computed here is the pattern's own: a list is within `n` levels just when
-    /// the pattern's parentheses are.
+    /// How deep the groups of the matcher's own pattern of `values` nest, without the one
+    /// around the values. (The marker's go one deeper.)
+    fn patterns_nesting(values: &[Vec<u8>]) -> usize {
+        let forms: Vec<Vec<u8>> = values.iter().flat_map(|v| encodings(v)).collect();
+        let labels = Default::default();
+        let text = pattern(&[], &[], &forms, Mode::Bytes, false, false, &labels).unwrap();
+        let (mut depth, mut deepest, mut escaped) = (0usize, 0usize, false);
+        for c in text {
+            match char::from_u32(c).unwrap() {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '(' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        deepest - 1
+    }
+
+    /// What is taken is within the limit by the pattern's own parentheses; what is refused
+    /// would pass it (or, for a new value, come within its forms of it); and a list within
+    /// the limit is taken whole, in any order.
     #[test]
     fn nesting_is_the_patterns() {
-        let lists: Vec<Vec<Vec<u8>>> = vec![
-            (1..=60).map(|n| b"a".repeat(n)).collect(),
-            (1..=60)
-                .map(|n| [&b"a".repeat(n)[..], b"!"].concat())
-                .collect(),
-            (1..=40)
-                .flat_map(|n| [b"ab".repeat(n), [&b"ab".repeat(n)[..], b"x"].concat()])
-                .collect(),
-            vec![b"one".to_vec(), b"two".to_vec()],
-            vec![b"one".to_vec()],
-        ];
-        for values in lists {
-            let forms: Vec<Vec<u8>> = values.iter().flat_map(|v| encodings(v)).collect();
-            let text = pattern(
-                &[],
-                &[],
-                &forms,
-                Mode::Bytes,
-                false,
-                false,
-                &Default::default(),
-            )
-            .unwrap();
-            let (mut depth, mut deepest, mut escaped) = (0usize, 0usize, false);
-            for c in text {
-                match char::from_u32(c).unwrap() {
-                    _ if escaped => escaped = false,
-                    '\\' => escaped = true,
-                    '(' => {
-                        depth += 1;
-                        deepest = deepest.max(depth);
-                    }
-                    ')' => depth -= 1,
-                    _ => {}
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) % n as u64) as usize
+        };
+        let (mut refused, mut whole) = (0, 0);
+        for round in 0..400 {
+            let limit = 4 + below(12);
+            let values: Vec<Vec<u8>> = (0..below(40))
+                .map(|_| (0..1 + below(14)).map(|_| b"aab\"\\%"[below(6)]).collect())
+                .collect();
+            let mut nesting = Nesting::with_limit(limit);
+            let mut taken: Vec<Vec<u8>> = Vec::new();
+            for value in &values {
+                let with = [&taken[..], std::slice::from_ref(value)].concat();
+                let depth = patterns_nesting(&with);
+                let size = (nesting.nodes.len(), nesting.forms.len());
+                if nesting.takes_new(value) {
+                    assert!(depth <= limit.max(2), "round {round}: took one too many");
+                    taken = with;
+                } else {
+                    let forms = encodings(value).len();
+                    assert!(
+                        depth + forms > limit,
+                        "round {round}: refused one that fits"
+                    );
+                    let left = (nesting.nodes.len(), nesting.forms.len());
+                    assert_eq!(left, size, "round {round}: a refused value left something");
+                    refused += 1;
                 }
             }
-            // One group around the values; the marker's own go two deep.
-            let ours = (0..)
-                .find(|&n| too_deep_at(&values, n).iter().all(|d| !d))
-                .unwrap();
-            assert_eq!(deepest.max(3), (ours + 1).max(3));
+            let mut nesting = Nesting::with_limit(limit);
+            taken.reverse();
+            assert!(taken.iter().all(|v| nesting.takes(v)), "round {round}");
+            let mut nesting = Nesting::with_limit(limit);
+            let all = values.iter().all(|v| nesting.takes(v));
+            assert_eq!(all, patterns_nesting(&values) <= limit, "round {round}");
+            whole += usize::from(all);
         }
+        assert!(
+            refused > 100 && (50..350).contains(&whole),
+            "{refused} {whole}"
+        );
     }
 }

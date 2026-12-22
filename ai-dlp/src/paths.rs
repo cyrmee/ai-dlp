@@ -57,6 +57,8 @@ pub struct UserPaths {
     /// `<config_dir>/team.conf`: the team policy and report settings (0.6.0 has no variable
     /// for it).
     pub team_conf: PathBuf,
+    /// `<config_dir>/harvest-status`: how the last harvest went (`admin harvest`).
+    pub harvest_status: PathBuf,
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf` (the wrapper's
     /// `HARVEST_CONF`).
     pub harvest_conf: PathBuf,
@@ -100,6 +102,7 @@ impl UserPaths {
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             container_rules: config_dir.join("ai-dlp-containers.nft"),
             team_conf: config_dir.join("team.conf"),
+            harvest_status: config_dir.join("harvest-status"),
             config_dir,
             state_dir,
             log_dir,

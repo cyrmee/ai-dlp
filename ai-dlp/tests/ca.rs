@@ -963,6 +963,24 @@ mod renew {
     }
 
     #[test]
+    fn a_maker_that_prints_without_end_is_stopped() {
+        let sandbox = renewal("renew-flood", true);
+        tool(&sandbox, "runuser", "exec /usr/bin/cat /dev/zero");
+        let started = std::time::Instant::now();
+        let got = renew(&sandbox);
+        assert_eq!(got.code, 1);
+        let err = got.stderr();
+        assert!(
+            err.contains("ai-dlp: making the CA printed too much"),
+            "{} bytes",
+            err.len()
+        );
+        assert!(started.elapsed().as_secs() < 30, "only the time stopped it");
+        assert!(!sandbox.path("etc/ca.pem").exists());
+        assert_eq!(trust_runs(&sandbox), Vec::<String>::new());
+    }
+
+    #[test]
     fn renew_ca_reports_what_fails() {
         let sandbox = renewal("renew-fails", true);
         // No listed domains.
