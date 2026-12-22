@@ -633,3 +633,30 @@ fn deep_gitleaks_toml_is_a_problem_not_a_crash() {
     );
     assert_eq!((got.code, got.stderr().as_str()), (1, ""));
 }
+
+/// When the thread that parses TOML cannot be started (no memory for its stack), the file is
+/// said to be unchecked, not invalid: an admin would look for a mistake that is not there.
+#[test]
+fn gitleaks_toml_that_could_not_be_parsed_is_not_called_invalid() {
+    let sandbox = Sandbox::new("config-no-thread");
+    clean_config(&sandbox);
+    let path = sandbox.write("etc/gitleaks.toml", "[[rules]]\nid = \"a\"\nregex = 'x'\n");
+    let mut cmd = sandbox.ai_dlp(&["check-config"]);
+    common::limit_address_space(&mut cmd, 200 << 20);
+    let got = common::run(cmd, None);
+    let line = got.stdout();
+    assert!(
+        line.starts_with(&format!(
+            "  FAIL  {}: could not be checked (no thread to parse it: ",
+            path.display()
+        )),
+        "{line}{}",
+        got.stderr()
+    );
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(
+        !line.contains("not valid TOML") && !line.contains("built-in"),
+        "{line}"
+    );
+    assert_eq!((got.code, got.stderr().as_str()), (1, ""));
+}

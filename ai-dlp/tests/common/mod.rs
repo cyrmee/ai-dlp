@@ -414,6 +414,23 @@ pub fn run_on_pty(mut cmd: Command, on: OnPty) -> Ran {
     }
 }
 
+/// Gives the program `cmd` starts at most `bytes` of address space (`RLIMIT_AS`).
+pub fn limit_address_space(cmd: &mut Command, bytes: libc::rlim_t) {
+    use std::os::unix::process::CommandExt;
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: bytes,
+    };
+    // SAFETY: the closure runs in the child between fork and exec and calls only setrlimit,
+    // which is async-signal-safe, with a value it owns.
+    unsafe {
+        cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+}
+
 /// The checkout this crate is in.
 pub fn checkout() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

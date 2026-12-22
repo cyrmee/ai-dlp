@@ -32,6 +32,45 @@ const PARSER_DEPTH: usize = 1 + 2 * 79 + 78 + 79 * 79;
 /// allocated.
 const STACK: usize = PARSER_DEPTH * (40 << 10);
 
+/// Why [`loads`] gives no document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// The text is not valid TOML (or is refused, see [`loads`]).
+    Invalid(String),
+    /// The text could not be parsed at all: nothing is known about it.
+    Unchecked(String),
+}
+
+impl LoadError {
+    /// `not valid TOML (<why>)` as 0.6.0 says it, or `could not be checked (<why>)`, with the
+    /// reason cut to 120 characters.
+    pub fn verdict(&self) -> String {
+        let (what, why) = match self {
+            LoadError::Invalid(why) => ("not valid TOML", why),
+            LoadError::Unchecked(why) => ("could not be checked", why),
+        };
+        let why = String::from_utf8_lossy(py::chars(why, 120)).into_owned();
+        format!("{what} ({why})")
+    }
+}
+
+/// The reason alone; one that could not be checked says so.
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Invalid(why) => f.write_str(why),
+            LoadError::Unchecked(why) => write!(f, "could not be checked ({why})"),
+        }
+    }
+}
+
+/// A message about the text itself.
+impl From<String> for LoadError {
+    fn from(why: String) -> LoadError {
+        LoadError::Invalid(why)
+    }
+}
+
 /// `tomllib.loads(text)`: `\r\n` is a line end and a lone `\r` is not; a byte order mark is a
 /// character, which tomllib refuses. Err is the parser's message on one line, with where.
 ///
@@ -43,19 +82,19 @@ const STACK: usize = PARSER_DEPTH * (40 << 10);
 /// overflow ends the process. They run on a thread of their own, whose stack holds the
 /// deepest value the parser can build; a deeper one than [`MAX_DEPTH`] is dropped there, so
 /// the caller's stack never sees it.
-pub fn loads(text: &str) -> Result<toml::Table, String> {
+pub fn loads(text: &str) -> Result<toml::Table, LoadError> {
     let text = text.replace("\r\n", "\n");
     if text.starts_with('\u{feff}') {
-        return Err("Invalid statement (at line 1, column 1)".to_string());
+        return Err("Invalid statement (at line 1, column 1)".to_string().into());
     }
     // tomllib takes a `\r` nowhere; the parser would take one the replacement put before a
     // `\n` (`\r\r\n`) as a line end.
     if let Some(at) = text.find('\r') {
         let line = text[..at].matches('\n').count() + 1;
-        return Err(format!("Found invalid character '\\r' (at line {line})"));
+        return Err(format!("Found invalid character '\\r' (at line {line})").into());
     }
     if names_private_key(&text) {
-        return Err(format!("the key {PRIVATE_KEY} is reserved"));
+        return Err(format!("the key {PRIVATE_KEY} is reserved").into());
     }
     on_big_stack(|| {
         let doc = text
@@ -67,16 +106,17 @@ pub fn loads(text: &str) -> Result<toml::Table, String> {
 }
 
 /// Runs `parse` on a thread with [`STACK`]. A thread that cannot be made, or a panic there,
-/// is an error: the text counts as refused.
-fn on_big_stack<T: Send>(parse: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+/// leaves the text unchecked: the caller counts it as refused, and does not call it invalid.
+fn on_big_stack<T: Send>(parse: impl FnOnce() -> Result<T, String> + Send) -> Result<T, LoadError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("toml".to_string())
             .stack_size(STACK)
             .spawn_scoped(scope, parse)
-            .map_err(|e| format!("no thread to parse it: {e}"))?
+            .map_err(|e| LoadError::Unchecked(format!("no thread to parse it: {e}")))?
             .join()
-            .unwrap_or_else(|_| Err("the parser failed".to_string()))
+            .map_err(|_| LoadError::Unchecked("the parser failed".to_string()))?
+            .map_err(LoadError::Invalid)
     })
 }
 
@@ -552,7 +592,9 @@ mod tests {
         assert_eq!(depth(&toml::Value::Table(doc)), MAX_DEPTH);
         assert_eq!(
             loads(&nested(MAX_DEPTH + 1)),
-            Err("nested deeper than 100 levels".to_string())
+            Err(LoadError::Invalid(
+                "nested deeper than 100 levels".to_string()
+            ))
         );
     }
 

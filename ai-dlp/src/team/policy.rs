@@ -3,7 +3,7 @@
 
 use super::shown;
 use crate::events::{get, int};
-use crate::pytoml::{self, py_eq, truthy, type_name};
+use crate::pytoml::{self, LoadError, py_eq, truthy, type_name};
 use crate::{isodate, py};
 use aidlp_scan::extract::py_lower;
 use aidlp_scan::json::{self, Node};
@@ -161,10 +161,7 @@ pub fn validate(doc: Option<&Node>, base_ids: &BaseIds) -> (Policy, Vec<String>)
     if !policy.rules.is_empty()
         && let Err(why) = rules(&policy.rules, known, &mut problems)
     {
-        problems.push(format!(
-            "rules: not valid TOML ({})",
-            shown(py::chars(&why, 120))
-        ));
+        problems.push(format!("rules: {}", why.verdict()));
     }
     if !policy.rules.is_empty()
         && let Err(why) = base_ids
@@ -285,9 +282,13 @@ fn allow(value: Option<&Node>, problems: &mut Vec<String>) -> Vec<String> {
     values
 }
 
-/// The problems of the rules text; Err where Python raises (not TOML, or not tables), with
-/// what was found before it kept.
-fn rules(text: &str, base_ids: &[toml::Value], problems: &mut Vec<String>) -> Result<(), String> {
+/// The problems of the rules text; Err where Python raises (not TOML, or not tables) or the
+/// text could not be checked, with what was found before it kept.
+fn rules(
+    text: &str,
+    base_ids: &[toml::Value],
+    problems: &mut Vec<String>,
+) -> Result<(), LoadError> {
     let doc = pytoml::loads(text)?;
     if doc.keys().any(|k| k != "rules") {
         problems.push("rules: only [[rules]] tables (no [extend], title or allowlist)".to_string());
@@ -298,7 +299,7 @@ fn rules(text: &str, base_ids: &[toml::Value], problems: &mut Vec<String>) -> Re
         match has("id") {
             Some(id) if has("regex").or(has("path")).is_some() => {
                 if matches!(id, toml::Value::Array(_) | toml::Value::Table(_)) {
-                    return Err(format!("unhashable type: '{}'", type_name(id)));
+                    return Err(format!("unhashable type: '{}'", type_name(id)).into());
                 }
                 if base_ids.iter().any(|base| py_eq(base, id)) {
                     problems.push(format!(
@@ -350,7 +351,7 @@ pub fn read_base_rule_ids(path: &Path) -> BaseIds {
 }
 
 fn ids_in(gitleaks_toml: &[u8]) -> BaseIds {
-    let doc = pytoml::loads(&pytoml::read_text(gitleaks_toml)?)?;
+    let doc = pytoml::loads(&pytoml::read_text(gitleaks_toml)?).map_err(|e| e.to_string())?;
     let ids: Vec<toml::Value> = pytoml::rule_tables(&doc)?
         .iter()
         .filter_map(|rule| rule.get("id").cloned())

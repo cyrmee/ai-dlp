@@ -345,7 +345,7 @@ fn deep_toml_is_refused_not_fatal() {
         match want {
             "ok" => assert_eq!(got, Ok(()), "{shown}"),
             _ => assert!(
-                got.clone().is_err_and(|e| e.contains(want)),
+                got.as_ref().is_err_and(|e| e.to_string().contains(want)),
                 "{shown}: {got:?}"
             ),
         }
@@ -1085,4 +1085,30 @@ fn toml_line_ends() {
     ] {
         assert!(pytoml::loads(bad).is_err(), "{bad:?}");
     }
+}
+
+/// Rules the parser's thread could not be started for (no memory for its stack) are refused
+/// as unchecked, not as invalid TOML; so are ai-dlp's own rules' ids.
+#[test]
+fn rules_that_could_not_be_parsed_are_not_called_invalid() {
+    let sandbox = Sandbox::new("team-no-thread");
+    sandbox.write("etc/gitleaks.toml", BASE_RULES);
+    let file = sandbox.write("p.json", rules("[[rules]]\nid = \"own\"\nregex = 'x'\n"));
+    let mut cmd = sandbox.ai_dlp(&["team", "check-policy", file.to_str().unwrap()]);
+    common::limit_address_space(&mut cmd, 200 << 20);
+    let got = common::run(cmd, None);
+    let out = got.stdout();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}{}", got.stderr());
+    assert!(
+        lines[0].starts_with("  FAIL  rules: could not be checked (no thread to parse it: "),
+        "{out}"
+    );
+    assert!(
+        lines[1].starts_with("  FAIL  rules: cannot check their ids against ")
+            && lines[1].contains(": could not be checked (no thread to parse it: "),
+        "{out}"
+    );
+    assert!(!out.contains("not valid TOML"), "{out}");
+    assert_eq!((got.code, got.stderr().as_str()), (1, ""));
 }

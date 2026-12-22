@@ -17,7 +17,9 @@
 use crate::out::Out;
 use crate::paths::UserPaths;
 use crate::py;
-use crate::pytoml::{self, py_eq_opt, repr_opt, rule_tables, sort_key, truthy, type_name};
+use crate::pytoml::{
+    self, LoadError, py_eq_opt, repr_opt, rule_tables, sort_key, truthy, type_name,
+};
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::domains::Lists;
 use proxy::inputs::{option_problems, parse_options_ordered, pii_settings};
@@ -194,17 +196,17 @@ fn domain_problems(
 /// gitleaks.toml's problems, as 0.6.0 finds them with `tomllib`: a rule without an id or
 /// without a regex or path (FAIL), an id defined twice (WARN, in sorted order where
 /// 0.6.0's set order varies), and a file that is not valid TOML or cannot be read (FAIL,
-/// the parser's or the OS's message cut to 120 characters). Ids and rules are judged by
-/// Python's truthiness and equality (`1 == 1.0 == true`).
+/// the parser's or the OS's message cut to 120 characters). One that could not be parsed at
+/// all is a FAIL that says so. Ids and rules are judged by Python's truthiness and equality
+/// (`1 == 1.0 == true`).
 fn gitleaks_problems(rules: &Path, out: &mut Vec<(Level, String)>) {
     let shown = py::path(rules);
     let fail_toml = |why: String| {
         (
             Level::Fail,
             format!(
-                "{shown}: not valid TOML ({}): gitleaks fails and only ai-dlp's built-in \
-                 rules run",
-                String::from_utf8_lossy(py::chars(&why, 120))
+                "{shown}: {}: gitleaks fails and only ai-dlp's built-in rules run",
+                LoadError::Invalid(why).verdict()
             ),
         )
     };
@@ -212,9 +214,17 @@ fn gitleaks_problems(rules: &Path, out: &mut Vec<(Level, String)>) {
         Ok(raw) => raw,
         Err(e) => return out.push(fail_toml(py::os_error(&e, rules))),
     };
-    let doc = match pytoml::read_text(&raw).and_then(|text| pytoml::loads(&text)) {
-        Ok(doc) => doc,
+    let text = match pytoml::read_text(&raw) {
+        Ok(text) => text,
         Err(why) => return out.push(fail_toml(why)),
+    };
+    let doc = match pytoml::loads(&text) {
+        Ok(doc) => doc,
+        Err(LoadError::Invalid(why)) => return out.push(fail_toml(why)),
+        // Nothing is known about the file, so nothing is said about gitleaks.
+        Err(unchecked) => {
+            return out.push((Level::Fail, format!("{shown}: {}", unchecked.verdict())));
+        }
     };
     let rules_list = match rule_tables(&doc) {
         Ok(list) => list,
