@@ -30,6 +30,7 @@ use x509_parser::oid_registry::{
     OID_X509_EXT_SUBJECT_KEY_IDENTIFIER as SUBJECT_KEY_ID, Oid,
 };
 use x509_parser::public_key::PublicKey;
+use x509_parser::time::ASN1Time;
 use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo, X509Version};
 
 /// The CA's subject (and issuer): its common name.
@@ -203,7 +204,7 @@ fn seconds_left(cert: &CertificateDer) -> Option<i64> {
 
 /// Now, in seconds since the epoch.
 fn now() -> i64 {
-    x509_parser::time::ASN1Time::now().timestamp()
+    ASN1Time::now().timestamp()
 }
 
 /// Removes the `mitmproxy-*` entries of `state` other than the CA's two files, which must
@@ -291,7 +292,10 @@ pub fn verify(pem: &[u8], domains: &[String]) -> Vec<String> {
 ///   3: no other program can read more into it;
 /// - subject and issuer are ai-dlp's, so it cannot pass for another CA in the trust store;
 /// - an RSA-3072 key, a signature by that key with SHA-256, and the key's own identifier;
-/// - it is valid now, and for no longer than a new one.
+/// - it is valid now, and for no longer than a new one;
+/// - and the whole is, byte for byte, the DER of those values ([`encoded`]): x509-parser
+///   forgives encodings that OpenSSL does not, and one certificate OpenSSL cannot read makes
+///   it refuse the system's whole bundle.
 ///
 /// With no `domains` nothing passes.
 pub fn checked(pem: &[u8], domains: &[String]) -> Result<CertificateDer<'static>, Vec<String>> {
@@ -300,7 +304,13 @@ pub fn checked(pem: &[u8], domains: &[String]) -> Result<CertificateDer<'static>
     }
     let der = one_certificate(pem).map_err(|problem| vec![problem])?;
     let problems = match x509_parser::parse_x509_certificate(&der) {
-        Ok(([], cert)) => problems(&cert, domains),
+        Ok(([], cert)) => {
+            let mut problems = problems(&cert, domains);
+            if problems.is_empty() && encoded(&cert).as_deref() != Some(&*der) {
+                problems.push("it is not encoded as ai-dlp encodes a CA".into());
+            }
+            problems
+        }
         Ok(_) => vec!["not a PEM certificate: data after the certificate".into()],
         Err(e) => vec![format!("not a PEM certificate: {e}")],
     };
@@ -325,7 +335,8 @@ fn one_certificate(pem: &[u8]) -> Result<CertificateDer<'static>, String> {
 
 /// The certificate in `pem` when it is an ai-dlp CA of any version, for any domains and
 /// dates: one certificate, with ai-dlp's subject and issuer (every release's). Only such a
-/// one is ever removed from the system's trust store.
+/// one is ever removed from the system's trust store. It need not be well encoded: 0.6.0
+/// took one that is not, and it has to go.
 pub fn ours(pem: &[u8]) -> Option<CertificateDer<'static>> {
     let der = one_certificate(pem).ok()?;
     match x509_parser::parse_x509_certificate(&der) {
@@ -346,24 +357,113 @@ const RSA: &[u8] = &[
     0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0,
 ];
 
-/// Whether subject and issuer are both exactly [`SUBJECT`], as a common name in UTF-8.
-fn has_our_name(cert: &X509Certificate) -> bool {
+/// Whether [`checked`] would take the encoding of `der`: every program reads it alike.
+pub fn well_encoded(der: &CertificateDer) -> bool {
+    x509_parser::parse_x509_certificate(der)
+        .is_ok_and(|(_, cert)| encoded(&cert).as_deref() == Some(&**der))
+}
+
+/// The DER of a CA with the serial, dates, key, extensions' values and signature of `cert`,
+/// and everything else as both makers write it; None when no maker writes such values. The
+/// extensions' values are taken as they are: [`problems`] checks each of them.
+fn encoded(cert: &X509Certificate) -> Option<Vec<u8>> {
+    let serial = cert.raw_serial();
+    // 1 to 20 bytes, positive, in the shortest form.
+    let good_serial = match serial {
+        [] | [0] => false,
+        [0, next, ..] => *next >= 0x80,
+        [first, ..] => *first < 0x80,
+    };
+    if !good_serial || serial.len() > 20 {
+        return None;
+    }
+    let extensions = cert.extensions();
+    let order: Vec<&Oid> = extensions.iter().map(|ext| &ext.oid).collect();
+    let by_0_6_0 = [
+        &BASIC_CONSTRAINTS,
+        &KEY_USAGE,
+        &NAME_CONSTRAINTS,
+        &SUBJECT_KEY_ID,
+    ];
+    let by_us = [
+        &KEY_USAGE,
+        &NAME_CONSTRAINTS,
+        &SUBJECT_KEY_ID,
+        &BASIC_CONSTRAINTS,
+    ];
+    if order != by_0_6_0 && order != by_us {
+        return None;
+    }
+    let extensions: Vec<u8> = extensions
+        .iter()
+        .flat_map(|ext| {
+            let critical: &[u8] = if ext.critical { &[1, 1, 0xff] } else { &[] };
+            let id = tlv(6, ext.oid.as_bytes());
+            tlv(0x30, &[&id, critical, &tlv(4, ext.value)].concat())
+        })
+        .collect();
+    let algorithm = tlv(0x30, &[&tlv(6, SHA256_RSA_OID)[..], &[5, 0]].concat());
+    let validity = cert.validity();
+    let dates = [time(&validity.not_before)?, time(&validity.not_after)?].concat();
+    let body = [
+        &[0xa0, 3, 2, 1, 2][..],
+        &tlv(2, serial),
+        &algorithm,
+        &our_name(),
+        &tlv(0x30, &dates),
+        &our_name(),
+        &rsa_3072(cert.public_key())?,
+        &tlv(0xa3, &tlv(0x30, &extensions)),
+    ]
+    .concat();
+    let signature = [&[0][..], &cert.signature_value.data].concat();
+    Some(tlv(
+        0x30,
+        &[tlv(0x30, &body), algorithm, tlv(3, &signature)].concat(),
+    ))
+}
+
+/// The DER of a time: UTCTime until 2049, then GeneralizedTime, to the second, in UTC.
+fn time(t: &ASN1Time) -> Option<Vec<u8>> {
+    let t = t.to_datetime();
+    let (year, month) = (t.year(), u8::from(t.month()));
+    let rest = format!(
+        "{month:02}{:02}{:02}{:02}{:02}Z",
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    );
+    match year {
+        1950..2050 => Some(tlv(0x17, format!("{:02}{rest}", year % 100).as_bytes())),
+        2050..10_000 => Some(tlv(0x18, format!("{year}{rest}").as_bytes())),
+        _ => None,
+    }
+}
+
+/// The DER of a name that is [`SUBJECT`] alone, as a common name in UTF-8.
+fn our_name() -> Vec<u8> {
     let cn = [&[6, 3, 0x55, 4, 3][..], &tlv(0x0c, SUBJECT.as_bytes())].concat();
-    let name = tlv(0x30, &tlv(0x31, &tlv(0x30, &cn)));
+    tlv(0x30, &tlv(0x31, &tlv(0x30, &cn)))
+}
+
+/// Whether subject and issuer are both exactly [`our_name`].
+fn has_our_name(cert: &X509Certificate) -> bool {
+    let name = our_name();
     cert.subject().as_raw() == name && cert.issuer().as_raw() == name
 }
 
-/// Whether `key` is, byte for byte, an RSA key of 3,072 bits with the exponent 65537.
-fn is_rsa_3072(key: &SubjectPublicKeyInfo) -> bool {
+/// The DER of `key`, when it is an RSA key of 3,072 bits with the exponent 65537.
+fn rsa_3072(key: &SubjectPublicKeyInfo) -> Option<Vec<u8>> {
     let Ok(PublicKey::RSA(rsa)) = key.parsed() else {
-        return false;
+        return None;
     };
+    if rsa.modulus.len() != 385 || rsa.modulus[0] != 0 || rsa.modulus[1] < 0x80 {
+        return None;
+    }
     let numbers = [&tlv(2, rsa.modulus)[..], &[2, 3, 1, 0, 1]].concat();
     let bits = [&[0][..], &tlv(0x30, &numbers)].concat();
-    rsa.modulus.len() == 385
-        && rsa.modulus[0] == 0
-        && rsa.modulus[1] >= 0x80
-        && key.raw == tlv(0x30, &[RSA, &tlv(3, &bits)].concat())
+    Some(tlv(0x30, &[RSA, &tlv(3, &bits)].concat()))
 }
 
 /// The key identifier of a public key's bits: their SHA-1 (RFC 5280, method 1).
@@ -462,7 +562,7 @@ fn odd_shape(cert: &X509Certificate) -> Vec<&'static str> {
         cert.validity().not_before.timestamp(),
         cert.validity().not_after.timestamp(),
     );
-    let is_rsa = is_rsa_3072(key);
+    let is_rsa = rsa_3072(key).as_deref() == Some(key.raw);
     let is_sha256 = is_sha256_rsa(&cert.signature_algorithm) && is_sha256_rsa(&cert.signature);
     let checks = [
         (has_our_name(cert), "the subject or issuer is not ai-dlp's"),
@@ -549,6 +649,85 @@ mod tests {
             assert!(new(names).is_err(), "{names:?}");
         }
         assert!(new(&["a.test"]).is_ok());
+    }
+
+    /// A new CA, the names it is for, and its certificate.
+    fn good() -> (NewCa, Vec<String>, Vec<u8>) {
+        let names = vec!["a.test".to_string(), "b.test".to_string()];
+        let ca = new_ca(&names).unwrap_or_else(|e| panic!("{e}"));
+        let der = one_certificate(ca.cert_pem.as_bytes()).unwrap().to_vec();
+        (ca, names, der)
+    }
+
+    fn accepted(der: &[u8], names: &[String]) -> bool {
+        let pem = to_pem(&CertificateDer::from(der.to_vec()));
+        verify(pem.as_bytes(), names).is_empty()
+    }
+
+    /// A good certificate with any one byte changed is refused, and nothing panics.
+    #[test]
+    fn every_changed_byte_is_refused() {
+        let (_, names, der) = good();
+        assert!(accepted(&der, &names));
+        for at in 0..der.len() {
+            for flip in [0x01, 0x20, 0x80, 0xff] {
+                let mut bad = der.clone();
+                bad[at] ^= flip;
+                assert!(!accepted(&bad, &names), "byte {at} ^ {flip:#x}");
+            }
+            assert!(!accepted(&der[..at], &names), "cut at {at}");
+        }
+    }
+
+    /// The same, signed again after the change, as a hostile account would: only another
+    /// serial, other dates and other letters' case in the names are still a CA of ai-dlp.
+    #[test]
+    fn every_changed_byte_is_refused_when_signed_again() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        let (ca, names, der) = good();
+        let key = PrivatePkcs8KeyDer::from_pem_slice(ca.key_pem.as_bytes()).unwrap();
+        let key = aws_lc_rs::rsa::KeyPair::from_pkcs8(key.secret_pkcs8_der()).unwrap();
+        // The certificate is SEQUENCE { body, algorithm, signature }, with 4 byte headers.
+        let body_len = 4 + usize::from(u16::from_be_bytes([der[6], der[7]]));
+        let (body, algorithm) = (&der[4..4 + body_len], &der[4 + body_len..4 + body_len + 15]);
+        let signed = |body: &[u8]| {
+            let mut signature = vec![0; key.public_modulus_len()];
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            key.sign(
+                &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                &rng,
+                body,
+                &mut signature,
+            )
+            .unwrap();
+            let signature = tlv(3, &[&[0][..], &signature].concat());
+            tlv(0x30, &[body, algorithm, &signature].concat())
+        };
+        assert!(accepted(&signed(body), &names));
+        let find = |what: &[u8]| body.windows(what.len()).position(|w| w == what).unwrap();
+        // The serial's bytes follow the version and a 2 byte header; each date is 13 bytes.
+        let serial = 4 + 5 + 2..4 + 5 + 2 + 20;
+        let first_date = find(&[0x30, 30, 0x17, 13]) + 4;
+        let dates = first_date..first_date + 28;
+        let list = find(b"a.test")..find(b"b.test") + 6;
+        let mut still_good = 0;
+        for at in 0..body.len() {
+            for flip in [0x01, 0x20, 0x80] {
+                let mut bad = body.to_vec();
+                bad[at] ^= flip;
+                if accepted(&signed(&bad), &names) {
+                    still_good += 1;
+                    assert!(
+                        serial.contains(&at)
+                            || (dates.contains(&at) && bad[at].is_ascii_digit())
+                            || (list.contains(&at) && flip == 0x20),
+                        "byte {at} ^ {flip:#x}"
+                    );
+                }
+            }
+        }
+        // It is not refused for its signature alone.
+        assert!(still_good > 40, "{still_good}");
     }
 
     /// The constraint's DER is rcgen's, over the lengths' one, two and three byte forms;

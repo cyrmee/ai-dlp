@@ -30,7 +30,7 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 const DROP_IN: &str = "/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf";
 
 /// The system's CA bundles: Arch, Fedora, Debian.
-pub(super) const BUNDLES: [&str; 3] = [
+pub(crate) const BUNDLES: [&str; 3] = [
     "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/ssl/certs/ca-certificates.crt",
