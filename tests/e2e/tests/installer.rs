@@ -1147,13 +1147,31 @@ fn renew_ca_keeps_the_system_bundle_readable() {
 mod uninstall {
     use super::*;
 
+    /// What the user made, with 0.6.0's or this version's help. Kept without `--purge`, and
+    /// so are the marker key, without which allow.txt means nothing, and the account that
+    /// owns them.
+    const USERS: [&str; 7] = [
+        "/etc/ai-dlp/allow.txt",
+        "/etc/ai-dlp/domains.txt",
+        "/etc/ai-dlp/options.conf",
+        "/etc/ai-dlp/secrets.txt",
+        "/home/alice/.config/ai-dlp/harvest.conf",
+        "/var/lib/ai-dlp/marker.key",
+        "/var/log/ai-dlp/events.jsonl",
+    ];
+
     /// Runs this checkout's uninstaller as alice would with sudo.
-    fn uninstall() -> CmdOut {
+    fn uninstall_with(args: &str) -> CmdOut {
         let out = root(&format!(
-            "cd /home/{INSTALLER}/ai-dlp && SUDO_USER={INSTALLER} ./linux/uninstall.sh"
+            "cd /home/{INSTALLER}/ai-dlp && SUDO_USER={INSTALLER} ./linux/uninstall.sh {args}"
         ));
         println!("{}{}", out.stdout, out.stderr); // shown when the test fails
         out
+    }
+
+    /// With the user's own files too.
+    fn uninstall() -> CmdOut {
+        uninstall_with("--purge")
     }
 
     /// Every file under /etc, /usr and /var with its type, mode, owner, content and link,
@@ -1204,13 +1222,218 @@ mod uninstall {
         assert_eq!(out.code, 0);
         assert_as_before(&before);
         assert_https_works();
-        // What is alice's own stays, and it says so.
-        assert_eq!(root("ls /home/alice/.config/ai-dlp/harvest.conf").code, 0);
-        assert!(out.stdout.contains("/home/alice/.config/ai-dlp"));
+        // It named what it deletes first.
+        let (named, done) = out.stdout.split_once("ai-dlp is removed").unwrap();
+        for file in [
+            "secrets.txt",
+            "allow.txt",
+            "harvest.conf",
+            "/var/log/ai-dlp",
+        ] {
+            assert!(named.contains(file) && !done.contains(file), "{file}");
+        }
+        assert_ne!(root("ls /home/alice/.config/ai-dlp/harvest.conf").code, 0);
 
         let again = uninstall();
         assert_eq!((again.code, again.stderr.as_str()), (0, ""));
         assert_as_before(&before);
+    }
+
+    /// Without `--purge`: the user's files stay as they are, nothing else does, and it says
+    /// where they are. A later install works with them: the listed secret is redacted, the
+    /// value marked as not secret passes, the domain is inspected, the log goes on.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_keeps_what_the_user_made() {
+        container_or_skip!();
+        let before = machine();
+        install::upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        let secret = format!("zx{}", Gen::new(7001).random_word(16));
+        let allowed = new_key();
+        for (args, stdin) in [
+            (&["add-secrets"][..], &secret),
+            (&["allow"], &allowed),
+            (&["pii", "email", "off"], &String::new()),
+        ] {
+            assert_eq!(
+                ai_dlp(None, args, &format!("{stdin}\n")).code,
+                0,
+                "{args:?}"
+            );
+        }
+        root_ok("echo '# mine' >> /home/alice/.config/ai-dlp/harvest.conf");
+        let text = format!("{secret} and {allowed}");
+        let as_it_should = |got: &str| !got.contains(&secret) && got.contains(&allowed);
+        assert!(as_it_should(&send(INSTALLER, &text, true).unwrap()));
+        let files = || {
+            root_ok(&format!(
+                "sha256sum {0}; stat -c '%n %a %U:%G' {0}",
+                USERS.join(" ")
+            ))
+        };
+        let requests = || root_ok("cd /var/log/ai-dlp/requests && ls && getfacl -p .");
+
+        // The proxy writes nothing more while the files are compared.
+        root_ok("systemctl stop ai-dlp-proxy");
+        let (kept, stored) = (files(), requests());
+        let out = uninstall_with("");
+        assert_eq!(out.code, 0);
+        assert_eq!((files(), requests()), (kept.clone(), stored));
+        assert_https_works();
+        for file in USERS.iter().take(5).chain(&["/var/log/ai-dlp"]) {
+            assert!(out.stdout.contains(file), "{file} is not named");
+        }
+        assert!(out.stdout.contains("--purge"));
+        // Beside them, and the account, nothing is left: no CA key, no learned value.
+        let left = check::difference(&before, &machine());
+        let known = |line: &String| {
+            line.contains("/var/log/ai-dlp")
+                || USERS.iter().any(|file| line.contains(file))
+                || line.starts_with("/etc/ai-dlp d ")
+                || line.starts_with("/var/lib/ai-dlp d 700 ")
+                || line.starts_with("ai-dlp:")
+                || ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow"]
+                    .iter()
+                    .any(|file| line.ends_with(file))
+        };
+        let unknown: Vec<&String> = left.iter().filter(|line| !known(line)).collect();
+        assert!(unknown.is_empty(), "{unknown:#?}");
+        // Again: the same.
+        assert_eq!(uninstall_with("").code, 0);
+        assert_eq!(files(), kept);
+
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(files(), kept, "the installer changed them");
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        assert!(as_it_should(&send(INSTALLER, &text, true).unwrap()));
+        assert!(echo_redacts(INSTALLER));
+        let stats = ai_dlp(Some(INSTALLER), &["doctor"], "");
+        assert!(!stats.stdout.contains("FAIL"), "{}", stats.stdout);
+
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+    }
+
+    /// An allow.txt with no value in it needs no key: the state folder goes whole.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_keeps_no_key_for_nothing() {
+        container_or_skip!();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(uninstall_with("--purgee").code, 2);
+        assert!(unit_active(PROXY_UNIT), "it ran with an unknown option");
+        assert_eq!(uninstall_with("").code, 0);
+        assert_ne!(root("ls -d /var/lib/ai-dlp").code, 0);
+    }
+
+    /// The CA stays trusted, or it cannot be told: it says so, with what to do, and exits 1.
+    /// Done as it says, the CA is gone.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_says_when_the_ca_stays_trusted() {
+        container_or_skip!();
+        const BUNDLE: &str = "/etc/ca-certificates/extracted/tls-ca-bundle.pem";
+        let hide = |tool: &str, body: &str| {
+            format!(
+                "cp /usr/bin/{tool} /opt/{tool}.real
+                 printf '#!/bin/bash\n{body}\n' > /opt/fake; chmod 755 /opt/fake
+                 rm /usr/bin/{tool}; cp /opt/fake /usr/bin/{tool}"
+            )
+        };
+        let back = |tool: &str| format!("cp --remove-destination /opt/{tool}.real /usr/bin/{tool}");
+        let by_hand = "/etc/ca-certificates/trust-source/anchors/by-hand.pem";
+        for (what, breaks, says, repairs) in [
+            (
+                "update-ca-trust fails",
+                hide("update-ca-trust", "exit 1"),
+                "still trusted",
+                back("update-ca-trust"),
+            ),
+            (
+                "update-ca-trust does nothing, and says it is fine",
+                hide("update-ca-trust", "exit 0"),
+                "still trusted",
+                back("update-ca-trust"),
+            ),
+            (
+                "trust fails",
+                hide("trust", "exit 1"),
+                "still trusted",
+                back("trust"),
+            ),
+            (
+                "there is no trust",
+                "mv /usr/bin/trust /opt/trust.real".into(),
+                "still trusted",
+                back("trust"),
+            ),
+            (
+                "openssl fails",
+                hide("openssl", "exit 1"),
+                "could not check",
+                back("openssl"),
+            ),
+            (
+                "a copy among the anchors, put there by hand",
+                format!("cp {CA_PEM} {by_hand}; update-ca-trust"),
+                "still trusted",
+                format!("rm {by_hand}"),
+            ),
+        ] {
+            assert_eq!(install_rust(&[]).code, 0, "{what}");
+            root_ok(&breaks);
+            let out = uninstall();
+            assert_eq!(out.code, 1, "{what}");
+            assert!(out.stderr.contains(says), "{what}: {}", out.stderr);
+            assert!(!out.stdout.contains("ai-dlp is removed"), "{what}");
+            if what.contains("by hand") {
+                assert!(out.stderr.contains(&format!("sudo rm '{by_hand}'")));
+            }
+            assert_https_works();
+            root_ok(&repairs);
+            let again = uninstall();
+            assert_eq!(again.code, 0, "{what}: {}", again.stderr);
+            assert_eq!(trusted(), 0, "{what}");
+            let subjects = root_ok(&format!(
+                "openssl crl2pkcs7 -nocrl -certfile {BUNDLE} | openssl pkcs7 -print_certs -noout"
+            ));
+            assert!(
+                subjects.contains("subject=") && !subjects.contains("ai-dlp"),
+                "{what}"
+            );
+        }
+    }
+
+    /// Anything else that stays is named too.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_names_what_it_could_not_remove() {
+        container_or_skip!();
+        assert_eq!(install_rust(&[]).code, 0);
+        // A file with something mounted on it cannot be removed.
+        let stuck = [
+            "/usr/bin/ai-dlp",
+            "/etc/sysusers.d/ai-dlp.conf",
+            "/etc/systemd/system/ai-dlp-harvest.timer",
+            "/etc/chromium/policies/managed/ai-dlp.json",
+        ];
+        for file in stuck {
+            root_ok(&format!(
+                "cp {file} /tmp/copy; mount --bind /tmp/copy {file}"
+            ));
+        }
+        let out = uninstall();
+        assert_eq!(out.code, 1);
+        for file in stuck {
+            assert!(
+                out.stderr.contains(&format!("sudo rm -rf '{file}'")),
+                "{file}"
+            );
+            root_ok(&format!("umount {file}"));
+        }
+        assert_https_works();
+        assert_eq!(uninstall().code, 0);
     }
 
     /// After a switch from 0.6.0, against the machine before 0.6.0.
@@ -1307,8 +1530,8 @@ mod uninstall {
         container_or_skip!();
         let before = machine();
         for how in [
-            "./linux/uninstall.sh 2>&1 | true",
-            "setsid ./linux/uninstall.sh > /dev/full 2>&1 & pid=$!; sleep 0.3
+            "./linux/uninstall.sh --purge 2>&1 | true",
+            "setsid ./linux/uninstall.sh --purge > /dev/full 2>&1 & pid=$!; sleep 0.3
              while kill -0 $pid 2>/dev/null; do
                for s in INT TERM HUP PIPE; do kill -$s -- -$pid 2>/dev/null; done; sleep 0.05
              done",
@@ -1355,13 +1578,28 @@ mod uninstall {
         container_or_skip!();
         root_ok(
             "mkdir -p /etc/firefox/policies /etc/chromium/policies/managed
-             echo '{\"policies\": {}}' > /etc/firefox/policies/policies.json
+             tr -d '\n' < /src/core/firefox-policies.json \
+               | sed 's/\"policies\": {/&\"BlockAboutConfig\": true,/' > /etc/firefox/policies/policies.json
+             grep -q BlockAboutConfig.*echconfig /etc/firefox/policies/policies.json
              echo '{}' > /etc/chromium/policies/managed/mine.json
              echo 'NODE_EXTRA_CA_CERTS=/etc/mine.pem' >> /etc/environment",
         );
         let before = machine();
         assert_eq!(install_rust(&[]).code, 0);
-        assert_eq!(uninstall().code, 0);
+        // A policy file of ai-dlp's name that the user has added to.
+        let brave = "/etc/brave/policies/managed/ai-dlp.json";
+        root_ok(&format!("sed -i 's/{{/{{ \"TorDisabled\": true,/' {brave}"));
+        let out = uninstall();
+        assert_eq!(out.code, 0);
+        for name in [
+            "policies.json",
+            "network.http.http3.enable",
+            brave,
+            "QuicAllowed",
+        ] {
+            assert!(out.stdout.contains(name), "{name} is not named");
+        }
+        root_ok(&format!("grep TorDisabled {brave}; rm -r /etc/brave"));
         assert_as_before(&before);
     }
 }
@@ -1510,17 +1748,35 @@ mod routes {
     #[ignore = "installer: tests/e2e/container/run-arch.sh"]
     fn lan_https_is_direct() {
         container_or_skip!();
-        root_ok("ip addr add 192.168.77.1/32 dev lo; ip addr add fd77::1/128 dev lo nodad");
-        let ca = TestCa::new("e2e LAN CA");
-        let reply = || Reply::Json(b"{}".to_vec());
-        let lan: [SocketAddr; 2] = [
-            "192.168.77.1:443".parse().unwrap(),
-            "[fd77::1]:443".parse().unwrap(),
+        // One of each range that ai-dlp.nft exempts and that another machine can have.
+        const LAN: [&str; 7] = [
+            "10.77.0.1",
+            "100.77.0.1",
+            "169.254.77.1",
+            "172.20.77.1",
+            "192.168.77.1",
+            "fd77::1",
+            "fe80::77",
         ];
-        let servers = lan.map(|to| FakeUpstream::start_at(to, &[LISTED], &ca, reply()));
+        let ca = TestCa::new("e2e LAN CA");
+        let servers = LAN.map(|ip| {
+            let (bits, nodad, scope) = if ip.contains(':') {
+                (128, "nodad", 1)
+            } else {
+                (32, "", 0)
+            };
+            root_ok(&format!("ip addr add {ip}/{bits} dev lo {nodad}"));
+            let to = match ip.parse().unwrap() {
+                std::net::IpAddr::V4(ip) => SocketAddr::from((ip, 443)),
+                // Link-local: on this interface, lo.
+                std::net::IpAddr::V6(ip) => std::net::SocketAddrV6::new(ip, 443, 0, scope).into(),
+            };
+            let reply = Reply::Json(b"{}".to_vec());
+            (to, FakeUpstream::start_at(to, &[LISTED], &ca, reply))
+        });
         routed();
         let events = std::fs::read_to_string("/var/log/ai-dlp/events.jsonl").unwrap_or_default();
-        for (to, server) in lan.iter().zip(&servers) {
+        for (to, server) in &servers {
             let key = new_key();
             let resp = send_to(&as_user(INSTALLER), *to, &key, false, &[ca.pem()]).unwrap();
             assert_eq!(
@@ -1620,9 +1876,22 @@ mod routes {
         }
     }
 
-    /// A container on the network `podman9`, and another machine it reaches through this one,
-    /// which answers on [`FAR4`] and [`FAR6`], TCP and UDP.
-    fn container_and_far() -> [Linked; 2] {
+    /// The container networks' interfaces: each pattern of ai-dlp-containers.nft, and a name
+    /// it is for.
+    const INTERFACES: [(&str, &str); 4] = [
+        ("docker0", "docker0"),
+        ("br-*", "br-0123456789ab"),
+        ("podman*", "podman9"),
+        ("cni-podman*", "cni-podman0"),
+    ];
+
+    fn container(interface: &str) -> Linked {
+        Linked::new(interface, "10.88.9", "fd09")
+    }
+
+    /// Another machine, which a container reaches through this one, and which answers on
+    /// [`FAR4`] and [`FAR6`], TCP and UDP.
+    fn far() -> Linked {
         let far = Linked::new("wan9", "198.51.100", "2001:db8:1");
         root_ok(&format!(
             "set -e
@@ -1651,8 +1920,7 @@ mod routes {
         })
         .join()
         .unwrap();
-        let container = Linked::new("podman9", "10.88.9", "fd09");
-        [container, far]
+        far
     }
 
     fn containers(setting: &str) {
@@ -1664,29 +1932,50 @@ mod routes {
     }
 
     /// A container's HTTPS is inspected with `containers = on`, and its IPv6 and QUIC
-    /// refused; with `off` all of it goes straight out.
+    /// refused; with `off` all of it goes straight out. For every interface the rules name.
     #[test]
     #[ignore = "installer: tests/e2e/container/run-arch.sh"]
     fn container_traffic_follows_the_option() {
         container_or_skip!();
-        let links = container_and_far();
-        let enter = links[0].enter();
-        let container = ["nsenter", enter.as_str()];
-        let paths = || {
-            [("tcp", FAR6), ("udp", FAR4), ("udp", FAR6)]
-                .map(|(protocol, to)| probe(&container, protocol, to))
-        };
+        let rules = root_ok(
+            "sed 's/#.*//' /src/linux/ai-dlp-containers.nft | grep -o 'iifname \"[^\"]*\"' | cut -d'\"' -f2 | sort -u",
+        );
+        let mut tested = INTERFACES.map(|(pattern, _)| pattern);
+        tested.sort_unstable();
+        assert_eq!(
+            rules.lines().collect::<Vec<_>>(),
+            tested,
+            "INTERFACES is out of date"
+        );
+        let _far = far();
         routed();
-        assert!(!redacted(&container, UPSTREAM), "inspected by default");
-        assert_eq!(paths(), ["ok"; 3], "by default");
-        containers("on");
-        assert!(redacted(&container, UPSTREAM), "on: not inspected");
-        assert_eq!(paths(), ["refused"; 3], "on");
-        // Not HTTPS: left alone.
-        assert_eq!(probe(&container, "tcp", "10.88.9.1:9"), "refused");
-        containers("off");
-        assert!(!redacted(&container, UPSTREAM), "off: inspected");
-        assert_eq!(paths(), ["ok"; 3], "off");
+        for (pattern, interface) in INTERFACES {
+            let link = container(interface);
+            let enter = link.enter();
+            let inside = ["nsenter", enter.as_str()];
+            let paths = || {
+                [("tcp", FAR6), ("udp", FAR4), ("udp", FAR6)]
+                    .map(|(protocol, to)| probe(&inside, protocol, to))
+            };
+            assert!(
+                !redacted(&inside, UPSTREAM),
+                "{pattern}: inspected when off"
+            );
+            assert_eq!(paths(), ["ok"; 3], "{pattern}: off");
+            containers("on");
+            assert!(
+                redacted(&inside, UPSTREAM),
+                "{pattern}: not inspected when on"
+            );
+            assert_eq!(paths(), ["refused"; 3], "{pattern}: on");
+            // Not HTTPS: left alone.
+            assert_eq!(probe(&inside, "tcp", "10.88.9.1:9"), "refused");
+            containers("off");
+            assert!(
+                !redacted(&inside, UPSTREAM),
+                "{pattern}: inspected when off again"
+            );
+        }
     }
 
     /// The containers' listener, on every interface, takes redirected connections only.
@@ -1694,8 +1983,8 @@ mod routes {
     #[ignore = "installer: tests/e2e/container/run-arch.sh"]
     fn port_18444_refuses_direct_connections() {
         container_or_skip!();
-        let links = container_and_far();
-        let enter = links[0].enter();
+        let link = container("docker0");
+        let enter = link.enter();
         let container = ["nsenter", enter.as_str()];
         routed();
         for setting in ["on", "off"] {

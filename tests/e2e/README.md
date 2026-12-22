@@ -207,7 +207,7 @@ Nothing waits for the proxy any more: phase 3 added the last of what the unprivi
 - `target_or_skip!` skips (tests not yet in `rust-ready.txt` on the rust target, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart, or set `AIDLP_E2E_STRICT=1` (as CI does): then a skip fails, except the expected ones.
 - ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
 - Subcommands not run on python, nor in the full tier: `log` and `containers` (on rust, ai-dlp/tests/services.rs and options.rs run them against 0.6.0's wrapper). Not run anywhere: `harvest`, `team policy|report|sync`, and the root helpers `team-set` and `renew-ca`; `test` (selftest) runs only as `doctor`'s live test. Reasons are in the subcommand list above.
-- The contents of QUIC/HTTP3: it is refused, not inspected. The firewall rules (the refusal of QUIC and IPv6 HTTPS, the local network, the proxy's account, containers) are tested on Arch by tests/installer.rs `mod routes`; Docker's and Podman's own networks are not: a tun device named `podman9` stands in for their bridge.
+- The contents of QUIC/HTTP3: it is refused, not inspected. The firewall rules (the refusal of QUIC and IPv6 HTTPS, the local network, the proxy's account, containers) are tested on Arch by tests/installer.rs `mod routes`; Docker's and Podman's own networks are not: tun devices with their names stand in for the bridges.
 - macOS and Windows: not in scope for Linux phase 0.
 
 ## Last run
@@ -392,10 +392,12 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   one command. The packaged proxy trusts public CAs only, so where requests must arrive at the fake
   service the script runs the test-harness proxy instead. `mod uninstall` compares every file under
   /etc, /usr and /var, the nft rules and the accounts before an install and after `linux/uninstall.sh`,
-  from a new install, an upgrade, 0.6.0 itself and broken states. `mod routes` sends IPv6, UDP 443,
+  from a new install, an upgrade, 0.6.0 itself and broken states; most use `--purge`, and
+  `uninstall_keeps_what_the_user_made` checks what stays without it, and an install over it. `mod routes` sends IPv6, UDP 443,
   local-network and container traffic. A container is a network namespace behind an interface named
-  `podman9`, a tun device whose packets `e2e-helper tun-pair` copies: a veth pair or a bridge would
-  make the host load a module. It needs /dev/net/tun, which run-arch.sh passes in when the host has it.
+  as Docker's and Podman's are, one for each pattern in ai-dlp-containers.nft (a pattern no test
+  covers fails the test). It is a tun device whose packets `e2e-helper tun-pair` copies: a veth pair
+  or a bridge would make the host load a module. It needs /dev/net/tun, which run-arch.sh passes in when the host has it.
 - `system-python`: tests/system.rs against 0.6.0.
 - `system-rust`: the same tests against the Rust version, see "The full tier on rust".
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
@@ -578,6 +580,7 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - `off` prints one more line, the last: `Routing is off: AI traffic goes out unscanned.`, only when the helper has seen that the rules are gone. Exit 3: they are gone, but the unit could not be disabled. Exit 4: they may still be loaded. When the helper did not run (the password was refused), the exit code is the elevation's, and the line says in what state the unit is and that its rules were not checked. A systemctl or nft that does not end in 20 s is killed, and the next step tried. 0.6.0 printed nothing when systemctl failed.
   - `on` elevates `ai-dlp admin turn-on`, a new root helper, where 0.6.0 ran `systemctl enable --now ai-dlp-proxy ai-dlp-firewall`. It starts the proxy, waits until 127.0.0.1:18443 has taken connections for 4 s in one run of the service (20 s at most for the first), and only then starts the routing; it looks whether nft has the rules, and loads them when the unit was active without them; then it looks at the proxy again. So `on` takes about 5 s. (0.6.1 candidate.)
   - `on` prints `All HTTPS from your apps now goes through the proxy; ...`, exit 0, only when all of that held. 0.6.0 printed it, with exit 0, in any case. Otherwise, with routing off before, it is taken down whole: `Routing is off: ...`, exit 5. With routing on before, it stays on, so that nothing goes out unscanned behind the user's back: `HTTPS IS BLOCKED: ...`, which names `ai-dlp off`, exit 6; or, when the proxy answers and another step failed, exit 7. Exits 3 and 4 as for `off`. stderr says why.
+- **Uninstalling keeps what the user made (phase 5).** `linux/uninstall.sh` leaves secrets.txt, allow.txt, options.conf, domains.txt, harvest.conf, the event log and the request store, with the account that owns them, and marker.key when allow.txt has fingerprints, which only it can make sense of. `--purge` names and deletes them. 0.6.0's deletes all of it, without a word. A browser policy file is deleted only when it is byte for byte ai-dlp's (0.6.0 took any short one with two of its words), and "removed" is said only when the CA is in neither the trust store nor the bundle.
 - **`ai-dlp status` and `version` (phase 4).** `status` shows the `reveal` in effect: names in any case, any of the proxy's words for on, and a team policy's `off`, which wins. A unit whose state systemctl does not give is `unknown` (0.6.0: nothing). An empty CA file is not trusted (0.6.0 found its empty text in every bundle). `version` prints what is installed and running before it asks GitHub, for at most 8 s; the installed version is the program's own.
 - **`ai-dlp log` (phase 4)** ends with exit 0 as soon as its reader has gone, and journalctl with it. Without journalctl: one line, exit 1.
 - **A closed output ends quietly with exit 0 (phase 4).** When the reader of a command's output goes away (`ai-dlp domains | head -0`), the command stops writing and exits with its usual code, 0 here, and prints nothing more. 0.6.0 stops with a BrokenPipeError traceback (exit 1) or fails at its final flush (exit 120). Any other write error prints one line and exits 1 (ai-dlp/src/out.rs, `epipe_stops_quietly`).

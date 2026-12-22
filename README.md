@@ -266,11 +266,20 @@ Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PR
 
 ## Uninstall
 
-- **Linux:** `sudo ./linux/uninstall.sh`
+- **Linux:** `sudo ./linux/uninstall.sh`, or with `--purge` to delete your settings, secret list and logs too.
 - **macOS:** `sudo ./macos/uninstall.sh`
 - **Windows:** `.\windows\uninstall.ps1`, from an Administrator PowerShell.
 
-Each removes the proxy, the CA and its trust, the browser policies and all files, your settings and secret list included. On Linux it turns routing off first, works from a half-finished install too, and lists what it leaves in your home folder.
+Each removes the proxy, the CA and its trust, the browser policies and all files.
+
+**On Linux your own files are kept**, for a later install, unless you use `--purge`; 0.6.0's uninstaller deleted them. They are:
+- in `/etc/ai-dlp`: `secrets.txt`, `allow.txt`, `options.conf` and `domains.txt`;
+- `~/.config/ai-dlp/harvest.conf`;
+- `/var/log/ai-dlp`: the event log, and redacted copies of the last requests;
+- `/var/lib/ai-dlp/marker.key`, when `allow.txt` has values in it: they are fingerprints made with that key, and mean nothing without it;
+- the account `ai-dlp`, which owns them, so that no other account gets its number and can read them.
+
+It turns routing off first, works from a half-finished install too, and names anything it could not remove. "Removed" means that the CA was looked for, and not found, in the system's trust store and in the bundle that programs read.
 
 ## Development
 
@@ -281,6 +290,8 @@ AI_DLP_TEST_GITLEAKS=$(command -v gitleaks) python -I tests/test_ai_dlp.py   # w
 ```
 
 The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitleaks is needed to run them. CI runs them with the stand-in on Linux, macOS and Windows, and with the real gitleaks binary (pinned, checksum verified) on Linux.
+
+**What CI does not run on this branch:** the `.deb` and `.rpm` (their jobs are off until they ship the Rust version, and CI fails on `main` until then), and the Arch installer, uninstaller, routing and full system tests. Run those by hand: `tests/e2e/container/run-arch.sh installer` and `run-arch.sh system-rust` (rootless podman).
 
 ### Detection corpus
 
