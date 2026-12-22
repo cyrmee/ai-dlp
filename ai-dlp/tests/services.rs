@@ -129,8 +129,17 @@ fn nft(sandbox: &Sandbox, first: &str) {
     );
 }
 
+/// Makes the ai-dlp account's id this one's plus `more`.
+fn proxy_account(sandbox: &Sandbox, more: u32) {
+    // SAFETY: getuid has no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() } + more;
+    let accounts = format!("root:x:0:0\nai-dlp:x:{uid}:9::/:\n");
+    sandbox.write("sysroot/etc/passwd", accounts);
+}
+
 /// A proxy that answers (or, with `answers` false, a closed port) where a test harness
-/// build looks for it, with the waits of `turn-on` cut to 600 and 200 ms.
+/// build looks for it, with the waits of `turn-on` cut to 600 and 200 ms. This account is
+/// the sandbox's ai-dlp, and there is a CA.
 fn listener(sandbox: &Sandbox, answers: bool) -> std::net::TcpListener {
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = match answers {
@@ -138,6 +147,10 @@ fn listener(sandbox: &Sandbox, answers: bool) -> std::net::TcpListener {
         false => local::CLOSED.to_string(),
     };
     sandbox.write("sysroot/run/ai-dlp-test-proxy", format!("{addr} 600 200\n"));
+    proxy_account(sandbox, 0);
+    if !sandbox.path("state/mitmproxy-ca.pem").exists() {
+        ca(sandbox, false);
+    }
     proxy
 }
 
@@ -161,6 +174,8 @@ fn ca(sandbox: &Sandbox, trusted: bool) {
     let ca = TestCa::named("services test CA");
     let other = TestCa::named("another CA");
     sandbox.write("etc/ca.pem", &ca.cert_pem);
+    let key_file = format!("{}{}", ca.key_pem, ca.cert_pem);
+    sandbox.write("state/mitmproxy-ca.pem", key_file);
     let bundle = match trusted {
         true => format!("# a comment\n{}{}", other.cert_pem, ca.cert_pem),
         false => other.cert_pem,
@@ -341,9 +356,9 @@ fn off_works_when_everything_else_is_broken() {
 #[test]
 fn off_never_claims_what_did_not_happen() {
     let sandbox = Sandbox::new("off-fails");
-    let by_hand = "ai-dlp: routing was not turned off; to do it by hand: \
-                   sudo systemctl disable --now ai-dlp-firewall; \
+    let by_hand = "to do it by hand: sudo systemctl disable --now ai-dlp-firewall; \
                    sudo nft delete table inet ai_dlp\n";
+    let unfinished = format!("ai-dlp: `off` did not finish; {by_hand}");
     // Not elevated: the password was refused, or there is no pkexec.
     units(&sandbox, "active", "active", "");
     sandbox.fake("pkexec", "exit 126");
@@ -352,14 +367,14 @@ fn off_never_claims_what_did_not_happen() {
         (got.code, got.stdout().as_str()),
         (126, unchecked("active").as_str())
     );
-    assert_eq!(got.stderr(), by_hand);
+    assert_eq!(got.stderr(), unfinished);
     std::fs::remove_file(sandbox.path("bin/pkexec")).unwrap();
     let got = sandbox.run(&["off"]);
     assert_eq!(
         (got.code, got.stdout().as_str()),
         (127, unchecked("active").as_str())
     );
-    assert!(got.stderr().ends_with(by_hand), "{}", got.stderr());
+    assert!(got.stderr().ends_with(&unfinished), "{}", got.stderr());
     // Rules loaded with the unit inactive: not called off.
     units(&sandbox, "active", "inactive", "");
     sandbox.write("units/table", "");
@@ -387,7 +402,12 @@ fn off_never_claims_what_did_not_happen() {
     nft(&sandbox, "[[ $1 != delete ]] || exit 1");
     let got = sandbox.run(&["off"]);
     assert_eq!((got.code, got.stdout().as_str()), (4, still));
-    assert!(got.stderr().ends_with(by_hand), "{}", got.stderr());
+    assert!(
+        got.stderr()
+            .ends_with(&format!("ai-dlp: routing was not turned off; {by_hand}")),
+        "{}",
+        got.stderr()
+    );
     // Nor say whether they are there.
     nft(&sandbox, "exit 1");
     let got = sandbox.run(&["off"]);
@@ -509,7 +529,7 @@ fn on_never_routes_to_a_proxy_that_does_not_answer() {
     let sandbox = Sandbox::new("on-proxy");
     let dies = "echo $RANDOM$RANDOM > \"$units/invocation\"";
     let dies_later = "n=$(< \"$units/n\"); echo $((n + 1)) > \"$units/n\"\n\
-                      (( n < 3 )) || echo failed > \"$units/ai-dlp-proxy\"";
+                      (( n < 1 )) || echo failed > \"$units/ai-dlp-proxy\"";
     let dies_once_routed =
         "[[ $3 != ai-dlp-firewall ]] || echo activating > \"$units/ai-dlp-proxy\"";
     for (what, answers, change, show) in [
@@ -583,7 +603,7 @@ fn on_never_claims_what_did_not_happen() {
             .ends_with("Routing may still be on: its rules could not be removed.\n")
     );
 
-    let by_hand = "ai-dlp: routing was not turned on; try again, or as root: \
+    let by_hand = "ai-dlp: `on` did not finish; try again, or as root: \
                    ai-dlp admin turn-on\n";
     units(&sandbox, "inactive", "inactive", "");
     sandbox.write("units/table", "");
@@ -594,6 +614,147 @@ fn on_never_claims_what_did_not_happen() {
     std::fs::remove_file(sandbox.path("bin/pkexec")).unwrap();
     let got = sandbox.run(&["on"]);
     assert_eq!((got.code, got.stdout()), (127, unchecked("inactive")));
+}
+
+/// Without a CA key the proxy runs but closes every listed site, and with one that is not
+/// ca.pem's, the CA the system trusts, apps refuse what it signs: neither is on.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_needs_the_ca_the_system_trusts() {
+    let sandbox = Sandbox::new("on-ca");
+    let _proxy = listener(&sandbox, true);
+    let key = sandbox.path("state/mitmproxy-ca.pem");
+    let good = std::fs::read(&key).unwrap();
+    let other = TestCa::named("another CA");
+    let mixed = format!(
+        "{}{}",
+        other.key_pem,
+        std::fs::read_to_string(sandbox.path("etc/ca.pem")).unwrap()
+    );
+    let theirs = format!("{}{}", other.key_pem, other.cert_pem);
+    for (what, file) in [
+        ("missing", None),
+        ("empty", Some("")),
+        ("another key", Some(mixed.as_str())),
+        ("not the trusted one", Some(theirs.as_str())),
+    ] {
+        let _ = std::fs::remove_file(&key);
+        if let Some(text) = file {
+            std::fs::write(&key, text).unwrap();
+        }
+        for (state, code) in [("inactive", 5), ("active", 7)] {
+            units(&sandbox, "active", state, "");
+            let got = sandbox.run(&["on"]);
+            let err = got.stderr();
+            assert_eq!(got.code, code, "{what}: {err}");
+            assert_eq!(table_loaded(&sandbox), code == 7, "{what}");
+            assert!(!got.stdout().contains("now goes through"), "{what}");
+            assert!(
+                err.starts_with("ai-dlp: the sites ai-dlp inspects could not connect: ")
+                    && err.ends_with("; run the installer again\n")
+                    && err.lines().count() == 1,
+                "{what}: {err}"
+            );
+            assert!(!err.contains("PRIVATE"), "{what}");
+        }
+    }
+    std::fs::write(&key, good).unwrap();
+    std::fs::remove_file(sandbox.path("etc/ca.pem")).unwrap();
+    units(&sandbox, "active", "inactive", "");
+    assert_eq!(sandbox.run(&["on"]).code, 5, "no ca.pem");
+}
+
+/// The port held by another account's program: never routed to, and with routing on
+/// already, never called blocked.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_sees_another_program_on_the_port() {
+    let sandbox = Sandbox::new("on-foreign");
+    let _proxy = listener(&sandbox, true);
+    proxy_account(&sandbox, 1);
+    for proxy_fails in ["", "echo failed > \"$units/ai-dlp-proxy\""] {
+        for (state, code) in [("inactive", 5), ("active", 8)] {
+            units(&sandbox, "active", state, "");
+            sandbox.write("units/show.sh", proxy_fails);
+            let got = sandbox.run(&["on"]);
+            let out = got.stdout();
+            assert_eq!(got.code, code, "{out}{}", got.stderr());
+            assert_eq!(table_loaded(&sandbox), code == 8);
+            assert!(
+                !out.contains("BLOCKED") && !out.contains("now goes"),
+                "{out}"
+            );
+            if code == 8 {
+                assert!(
+                    out.contains("\nANOTHER PROGRAM HAS THE PROXY'S PORT: "),
+                    "{out}"
+                );
+                assert!(out.trim_end().ends_with("ai-dlp off"), "{out}");
+            }
+            assert!(got.stderr().contains("is not ai-dlp's"), "{}", got.stderr());
+        }
+    }
+}
+
+/// Another helper holds the lock: `on` leaves the routing as it is, and says what it is.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_without_the_lock_leaves_the_routing() {
+    use std::os::fd::AsRawFd;
+    let sandbox = Sandbox::new("on-lock");
+    let _proxy = listener(&sandbox, true);
+    let lock = std::fs::File::create(sandbox.path("sysroot/run/ai-dlp-admin.lock")).unwrap();
+    // SAFETY: flock on a descriptor we own.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    for (state, now, show) in [
+        ("inactive", "off", ""),
+        ("active", "on", ""),
+        ("inactive", "off", "echo failed > \"$units/ai-dlp-proxy\""),
+    ] {
+        units(&sandbox, "active", state, "");
+        sandbox.write("units/show.sh", show);
+        take_calls(&sandbox, "systemctl");
+        let got = sandbox.run(&["on"]);
+        assert_eq!(got.code, 9, "{}", got.stderr());
+        assert!(
+            got.stderr().ends_with(&format!(
+                "ai-dlp: the routing was not changed; right now it is {now}\n"
+            )),
+            "{}",
+            got.stderr()
+        );
+        assert!(got.stderr().contains("another ai-dlp command is still"));
+        assert!(
+            got.stdout()
+                .ends_with("The routing was not changed (see above): try again in a moment.\n")
+        );
+        assert_eq!(table_loaded(&sandbox), now == "on");
+        let calls = take_calls(&sandbox, "systemctl");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c[0] != "is-active" && c.last().unwrap() == "ai-dlp-firewall"),
+            "{calls:?}"
+        );
+    }
+}
+
+/// The proxy logs every connection it refuses: `on` makes about one a second.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_connects_about_once_a_second() {
+    let sandbox = Sandbox::new("on-polls");
+    let proxy = listener(&sandbox, true);
+    let addr = proxy.local_addr().unwrap();
+    sandbox.write(
+        "sysroot/run/ai-dlp-test-proxy",
+        format!("{addr} 600 2500\n"),
+    );
+    units(&sandbox, "inactive", "inactive", "");
+    assert_eq!(sandbox.run(&["on"]).code, 0);
+    proxy.set_nonblocking(true).unwrap();
+    let count = std::iter::from_fn(|| proxy.accept().ok()).count();
+    assert!((3..=5).contains(&count), "{count}");
 }
 
 #[cfg(feature = "test-harness")]

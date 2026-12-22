@@ -51,6 +51,7 @@ mod websocket;
 #[path = "../tests/common/mod.rs"]
 mod test_support;
 
+pub use account::listener_uids;
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
 
