@@ -51,7 +51,7 @@ machine() {   # a machine with 0.6.0, routing on, where every check passes
   rm -rf "${work:?}"/*
   mkdir -p "$work"/{bin,etc,units,systemd,home/.cargo/bin,home/.cargo/registry,checkout/ai-dlp,checkout/core,checkout/packaging}
   local t
-  for t in awk bash cat cp date env getent grep head id ln mkdir openssl readlink rm sed sh sort stat tail test touch tr uname; do
+  for t in awk bash cat cp date env find getent grep head id ln mkdir openssl readlink rm sed sh sort stat tail test touch tr uname; do
     ln -s "$(type -P "$t")" "$work/bin/$t"
   done
   for t in nft setfacl trust update-ca-trust sudo tesseract pdftotext; do fake $t 'exit 0'; done
@@ -104,6 +104,7 @@ ca() {   # ca DAYS: a certificate valid for that long; -1: expired
 lib() (   # lib COMMAND...: the libraries on that machine
   source "$ROOT/linux/lib/build.sh"
   source "$ROOT/linux/lib/check.sh"
+  source "$ROOT/linux/lib/switch.sh"
   ETC=$work/etc CHECKOUT=$work/checkout UNITS=$work/units OS_RELEASE=$work/os-release \
     SYSTEMD_RUN=$work/systemd SYSTEM_PATH=$work/bin
   eval "$(declare -f set_builder | sed '1s/set_builder/real_set_builder/')"
@@ -183,6 +184,11 @@ machine; printf -- '-Qq ai-dlp\nai-dlp\n' > "$work/packages";               fail
 machine; touch "$work/etc/team.conf";             fails "team policy" "a team policy is set up"
 other_domains() { echo "ai-dlp CA check failed: permitted names ['a'] differ from the domain list" > "$work/ca-wrong"; }
 not_valid_now() { echo "ai-dlp CA check failed: it is not valid now" > "$work/ca-wrong"; }
+machine; echo 'ExecStart=/usr/bin/other' > "$work/units/ai-dlp-proxy.service"; fails "a unit of someone else's" "service file is missing or changed"
+machine; rm "$work/units/ai-dlp-proxy.service";   fails "no unit" "service file is missing or changed"
+machine; echo no-such-user-x > "$work/etc/owner"; fails "unknown owner" "is not a user of this machine"
+machine; mkdir "$work/units/ai-dlp-proxy.service.d"; printf '[Service]\nExecStart=\n ExecStart = /x\n' > "$work/units/ai-dlp-proxy.service.d/own.conf"
+fails "a drop-in with a program" "own.conf makes a service run another program"
 machine; other_domains;                           fails "CA for other domains" "domains.txt was changed"
 has "CA for other domains: the way out" "$out" "0.6.0's installer"
 machine; other_domains; ca 10;                    fails "other domains and near its end" "domains.txt was changed"
@@ -196,8 +202,8 @@ machine; fake gitleaks 'echo 8.29.0';             warns "another gitleaks" "gitl
 machine; rm "$work/bin/tesseract";                warns "no tesseract" "tesseract is missing"
 machine; rm "$work/bin/pdftotext";                warns "no poppler" "poppler is missing"
 machine; mkdir "$work/units/ai-dlp-proxy.service.d"; touch "$work/units/ai-dlp-proxy.service.d/"{requests,runtime,mine}.conf
-warns "a drop-in" "mine.conf changes the proxy's unit"
-is "only that drop-in" "$(grep -c "changes the proxy's unit" <<< "$out")" 1
+warns "a drop-in" "mine.conf changes a service of ai-dlp"
+is "only that drop-in" "$(grep -c "changes a service" <<< "$out")" 1
 machine; ca 10;                                   warns "CA near its end" "a new certificate authority will be made: the present one ends within 30 days"
 machine; ca -1; not_valid_now;                    warns "CA expired" "the present one has expired"
 machine; rm "$work/etc/ca.pem";                   warns "CA missing" "the present one is missing"

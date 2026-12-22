@@ -50,7 +50,17 @@ fn install_binary(binary: &str, args: &[&str]) -> CmdOut {
         args.join(" ")
     ));
     println!("{}{}", out.stdout, out.stderr); // shown when the test fails
-    out
+    one_stream(out)
+}
+
+/// What the installer's scripts printed, as a terminal shows it: both fields have all of it.
+fn one_stream(out: CmdOut) -> CmdOut {
+    let all = out.stdout + &out.stderr;
+    CmdOut {
+        code: out.code,
+        stdout: all.clone(),
+        stderr: all,
+    }
 }
 
 /// One file or folder of [`Data`].
@@ -75,7 +85,7 @@ fn data() -> Data {
     let paths = root_ok(
         "cd /etc/ai-dlp && find \"$PWD\" -maxdepth 1 \\( -name domains.txt -o -name allow.txt \
            -o -name options.conf -o -name ca.pem -o -name owner -o -name secrets.txt \
-           -o -name harvested.txt \\)
+           -o -name harvested.txt -o -name harvest-status \\)
          if [ -d policy ]; then find \"$PWD/policy\"; fi
          cd /var/lib/ai-dlp && find \"$PWD\" -maxdepth 1 \\( -path \"$PWD\" -o -name mitmproxy-ca.pem \
            -o -name mitmproxy-ca-cert.pem -o -name marker.key -o -name learned.json \\)
@@ -128,7 +138,12 @@ fn send(user: &str, text: &str, echo: bool) -> Result<String, String> {
         req = req.with_header("x-ai-dlp-echo", "1");
     }
     let roots = [std::fs::read_to_string(CA_PEM).expect("the ai-dlp CA")];
-    let resp = spawn_send_as(&helper(), user, &roots, LISTED, &req).wait()?;
+    send_trusting(&roots, user, &req)
+}
+
+/// The same request, trusting `roots`.
+fn send_trusting(roots: &[String], user: &str, req: &Req) -> Result<String, String> {
+    let resp = spawn_send_as(&helper(), user, roots, LISTED, req).wait()?;
     match resp.status {
         200 => Ok(String::from_utf8_lossy(&resp.body).into_owned()),
         other => Err(format!("status {other}")),
@@ -441,11 +456,11 @@ mod install {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    const RUST: &str = "path=/usr/bin/ai-dlp ";
-    const PYTHON: &str = "path=/usr/bin/mitmdump ";
+    pub const RUST: &str = "path=/usr/bin/ai-dlp ";
+    pub const PYTHON: &str = "path=/usr/bin/mitmdump ";
 
     /// A real 0.6.0 with routing on, whose mitmproxy trusts the fake service.
-    fn upgradable() {
+    pub fn upgradable() {
         install_060();
         root_ok(
             "printf 'ssl_verify_upstream_trusted_ca: /etc/aidlp-e2e/upstream-ca.pem\\n' \
@@ -460,21 +475,21 @@ mod install {
         root_ok("mv /var/lib/ai-dlp/config.yaml /var/lib/ai-dlp/config.yaml.off");
     }
 
-    fn runs(program: &str) -> bool {
+    pub fn runs(program: &str) -> bool {
         unit_active(PROXY_UNIT) && unit_property(PROXY_UNIT, "ExecStart").contains(program)
     }
 
-    fn pid() -> String {
+    pub fn pid() -> String {
         unit_property(PROXY_UNIT, "MainPID")
     }
 
-    fn rules_loaded() -> bool {
+    pub fn rules_loaded() -> bool {
         root("nft list table inet ai_dlp").code == 0
     }
 
     /// The program is the new one, running as `ai-dlp`, and nothing of 0.6.0's is left but
     /// what the widget reads.
-    fn assert_rust_only() {
+    pub fn assert_rust_only() {
         assert!(runs(RUST));
         assert_eq!(
             root_ok(&format!(
@@ -502,7 +517,7 @@ mod install {
         assert_eq!((fp.code, fp.stderr.as_str()), (2, "bad argument: --fp\n"));
     }
 
-    fn assert_routed_and_redacting() {
+    pub fn assert_routed_and_redacting() {
         assert!(unit_active(FIREWALL_UNIT) && rules_loaded());
         assert!(echo_redacts(INSTALLER), "alice's key was not redacted");
         assert!(echo_redacts("bob"), "bob's key was not redacted");
@@ -526,13 +541,13 @@ mod install {
         std::fs::read_to_string("/var/log/ai-dlp/events.jsonl").unwrap()
     }
 
-    fn learned() -> serde_json::Value {
+    pub fn learned() -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string("/var/lib/ai-dlp/learned.json").unwrap())
             .unwrap()
     }
 
     /// Two passwords with no rule of their own once they stand alone.
-    fn password(seed: u64) -> String {
+    pub fn password(seed: u64) -> String {
         let line = Gen::new(seed).password_line();
         line.split_once(" = ").unwrap().1.to_string()
     }
@@ -698,19 +713,24 @@ mod install {
         );
     }
 
-    /// alice sends a new key every 50 ms all through the upgrade.
-    #[test]
-    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
-    fn upgrade_never_sends_unscanned() {
-        container_or_skip!();
-        upgradable();
-        // The packaged proxy trusts public CAs only. This one trusts the fake service too,
-        // so what it lets through arrives there.
-        broken(
-            "proxy --confdir=/var/lib/ai-dlp",
-            "exec /e2e/ai-dlp-harness \"$@\" --trust-upstream-ca=/etc/aidlp-e2e/upstream-ca.pem \
-               --listen=127.0.0.1:18443 --listen=0.0.0.0:18444",
-        );
+    /// A request with `key`, as alice, who trusts the fake service as well as ai-dlp: when
+    /// nothing routes her connection to the proxy, the service gets the key. Err: no
+    /// connection. The new proxy trusts public CAs only and answers 502 after it scanned.
+    fn live(key: &str) -> Result<String, String> {
+        let body =
+            serde_json::json!({"messages": [{"role": "user", "content": format!("live {key}")}]});
+        let req = Req::post_json(LISTED, "/v1/messages", body.to_string().into_bytes());
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let roots = [read(CA_PEM), read(&format!("{E2E_DIR}/upstream-ca.pem"))];
+        match send_trusting(&roots, INSTALLER, &req) {
+            Err(e) if e == "status 502" => Ok(e),
+            got => got,
+        }
+    }
+
+    /// alice sends a new key every 50 ms all through `switch`: none gets out, and
+    /// connections fail for a short time only.
+    pub fn never_unscanned_during(switch: impl FnOnce() -> CmdOut) {
         let stop = AtomicBool::new(false);
         let sent = std::sync::Mutex::new(Vec::new());
         // At most 30 at once: each is a process, and the container has a limit.
@@ -727,7 +747,7 @@ mod install {
                     threads.spawn({
                         let (sent, open) = (&sent, &open);
                         move || {
-                            let got = send(INSTALLER, &format!("live {key}"), false);
+                            let got = live(&key);
                             open.fetch_sub(1, Ordering::Relaxed);
                             sent.lock().unwrap().push((at, key, got.err()));
                         }
@@ -736,7 +756,7 @@ mod install {
                 }
             });
             std::thread::sleep(Duration::from_secs(1));
-            let out = install_binary("/tmp/broken", &[]);
+            let out = switch();
             std::thread::sleep(Duration::from_secs(1));
             stop.store(true, Ordering::Relaxed);
             assert_eq!(out.code, 0);
@@ -771,6 +791,14 @@ mod install {
             "{longest:?}"
         );
         assert!(sent.last().unwrap().2.is_none(), "the last request failed");
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_never_sends_unscanned() {
+        container_or_skip!();
+        upgradable();
+        never_unscanned_during(|| install_rust(&[]));
         assert_routed_and_redacting();
     }
 
@@ -794,8 +822,21 @@ mod install {
         assert!(runs(PYTHON) && echo_redacts(INSTALLER));
     }
 
+    /// What the proxy signs with, ca.pem and what the system trusts are the same one CA.
+    pub fn assert_one_ca() {
+        root_ok("cmp /var/lib/ai-dlp/mitmproxy-ca-cert.pem /etc/ai-dlp/ca.pem");
+        let anchors = root("trust list --filter=ca-anchors | grep -c 'label: ai-dlp local'");
+        assert_eq!(anchors.stdout, "1\n");
+        let bundle = std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap();
+        assert!(bundle.contains(std::fs::read_to_string(CA_PEM).unwrap().trim()));
+        assert_eq!(
+            root("ls -d /etc/ai-dlp/.ca.pem.old /var/lib/ai-dlp/ca-before-switch").stdout,
+            ""
+        );
+    }
+
     /// Gives 0.6.0 a CA of its own making that ends in 10 days.
-    fn age_the_ca() {
+    pub fn age_the_ca() {
         root_ok(
             "set -e; cp -r /src060/core /tmp/core; sed -i 's/days=3650/days=10/' /tmp/core/make_ca.py
              rm /var/lib/ai-dlp/mitmproxy-ca*; chmod 644 /tmp/core/make_ca.py
@@ -813,16 +854,29 @@ mod install {
         container_or_skip!();
         upgradable();
         age_the_ca();
-        let before = pid();
-        broken("admin renew-ca", "echo 'ca: new'; exit 1");
+        let (before, data) = (pid(), super::undo::kept());
+        // As the real one can fail: the signing CA is replaced, ca.pem and the trust are not.
+        broken(
+            "admin renew-ca",
+            "echo 'ca: new'; runuser -u ai-dlp -- sh -c 'rm /var/lib/ai-dlp/mitmproxy-*; \
+             /e2e/ai-dlp make-ca /etc/ai-dlp/domains.txt /var/lib/ai-dlp - >/dev/null'; exit 1",
+        );
         let out = install_binary("/tmp/broken", &[]);
         assert_eq!(out.code, 1);
         assert!(out.stderr.contains("could not be made"));
         assert!(!out.stdout.contains("A new certificate authority was made"));
         assert!(runs(PYTHON));
         assert_eq!(pid(), before);
+        assert_eq!(super::undo::kept(), data);
+        assert_one_ca();
         assert_routed_and_redacting();
+        // What the next start of 0.6.0 finds.
+        root_ok("systemctl restart ai-dlp-proxy");
+        wait_ready(READY_TIMEOUT);
+        assert_routed_and_redacting();
+        root_ok("rm -r /etc/systemd/system/ai-dlp-proxy.service.d/e2e-real.conf; systemctl daemon-reload");
         assert_eq!(install_rust(&[]).code, 0);
+        assert_one_ca();
         assert_routed_and_redacting();
     }
 
@@ -928,6 +982,13 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
             "Another install is running",
             &format!("exec 8>/run/ai-dlp-install.lock; flock 8; {INSTALL}"),
         );
+        root_ok(
+            "mkdir -p /run/systemd/system/ai-dlp-proxy.service.d
+             printf '[Service]\\nExecStart=\\nExecStart=/usr/bin/mitmdump\\n' > /run/systemd/system/ai-dlp-proxy.service.d/x.conf
+             systemctl daemon-reload",
+        );
+        refused("makes a service run another program", INSTALL);
+        root_ok("rm -r /run/systemd/system/ai-dlp-proxy.service.d; systemctl daemon-reload");
         // A program that cannot run the proxy is found before anything is switched.
         broken("proxy", "exit 1");
         refused(
@@ -942,56 +1003,21 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         refused("api.anthropic.com", INSTALL);
     }
 
-    /// /tmp/broken: the real program, but `sh` runs for `command`.
-    fn broken(command: &str, sh: &str) {
+    /// /tmp/broken: the real program, but `sh` runs for `command`. The installer wants the
+    /// service's process to be /usr/bin/ai-dlp itself, so inside the service the real program
+    /// is mounted there, unless it is the service that is to break.
+    pub fn broken(command: &str, sh: &str) {
+        if !command.starts_with("proxy") {
+            root_ok(
+                "mkdir -p /etc/systemd/system/ai-dlp-proxy.service.d
+                 printf '[Service]\\nBindReadOnlyPaths=/e2e/ai-dlp:/usr/bin/ai-dlp\\n' \
+                   > /etc/systemd/system/ai-dlp-proxy.service.d/e2e-real.conf",
+            );
+        }
         root_ok(&format!(
             "cat > /tmp/broken <<'PROGRAM'\n#!/bin/bash\nif [[ $* == '{command}'* && $* != *--help ]]; then {sh}; fi\n\
              exec /e2e/ai-dlp \"$@\"\nPROGRAM\nchmod 755 /tmp/broken"
         ));
-    }
-
-    /// alice reaches the service itself: her HTTPS is not blocked, and not inspected.
-    fn alice_goes_direct() -> bool {
-        let ca = std::fs::read_to_string(format!("{E2E_DIR}/upstream-ca.pem")).unwrap();
-        let req = Req::post_json(LISTED, "/v1/messages", b"{}".to_vec());
-        spawn_send_as(&helper(), INSTALLER, &[ca], LISTED, &req)
-            .wait()
-            .is_ok_and(|resp| resp.status == 200)
-    }
-
-    fn assert_routing_off_loudly(out: &CmdOut) {
-        assert_eq!(out.code, 3);
-        assert!(!rules_loaded(), "HTTPS is still routed");
-        assert_ne!(unit_property(FIREWALL_UNIT, "UnitFileState"), "enabled");
-        assert!(!unit_active(FIREWALL_UNIT));
-        assert!(alice_goes_direct());
-        let tail: Vec<&str> = out.stderr.lines().rev().take(6).collect();
-        assert!(
-            tail.iter()
-                .any(|l| l.contains("ROUTING IS OFF: AI traffic now goes out UNSCANNED")),
-            "{tail:?}"
-        );
-    }
-
-    /// The new proxy passes every check before the switch and then does not run as the
-    /// service: HTTPS must not stay routed to it.
-    #[test]
-    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
-    fn a_dead_proxy_does_not_keep_the_routing() {
-        container_or_skip!();
-        upgradable();
-        broken("proxy --confdir=/var/lib/ai-dlp", "exit 1");
-        assert_routing_off_loudly(&install_binary("/tmp/broken", &[]));
-    }
-
-    /// The new proxy runs, but its live test fails: routing must not look on.
-    #[test]
-    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
-    fn a_proxy_that_does_not_redact_does_not_keep_the_routing() {
-        container_or_skip!();
-        upgradable();
-        broken("test", "echo 'Self-test FAILED.'; exit 1");
-        assert_routing_off_loudly(&install_binary("/tmp/broken", &[]));
     }
 
     /// 0.6.0 can leave the rules loaded with its unit off, so HTTPS is routed though routing
@@ -1016,7 +1042,7 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         assert_eq!(out.code, 0);
         assert_rust_only();
         assert!(!unit_active(FIREWALL_UNIT) && !rules_loaded());
-        assert!(out.stdout.contains("Routing is off, as before"));
+        assert!(out.stdout.contains("AI traffic is NOT scanned"));
     }
 
     #[test]
@@ -1141,4 +1167,840 @@ fn renew_ca_keeps_the_system_bundle_readable() {
     assert_eq!(ours(), 1);
     assert!(bundle().contains(ca().trim()));
     assert_eq!(renew().code, 0);
+}
+
+/// The undo of a failed switch, the rollback to 0.6.0, and kills at every step of both
+/// (phase 5 Task 5).
+mod undo {
+    use super::install::{
+        age_the_ca, assert_one_ca, assert_routed_and_redacting, assert_rust_only, broken,
+        never_unscanned_during, password, pid, rules_loaded, runs, upgradable, PYTHON, RUST,
+    };
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const ROLLBACK: &str = "/var/lib/ai-dlp-rollback/rollback";
+    const INSTALL: &str = "./ai-dlp/linux/install.sh --binary /e2e/ai-dlp";
+    /// The command line of the service: what `broken` breaks for a proxy that dies.
+    const DEAD: &str = "proxy --confdir=/var/lib/ai-dlp";
+    /// `mitmdump` fails from now on.
+    const NO_MITMDUMP: &str =
+        "printf '#!/bin/bash\\nexit 1\\n' > /tmp/m; chmod 755 /tmp/m; mv /tmp/m /usr/bin/mitmdump";
+    const OFFLINE: &str = "cp /etc/hosts /tmp/hosts.on; sed '/api.anthropic.com/d' /etc/hosts > /tmp/hosts; cat /tmp/hosts > /etc/hosts";
+    const ONLINE: &str = "cat /tmp/hosts.on > /etc/hosts";
+
+    /// alice reaches the service itself: her HTTPS is not blocked, and not inspected.
+    fn alice_goes_direct() -> bool {
+        let ca = std::fs::read_to_string(format!("{E2E_DIR}/upstream-ca.pem")).unwrap();
+        let req = Req::post_json(LISTED, "/v1/messages", b"{}".to_vec());
+        spawn_send_as(&helper(), INSTALLER, &[ca], LISTED, &req)
+            .wait()
+            .is_ok_and(|resp| resp.status == 200)
+    }
+
+    /// The installed program: every file's mode, owner and sha256, links, what is enabled
+    /// and the routing rules. The settings and data in the same folders are left out.
+    fn program() -> String {
+        root_ok(
+            "for f in $(find /etc/ai-dlp /usr/local/bin /usr/local/lib/ai-dlp /usr/lib/ai-dlp \
+                 /usr/bin/ai-dlp /usr/bin/.ai-dlp* /etc/sysusers.d /etc/systemd/system 2>/dev/null \
+                 | grep -vE '/(domains.txt|allow.txt|options.conf|ca.pem|owner|secrets.txt|harvested.txt|harvest-status|e2e-.*)$' \
+                 | sort); do
+               echo \"$f $(stat -c '%F %a %U:%G' $f) $(readlink $f) $([ -f $f ] && sha256sum < $f)\"
+             done
+             for u in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.timer ai-dlp-team.timer; do
+               echo $u $(systemctl is-enabled $u 2>&1); done
+             nft list ruleset",
+        )
+    }
+
+    fn assert_program(want: &str, when: &str) {
+        let diff = check::difference(want, &program());
+        assert_eq!(diff, Vec::<String>::new(), "{when}");
+    }
+
+    /// Every settings and data file but what the proxy itself goes on writing.
+    pub fn kept() -> Data {
+        let mut data = data();
+        data.0
+            .retain(|path, _| !path.starts_with("/var/log/") && !path.ends_with("/learned.json"));
+        data
+    }
+
+    /// The unit that finishes an interrupted switch is done and has removed itself.
+    fn wait_recovered() {
+        system::wait_for(
+            "the recovery of the switch",
+            Duration::from_secs(120),
+            || {
+                let left =
+                "ls /var/lib/ai-dlp-rollback/pending /etc/systemd/system/ai-dlp-recover.service";
+                (root(left).stdout.is_empty() && !unit_active("ai-dlp-recover")).then_some(())
+            },
+        );
+        wait_ready(READY_TIMEOUT);
+    }
+
+    fn assert_nothing_pending() {
+        let left = root(
+            "ls -d /var/lib/ai-dlp-rollback/pending /etc/systemd/system/ai-dlp-recover.service \
+               /etc/systemd/system/*/ai-dlp-recover.service /run/ai-dlp-install.?????? \
+               /usr/bin/.ai-dlp* /etc/ai-dlp/.*.new /etc/systemd/system/.*.new 2>/dev/null",
+        );
+        assert_eq!(left.stdout, "");
+    }
+
+    /// Runs `script` as root with kill-at.sh: `at` names the steps, each killed once.
+    fn killed(script: &str, at: &str, extra: &str) -> CmdOut {
+        root(&format!(
+            "rm -f /run/killed/*; mkdir -p /run/killed; cd /home/alice
+             export KILL_AT='{at}' {extra} BASH_ENV=/src/tests/e2e/container/kill-at.sh SUDO_USER=alice
+             exec {script}"
+        ))
+    }
+
+    fn rollback() -> CmdOut {
+        let out = root(ROLLBACK);
+        println!("{}{}", out.stdout, out.stderr);
+        one_stream(out)
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn proxy_that_will_not_start_is_undone() {
+        container_or_skip!();
+        upgradable();
+        let (before, data) = (program(), kept());
+        broken(DEAD, "exit 1");
+        let start = Instant::now();
+        let out = install_binary("/tmp/broken", &[]);
+        println!("took {:?}", start.elapsed());
+        assert_eq!(out.code, 1);
+        assert!(out.stderr.contains("The version from before is back"));
+        assert_program(&before, "undone");
+        assert_eq!(kept(), data);
+        assert_eq!(
+            unit_property("ai-dlp-harvest.timer", "ActiveState"),
+            "active"
+        );
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn proxy_that_does_not_redact_is_undone() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        broken("test", "echo 'Self-test FAILED.'; exit 1");
+        assert_eq!(install_binary("/tmp/broken", &[]).code, 1);
+        assert_program(&before, "undone");
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+
+    /// turn-on could not get the helpers' lock (9): tried again. Another program has the
+    /// proxy's port (8): undone.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn turn_on_codes_are_told_apart() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        broken("admin turn-on", "exit 8");
+        assert_eq!(install_binary("/tmp/broken", &[]).code, 1);
+        assert_program(&before, "undone");
+        assert_routed_and_redacting();
+        broken(
+            "admin turn-on",
+            "[[ -e /run/busy ]] || { touch /run/busy; exit 9; }",
+        );
+        assert_eq!(install_binary("/tmp/broken", &[]).code, 0);
+        assert!(std::path::Path::new("/run/busy").exists());
+        assert!(runs(RUST));
+        assert_routed_and_redacting();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn interrupt_during_verify_is_undone() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        let out = killed(INSTALL, "verify", "KILL_SIGNAL=INT");
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert_program(&before, "undone");
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+
+    /// A new install that fails is taken out again; the settings folder stays.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn failed_new_install_leaves_no_program() {
+        container_or_skip!();
+        broken(DEAD, "exit 1");
+        assert_eq!(install_binary("/tmp/broken", &[]).code, 1);
+        assert!(!unit_active(PROXY_UNIT));
+        let left = "ls -d /usr/bin/ai-dlp /usr/local/bin/ai-dlp /etc/systemd/system/ai-dlp-*";
+        assert_eq!(root(left).stdout, "");
+        assert!(alice_goes_direct() && !rules_loaded());
+        assert_nothing_pending();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_rust_only();
+    }
+
+    /// Runs `change` once the command `ready` succeeds, while `run` goes on.
+    fn meanwhile(ready: &str, change: &str, run: impl FnOnce() -> CmdOut) -> CmdOut {
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                system::wait_for(ready, Duration::from_secs(90), || {
+                    (root(ready).code == 0).then_some(())
+                });
+                root_ok(change);
+            });
+            run()
+        })
+    }
+
+    /// The network goes after `baseline`: the live test cannot run, which is no failure.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn offline_mid_switch_is_not_a_failure() {
+        container_or_skip!();
+        upgradable();
+        let saved = "test -e /var/lib/ai-dlp-rollback/undo";
+        let out = meanwhile(saved, OFFLINE, || install_rust(&[]));
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("The live test did not run"));
+        root_ok(ONLINE);
+        assert_rust_only();
+        assert_routed_and_redacting();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn both_proxies_broken_turns_routing_off_loudly() {
+        container_or_skip!();
+        upgradable();
+        broken(DEAD, "exit 1");
+        let switched = "grep -q /usr/bin/ai-dlp /etc/systemd/system/ai-dlp-proxy.service";
+        let out = meanwhile(switched, NO_MITMDUMP, || install_binary("/tmp/broken", &[]));
+        assert_eq!(out.code, 3);
+        assert!(!rules_loaded() && !unit_active(FIREWALL_UNIT));
+        assert_eq!(unit_property(FIREWALL_UNIT, "UnitFileState"), "disabled");
+        assert!(alice_goes_direct());
+        let last: Vec<&str> = out.stderr.trim_end().lines().rev().take(4).collect();
+        assert_eq!(
+            last[2], "ROUTING IS OFF: AI traffic now goes out UNSCANNED.",
+            "{last:?}"
+        );
+        assert!(last[0].contains("ai-dlp on"), "{last:?}");
+        assert_nothing_pending();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_restores_0_6_0() {
+        container_or_skip!();
+        upgradable();
+        let (before, data) = (program(), kept());
+        assert_eq!(install_rust(&[]).code, 0);
+        // Whoever runs the rollback runs it as root: only root can change it.
+        let open = root_ok(
+            "cd /var/lib/ai-dlp-rollback; stat -c '%a %U:%G' .
+             find . ! -type l \\( ! -user root -o -perm /022 \\)
+             for u in alice ai-dlp; do runuser -u $u -- ls /var/lib/ai-dlp-rollback 2>/dev/null; done; true",
+        );
+        assert_eq!(open, "700 root:root\n");
+        // The trial: a value learned, a setting changed and a secret listed.
+        let (learnt, listed) = (password(5), password(6));
+        let _ = send(
+            INSTALLER,
+            &["run PGPASSWORD='", &learnt, "' psql"].concat(),
+            false,
+        );
+        assert_eq!(ai_dlp(None, &["pii", "email", "off"], "").code, 0);
+        let add = ai_dlp(None, &["add-secrets"], &[&listed, "\n"].concat());
+        assert_eq!(add.code, 0, "{}{}", add.stdout, add.stderr);
+        let trial = kept();
+        assert_ne!(trial, data);
+
+        assert_eq!(rollback().code, 0);
+        assert_program(&before, "rolled back");
+        assert_eq!(kept(), trial, "settings or data changed");
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+        let text = ["bare ", &learnt, " and ", &listed, " ok"].concat();
+        let seen = send(INSTALLER, &text, true).unwrap();
+        assert!(!seen.contains(&learnt), "the learned value was lost");
+        assert!(!seen.contains(&listed), "the listed value was lost");
+        let stats = ai_dlp(Some(INSTALLER), &["stats"], "");
+        assert_eq!(stats.code, 0, "{}{}", stats.stdout, stats.stderr);
+        // And forward again.
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_rust_only();
+        assert_routed_and_redacting();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_never_sends_unscanned() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        // mitmproxy trusts the fake service, as before.
+        root_ok("mv /var/lib/ai-dlp/config.yaml.off /var/lib/ai-dlp/config.yaml");
+        never_unscanned_during(rollback);
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+    }
+
+    /// No checkout, no network, and a Rust program that hangs, then none at all.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_needs_nothing_else() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        assert_eq!(install_rust(&[]).code, 0);
+        root_ok(OFFLINE);
+        root_ok(
+            "mv /home/alice/ai-dlp /home/alice/gone
+             printf '#!/bin/bash\\nsleep 900\\n' > /tmp/b; chmod 755 /tmp/b; mv /tmp/b /usr/bin/ai-dlp",
+        );
+        assert_eq!(rollback().code, 0);
+        root_ok(ONLINE);
+        assert_program(&before, "with a hanging program");
+        assert_routed_and_redacting();
+        root_ok("mv /home/alice/gone /home/alice/ai-dlp");
+        assert_eq!(install_rust(&[]).code, 0);
+        root_ok("rm /usr/bin/ai-dlp");
+        assert_eq!(rollback().code, 0);
+        assert_program(&before, "without the program");
+        assert_routed_and_redacting();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_with_routing_off_leaves_it_off() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(ai_dlp(None, &["off"], "").code, 0);
+        assert_eq!(rollback().code, 0);
+        assert!(runs(PYTHON) && !unit_active(FIREWALL_UNIT) && !rules_loaded());
+        assert_eq!(unit_property(FIREWALL_UNIT, "UnitFileState"), "disabled");
+        assert!(alice_goes_direct());
+    }
+
+    /// 0.6.0's programs no longer run, as after a system upgrade, or its copy is damaged: the
+    /// rollback says so and changes nothing.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_stops_when_mitmproxy_is_broken() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        let (before, data, was) = (program(), kept(), pid());
+        let refused = |says: &str| {
+            let out = rollback();
+            assert_eq!(out.code, 1);
+            assert!(out.stderr.contains(says), "no {says:?}");
+            assert!(out.stderr.contains("Nothing was changed"));
+            assert_program(&before, says);
+            assert_eq!((kept(), pid()), (data.clone(), was.clone()));
+        };
+        root_ok("cp -p /usr/bin/mitmdump /tmp/mitmdump; cp -p /usr/bin/gitleaks /tmp/gitleaks");
+        for (tool, script) in [
+            ("mitmdump", "exit 1"),
+            // It runs, but no longer loads 0.6.0.
+            (
+                "mitmdump",
+                "[[ $1 == --version ]] && exec /tmp/mitmdump --version; exit 1",
+            ),
+            ("gitleaks", "exit 127"),
+        ] {
+            root_ok(&format!(
+                "printf '%s\\n' '#!/bin/bash' '{script}' > /tmp/x; chmod 755 /tmp/x; mv /tmp/x /usr/bin/{tool}"
+            ));
+            refused(if tool == "gitleaks" {
+                "gitleaks"
+            } else {
+                "mitmproxy"
+            });
+            root_ok(&format!("cp -p /tmp/{tool} /usr/bin/{tool}"));
+        }
+        root_ok("echo >> /var/lib/ai-dlp-rollback/0.6.0/files/etc/ai-dlp/ai_dlp.py");
+        refused("damaged");
+        assert_routed_and_redacting();
+    }
+
+    /// 0.6.0 does not come up in a rollback: the Rust version comes back.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn failed_rollback_brings_rust_back() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        let before = program();
+        let switched = "grep -q mitmdump /etc/systemd/system/ai-dlp-proxy.service";
+        assert_eq!(meanwhile(switched, NO_MITMDUMP, rollback).code, 1);
+        assert_program(&before, "after a failed rollback");
+        assert!(runs(RUST));
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn second_rust_install_keeps_the_0_6_0_copy() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(rollback().code, 0);
+        assert_program(&before, "after two installs");
+        assert_routed_and_redacting();
+        let again = rollback();
+        assert_eq!(again.code, 0);
+        assert!(again.stdout.contains("0.6.0 is installed already"));
+    }
+
+    /// Killed before the switch: nothing has changed, and nothing is left running.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn killed_before_the_switch_changes_nothing() {
+        container_or_skip!();
+        upgradable();
+        let (before, was) = (program(), pid());
+        // The last one is late in `prove`, with the trial proxy running.
+        for (step, skip) in [
+            ("build", 0),
+            ("check", 0),
+            ("baseline", 0),
+            ("save", 0),
+            ("binary", 0),
+            ("prove", 0),
+            ("prove", 75),
+        ] {
+            let out = killed(INSTALL, step, &format!("KILL_SKIP={skip}"));
+            assert_eq!(out.code, -1, "{step} was not killed");
+            root_ok("rm -f /usr/bin/.ai-dlp.new");
+            assert_program(&before, step);
+            assert_eq!(pid(), was);
+        }
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_rust_only();
+        assert_nothing_pending();
+        let trial = root("pgrep -f 'listen=127.0.0.1:0'");
+        assert_eq!(trial.stdout, "", "a trial proxy still runs");
+    }
+
+    /// Kills `script` at `step`, at its first command and further into it, and looks at what
+    /// the recovery made of it. Then once more, with the power gone at that moment: the
+    /// second phase is the machine after that.
+    fn kill_and_lose_power(install_first: bool, script: &str, step: &str, back: &str) {
+        const BEFORE: &str = "/root/program";
+        let recovered = |when: &str| {
+            wait_recovered();
+            assert!(runs(back), "{step}, {when}: another version runs");
+            assert_nothing_pending();
+            assert_routed_and_redacting();
+            assert_program(&std::fs::read_to_string(BEFORE).unwrap(), when);
+        };
+        if phase() == 1 {
+            upgradable();
+            if install_first {
+                assert_eq!(install_rust(&[]).code, 0);
+            }
+            std::fs::write(BEFORE, program()).unwrap();
+            let data = kept();
+            for skip in [0, 6, 30] {
+                let out = killed(script, step, &format!("KILL_SKIP={skip}"));
+                if out.code == 0 {
+                    assert!(skip > 0, "{step} was not killed");
+                    // The step is shorter than that: the script finished. Back again.
+                    let out = root(&format!(
+                        "cd /home/alice; SUDO_USER=alice {}",
+                        if install_first { INSTALL } else { ROLLBACK }
+                    ));
+                    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+                    break;
+                }
+                recovered(&format!("killed after {skip}"));
+                assert_eq!(kept(), data);
+            }
+            assert_eq!(killed(script, step, "KILL_POWER=1").code, -1);
+            return;
+        }
+        recovered("after the power came back");
+        let out = root(&format!("cd /home/alice; SUDO_USER=alice {script}"));
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+
+    macro_rules! killed_at {
+        ($($name:ident: $first:expr, $script:expr, $step:expr, $back:expr;)*) => {$(
+            #[test]
+            #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+            fn $name() {
+                container_or_skip!();
+                kill_and_lose_power($first, $script, $step, $back);
+            }
+        )*};
+    }
+    killed_at! {
+        install_killed_at_units_reboot: false, INSTALL, "units", PYTHON;
+        install_killed_at_switch_reboot: false, INSTALL, "switch", PYTHON;
+        install_killed_at_verify_reboot: false, INSTALL, "verify", PYTHON;
+        install_killed_at_commands_reboot: false, INSTALL, "commands", PYTHON;
+        install_killed_at_cleanup_reboot: false, INSTALL, "cleanup", PYTHON;
+        install_killed_at_final_reboot: false, INSTALL, "final", PYTHON;
+        rollback_killed_at_restore_reboot: true, ROLLBACK, "restore", RUST;
+        rollback_killed_at_services_reboot: true, ROLLBACK, "services", RUST;
+        rollback_killed_at_restart_reboot: true, ROLLBACK, "restart", RUST;
+        rollback_killed_at_routing_reboot: true, ROLLBACK, "routing", RUST;
+        rollback_killed_at_tidy_reboot: true, ROLLBACK, "tidy", RUST;
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rollback_killed_early_changes_nothing() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        let (before, was) = (program(), pid());
+        for step in ["check", "save"] {
+            assert_eq!(killed(ROLLBACK, step, "").code, -1, "{step} was not killed");
+            assert_program(&before, step);
+            assert_eq!(pid(), was);
+        }
+        assert_eq!(rollback().code, 0);
+        assert_nothing_pending();
+    }
+
+    /// The new proxy is dead, the undo is killed, and so is every recovery after it, each in
+    /// another step: the next one still finishes.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn killed_again_and_again_while_undoing() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        broken(DEAD, "exit 1");
+        const STEPS: &str = "restore services restart routing tidy";
+        root_ok(&format!(
+            "mkdir -p /run/systemd/system/ai-dlp-recover.service.d
+             printf '[Service]\\nEnvironment=BASH_ENV=/src/tests/e2e/container/kill-at.sh \"KILL_AT={STEPS}\"\\n' \
+               > /run/systemd/system/ai-dlp-recover.service.d/kill.conf"
+        ));
+        killed("./ai-dlp/linux/install.sh --binary /tmp/broken", STEPS, "");
+        wait_recovered();
+        let steps = root_ok("ls /run/killed | wc -l");
+        assert_eq!(steps, "5\n", "not every step was killed");
+        assert_program(&before, "after five kills");
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+    }
+
+    // ---- the review of Tasks 3 and 4 ----
+
+    /// `INSTALL` through a pipe or a terminal that goes away in `step`.
+    fn cut_off(how: &str, step: &str) -> String {
+        let (script, cut) = match how {
+            "pipe" => (
+                "bash -c './ai-dlp/linux/install.sh --binary /tmp/broken | tee /dev/null'",
+                "pkill -x tee",
+            ),
+            _ => (
+                "script -qec './ai-dlp/linux/install.sh --binary /tmp/broken' /dev/null",
+                "pkill -KILL -x script",
+            ),
+        };
+        killed(script, step, &format!("KILL_RUN='{cut}'"));
+        // The script goes on by itself: until it lets go of the lock.
+        root_ok("flock -w 120 /run/ai-dlp-install.lock true");
+        wait_recovered();
+        assert_eq!(
+            root_ok("ls /run/killed"),
+            format!("{step}\n"),
+            "{how}: not reached"
+        );
+        root_ok("tail -n 40 /var/log/ai-dlp-install.log")
+    }
+
+    /// The new proxy dies, and whoever reads the output is gone, from the switch or from the
+    /// undo on: 0.6.0 comes back all the same, and the log has what happened.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn closed_output_does_not_stop_the_undo() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        broken(DEAD, "exit 1");
+        for how in ["pipe", "terminal"] {
+            for step in ["switch", "restore", "routing"] {
+                let log = cut_off(how, step);
+                assert_program(&before, &format!("{how} closed in {step}"));
+                assert!(
+                    runs(PYTHON) && log.contains("The version from before is back"),
+                    "{log}"
+                );
+                assert_routed_and_redacting();
+                assert_nothing_pending();
+            }
+        }
+        let log = root_ok(
+            "stat -c '%a %U' /var/log/ai-dlp-install.log; getfacl -cp /var/log/ai-dlp-install.log",
+        );
+        assert!(
+            log.contains(" root\n") && log.contains("user:alice:r--") && log.contains("other::---"),
+            "{log}"
+        );
+    }
+
+    /// Ctrl-C and TERM in `step` undo the switch. HUP and PIPE do not disturb it.
+    fn signals_at(step: &str) {
+        upgradable();
+        let before = program();
+        for signal in ["INT", "TERM"] {
+            let out = killed(INSTALL, step, &format!("KILL_SIGNAL={signal}"));
+            assert_eq!(out.code, 1, "{signal}: {}{}", out.stdout, out.stderr);
+            assert_program(&before, signal);
+            assert_routed_and_redacting();
+            assert_nothing_pending();
+        }
+        let out = killed(INSTALL, step, "KILL_SIGNAL='HUP PIPE'");
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(root("ls /run/killed").stdout, format!("{step}\n"));
+        assert_rust_only();
+        assert_routed_and_redacting();
+        // The rollback: the same signals while it works.
+        let step = if step == "switch" {
+            "restart"
+        } else {
+            "routing"
+        };
+        let rust = program();
+        let out = killed(ROLLBACK, step, "KILL_SIGNAL=INT");
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert_program(&rust, "rollback, INT");
+        assert_routed_and_redacting();
+        let out = killed(ROLLBACK, step, "KILL_SIGNAL='HUP PIPE'");
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_program(&before, "rollback, HUP and PIPE");
+        assert_routed_and_redacting();
+        assert_nothing_pending();
+    }
+    macro_rules! signals {
+        ($($name:ident: $step:expr;)*) => {$(
+            #[test]
+            #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+            fn $name() {
+                container_or_skip!();
+                signals_at($step);
+            }
+        )*};
+    }
+    signals! {
+        signals_at_units: "units";
+        signals_at_switch: "switch";
+        signals_at_verify: "verify";
+        signals_at_commands: "commands";
+        signals_at_cleanup: "cleanup";
+        signals_at_final: "final";
+    }
+
+    /// Something makes the service run 0.6.0's program after the checks: the installer sees
+    /// that the process is not the new one.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn another_program_behind_the_unit_is_undone() {
+        container_or_skip!();
+        upgradable();
+        let exec = root_ok("systemctl cat ai-dlp-proxy | sed -n '/^ExecStart=/,/[^\\\\]$/p'");
+        std::fs::write(
+            "/root/x.conf",
+            format!("[Service]\nEnvironment=PYTHONUNBUFFERED=1\nExecStart=\n{exec}"),
+        )
+        .unwrap();
+        let out = meanwhile(
+            "test -e /var/lib/ai-dlp-rollback/pending",
+            "install -D /root/x.conf /run/systemd/system/ai-dlp-proxy.service.d/x.conf",
+            || install_rust(&[]),
+        );
+        assert_eq!(out.code, 1);
+        assert!(out.stdout.contains("runs another program"));
+        assert!(runs(PYTHON));
+        assert_routed_and_redacting();
+    }
+
+    /// The renewal works, then the new proxy dies: the old CA is back as a whole.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn undo_after_a_renewal_restores_the_ca() {
+        container_or_skip!();
+        upgradable();
+        age_the_ca();
+        let (before, data) = (program(), kept());
+        broken(DEAD, "exit 1");
+        assert_eq!(install_binary("/tmp/broken", &[]).code, 1);
+        assert_program(&before, "undone");
+        assert_eq!(kept(), data);
+        assert_one_ca();
+        assert_routed_and_redacting();
+        // The same with a kill, right after the renewal.
+        assert_eq!(killed(INSTALL, "switch", "").code, -1);
+        wait_recovered();
+        assert_eq!(kept(), data);
+        assert_one_ca();
+        assert_routed_and_redacting();
+        // And it works in the end.
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_one_ca();
+        assert_routed_and_redacting();
+    }
+
+    /// The journal no longer has the line 0.6.0 wrote when it started, weeks ago.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn an_old_healthy_proxy_is_not_judged_by_its_log() {
+        container_or_skip!();
+        upgradable();
+        root_ok("journalctl -q --rotate; sleep 1; journalctl -q --vacuum-time=1s; journalctl -q --vacuum-size=1");
+        assert!(!root_ok("journalctl -u ai-dlp-proxy --no-pager").contains(" running"));
+        let (before, was) = (program(), pid());
+        assert_eq!(killed(INSTALL, "units", "KILL_SIGNAL=INT").code, 1);
+        assert_program(&before, "undone");
+        assert_eq!(pid(), was, "0.6.0 was restarted for nothing");
+        assert_routed_and_redacting();
+    }
+
+    /// A power loss can keep a rename and lose an earlier one that was not on disk: whatever
+    /// a unit names is flushed before the unit, and the units before the restart.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn writes_reach_the_disk_in_order() {
+        container_or_skip!();
+        upgradable();
+        std::fs::write(
+            "/root/trace.sh",
+            "exec 19>/run/trace; BASH_XTRACEFD=19; PS4='+ '; set -x\n",
+        )
+        .unwrap();
+        let traced = |script: &str, order: &[&str]| {
+            root_ok(&format!(
+                "cd /home/alice; export BASH_ENV=/root/trace.sh SUDO_USER=alice; {script}"
+            ));
+            let trace = std::fs::read_to_string("/run/trace").unwrap();
+            let mut lines = trace.lines();
+            for want in order {
+                assert!(
+                    lines.any(|l| l.contains(want)),
+                    "{script}: no {want:?} in this order"
+                );
+            }
+        };
+        const FLUSH: &str = "sync -f /usr/bin /usr/local /etc /var/lib";
+        const UNIT: &str = "/etc/systemd/system/.ai-dlp-proxy.service.new /etc/systemd/system/ai-dlp-proxy.service";
+        traced(
+            INSTALL,
+            &[
+                "/var/lib/ai-dlp-rollback/pending",
+                FLUSH,
+                "/usr/bin/.ai-dlp.new /usr/bin/ai-dlp",
+                FLUSH,
+                UNIT,
+                FLUSH,
+                "systemctl restart ai-dlp-proxy",
+                FLUSH,
+                "rm -rf /etc/ai-dlp/rules",
+                FLUSH,
+                "rm -f /var/lib/ai-dlp-rollback/pending",
+            ],
+        );
+        traced(
+            ROLLBACK,
+            &[
+                "/var/lib/ai-dlp-rollback/pending",
+                FLUSH,
+                "/etc/ai-dlp/.ai_dlp.py.new /etc/ai-dlp/ai_dlp.py",
+                FLUSH,
+                UNIT,
+                FLUSH,
+                "systemctl restart ai-dlp-proxy",
+                "rm -rf -- /usr/bin/ai-dlp",
+                FLUSH,
+                "rm -f /var/lib/ai-dlp-rollback/pending",
+            ],
+        );
+    }
+
+    /// The traffic test itself: rules gone for 3 s must fail it.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn the_traffic_test_sees_a_gap() {
+        container_or_skip!();
+        upgradable();
+        let seen = std::panic::catch_unwind(|| {
+            never_unscanned_during(|| {
+                root("nft delete table inet ai_dlp; sleep 3; nft -f /etc/ai-dlp/ai-dlp.nft")
+            })
+        });
+        let why = seen.expect_err("a gap of 3 s was not seen");
+        let why = why
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or(why.downcast_ref::<String>().cloned());
+        assert_eq!(why.as_deref(), Some("a key went out unredacted"));
+    }
+
+    /// The small ones: a build that leaves a process behind, a Rust install whose signing CA
+    /// is not ca.pem, and one whose unit is gone.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn odd_states_of_a_rust_install() {
+        container_or_skip!();
+        upgradable();
+        let before = program();
+        root_ok(
+            r#"install -d -o alice /home/alice/.cargo /home/alice/.cargo/bin
+cat > /home/alice/.cargo/bin/cargo <<'CARGO'
+#!/bin/bash
+while (( $# )); do [[ $1 == --target-dir ]] && target=$2; shift; done
+[[ -z $target ]] || install -D /e2e/ai-dlp "$target/release/ai-dlp"
+setsid sleep 600 >/dev/null 2>&1 &
+CARGO
+chmod 755 /home/alice/.cargo/bin/cargo"#,
+        );
+        for _ in 0..2 {
+            let out = root("cd /home/alice/ai-dlp && SUDO_USER=alice ./linux/install.sh");
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        }
+        root_ok(
+            "runuser -u ai-dlp -- sh -c 'rm /var/lib/ai-dlp/mitmproxy-*; \
+               /e2e/ai-dlp make-ca /etc/ai-dlp/domains.txt /var/lib/ai-dlp - >/dev/null'",
+        );
+        // The live test before the switch would fail for that.
+        assert_eq!(ai_dlp(None, &["off"], "").code, 0);
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("AI traffic is NOT scanned"));
+        assert_one_ca();
+        let on = ai_dlp(None, &["on"], "");
+        assert_eq!(on.code, 0, "{}{}", on.stdout, on.stderr);
+        assert_routed_and_redacting();
+        root_ok("rm /etc/systemd/system/ai-dlp-proxy.service");
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_rust_only();
+        assert_eq!(rollback().code, 0);
+        assert_program(&before, "0.6.0's copy was replaced");
+    }
 }

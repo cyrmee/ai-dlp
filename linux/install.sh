@@ -5,7 +5,10 @@
 #                                     editing /etc/ai-dlp/domains.txt.
 #   sudo ./linux/install.sh --binary FILE   installs a program that is built already.
 # Settings, secrets and logs are kept. Up to the step `units` nothing of a running ai-dlp is
-# changed. Routing stays as it was; after a new install turn it on with `ai-dlp on`.
+# changed. After it a failure, Ctrl-C or kill puts back what was installed, until the last
+# check has passed. The output is also in /var/log/ai-dlp-install.log.
+# Routing stays as it was; after a new install turn it on with `ai-dlp on`.
+# The way back to 0.6.0 later: sudo /var/lib/ai-dlp-rollback/rollback
 set -euo pipefail
 
 SRC=$(dirname "$(readlink -f "$0")")
@@ -57,6 +60,7 @@ stage_files() {
   mkdir "$STAGE/new"
   cp -- "$SRC"/ai-dlp{,-guard,-containers}.nft "$SRC"/ai-dlp-{proxy,firewall,harvest}.service \
     "$SRC/ai-dlp-harvest.timer" "$SRC/ai-dlp.sysusers" "$SRC/shims/allow-values" \
+    "$SRC/lib/switch.sh" "$SRC/rollback.sh" "$SRC/recover.sh" \
     "$CORE"/{gitleaks.toml,domains.txt,chrome-policy.json,firefox-policies.json} "$STAGE/new/"
 }
 
@@ -74,11 +78,17 @@ $NOTHING" ;;
 }
 
 save() {
+  local file
   install -d -m700 -o root -g root "$ROLLBACK"
-  save_program "$ROLLBACK/undo" || die "Cannot save the installed program in $ROLLBACK. $NOTHING"
+  # Whole before `begin_switch`: they do the undo when this script is killed.
+  put 600 root:root "$STAGE/new/switch.sh" "$ROLLBACK/switch.sh"
+  for file in rollback recover; do
+    put 700 root:root "$STAGE/new/$file.sh" "$ROLLBACK/$file"
+  done
+  save_program "$ROLLBACK/undo" "$state" "$ROUTED" || die "Cannot save the installed program in $ROLLBACK. $NOTHING"
   # Only while the proxy's unit is 0.6.0's: a later install must not replace this copy.
   if [[ $state == python ]]; then
-    save_program "$ROLLBACK/0.6.0" || die "Cannot save 0.6.0's program in $ROLLBACK. $NOTHING"
+    save_program "$ROLLBACK/0.6.0" python "$ROUTED" || die "Cannot save 0.6.0's program in $ROLLBACK. $NOTHING"
   fi
 }
 
@@ -107,45 +117,23 @@ add_missing() {
 
 # Runs the new program as the proxy's user, on copies of the CA and the marker key.
 prove() {
-  local dir=$STAGE/prove said file log=$STAGE/prove.log end job
-  install -d -m700 -o ai-dlp -g ai-dlp "$dir"
-  for file in mitmproxy-ca.pem mitmproxy-ca-cert.pem marker.key; do
-    if as_proxy test -f "$STATE/$file"; then
-      as_proxy cp -- "$STATE/$file" "$dir/" || die "Cannot copy $file. $NOTHING"
-    fi
-  done
+  local dir=$STAGE/prove said
+  trial_folder || die "Cannot copy the certificate authority for the trial. $NOTHING"
   said=$(as_proxy "$NEW" make-ca "$ETC/domains.txt" "$dir" "$dir/ca.pem") \
     || die "The new program cannot use the certificate authority. $NOTHING"
+  if [[ $ca_plan == keep && $state == rust ]] && ! as_proxy cmp -s "$dir/ca.pem" "$ETC/ca.pem"; then
+    say "What the proxy signs with is not $ETC/ca.pem: a new certificate authority will be made"
+    ca_plan=renew
+  fi
   if [[ $ca_plan == keep ]] && ! { grep -qx 'ca: kept' <<< "$said" && as_proxy cmp -s "$dir/ca.pem" "$ETC/ca.pem"; }; then
     # Its key is missing or another's, so the installed proxy cannot work with it either.
     die "The certificate authority in $STATE is not the one in $ETC/ca.pem, so it cannot be kept. Run the installed version's own installer again, which makes a new one, then this. $NOTHING"
   fi
   cat "$STAGE"/new/ai-dlp{,-containers}.nft | nft -c -f - && nft -c -f "$STAGE/new/ai-dlp-guard.nft" \
     || die "nft refuses the routing rules (above). $NOTHING"
-
-  # shellcheck disable=SC2016  # its own shell expands them
-  as_proxy sh -c 'echo $$ > "$0/pid" && exec "$@"' "$dir" env AI_DLP_STATE_DIR="$dir" AI_DLP_LOG_DIR="$dir" AI_DLP_CA="$dir/ca.pem" \
-    AI_DLP_GITLEAKS_CONFIG="$STAGE/new/gitleaks.toml" \
-    "$NEW" proxy --confdir="$dir" --listen=127.0.0.1:0 > "$log" 2>&1 9>&- &
-  job=$!
-  end=$(( SECONDS + 10 ))
-  until grep -q 'ai-dlp .* running$' "$log"; do
-    if (( SECONDS >= end )) || ! kill -0 "$job" 2>/dev/null; then
-      tail -n 20 "$log" >&2
-      die "The new proxy does not start (above). $NOTHING"
-    fi
-    sleep 0.1
-  done
-  stop_trial
-  echo "The new proxy starts with your settings"
-}
-# Stops the trial proxy, as its own user: the process id comes from that user's folder.
-stop_trial() {
-  if [[ -z $STAGE || ! -e $STAGE/prove/pid ]]; then return 0; fi
-  # shellcheck disable=SC2016
-  as_proxy sh -c 'pid=$(cat "$1") && kill "$pid" && for _ in $(seq 50); do
-      kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.1; done; kill -9 "$pid"' sh "$STAGE/prove/pid" 2>/dev/null || true
-  rm -f "$STAGE/prove/pid"
+  trial_proxy "The new proxy" 10 AI_DLP_GITLEAKS_CONFIG="$STAGE/new/gitleaks.toml" \
+    "$NEW" proxy --confdir="$dir" --listen=127.0.0.1:0 || die "$NOTHING"
+  say "The new proxy starts with your settings"
 }
 
 # The proxy's log folders, and what it needs to keep the owner's requests.
@@ -162,49 +150,87 @@ request_folders() {
 }
 
 units() {
-  local file said
+  local file
   mv -fT "$NEW" "$RUST"
-  if [[ $ca_plan == renew ]]; then
-    # Its exit code decides: it prints `ca: new` before its last check, which can undo it.
-    if ! said=$("$RUST" admin renew-ca); then
-      echo "The new certificate authority could not be made (above)." >&2
-      return 1
-    fi
-    grep -E '^ca: ' <<< "$said" || true
-    NEW_CA=1
-  fi
-  # So that a later 0.6.0 does not drop the learned values as if they were 0.4.1's.
-  if [[ $state == none ]]; then as_proxy touch "$STATE/.learned-0.4.2"; fi
   systemctl stop ai-dlp-harvest.timer ai-dlp-harvest.service 2>/dev/null || true
   for file in gitleaks.toml ai-dlp.nft ai-dlp-guard.nft ai-dlp-containers.nft; do
     put 644 root:root "$STAGE/new/$file" "$ETC/$file"
   done
   request_folders
+  # On disk before the units that name them.
+  flush
   # An older install's other gitleaks; Arch has its own.
   rm -f "$UNITS/ai-dlp-proxy.service.d/runtime.conf"
-  # The proxy's first: by it a later run knows that 0.6.0 is saved already.
   for file in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.service ai-dlp-harvest.timer; do
     put 644 root:root "$STAGE/new/$file" "$UNITS/$file"
   done
   systemctl daemon-reload
   systemctl enable -q ai-dlp-proxy
+  # Last, right before the restart: the running proxy signs with the old one.
+  if [[ $ca_plan == renew ]]; then renew_ca; fi
+  # So that a later 0.6.0 does not drop the learned values as if they were 0.4.1's.
+  if [[ $state == none ]]; then as_proxy touch "$STATE/.learned-0.4.2"; fi
+  flush
+}
+
+renew_ca() {
+  # Its exit code decides: it prints `ca: new` before its last check, which can undo it.
+  if ! "$RUST" admin renew-ca; then
+    say "The new certificate authority could not be made (above)."
+    return 1
+  fi
+  NEW_CA=1
+}
+
+switch() {
+  restart_proxy
+  if ! proxy_is_rust; then
+    say "The proxy's service runs another program than $RUST: something changes its unit (systemctl cat ai-dlp-proxy)."
+    return 1
+  fi
 }
 
 verify() {
-  local code=0
   if (( ! ROUTED )); then
-    echo "Routing is off, as before, so there is no live test. Turn it on with: ai-dlp on"
+    say "Routing is off, as before, so there is no live test"
     return
   fi
   # The rules are replaced in one step, so there is no moment without them; then the program
   # sees for itself that the proxy answers and the rules are loaded.
   "$RUST" admin firewall-up
-  "$RUST" admin turn-on
+  turn_on
+  see_it_redact
+}
+
+see_it_redact() {
+  local code=0
   live_test "$ROUTED_USER" "$RUST" || code=$?
   if (( code == 2 )); then
-    echo "The live test did not run: this machine cannot find api.anthropic.com now. Once it is connected, run: ai-dlp test"
+    say "The live test did not run: this machine cannot find api.anthropic.com now. Once it is connected, run: ai-dlp test"
     return 0
   fi
+  return "$code"
+}
+
+# The state that stays, after everything has changed that will.
+final_check() {
+  proxy_up >/dev/null && proxy_is_rust || { say "The proxy does not run as it should."; return 1; }
+  if (( ROUTED )); then
+    rules_loaded || { say "The routing rules are gone."; return 1; }
+    see_it_redact
+  fi
+}
+
+# turn-on says on stderr why it fails. 9: something else has the helpers' lock just now.
+turn_on() {
+  local try code=0
+  for try in 1 2 3; do
+    code=0
+    "$RUST" admin turn-on || code=$?
+    if (( code != 9 )); then return "$code"; fi
+    say "Another ai-dlp command is at work; trying again"
+    sleep 2
+  done
   return "$code"
 }
 
@@ -217,10 +243,11 @@ commands() {
   systemctl enable -q --now ai-dlp-harvest.timer
 }
 
-# What is left of 0.6.0, and the settings of other programs. The new version works already:
-# a failure here is reported, and running the installer again finishes it.
+# What is left of 0.6.0, and the settings of other programs. A file that stays by accident
+# does no harm: it is reported, and running the installer again finishes it.
 cleanup() {
   local version file ok=1
+  flush   # what replaces these files is on disk first
   version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$CORE/ai_dlp.py")
   put 644 root:root - "$ETC/ai_dlp.py" <<TEXT || ok=0
 # ai-dlp is now /usr/bin/ai-dlp. The bar widget reads the version from this file.
@@ -246,17 +273,17 @@ TEXT
   file=/etc/firefox/policies/policies.json
   if [[ ! -e $file ]]; then install -Dm644 "$STAGE/new/firefox-policies.json" "$file" || ok=0
   elif ! cmp -s "$file" "$STAGE/new/firefox-policies.json"; then
-    echo "NOTE: $file is not ai-dlp's. Add what $CORE/firefox-policies.json has to it by hand (it turns off ECH)."
+    say "NOTE: $file is not ai-dlp's. Add what $CORE/firefox-policies.json has to it by hand (it turns off ECH)."
   fi
   if ! grep -q '^NODE_EXTRA_CA_CERTS=' /etc/environment 2>/dev/null; then
     # The file may lack its last line's end.
     { [[ ! -s /etc/environment || -z $(tail -c1 /etc/environment) ]] || echo
       echo "NODE_EXTRA_CA_CERTS=$ETC/ca.pem"; } >> /etc/environment || ok=0
   elif ! grep -qx "NODE_EXTRA_CA_CERTS=$ETC/ca.pem" /etc/environment; then
-    echo "NOTE: /etc/environment sets another NODE_EXTRA_CA_CERTS; it was left as it is."
+    say "NOTE: /etc/environment sets another NODE_EXTRA_CA_CERTS; it was left as it is."
   fi
   owner_files || ok=0
-  (( ok )) || echo "WARNING: ai-dlp works, but some files could not be cleaned up (above). Run this installer again to finish."
+  (( ok )) || say "WARNING: ai-dlp works, but some files could not be cleaned up (above). Run this installer again to finish."
 }
 
 owner_files() {   # in the owner's home, as the owner
@@ -284,7 +311,8 @@ write_build() {   # for reports from the trial
 
 closing() {
   if (( NEW_CA )) && [[ $state != none ]]; then
-    printf '\nA new certificate authority was made. Restart your browser and every AI app (Claude Code\nsessions too): they read the trusted certificates only when they start.\n'
+    say "" "A new certificate authority was made. Restart your browser and every AI app (Claude Code" \
+      "sessions too): they read the trusted certificates only when they start."
   fi
   if [[ $state == none ]]; then
     cat <<TEXT
@@ -304,42 +332,40 @@ Installed: the new ai-dlp runs now, with your settings, secrets and logs as they
 Check it:                                              ai-dlp doctor
 Something is wrong? This stops the routing at once:    ai-dlp off
 TEXT
+    if [[ -d $ROLLBACK/0.6.0 ]]; then
+      say "Back to 0.6.0, with your data kept:                    sudo $ROLLBACK/rollback"
+    fi
+    if (( ! ROUTED )); then
+      say "" "Routing is OFF, as before: AI traffic is NOT scanned. Turn it on with: ai-dlp on"
+    fi
   fi
 }
 
-# A failure before `units` changed nothing that runs. From `units` to `commands` the proxy
-# may be the new one: HTTPS must not stay routed to one that does not work, and routing must
-# not look on when nothing is redacted. (Phase 5 Task 5 puts the old version back here.)
+# Whatever ends the script. `pending` is there from `units` on, until the last check has
+# passed: what was installed before is put back.
 on_exit() {
-  local code=$? ok=1
-  trap '' INT TERM HUP
+  local code=$?
+  trap '' INT TERM HUP PIPE
   trap - EXIT
   set +e
   stop_trial
   rm -f "$NEW"
-  if [[ -n $STAGE ]]; then rm -rf "${STAGE:?}"; fi
-  if (( code == 0 )); then exit 0; fi
-  case $STEP in
-    units|switch|verify|commands)
-      printf '\nThe install failed in its step "%s".\n' "$STEP" >&2
-      case $STEP in
-        units|commands) proxy_ready >/dev/null || ok=0 ;;
-        switch) (( code > 128 )) && wait_for_proxy || ok=0 ;;   # interrupted: it may be fine
-        verify) ok=0 ;;
-      esac
-      if (( ! ok )); then
-        echo "The proxy's last log lines:" >&2
-        journalctl -u ai-dlp-proxy -n 40 -o cat --no-pager >&2
-      fi
-      if (( ROUTED )) && { (( ! ok )) || ! routing_on; }; then
-        routing_off_loudly "$ROUTED_USER"
-        exit 3
-      fi
-      echo "To finish it, run it again:  sudo ./linux/install.sh" >&2
-      ;;
-    cleanup) echo "ai-dlp works, but the clean-up did not finish. Run this again: sudo ./linux/install.sh" >&2 ;;
-  esac
-  exit 1
+  if [[ -n $STAGE ]]; then rm -rf -- "${STAGE:?}"; fi
+  if [[ -e $PENDING ]]; then
+    say "" "The install failed in its step \"$STEP\"."
+    if [[ $STEP == switch || $STEP == verify ]]; then
+      say "The new proxy's last log lines:"
+      journalctl -u ai-dlp-proxy -n 40 -o cat --no-pager
+    fi
+    undo
+    code=$?
+  else
+    drop_ca_copy
+    (( code == 0 )) || code=1
+  fi
+  if [[ -n $RELAY ]]; then say "" "All of this is in $LOG"; fi
+  end_log
+  exit "$code"
 }
 
 main() {
@@ -363,24 +389,32 @@ main() {
 
   export PATH=$SYSTEM_PATH LC_ALL=C.UTF-8
   umask 022
-  NEW=/usr/bin/.ai-dlp.new STAGE="" ROUTED=0 NEW_CA=0 NOTHING="Nothing was changed."
-  exec 9>> /run/ai-dlp-install.lock
-  flock -n 9 || die "Another install is running. $NOTHING"
+  NEW=/usr/bin/.ai-dlp.new ROUTED=0 NEW_CA=0 NOTHING="Nothing was changed."
+  lock_or_die
   trap on_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
+  if [[ -e $PENDING ]]; then
+    local code=0
+    echo "The last switch of versions was cut short."
+    undo || code=$?
+    (( code != 3 )) || exit 3
+  fi
+  clean_stale
+
   mark build "the new program"
   if [[ -z $BINARY ]]; then BINARY=$(build_binary "$OWNER" "$CHECKOUT") || exit 1; fi
   refuse_harness "$BINARY" || die "$NOTHING"
+  start_log "$OWNER"
 
   mark check "this machine"
   run_checks "$BINARY" || die "The install stops at the FAIL lines above. $NOTHING"
   # The account whose requests are kept: as recorded by the first install.
   ROUTED_USER=$OWNER
-  if [[ -s $ETC/owner ]]; then ROUTED_USER=$(head -n1 "$ETC/owner"); fi
-  [[ $(id -u -- "$ROUTED_USER" 2>/dev/null || echo 0) != 0 ]] \
-    || die "$ETC/owner does not name a user of this machine. $NOTHING"
+  if [[ -s $ETC/owner ]]; then
+    ROUTED_USER=$(routed_user) || die "$ETC/owner does not name a user of this machine. $NOTHING"
+  fi
   if [[ $state == none ]]; then new_packages; elif routing_on; then ROUTED=1; fi
   # Only that user can look into the folder.
   if [[ $state == python ]] && as_proxy grep -qs '^[[:space:]]*ssl_' "$STATE/config.yaml"; then
@@ -400,20 +434,26 @@ main() {
   if [[ $state == none ]]; then NOTHING="ai-dlp was not installed; its settings folder $ETC was made."; fi
   add_missing
   prove
+  # From here on a closed terminal or pipe changes nothing. Ctrl-C and TERM still undo it.
+  trap '' HUP PIPE
+  begin_switch || { end_switch; die "Cannot prepare the switch. $NOTHING"; }
 
   mark units "the new program and its services"
   units
   mark switch "restarting the proxy; HTTPS connections fail for a second or two"
-  restart_proxy
+  switch
   mark verify "live"
   verify
   mark commands "the ai-dlp command"
   commands
-  write_build || true
   mark cleanup "what the old version leaves"
   cleanup
+  mark final "the installed version, once more"
+  final_check
+  write_build || true
+  end_switch
   STEP="done"
-  closing
+  closing || true
 }
 # Read whole before anything runs: the checkout may change meanwhile.
 main "$@"; exit

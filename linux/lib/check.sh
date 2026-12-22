@@ -6,7 +6,7 @@ UNITS=/etc/systemd/system
 OS_RELEASE=/etc/os-release
 SYSTEMD_RUN=/run/systemd/system
 FREE_MB=200
-# Set by run_checks: none, python (0.6.x) or rust; and what happens to the CA: keep or renew.
+# Set by run_checks: what is installed (see installed_kind in switch.sh), and what happens to the CA: keep or renew.
 state=none
 ca_plan=keep
 
@@ -30,7 +30,7 @@ run_checks() {
   check_space
   check_checkout
   if (( EUID != 0 )); then
-    echo "Not checked, because it needs root: that the CA's key belongs to the CA, and a trial start of the new proxy. The install does both before it touches the running ai-dlp."
+    echo "Not checked, because it needs root or uses the network: that the CA's key belongs to the CA, whether mitmproxy's config.yaml has certificate settings of yours, that this machine finds api.anthropic.com, that the installed ai-dlp passes its own test, and a trial start of the new proxy. The install does these before it touches the running ai-dlp."
   fi
   return "$failed"
 }
@@ -45,16 +45,14 @@ check_system() {
 }
 
 check_installed() {
-  local unit=$UNITS/ai-dlp-proxy.service version="" new="" owner
-  state=none
+  local version="" new="" owner
   new=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$CHECKOUT/core/ai_dlp.py")
-  if [[ -e $unit || -e $ETC/ai_dlp.py ]]; then
-    state=python
-    if grep -q '^ExecStart=/usr/bin/ai-dlp ' "$unit" 2>/dev/null; then state=rust; fi
-    version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ETC/ai_dlp.py" 2>/dev/null)
-  fi
+  state=$(installed_kind)
+  version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ETC/ai_dlp.py" 2>/dev/null) || true
   if [[ $state == none ]]; then
     pass "ai-dlp is not installed: this would be a new install"
+  elif [[ $state == unknown ]]; then
+    fail "ai-dlp ${version:-of an unknown version} is installed, but its service file is missing or changed ($UNITS/ai-dlp-proxy.service). Run its own installer again first"
   elif [[ $state == rust && -n $version && $version == "$new" ]]; then
     pass "the Rust ai-dlp $version is installed: it would be replaced by this build, its settings and data kept"
   elif [[ $version =~ ^0\.6\.[0-9]+$ ]]; then
@@ -72,6 +70,9 @@ check_installed() {
   fi
   if [[ -e $ETC/team.conf ]]; then
     fail "a team policy is set up ($ETC/team.conf), and this version would stop applying it"
+  fi
+  if [[ -s $ETC/owner ]] && ! routed_user >/dev/null; then
+    fail "$ETC/owner names \"$(head -n1 "$ETC/owner")\", which is not a user of this machine. Write your user name there"
   fi
 }
 
@@ -127,7 +128,7 @@ check_ca() {
       return
     fi
   fi
-  if [[ $state == python && $why == domains.txt* ]]; then
+  if [[ $state != rust && $why == domains.txt* ]]; then
     fail "$why, so a new certificate authority is needed. Either undo the change in $ETC/domains.txt, or run 0.6.0's installer again first:
           git -C $CHECKOUT worktree add $CHECKOUT-0.6.0 v0.6.0 && sudo $CHECKOUT-0.6.0/linux/install.sh"
     return
@@ -164,12 +165,18 @@ check_settings() {
     elif (( problems )); then warn "$problems problem(s) in the settings: \`ai-dlp check-config\` lists them"
     else warn "the settings could not be checked: try \`ai-dlp check-config\`"; fi
   fi
-  for file in "$UNITS"/ai-dlp-proxy.service.d/*; do
-    case ${file##*/} in
-      '*'|requests.conf|runtime.conf) ;;
-      *) warn "$file changes the proxy's unit, and would still apply" ;;
-    esac
-  done
+  # In the folder, and wherever else systemd has them from.
+  while read -r file; do
+    if grep -qsE '^[[:space:]]*ExecStart[[:space:]]*=' "$file"; then
+      fail "$file makes a service run another program than ai-dlp's. Remove it, then: sudo systemctl daemon-reload"
+    else
+      case $file in
+        "$UNITS"/ai-dlp-proxy.service.d/requests.conf|"$UNITS"/ai-dlp-proxy.service.d/runtime.conf) ;;
+        *) warn "$file changes a service of ai-dlp, and would still apply" ;;
+      esac
+    fi
+  done < <({ find "$UNITS"/ai-dlp-{proxy,firewall}.service.d -name '*.conf' 2>/dev/null
+    systemctl show -P DropInPaths ai-dlp-proxy ai-dlp-firewall 2>/dev/null | tr ' ' '\n'; } | grep / | sort -u)
 }
 
 check_space() {
