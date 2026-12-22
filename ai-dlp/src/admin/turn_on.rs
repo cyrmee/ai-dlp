@@ -2,11 +2,14 @@
 //! proxy is known to answer (0.6.0 started both units at once, and looked at neither).
 //!
 //! 1. The proxy is enabled and started, and must take connections at the address the rules
-//!    redirect to, in one and the same run of its service, for [`Waits::steady`].
-//! 2. Then ai-dlp-firewall is enabled and started, and nft must have the rules. The unit
+//!    redirect to, in one and the same run of its service, for [`Waits::steady`]. The socket
+//!    there must be the proxy's account's, not another program's.
+//! 2. The CA it signs with must be there, and be the one the system trusts ([`check_ca`]):
+//!    without it the proxy runs, but no site it inspects can connect.
+//! 3. Then ai-dlp-firewall is enabled and started, and nft must have the rules. The unit
 //!    stays active when its rules are gone (`nft flush ruleset`), and starting it again does
 //!    nothing: they are loaded here then.
-//! 3. The proxy is looked at once more.
+//! 4. The proxy is looked at once more.
 //!
 //! When a step fails, routing goes back to what it was:
 //! - Off before: it is taken down whole ([`firewall_down::take_down`]).
@@ -14,12 +17,17 @@
 //!   believes it is scanned; with no proxy, HTTPS is blocked instead.
 //!
 //! Why is on stderr. The exit code says what is true then, for `ai-dlp on` to tell: [`ON`],
-//! [`NOT_ON`], [`BLOCKED`], [`STAYS_ON`], or firewall-down's codes. The helpers' lock is held
-//! from step 2 on, not while the proxy is waited for.
+//! [`NOT_ON`], [`BLOCKED`], [`STAYS_ON`], [`TAKEN`], [`UNCHANGED`], or firewall-down's codes.
+//! The helpers' lock is held from step 2 on, not while the proxy is waited for. Without it
+//! the routing is left as it is: another helper is at work on it.
 
 use super::firewall_down::{self, COMES_BACK, OFF, STILL_ON, table_loaded, tool};
 use super::{ANSWER_TIMEOUT, AdminPaths, firewall_up, system_tool};
+use proxy::ca::Ca;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -32,8 +40,16 @@ pub const BLOCKED: i32 = 6;
 /// Routing is on, as before, and the proxy answers, but a step failed.
 pub const STAYS_ON: i32 = 7;
 
+/// Routing is on, as before, and another account's program listens in the proxy's place.
+pub const TAKEN: i32 = 8;
+/// The lock could not be had: the routing is as it was.
+pub const UNCHANGED: i32 = 9;
+
 const PROXY: &str = "ai-dlp-proxy";
 const ROUTING: &str = "ai-dlp-firewall";
+
+/// The most a CA file may be.
+const CA_LIMIT: u64 = 1 << 20;
 
 /// How long a unit's start may take.
 const START_LIMIT: Duration = Duration::from_secs(60);
@@ -97,22 +113,35 @@ pub fn run(paths: &AdminPaths) -> i32 {
         Ok(waits) => wait_for_proxy(waits),
         Err(why) => Err(why.clone()),
     };
-    let lock = super::lock();
+    let Ok(_lock) = super::lock() else {
+        // The lock's own error is on stderr.
+        if let Err(why) = steady {
+            eprintln!("ai-dlp: {why}");
+        }
+        let now = match table_loaded() {
+            Ok(true) => "it is on".to_string(),
+            Ok(false) => "it is off".to_string(),
+            Err(why) => format!("it cannot be looked at ({why})"),
+        };
+        eprintln!("ai-dlp: the routing was not changed; right now {now}");
+        return UNCHANGED;
+    };
     // Someone else may have turned routing on while the proxy was waited for.
     let was_on = before == Ok(true) || table_loaded() == Ok(true);
     let was_steady = steady.is_ok();
-    let done = match (steady, &waits, &lock) {
+    let done = match (steady, &waits) {
         // systemctl's failure is on stderr.
-        (Ok(_), _, _) if !started => Err(None),
-        // The lock's own error is on stderr.
-        (Ok(_), _, Err(_)) => Err(None),
-        (Ok(run), Ok(waits), Ok(_)) => route(paths).and_then(|()| match answers(waits) {
-            Ok(now) if now == run => Ok(()),
-            Ok(_) => Err(Some("the proxy started again meanwhile".to_string())),
-            Err(why) => Err(Some(why)),
-        }),
-        (Err(why), _, _) => Err(Some(why)),
-        (_, Err(why), _) => Err(Some(why.clone())),
+        (Ok(_), _) if !started => Err(None),
+        (Ok(run), Ok(waits)) => check_ca(paths)
+            .map_err(Some)
+            .and_then(|()| route(paths))
+            .and_then(|()| match answers(waits) {
+                Ok(now) if now == run => Ok(()),
+                Ok(_) => Err(Some("the proxy started again meanwhile".to_string())),
+                Err(why) => Err(Some(why)),
+            }),
+        (Err(why), _) => Err(Some(why)),
+        (_, Err(why)) => Err(Some(why.clone())),
     };
     let why = match done {
         Ok(()) => return ON,
@@ -122,14 +151,43 @@ pub fn run(paths: &AdminPaths) -> i32 {
         eprintln!("ai-dlp: {why}");
     }
     if was_on {
-        let answers = was_steady && waits.is_ok_and(|waits| answers(&waits).is_ok());
-        return if answers { STAYS_ON } else { BLOCKED };
+        return match waits {
+            Ok(waits) if was_steady && answers(&waits).is_ok() => STAYS_ON,
+            Ok(waits) if matches!(listener(&waits), Ok(Listener::Other(_))) => TAKEN,
+            _ => BLOCKED,
+        };
     }
     match firewall_down::take_down() {
         OFF => NOT_ON,
         code @ (COMES_BACK | STILL_ON) => code,
         _ => STILL_ON,
     }
+}
+
+/// Whether the proxy has a CA to sign with, as it reads it itself, and its certificate is
+/// ca.pem's, the one the system trusts. Err: why the sites it inspects could not connect.
+fn check_ca(paths: &AdminPaths) -> Result<(), String> {
+    let read = |file: &Path| {
+        super::read_private(file, CA_LIMIT)
+            .map_err(|e| format!("cannot read the CA: {}", super::error_text(&e, file)))
+    };
+    let check = || {
+        let file = paths.state_dir.join(proxy::ca::CA_FILE);
+        let ca =
+            Ca::from_pem(&file, &read(&file)?, proxy::ca::provider()).map_err(|e| e.to_string())?;
+        let trusted = CertificateDer::from_pem_slice(&read(&paths.ca)?)
+            .map_err(|_| format!("{}: no certificate", paths.ca.display()))?;
+        match *ca.cert() == trusted {
+            true => Ok(()),
+            false => Err(format!(
+                "the proxy's CA is not the one in {}, which the system trusts",
+                paths.ca.display()
+            )),
+        }
+    };
+    check().map_err(|why: String| {
+        format!("the sites ai-dlp inspects could not connect: {why}; run the installer again")
+    })
 }
 
 /// Starts the routing unit, and sees that its rules are loaded. Err (why; None when it is on
@@ -172,23 +230,55 @@ fn wait_for_proxy(waits: &Waits) -> Result<String, String> {
         if start.elapsed() >= waits.answer + waits.steady + Duration::from_secs(1) {
             return Err("the proxy keeps stopping and starting again".to_string());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // The proxy logs each connection it refuses, as it does these.
+        std::thread::sleep(match since {
+            Some(_) => waits.steady.min(Duration::from_secs(1)),
+            None => Duration::from_millis(100),
+        });
     }
 }
 
-/// Whether the proxy's service is active and takes a connection: the id of this run of it.
+/// Whose socket takes the connections the rules redirect.
+enum Listener {
+    Proxy,
+    /// Another account's, by its id.
+    Other(u32),
+    Nobody,
+}
+
+fn listener(waits: &Waits) -> Result<Listener, String> {
+    let own = super::user_id(super::ACCOUNT).map_err(|e| e.to_string())?;
+    let table = Path::new("/proc/net");
+    let uids = proxy::listener_uids(table, waits.address)
+        .map_err(|e| format!("cannot see who listens: {}", super::error_text(&e, table)))?;
+    Ok(match uids.iter().find(|uid| **uid != own) {
+        Some(other) => Listener::Other(*other),
+        None if uids.is_empty() => Listener::Nobody,
+        None => Listener::Proxy,
+    })
+}
+
+/// Whether the proxy's service is active, listens and takes a connection: the id of this run.
 /// Err: why not.
 fn answers(waits: &Waits) -> Result<String, String> {
+    let address = waits.address;
+    let listener = listener(waits);
+    // Said first: it is why the proxy cannot run then.
+    if let Ok(Listener::Other(uid)) = listener {
+        return Err(format!(
+            "the program that listens at {address} is not ai-dlp's (it runs as uid {uid})"
+        ));
+    }
     let (state, run) = proxy_state()?;
     if state != "active" || run.is_empty() {
         return Err(format!("the proxy is not running ({PROXY} is {state})"));
     }
-    match TcpStream::connect_timeout(&waits.address, Duration::from_secs(1)) {
+    if let Listener::Nobody = listener? {
+        return Err(format!("the proxy does not listen at {address}"));
+    }
+    match TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
         Ok(_) => Ok(run),
-        Err(e) => Err(format!(
-            "the proxy does not answer at {}: {e}",
-            waits.address
-        )),
+        Err(e) => Err(format!("the proxy does not answer at {address}: {e}")),
     }
 }
 

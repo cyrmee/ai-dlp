@@ -180,6 +180,36 @@ fn uid_from_table(
     }
 }
 
+/// The accounts whose sockets take the connections made to `address`, from the tables in
+/// `proc_net` (`/proc/net`): those that listen at the very address, or, when none does, at
+/// every address (`0.0.0.0`, `::`). Empty: nothing listens there. An error is an IPv4 table
+/// that cannot be read.
+pub fn listener_uids(proc_net: &Path, address: SocketAddr) -> std::io::Result<Vec<u32>> {
+    let mut tables = std::fs::read_to_string(proc_net.join("tcp"))?;
+    tables.push_str(&std::fs::read_to_string(proc_net.join("tcp6")).unwrap_or_default());
+    let (mut exact, mut every) = (Vec::new(), Vec::new());
+    for line in tables.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 || cols[3] != "0A" {
+            continue;
+        }
+        let local = cols[1].rsplit_once(':');
+        let local = local.and_then(|(ip, port)| Some((proc_ip(ip)?, hex_port(port)?)));
+        let (Some((ip, port)), Ok(uid)) = (local, cols[7].parse()) else {
+            continue;
+        };
+        if port != address.port() {
+            continue;
+        }
+        if ip == canonical(address.ip()) {
+            exact.push(uid);
+        } else if ip.is_unspecified() {
+            every.push(uid);
+        }
+    }
+    Ok(if exact.is_empty() { every } else { exact })
+}
+
 /// `int(text, 16)` as far as the kernel's output goes.
 fn hex_port(text: &str) -> Option<u16> {
     u16::from_str_radix(text, 16).ok()
@@ -283,6 +313,27 @@ mod tests {
         // Another state (TIME_WAIT 06) is not skipped, as in 0.6.0.
         let d = dir(&format!("{HEAD}{}", row(L4, R4, "06", "0")), None);
         assert_eq!(uid_in(&d, p, q), Some(0));
+    }
+
+    #[test]
+    fn listeners_at_an_address() {
+        let at = v4([127, 0, 0, 1], 18443);
+        let none = "00000000:0000";
+        let row = |local: &str, state: &str, uid: &str| row(local, none, state, uid);
+        let uids = |tcp: String, tcp6: String| {
+            let d = dir(&format!("{HEAD}{tcp}"), Some(&format!("{HEAD}{tcp6}")));
+            listener_uids(&d, at).unwrap()
+        };
+        let own = row("0100007F:480B", "0A", "961");
+        let every = row("00000000:480B", "0A", "7");
+        let every6 = row("00000000000000000000000000000000:480B", "0A", "8");
+        // Other ports and states do not count, and the very address comes before every one.
+        let other = row("0100007F:480C", "0A", "5") + &row("0100007F:480B", "01", "6");
+        assert_eq!(uids(own + &every + &other, every6.clone()), [961]);
+        assert_eq!(uids(every, String::new()), [7]);
+        assert_eq!(uids(other.clone(), every6), [8]);
+        assert!(uids(other, String::new()).is_empty());
+        assert!(listener_uids(Path::new("/nonexistent-aidlp"), at).is_err());
     }
 
     #[test]
