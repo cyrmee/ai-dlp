@@ -10,11 +10,10 @@ mod local;
 
 use aidlp_scan::marker::PREFIX;
 use common::{Ran, Sandbox, checkout};
-use local::{CLOSED, Front, Route, TestCa, answer, https};
+use local::{CLOSED, Front, ProxyChild, Route, TestCa, ai_dlp_ca, answer, https};
 use rcgen::{DnType, DnValue};
-use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
-use std::process::{Child, Command, Stdio};
+use std::io::Write;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// 0.6.0's `cmd_selftest`, its unlisted site at the address of the first argument; any
@@ -58,12 +57,6 @@ fn name(kind: DnType, value: &str) -> (DnType, DnValue) {
     (kind, value.into())
 }
 
-/// The CA of ai-dlp in these tests, in the shape of core/make_ca.py's.
-fn ai_dlp_ca() -> TestCa {
-    let cn = name(DnType::CommonName, "ai-dlp test CA");
-    TestCa::new(&[cn], &["anthropic.com"], true)
-}
-
 /// A TLS server for example.com whose certificate `ca` signed.
 fn unlisted_site(ca: &TestCa) -> String {
     https(ca.server(&["example.com"]), |_, _| {})
@@ -83,62 +76,6 @@ fn mask_ids(text: &str) -> String {
         out.push_str(&format!("{rule}:ID]{rest}"));
     }
     out
-}
-
-/// This build's proxy, as a child on a port the system chose; killed when dropped.
-struct ProxyChild {
-    child: Child,
-    addr: SocketAddr,
-}
-
-impl ProxyChild {
-    /// Starts it with `ca` as its CA. It looks no listed name up: no test asks a name
-    /// server for one.
-    fn start(sandbox: &Sandbox, ca: &TestCa) -> ProxyChild {
-        const LISTENING: &str = "ai-dlp: CONNECT proxy (test harness) listening at ";
-        sandbox.write("etc/domains.txt", "anthropic.com\n");
-        sandbox.write("etc/ca.pem", &ca.cert_pem);
-        let both = format!("{}{}", ca.key_pem, ca.cert_pem);
-        sandbox.write("state/mitmproxy-ca.pem", both);
-        let rules = std::fs::read(checkout().join("core/gitleaks.toml")).unwrap();
-        sandbox.write("etc/gitleaks.toml", rules);
-        let confdir = format!("--confdir={}", sandbox.path("state").display());
-        let mut child = sandbox
-            .ai_dlp(&[
-                "proxy",
-                &confdir,
-                "--connect-listen=127.0.0.1:0",
-                "--no-address-lookup",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut log = BufReader::new(child.stderr.take().unwrap());
-        let mut seen = String::new();
-        let addr = loop {
-            let mut line = String::new();
-            if log.read_line(&mut line).unwrap() == 0 {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("the proxy did not start: {seen}");
-            }
-            if let Some(addr) = line.strip_prefix(LISTENING) {
-                break addr.trim().parse().unwrap();
-            }
-            seen.push_str(&line);
-        };
-        // Reads the rest, so the proxy is never blocked on a full pipe.
-        std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
-        ProxyChild { child, addr }
-    }
-}
-
-impl Drop for ProxyChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 const WHAT: [&str; 6] = [

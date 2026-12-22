@@ -4,6 +4,7 @@
 pub mod add_secrets;
 pub mod allow;
 pub mod config;
+pub mod doctor;
 pub mod domains;
 pub mod options;
 pub mod proxy;

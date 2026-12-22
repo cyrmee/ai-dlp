@@ -1,0 +1,836 @@
+//! `ai-dlp doctor` against 0.6.0's `aidlp_tool.py doctor` on the same scratch files, with
+//! fake programs (systemctl, gitleaks, docker, ...) on the sandbox's PATH and the host paths
+//! 0.6.0 hard-codes (/etc/environment, the CA bundles, the unit's drop-in) under the test
+//! root in both. The live test goes to local servers (`common/local.rs`). Nothing here runs
+//! or reads anything of the host's own ai-dlp.
+#![cfg(feature = "test-harness")]
+
+mod common;
+#[path = "common/local.rs"]
+mod local;
+
+use common::{Ran, Sandbox};
+use local::{CLOSED, Front, ProxyChild, Route, ai_dlp_ca, answer, https};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// 0.6.0's `cmd_doctor`, the host paths it hard-codes looked up under `AIDLP_TEST_ROOT`; any
+/// connection to another machine fails.
+const DRIVER: &str = r#"
+import os, pathlib, socket
+import aidlp_tool
+HOST = ("/etc/environment", "/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf",
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt")
+def path(p):
+    return pathlib.Path(os.environ["AIDLP_TEST_ROOT"] + p if p in HOST else p)
+real_connect = socket.create_connection
+def connect(address, *args, **kwargs):
+    assert address[0] == "127.0.0.1", address
+    return real_connect(address, *args, **kwargs)
+aidlp_tool.Path, socket.create_connection = path, connect
+sys.exit(aidlp_tool.cmd_doctor(sys.argv[1:]))
+"#;
+
+const ENVIRONMENT: &str = "sysroot/etc/environment";
+const DROP_IN: &str = "sysroot/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf";
+const BUNDLES: [&str; 3] = [
+    "sysroot/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    "sysroot/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "sysroot/etc/ssl/certs/ca-certificates.crt",
+];
+const OCR: [&str; 3] = ["tesseract", "pdftotext", "pdftoppm"];
+
+/// The lines that may differ from 0.6.0's (tests/e2e/src/cmd.rs `PLATFORM_LINES`,
+/// `ENGINE_LINES` and `RUST_ONLY_LINES`).
+const MAY_DIFFER: &[&str] = &[
+    "  PASS  ai-dlp ",
+    "  PASS  scans run in",
+    "  WARN  scans run in",
+    "  PASS  the Rust engine declined ",
+    "  WARN  the Rust engine left requests to Python",
+    "  WARN  the Rust engine stopped answering",
+    "  WARN  the last resort redacted ",
+    "  WARN  requests refused by ai-dlp in the last day: ",
+];
+
+fn same_lines(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|line| !MAY_DIFFER.iter().any(|start| line.starts_with(start)))
+        .collect()
+}
+
+/// `ai-dlp doctor <args>` and 0.6.0's, as linux/ai-dlp runs it (with `args` too), with the
+/// variables `env` set: (ours, 0.6.0's).
+fn both(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Ran, Ran) {
+    let mut ours = sandbox.ai_dlp(&[&["doctor"], args].concat());
+    let (etc, events) = (sandbox.etc(), sandbox.path("log/events.jsonl"));
+    let harvest = sandbox.path("home/.config/ai-dlp/harvest.conf");
+    let mut theirs = sandbox.python_code(DRIVER, &[etc.as_ref(), events.as_ref()]);
+    theirs.arg("--harvest").arg(harvest).args(args);
+    ours.envs(env.iter().copied());
+    theirs.envs(env.iter().copied());
+    std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| common::run(theirs, None));
+        (common::run(ours, None), theirs.join().unwrap())
+    })
+}
+
+/// Both say the same, but for [`MAY_DIFFER`], and end the same; returns our output.
+fn same_as_0_6_0(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> String {
+    let (got, want) = both(sandbox, args, env);
+    assert_eq!(
+        same_lines(&got.stdout()),
+        same_lines(&want.stdout()),
+        "stderr: {}0.6.0's: {}",
+        got.stderr(),
+        want.stderr()
+    );
+    assert_eq!(got.stderr(), want.stderr());
+    assert_eq!(got.code, want.code, "{}", got.stdout());
+    let failed = got.stdout().contains("\n  FAIL  ");
+    let last = match failed {
+        true => "\nProblems found (FAIL lines above).\n",
+        false => "\nNo problems found.\n",
+    };
+    assert!(got.stdout().ends_with(last), "{}", got.stdout());
+    assert_eq!(got.code, i32::from(failed));
+    got.stdout()
+}
+
+/// [`same_as_0_6_0`] without the live test.
+fn quiet(sandbox: &Sandbox) -> String {
+    same_as_0_6_0(sandbox, &["--no-live"], &[])
+}
+
+/// `line` is one of the lines of `out`.
+#[track_caller]
+fn has(out: &str, line: &str) {
+    assert!(out.lines().any(|l| l == line), "no {line:?} in:\n{out}");
+}
+
+/// No line of `out` holds `text`.
+#[track_caller]
+fn lacks(out: &str, text: &str) {
+    assert!(!out.contains(text), "{text:?} in:\n{out}");
+}
+
+fn now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+}
+
+/// A CA certificate that is valid for `hours` more hours (a negative number: expired).
+fn ca_for(hours: i64) -> String {
+    let end = now().as_secs() as i64 + hours * 3600;
+    let mut params = rcgen::CertificateParams::default();
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(end as u64);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    let key = rcgen::KeyPair::generate().unwrap();
+    params.self_signed(&key).unwrap().pem()
+}
+
+/// A systemctl whose units are active, but the ones in `inactive`; the last harvest's
+/// `Result` is `harvest`.
+fn systemctl(sandbox: &Sandbox, inactive: &[&str], harvest: &str) {
+    sandbox.fake(
+        "systemctl",
+        &format!(
+            "case \"$1\" in\n\
+             is-active) [[ $2 == --quiet && ' {} ' != *\" $3 \"* ]] ;;\n\
+             show) echo '{harvest}' ;;\n\
+             *) exit 9 ;;\n\
+             esac",
+            inactive.join(" ")
+        ),
+    );
+}
+
+/// A sandbox where the doctor finds nothing wrong: its CA is `ca`.
+fn healthy(name: &str, ca: &str) -> Sandbox {
+    let sandbox = Sandbox::new(name);
+    let path = sandbox.write("etc/ca.pem", ca);
+    sandbox.write(BUNDLES[0], format!("# a CA\n{ca}\n# another\n"));
+    let line = format!("LANG=C\nNODE_EXTRA_CA_CERTS={}\n", path.display());
+    sandbox.write(ENVIRONMENT, line);
+    sandbox.write("etc/domains.txt", "anthropic.com\n");
+    let options = "scan-workers = 3\nscan-memory = 300M\n";
+    sandbox.write("etc/options.conf", options);
+    sandbox.fake("gitleaks", "echo 8.30.1");
+    for tool in OCR {
+        sandbox.fake(tool, "exit 9");
+    }
+    systemctl(&sandbox, &[], "success");
+    sandbox
+}
+
+/// One event of `hours_ago`, with more fields in `rest`.
+fn event(hours_ago: u64, action: &str, rest: &str) -> String {
+    let at = (now() - Duration::from_secs(hours_ago * 3600)).as_millis();
+    format!("{{\"time\": {at}, \"action\": \"{action}\"{rest}}}\n")
+}
+
+/// Everything in order, line by line.
+#[test]
+fn doctor_finds_nothing_wrong() {
+    let sandbox = healthy("doctor-ok", &ca_for(100 * 24 + 1));
+    sandbox.write("log/events.jsonl", event(1, "allowed", ""));
+    let out = quiet(&sandbox);
+    let (etc, bin) = (sandbox.etc(), sandbox.path("bin"));
+    let version = aidlp_scan::VERSION;
+    let want = format!(
+        "  PASS  ai-dlp {version} on linux
+  PASS  proxy service running
+  PASS  routing on
+  PASS  harvest timer active
+  PASS  CA {etc}/ca.pem valid for 100 more day(s)
+  PASS  CA trusted system-wide
+  PASS  NODE_EXTRA_CA_CERTS set in /etc/environment
+  PASS  gitleaks 8.30.1 ({bin}/gitleaks)
+  PASS  OCR tools present
+  PASS  settings are valid
+  PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
+  PASS  scans run in the Rust engine: up to 3 threads, 300 MB for scans in progress \
+         (scan-workers = 3, scan-memory = 300m)
+  SKIP  no team policy or reports configured (optional: ai-dlp team)
+No problems found.\n",
+        etc = etc.display(),
+        bin = bin.display()
+    );
+    assert_eq!(out, want);
+    for tool in OCR {
+        assert!(sandbox.fake_calls(tool).is_empty(), "{tool} was run");
+    }
+    // The wrapper passes no argument on: others are ignored.
+    let got = sandbox.run(&["doctor", "x", "--no-live"]);
+    assert_eq!((got.stdout(), got.code), (want, 0));
+}
+
+#[test]
+fn units() {
+    let sandbox = healthy("doctor-units", &ca_for(1000));
+    let units = ["ai-dlp-proxy", "ai-dlp-firewall", "ai-dlp-harvest.timer"];
+    systemctl(&sandbox, &units, "exit-code");
+    let out = quiet(&sandbox);
+    for line in [
+        "  FAIL  proxy service NOT running (sudo systemctl start ai-dlp-proxy)",
+        "  FAIL  routing OFF: AI traffic is not scanned (ai-dlp on)",
+        "  WARN  harvest timer inactive",
+        "  WARN  the last harvest run failed (exit-code): journalctl -u ai-dlp-harvest",
+    ] {
+        has(&out, line);
+    }
+    // Both ran it the same way.
+    let calls = sandbox.fake_calls("systemctl");
+    let show = ["show", "ai-dlp-harvest.service", "-p", "Result", "--value"];
+    assert_eq!(calls.iter().filter(|c| **c == show).count(), 2);
+    assert_eq!(calls.len(), 8, "{calls:?}");
+
+    systemctl(&sandbox, &["ai-dlp-harvest.timer"], "");
+    let out = quiet(&sandbox);
+    has(&out, "  WARN  harvest timer inactive");
+    lacks(&out, "the last harvest run");
+
+    // No systemctl: no unit lines, and routing counts as on.
+    std::fs::remove_file(sandbox.path("bin/systemctl")).unwrap();
+    sandbox.write("log/events.jsonl", "");
+    let out = quiet(&sandbox);
+    lacks(&out, "proxy service");
+    lacks(&out, "routing");
+    lacks(&out, "harvest");
+    lacks(&out, "FAIL");
+    assert!(out.contains("  WARN  no AI requests inspected in the last day"));
+}
+
+#[test]
+fn ca_validity() {
+    let sandbox = healthy("doctor-ca", "");
+    let ca = sandbox.path("etc/ca.pem");
+    let shown = ca.display().to_string();
+    let again = ": run the installer again";
+    for (hours, line) in [
+        (
+            30 * 24 + 12,
+            format!("  PASS  CA {shown} valid for 30 more day(s)"),
+        ),
+        (
+            10 * 24 + 12,
+            format!("  WARN  CA {shown} valid for 10 more day(s){again}"),
+        ),
+        (
+            12,
+            format!("  WARN  CA {shown} valid for 0 more day(s){again}"),
+        ),
+        // `int()` cuts towards zero.
+        (
+            -12,
+            format!("  FAIL  CA {shown} valid for 0 more day(s){again}"),
+        ),
+        (
+            -60,
+            format!("  FAIL  CA {shown} valid for -2 more day(s){again}"),
+        ),
+    ] {
+        std::fs::write(&ca, ca_for(hours)).unwrap();
+        has(&quiet(&sandbox), &line);
+    }
+
+    std::fs::remove_file(&ca).unwrap();
+    let out = quiet(&sandbox);
+    has(
+        &out,
+        &format!("  FAIL  no CA at {shown}: run the installer"),
+    );
+    lacks(&out, "system-wide");
+
+    std::fs::create_dir(&ca).unwrap();
+    let out = quiet(&sandbox);
+    let why = format!("[Errno 21] Is a directory: '{shown}'");
+    let why: String = why.chars().take(100).collect();
+    has(&out, &format!("  FAIL  CA {shown} unreadable: {why}"));
+    lacks(&out, "system-wide");
+
+    // What the parser says is Rust's: the same line up to there.
+    std::fs::remove_dir(&ca).unwrap();
+    let broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    for text in ["", "not PEM\n", broken] {
+        std::fs::write(&ca, text).unwrap();
+        let (got, want) = both(&sandbox, &["--no-live"], &[]);
+        let start = format!("  FAIL  CA {shown} unreadable: ");
+        for out in [got.stdout(), want.stdout()] {
+            let line = out.lines().find(|l| l.starts_with(&start));
+            let line = line.unwrap_or_else(|| panic!("{text:?}: {out}"));
+            let why = line.strip_prefix(&start).unwrap().chars().count();
+            assert!((1..=100).contains(&why), "{line}");
+        }
+        assert_eq!((got.code, want.code), (1, 1));
+    }
+}
+
+#[test]
+fn ca_trust() {
+    let ca = ca_for(1000);
+    let sandbox = healthy("doctor-trust", &ca);
+    let yes = "  PASS  CA trusted system-wide";
+    let no = "  FAIL  CA NOT trusted system-wide: run the installer again";
+    std::fs::remove_file(sandbox.path(BUNDLES[0])).unwrap();
+    has(&quiet(&sandbox), no);
+    let other = ca_for(1000);
+    for bundle in BUNDLES {
+        sandbox.write(bundle, &other);
+        has(&quiet(&sandbox), no);
+        // Bytes that are not UTF-8, other line ends and line lengths do not matter.
+        let body = ca.replace('\n', "\r\n");
+        sandbox.write(
+            bundle,
+            [b"# \xff\n", other.as_bytes(), body.as_bytes()].concat(),
+        );
+        has(&quiet(&sandbox), yes);
+        std::fs::remove_file(sandbox.path(bundle)).unwrap();
+    }
+    // Only the lines between the first and the last count.
+    let lines: Vec<&str> = ca.lines().collect();
+    sandbox.write(BUNDLES[2], lines[1..lines.len() - 1].join("\n"));
+    has(&quiet(&sandbox), yes);
+    // The CA file's own line ends, and one without a last line end.
+    sandbox.write(BUNDLES[2], &ca);
+    for text in [ca.replace('\n', "\r\n"), ca.trim_end().to_string()] {
+        sandbox.write("etc/ca.pem", text);
+        has(&quiet(&sandbox), yes);
+    }
+}
+
+#[test]
+fn node_extra_ca_certs() {
+    let sandbox = healthy("doctor-node", &ca_for(1000));
+    let ca = sandbox.path("etc/ca.pem").display().to_string();
+    sandbox.write(
+        ENVIRONMENT,
+        b"LANG=C\n# \xff\nNODE_EXTRA_CA_CERTS=/other.pem\n",
+    );
+    let unset = "  WARN  NODE_EXTRA_CA_CERTS not set in /etc/environment (Node apps)";
+    has(&quiet(&sandbox), unset);
+    std::fs::remove_file(sandbox.path(ENVIRONMENT)).unwrap();
+    lacks(&quiet(&sandbox), "NODE_EXTRA_CA_CERTS");
+
+    // This shell's.
+    let same = format!("{}//./ca.pem", sandbox.etc().display());
+    for (value, wrong) in [
+        (&*ca, false),
+        (&*same, false),
+        ("", false),
+        ("/o.pem", true),
+    ] {
+        let env = [("NODE_EXTRA_CA_CERTS", value)];
+        let out = same_as_0_6_0(&sandbox, &["--no-live"], &env);
+        let line = format!("  WARN  NODE_EXTRA_CA_CERTS in this shell points to {value}, not {ca}");
+        match wrong {
+            true => has(&out, &line),
+            false => lacks(&out, "NODE_EXTRA_CA_CERTS"),
+        }
+    }
+}
+
+#[test]
+fn gitleaks() {
+    let sandbox = healthy("doctor-gitleaks", &ca_for(1000));
+    let shown = sandbox.path("bin/gitleaks").display().to_string();
+    let none = "(this build does not report its version)";
+    // Arch's build: pacman knows.
+    sandbox.fake("gitleaks", "echo version is set by build process");
+    has(
+        &quiet(&sandbox),
+        &format!("  PASS  gitleaks {none} ({shown})"),
+    );
+    sandbox.fake("pacman", "exit 1");
+    has(
+        &quiet(&sandbox),
+        &format!("  PASS  gitleaks {none} ({shown})"),
+    );
+    sandbox.fake("pacman", "echo gitleaks 8.30.1-2");
+    let line = format!("  PASS  gitleaks 8.30.1-2 (from pacman) ({shown})");
+    has(&quiet(&sandbox), &line);
+    assert_eq!(sandbox.fake_calls("pacman")[0], ["-Q", "gitleaks"]);
+    // Its first line, wherever it is printed; one that fails.
+    sandbox.fake("gitleaks", "echo ' v8.31.0 '; echo more; exit 3");
+    has(
+        &quiet(&sandbox),
+        &format!("  FAIL  gitleaks v8.31.0 ({shown})"),
+    );
+    sandbox.fake("gitleaks", "echo 8.32.0 >&2");
+    has(
+        &quiet(&sandbox),
+        &format!("  PASS  gitleaks 8.32.0 ({shown})"),
+    );
+
+    // The proxy unit's own gitleaks comes first, even when it is not there.
+    let own = sandbox.fake("own-gitleaks", "echo 8.29.0");
+    let own = own.display();
+    let unit =
+        format!("[Service]\nEnvironment=AI_DLP_GITLEAKS= \nEnvironment=AI_DLP_GITLEAKS={own}\n");
+    sandbox.write(DROP_IN, unit);
+    has(
+        &quiet(&sandbox),
+        &format!("  PASS  gitleaks 8.29.0 ({own})"),
+    );
+    std::fs::remove_file(sandbox.path("bin/own-gitleaks")).unwrap();
+    std::fs::remove_file(sandbox.path("bin/pacman")).unwrap();
+    has(
+        &quiet(&sandbox),
+        &format!("  FAIL  gitleaks {none} ({own})"),
+    );
+
+    std::fs::remove_file(sandbox.path(DROP_IN)).unwrap();
+    std::fs::remove_file(sandbox.path("bin/gitleaks")).unwrap();
+    let line = "  FAIL  gitleaks not found: only ai-dlp's built-in rules run";
+    has(&quiet(&sandbox), line);
+}
+
+/// A program that does not answer is given up after 10 seconds.
+#[test]
+fn a_program_that_hangs() {
+    let sandbox = healthy("doctor-hang", &ca_for(1000));
+    // The folder's name has a version, so the message shows.
+    let hangs = sandbox.fake("8.1-gitleaks", "exec /usr/bin/sleep 60");
+    let hangs = hangs.display();
+    sandbox.write(DROP_IN, format!("Environment=AI_DLP_GITLEAKS={hangs}\n"));
+    let out = quiet(&sandbox);
+    let why = format!("Command '['{hangs}', 'version']' timed out after 10 seconds");
+    has(&out, &format!("  FAIL  gitleaks {why} ({hangs})"));
+}
+
+#[test]
+fn ocr_tools() {
+    let sandbox = healthy("doctor-ocr", &ca_for(1000));
+    let end = "images and PDFs get the readable-text scan only";
+    std::fs::remove_file(sandbox.path("bin/pdftotext")).unwrap();
+    let line = format!("  WARN  OCR tools missing (pdftotext): {end}");
+    has(&quiet(&sandbox), &line);
+    std::fs::remove_file(sandbox.path("bin/tesseract")).unwrap();
+    std::fs::remove_file(sandbox.path("bin/pdftoppm")).unwrap();
+    let line = format!("  WARN  OCR tools missing (tesseract, pdftotext, pdftoppm): {end}");
+    has(&quiet(&sandbox), &line);
+}
+
+/// The settings' problems, on stdout and (as 0.6.0 logs them each time it reads the file) on
+/// stderr; a check that 0.6.0 stops at with a traceback is one line.
+#[test]
+fn settings() {
+    let sandbox = healthy("doctor-settings", &ca_for(1000));
+    let options = sandbox.write(
+        "etc/options.conf",
+        "colour = red\npii-email = off\npii-names = on\nscan-workers = 1\nscan-memory = 64M\n",
+    );
+    sandbox.write("home/.config/ai-dlp/harvest.conf", "/no/such/folder\n");
+    sandbox.write("etc/domains.txt", "");
+    let out = quiet(&sandbox);
+    lacks(&out, "settings are valid");
+    for part in [
+        format!("  WARN  {}: ", options.display()),
+        ": /no/such/folder is not a folder (skipped when harvesting)".to_string(),
+        "  FAIL  ".to_string(),
+        ": no domains listed: nothing is inspected".to_string(),
+    ] {
+        assert!(out.contains(&part), "no {part:?} in:\n{out}");
+    }
+    let line =
+        "  PASS  personal data redacted: phone, card, iban, tin, bank-account, passport, names";
+    has(&out, line);
+    let none: String = [
+        "phone",
+        "email",
+        "card",
+        "iban",
+        "tin",
+        "bank-account",
+        "passport",
+    ]
+    .iter()
+    .map(|c| format!("pii-{c} = off\n"))
+    .collect();
+    sandbox.write("etc/options.conf", none);
+    has(&quiet(&sandbox), "  PASS  personal data redacted: none");
+
+    let domains = sandbox.path("etc/domains.txt");
+    std::fs::set_permissions(&domains, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (got, want) = both(&sandbox, &["--no-live"], &[]);
+    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
+    assert!(got.stdout().ends_with("  PASS  OCR tools present\n"));
+    assert_eq!((got.code, want.code), (1, 1), "{}", want.stderr());
+    let why = format!("[Errno 13] Permission denied: '{}'", domains.display());
+    assert_eq!(
+        got.stderr(),
+        format!("ai-dlp: cannot read the settings: {why}\n")
+    );
+}
+
+#[test]
+fn engine_line() {
+    let sandbox = healthy("doctor-engine", &ca_for(1000));
+    let line = |options: &str| {
+        sandbox.write("etc/options.conf", options);
+        let out = sandbox.run(&["doctor", "--no-live"]).stdout();
+        let start = "  PASS  scans run in the Rust engine: up to ";
+        let line = out.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("{options:?}: {out}"))[start.len()..].to_string()
+    };
+    let set = "scan-workers = 0\nscan-memory = 1G\n";
+    let shown = "1 threads, 1024 MB for scans in progress (scan-workers = 0, scan-memory = 1g)";
+    for engine in ["", "scan-engine = auto\n", "scan-engine = Rust\n"] {
+        assert_eq!(line(&format!("{set}{engine}")), shown);
+    }
+    for engine in ["python", "other"] {
+        assert_eq!(
+            line(&format!("{set}scan-engine = {engine}\n")),
+            format!("{shown}; scan-engine = {engine} has no effect (one engine on Linux)")
+        );
+    }
+    // auto: what the proxy itself would take.
+    let (threads, budget) = proxy::inputs::rust_scan_limits(
+        &Default::default(),
+        proxy::inputs::cpu_count(),
+        proxy::inputs::total_ram(),
+    );
+    let auto = format!(
+        "{threads} threads, {} MB for scans in progress (scan-workers = auto, scan-memory = auto)",
+        budget >> 20
+    );
+    assert_eq!(line(""), auto);
+}
+
+#[test]
+fn containers() {
+    let sandbox = healthy("doctor-docker", &ca_for(1000));
+    lacks(&quiet(&sandbox), "container");
+    let off = |name: &str| {
+        format!(
+            "  SKIP  container networks not inspected ({name} is installed; optional: ai-dlp \
+             containers on)"
+        )
+    };
+    sandbox.fake("podman", "exit 9");
+    has(&quiet(&sandbox), &off("podman"));
+    sandbox.fake("docker", "exit 9");
+    has(&quiet(&sandbox), &off("docker"));
+    let on = "  PASS  container networks inspected (Docker/Podman; containers must trust the CA)";
+    for value in ["on", "TRUE", "yes", "1"] {
+        sandbox.write("etc/options.conf", format!("containers = {value}\n"));
+        has(&quiet(&sandbox), on);
+    }
+    sandbox.write("etc/options.conf", "containers = off\n");
+    has(&quiet(&sandbox), &off("docker"));
+    assert!(sandbox.fake_calls("docker").is_empty());
+    assert!(sandbox.fake_calls("podman").is_empty());
+}
+
+#[test]
+fn last_day_of_events() {
+    let sandbox = healthy("doctor-events", &ca_for(1000));
+    let idle = "  WARN  no AI requests inspected in the last day (is anything using the listed \
+                services?)";
+    lacks(&quiet(&sandbox), "in the last day");
+    let mut log = event(25, "allowed", "");
+    let write = |log: &str| {
+        sandbox.write("log/events.jsonl", log);
+    };
+    write(&log);
+    has(&quiet(&sandbox), idle);
+    // Refused certificates: the five hosts with the most, equal ones as first seen.
+    for host in ["one", "b", "b", "a", "c", "d", "e"] {
+        log += &event(2, "rejected", &format!(", \"host\": \"{host}\""));
+    }
+    write(&log);
+    let out = quiet(&sandbox);
+    has(&out, idle);
+    has(
+        &out,
+        "  WARN  apps refused the certificate for b, one, a, c, d in the last day: they pin \
+         certificates or do not trust the CA (restart them; NODE_EXTRA_CA_CERTS for Node apps)",
+    );
+    systemctl(&sandbox, &["ai-dlp-firewall"], "success");
+    lacks(&quiet(&sandbox), "no AI requests");
+    systemctl(&sandbox, &[], "success");
+    // Not scanned in full: as first seen.
+    for note in [
+        "image sent unscanned",
+        "scanner error (x)",
+        "scanner error (y)",
+    ] {
+        log += &event(
+            1,
+            "redacted",
+            &format!(", \"host\": \"h\", \"notes\": [\"{note}\"]"),
+        );
+    }
+    write(&log);
+    let out = quiet(&sandbox);
+    lacks(&out, "no AI requests");
+    let first = "  WARN  1 request(s) in the last day: content sent without a full scan (OCR \
+                 limit, unreadable file)\n";
+    let second = "  WARN  2 request(s) in the last day: scanned with the built-in rules only \
+                  (scanner error)\n";
+    assert!(out.contains(&format!("{first}{second}")), "{out}");
+
+    // An event 0.6.0 stops at with a traceback.
+    write(&event(1, "allowed", ", \"notes\": 5"));
+    let (got, want) = both(&sandbox, &["--no-live"], &[]);
+    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
+    assert_eq!((got.code, want.code), (1, 1));
+    let start = "ai-dlp: cannot read the event log: ";
+    assert!(got.stderr().starts_with(start), "{}", got.stderr());
+    assert_eq!(got.stderr().lines().count(), 1);
+}
+
+/// The requests the engine alone did not scan, and those the proxy refused.
+#[test]
+fn engine_events() {
+    let sandbox = healthy("doctor-fallback", &ca_for(1000));
+    let lines = |notes: &[(&str, usize)], refused: usize| -> [String; 3] {
+        let mut log = event(1, "allowed", "");
+        for (note, times) in notes {
+            let rest = format!(", \"notes\": [\"Rust scan engine {note}\"]");
+            log += &event(1, "allowed", &rest).repeat(*times);
+        }
+        log += &event(1, "refused", ", \"host\": \"h\"").repeat(refused);
+        sandbox.write("log/events.jsonl", log);
+        let out = quiet(&sandbox);
+        [
+            "  WARN  the last resort ",
+            "  PASS  the Rust engine ",
+            "  WARN  requests refused ",
+        ]
+        .map(|start| {
+            let line = out.lines().find(|l| l.starts_with(start));
+            line.unwrap_or_default().to_string()
+        })
+    };
+    let none = String::new;
+    let declined = |n: usize| {
+        format!(
+            "  PASS  the Rust engine declined {n} request(s) in the last day, by design; each was \
+             scanned in every readable form with all rules"
+        )
+    };
+    assert_eq!(lines(&[], 0), [none(), none(), none()]);
+    let by_design = ("declined (deep); scanned in every readable form", 2);
+    assert_eq!(lines(&[by_design], 0), [none(), declined(2), none()]);
+    let all = [
+        by_design,
+        ("failed (error); redacted", 1),
+        ("did not answer in 360 s while busy; redacted", 2),
+        (
+            "did not answer in 360 s and no other scan ended (hung); redacted",
+            3,
+        ),
+        ("failed (crash on an earlier try); redacted", 4),
+        // 0.6.0's own: scanned in full.
+        ("failed (error); scanned by the Python engine", 5),
+    ];
+    let last_resort = "  WARN  the last resort redacted 10 request(s) in the last day (failed 1, \
+                       busy 2, hung 3, crash guard 4): see the proxy's log";
+    let refused = "  WARN  requests refused by ai-dlp in the last day: 3 (nothing was sent; repeats \
+                   in 10 minutes count once; see the proxy's log)";
+    assert_eq!(
+        lines(&all, 3),
+        [last_resort.to_string(), declined(2), refused.to_string()]
+    );
+    assert_eq!(lines(&all[5..], 0), [none(), none(), none()]);
+}
+
+#[test]
+fn team_settings() {
+    let sandbox = healthy("doctor-team", &ca_for(1000));
+    sandbox.write(
+        "etc/team.conf",
+        "policy-url = ftp://x\nreport-url = https://r.example/\n",
+    );
+    let out = quiet(&sandbox);
+    has(
+        &out,
+        "  FAIL  team.conf: policy-url: not an https:// or file:/// URL",
+    );
+    has(
+        &out,
+        "  PASS  anonymous reports to https://r.example/, last sent never",
+    );
+    sandbox.write("etc/team.conf", b"report-url = https://r.example/\xff\n");
+    let out = quiet(&sandbox);
+    assert!(
+        out.contains("\n  WARN  team settings unreadable: 'utf-8' codec can't decode byte 0xff"),
+        "{out}"
+    );
+}
+
+/// The live test through this build's own proxy.
+#[test]
+fn live_through_a_real_proxy() {
+    let ca = ai_dlp_ca();
+    let sandbox = healthy("doctor-live", &ca.cert_pem);
+    // The proxy runs AI_DLP_GITLEAKS, bin/gitleaks: a fake one there finds nothing, and none
+    // leaves the built-in rules, as in tests/selftest.rs. The doctor's is the unit's.
+    std::fs::remove_file(sandbox.path("bin/gitleaks")).unwrap();
+    let own = sandbox.fake("unit-gitleaks", "echo 8.30.1");
+    sandbox.write(
+        DROP_IN,
+        format!("Environment=AI_DLP_GITLEAKS={}\n", own.display()),
+    );
+    // The proxy writes its log during the test: here from the start, so both runs see one.
+    sandbox.write("log/events.jsonl", event(1, "allowed", ""));
+    let proxy = ProxyChild::start(&sandbox, &ca);
+    let front = Front::new(Route::Through(proxy.addr));
+    let env = [("https_proxy", front.url())];
+    let env = env.each_ref().map(|(name, url)| (*name, url.as_str()));
+    let out = same_as_0_6_0(&sandbox, &[], &env);
+    let line = "  PASS  live test: fake secrets sent to api.anthropic.com came back redacted";
+    has(&out, line);
+    assert_eq!(front.hosts(), ["api.anthropic.com:443"; 2]);
+}
+
+/// The live test's failures in one line, and no live test when routing is off.
+#[test]
+fn live_failures() {
+    let ca = ai_dlp_ca();
+    let sandbox = healthy("doctor-live-fails", &ca.cert_pem);
+    let failed = "  FAIL  live test failed: ";
+    let front = |body: Option<Vec<u8>>| {
+        let server = https(ca.server(&["api.anthropic.com"]), move |got, to| {
+            let body = body.as_deref().unwrap_or(&got.body);
+            let _ = to.write_all(&answer("200 OK", "", body));
+        });
+        Front::new(Route::To(server.addr))
+    };
+    // Every value came back: the lines joined, cut to 300 characters.
+    let echo = front(None);
+    let out = same_as_0_6_0(&sandbox, &[], &[("https_proxy", &echo.url())]);
+    let line = out.lines().find(|l| l.starts_with(failed)).expect(&out);
+    let start = "FAIL (leaked)  AWS access key redacted / FAIL (leaked)  GitHub token redacted / ";
+    assert!(line[failed.len()..].starts_with(start), "{line}");
+    let odd = "\u{e9}\n FAIL two \u{2028}three FAIL\nfour\n".repeat(20);
+    let odd = front(Some(odd.into_bytes()));
+    let out = same_as_0_6_0(&sandbox, &[], &[("https_proxy", &odd.url())]);
+    let line = out.lines().find(|l| l.starts_with(failed)).expect(&out);
+    assert!(line.contains(" / FAIL two / three FAIL / "), "{line}");
+
+    // The reason is Rust's.
+    let env = [("https_proxy", &*format!("http://{CLOSED}"))];
+    let (got, want) = both(&sandbox, &[], &env);
+    let why = "FAIL  could not reach the proxy: ";
+    has(
+        &got.stdout(),
+        &format!("{failed}{why}[Errno 111] Connection refused"),
+    );
+    assert!(want.stdout().contains(&format!("{failed}{why}")));
+    assert_eq!((got.code, want.code), (1, 1));
+
+    // Cut to 300 characters.
+    let refusal = format!("HTTP/1.1 403 {}\r\n\r\n", "\u{e9}".repeat(400));
+    let refusing = Front::new(Route::Answer(refusal.into_bytes()));
+    let (got, want) = both(&sandbox, &[], &[("https_proxy", &refusing.url())]);
+    for out in [got.stdout(), want.stdout()] {
+        let line = out.lines().find(|l| l.starts_with(failed)).expect(&out);
+        assert_eq!(line[failed.len()..].chars().count(), 300, "{line}");
+    }
+
+    // Routing off: nothing is sent.
+    let unused = front(None);
+    systemctl(&sandbox, &["ai-dlp-firewall"], "success");
+    let out = same_as_0_6_0(&sandbox, &[], &[("https_proxy", &unused.url())]);
+    has(&out, "  SKIP  live redaction test (routing is off)");
+    assert!(unused.hosts().is_empty());
+
+    // No CA to trust: 0.6.0 stops with a traceback.
+    systemctl(&sandbox, &[], "success");
+    std::fs::remove_file(sandbox.path("etc/ca.pem")).unwrap();
+    let (got, want) = both(&sandbox, &[], &[("https_proxy", &unused.url())]);
+    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
+    assert_eq!((got.code, want.code), (1, 1), "{}", want.stderr());
+    let start = "ai-dlp: cannot read the CA certificate: [Errno 2] ";
+    assert!(got.stderr().starts_with(start), "{}", got.stderr());
+    assert!(unused.hosts().is_empty());
+}
+
+/// The files the proxy reads, where a variable names another (README, "Differences from
+/// 0.6.0"), and the whole output against 0.6.0's with problems everywhere.
+#[test]
+fn doctor_matches_0_6_0_where_host_independent() {
+    let sandbox = healthy("doctor-all", &ca_for(10 * 24 + 1));
+    sandbox.write(
+        "etc/options.conf",
+        "colour = red\ncontainers = on\nscan-workers = 2\n",
+    );
+    sandbox.write("etc/allow.txt", "not-a-fingerprint\n");
+    sandbox.write("etc/team.conf", "policy-url = https://p.example/p.json\n");
+    sandbox.write(
+        "log/events.jsonl.1",
+        event(3, "rejected", ", \"host\": \"pin\\ud800\""),
+    );
+    let quoted = event(
+        1,
+        "redacted",
+        ", \"host\": \"h\", \"notes\": [\"gitleaks failed (x)\"]",
+    );
+    sandbox.write("log/events.jsonl", format!("not json\n{quoted}"));
+    std::fs::remove_file(sandbox.path("bin/tesseract")).unwrap();
+    // Python cannot print the lone surrogate: without it, all is the same.
+    let got = sandbox.run(&["doctor", "--no-live"]);
+    assert!(got.stdout().contains(" for pin\\ud800 in the last day"));
+    sandbox.write(
+        "log/events.jsonl.1",
+        event(3, "rejected", ", \"host\": \"pin\""),
+    );
+    let out = quiet(&sandbox);
+    assert_eq!(out.matches("\n  WARN  ").count(), 7, "{out}");
+    assert_eq!(out.matches("\n  FAIL  ").count(), 1, "{out}");
+
+    let ca = sandbox.write("other/ca.pem", ca_for(100 * 24 + 1));
+    let options = sandbox.write("other/options", "containers = off\n");
+    let mut cmd = sandbox.ai_dlp(&["doctor", "--no-live"]);
+    cmd.env("AI_DLP_CA", &ca).env("AI_DLP_OPTIONS", &options);
+    let out = common::run(cmd, None).stdout();
+    has(
+        &out,
+        &format!("  PASS  CA {} valid for 100 more day(s)", ca.display()),
+    );
+    lacks(&out, "container");
+    lacks(&out, "colour");
+}

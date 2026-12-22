@@ -33,9 +33,9 @@ pub struct CmdOut {
     pub stderr: String,
 }
 
-/// The subcommands [`Cli`] cannot run on the rust target yet: their phase 4 task is not
-/// done. The list shrinks task by task (docs/superpowers/plans/2026-12-21-phase4-commands.md).
-pub const RUST_CLI_WAITING: &[&str] = &["doctor"];
+/// The subcommands [`Cli`] cannot run on the rust target yet: none since phase 4 Task 7
+/// (docs/superpowers/plans/2026-12-21-phase4-commands.md).
+pub const RUST_CLI_WAITING: &[&str] = &[];
 
 /// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
 pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";
@@ -345,8 +345,9 @@ pub const ENGINE_LINES: &[&str] = &[
 ];
 
 /// Lines only the Rust version prints: the requests its engine alone did not scan (declined,
-/// the last resort, the crash guard) and the ones the proxy refused. Each prefix is copied
-/// from ai-dlp/src/commands (`stats`, and `doctor` when its phase 4 task ports it).
+/// the last resort, the crash guard) and the ones the proxy refused, which both `stats` and
+/// `doctor` say count once in 10 minutes. Each prefix is copied from ai-dlp/src/commands
+/// (`stats` and `doctor`).
 pub const RUST_ONLY_LINES: &[&str] = &[
     "Not scanned by the engine alone (see the proxy's log):",
     "  declined     ",

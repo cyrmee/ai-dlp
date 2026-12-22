@@ -127,6 +127,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("scan-memory") => {
             commands::options::scan_memory_command(&paths::UserPaths::from_process_env(), &rest)
         }
+        Some("doctor") => commands::doctor::run(&paths::UserPaths::from_process_env(), &rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("add-secrets") => commands::add_secrets::run(&rest),
         Some("allow") => commands::allow::run(&rest),

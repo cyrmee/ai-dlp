@@ -580,13 +580,13 @@ pub fn rust_scan_limits(
 }
 
 /// `os.cpu_count()`, as the threads this process may use.
-fn cpu_count() -> usize {
+pub fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
 /// `total_ram()`: the machine's memory in bytes (MemTotal, the value sysconf's
 /// SC_PHYS_PAGES pages add up to), 8 GiB where it cannot be read.
-fn total_ram() -> u64 {
+pub fn total_ram() -> u64 {
     std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {
