@@ -16,12 +16,16 @@ fn wrapper_usage() -> String {
 }
 
 /// The usage without the `workers`, `engine` and `scan-memory` entries, which lose their
-/// Python wording in Rust (plan: "Output that may differ", usage text).
+/// Python wording in Rust (`engine` is not listed at all), and without the `team` entries.
 fn without_engine_entries(usage: &str) -> (String, String) {
     let mut kept = String::new();
     let mut engine = String::new();
     let mut in_engine = false;
     for line in usage.split_inclusive('\n') {
+        // The team entries end 0.6.0's usage; Rust does not list them.
+        if line.starts_with("  ai-dlp team ") {
+            break;
+        }
         if line.starts_with("  ai-dlp workers ") {
             in_engine = true;
         } else if line.starts_with("  ai-dlp containers ") {
@@ -54,16 +58,20 @@ fn unknown_command_prints_usage_and_exits_0() {
         assert_eq!(out.stderr(), "", "ai-dlp {args:?}");
         let (got, engine) = without_engine_entries(&out.stdout());
         assert_eq!(got, want, "ai-dlp {args:?}: the usage is not 0.6.0's");
-        for entry in [
-            "  ai-dlp workers ",
-            "  ai-dlp engine ",
-            "  ai-dlp scan-memory ",
-        ] {
+        for entry in ["  ai-dlp workers ", "  ai-dlp scan-memory "] {
             assert!(engine.contains(entry), "no {entry:?} entry: {engine}");
         }
         assert!(!engine.contains("Python"), "{engine}");
-        // The internal subcommands are not listed.
-        for internal in ["proxy", "admin", "make-ca", "harvest-values", "widget"] {
+        // The internal subcommands are not listed, nor `engine` and `team`.
+        for internal in [
+            "proxy",
+            "admin",
+            "make-ca",
+            "harvest-values",
+            "widget",
+            "engine",
+            "team",
+        ] {
             assert!(
                 !out.stdout()
                     .lines()
@@ -671,7 +679,7 @@ fn only_the_harness_build_has_its_names() {
 }
 
 /// Every line of the usage text is a command that is there: none answers with the usage, as
-/// an unknown one does. The three the build does not have yet say so in one line, exit 2.
+/// an unknown one does.
 #[cfg(feature = "test-harness")]
 #[test]
 fn every_command_of_the_usage_is_there() {
@@ -681,7 +689,6 @@ fn every_command_of_the_usage_is_there() {
     sandbox.fake("journalctl", "echo ai-dlp harvest");
     sandbox.write("etc/domains.txt", "anthropic.com\n");
     let folder = sandbox.path("home").display().to_string();
-    let policy = sandbox.write("policy.json", "{}").display().to_string();
     let mut seen = 0;
     for line in aidlp_cli::USAGE.lines() {
         let Some(line) = line.strip_prefix("  ai-dlp ") else {
@@ -689,19 +696,14 @@ fn every_command_of_the_usage_is_there() {
         };
         // The command as its line gives it, up to the text, with a value for each word.
         let shown = line.split("  ").next().unwrap_or_default();
-        let shown =
-            shown.trim_end_matches(" apply the policy at URL, signed by KEY (an SSH public key,");
         let mut args: Vec<&str> = Vec::new();
         for word in shown.split(' ') {
             let first = word.split('|').next().unwrap_or_default();
             args.push(match first {
                 _ if word.starts_with('[') || first == "..." => continue,
                 "DIR" => &folder,
-                "FILE" => &policy,
                 "CATEGORY" => "email",
                 "DOMAIN,..." => "example.org",
-                "URL" => "https://policy.example/p.json",
-                "KEY" => "ssh-ed25519 AAAA",
                 word => word,
             });
         }
@@ -713,22 +715,17 @@ fn every_command_of_the_usage_is_there() {
             "{args:?} is unknown"
         );
         assert!(!(out + &err).is_empty(), "{args:?} says nothing");
-        let absent =
-            args[0] == "team" && ["policy", "report", "sync"].contains(args.get(1).unwrap_or(&""));
-        if absent {
-            assert_eq!(got.code, 2, "{args:?}");
-            assert_eq!(
-                err,
-                format!(
-                    "ai-dlp: `ai-dlp team {}` is not in this build yet; nothing was changed\n",
-                    args[1]
-                )
-            );
-        } else {
-            assert!(!err.contains("not in this build"), "{args:?}: {err}");
-        }
+        assert!(!err.contains("not in this build"), "{args:?}: {err}");
     }
     assert_eq!(seen, aidlp_cli::USAGE.matches("\n  ai-dlp ").count());
+    // Not listed: the team commands this build does not have say so.
+    for name in ["policy", "report", "sync"] {
+        let got = sandbox.run(&["team", name, "off"]);
+        assert_eq!((got.code, got.stdout().as_str()), (2, ""));
+        let want =
+            format!("ai-dlp: `ai-dlp team {name}` is not in this build yet; nothing was changed\n");
+        assert_eq!(got.stderr(), want);
+    }
     // Another word is the usage, exit 2, as in 0.6.0.
     let got = sandbox.run(&["team", "bogus"]);
     assert_eq!((got.code, got.stdout().as_str()), (2, aidlp_cli::USAGE));
