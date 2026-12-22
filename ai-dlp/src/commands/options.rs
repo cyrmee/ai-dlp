@@ -14,7 +14,7 @@
 //! `containers` alone would match half the program.
 
 use super::config::options_in_effect;
-use crate::admin::firewall_up::{containers_on, has_rules};
+use crate::admin::firewall_up::{REFUSED, containers_on, has_rules};
 use crate::admin::set_option::{
     is_domain_list, is_engine, is_on_off, is_pii_category, is_workers, memory_size,
 };
@@ -88,6 +88,11 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
              installer again)",
             paths.container_rules.display()
         ),
+        Containers::Refused => format!(
+            "containers: NOT inspected: containers is on, but nft refused the rules in {} (run \
+             the installer again)",
+            paths.container_rules.display()
+        ),
     });
     let ca = paths.ca.as_os_str().as_bytes();
     // The text with the CA's path in its two places.
@@ -112,6 +117,8 @@ pub enum Containers {
     Off,
     /// The option is on, but its rules file is missing or has no rules.
     NoRules,
+    /// The option is on, but nft refused its rules when they were last loaded.
+    Refused,
 }
 
 /// What `admin firewall-up` does about containers with these files.
@@ -122,6 +129,7 @@ pub fn container_routing(paths: &UserPaths) -> Containers {
     match std::fs::read(&paths.container_rules) {
         Ok(rules) if !has_rules(&rules) => Containers::NoRules,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Containers::NoRules,
+        _ if paths.fixed(REFUSED).exists() => Containers::Refused,
         _ => Containers::On,
     }
 }

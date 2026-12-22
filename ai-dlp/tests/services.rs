@@ -28,7 +28,10 @@ All HTTPS from your apps now goes through the proxy; only the listed domains
 current certificate was installed cannot connect: restart them.
 ";
 const IS_OFF: &str = "Routing is off: AI traffic goes out unscanned.\n";
-const IS_ON: &str = "Routing is on: HTTPS from your apps goes to the proxy.\n";
+/// What `on` and `off` say when their root part did not run.
+fn unchecked(state: &str) -> String {
+    format!("ai-dlp-firewall is {state}; whether its rules are loaded was not checked.\n")
+}
 
 fn display(sandbox: &Sandbox, rel: &str) -> String {
     sandbox.path(rel).display().to_string()
@@ -67,11 +70,14 @@ fn old_wrapper(sandbox: &Sandbox) -> Command {
 /// Units in these states, a systemctl that reports and changes them as systemd does (the
 /// stop of an active routing unit runs its ExecStop, that of a failed one nothing), an nft
 /// whose table is loaded while `units/table` is there, and a pkexec and sudo that run what
-/// they are given. `systemctl disable|enable` run `change` (bash) first.
+/// they are given. As with the real one, `enable --now` does nothing to an active unit, and
+/// each start of the proxy is a new invocation. `systemctl disable|enable` run `change`
+/// (bash) first; `show` of the proxy's state runs `units/show.sh` first, if there.
 fn units(sandbox: &Sandbox, proxy: &str, firewall: &str, change: &str) {
     set_unit(sandbox, "ai-dlp-proxy", proxy);
     set_unit(sandbox, "ai-dlp-firewall", firewall);
-    sandbox.write("units/invocation", "\n");
+    let invocation = if proxy == "active" { "1f\n" } else { "\n" };
+    sandbox.write("units/invocation", invocation);
     let table = sandbox.path("units/table");
     let _ = std::fs::remove_file(&table);
     if firewall == "active" {
@@ -85,9 +91,15 @@ fn units(sandbox: &Sandbox, proxy: &str, firewall: &str, change: &str) {
             "units='{units}'\n\
              case $1 in\n\
              is-active) state=$(< \"$units/$2\"); echo \"$state\"; [[ $state == active ]] ;;\n\
-             show) echo \"$(< \"$units/invocation\")\" ;;\n\
+             show) [[ $2 != -p ]] || {{ echo \"$(< \"$units/invocation\")\"; exit; }}\n\
+             [[ ! -e \"$units/show.sh\" ]] || . \"$units/show.sh\"\n\
+             echo \"InvocationID=$(< \"$units/invocation\")\"; echo \"ActiveState=$(< \"$units/$2\")\" ;;\n\
              reset-failed) echo inactive > \"$units/$2\" ;;\n\
-             enable) {change}\n : > \"$units/table\"; for u in \"${{@:3}}\"; do echo active > \"$units/$u\"; done ;;\n\
+             enable) {change}\n for u in \"${{@:3}}\"; do\n\
+             [[ $(< \"$units/$u\") != active ]] || continue\n\
+             echo active > \"$units/$u\"\n\
+             case $u in *proxy) echo \"$RANDOM$RANDOM\" > \"$units/invocation\" ;; *) : > \"$units/table\" ;; esac\n\
+             done ;;\n\
              disable) {change}\n [[ $(< \"$units/$3\") == active ]] || exit 0\n\
              /usr/bin/rm -f \"$units/table\"; echo inactive > \"$units/$3\" ;;\n\
              esac"
@@ -110,10 +122,23 @@ fn nft(sandbox: &Sandbox, first: &str) {
              'list tables') echo 'table ip nat'; echo 'table inet ai_dlp_guard'\n\
              [[ ! -e '{table}' ]] || echo 'table inet ai_dlp' ;;\n\
              'delete table inet ai_dlp') [[ -e '{table}' ]] && /usr/bin/rm '{table}' ;;\n\
+             '-f -') /usr/bin/cat > /dev/null; : > '{table}' ;;\n\
              *) exit 9 ;;\n\
              esac"
         ),
     );
+}
+
+/// A proxy that answers (or, with `answers` false, a closed port) where a test harness
+/// build looks for it, with the waits of `turn-on` cut to 600 and 200 ms.
+fn listener(sandbox: &Sandbox, answers: bool) -> std::net::TcpListener {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = match answers {
+        true => proxy.local_addr().unwrap().to_string(),
+        false => local::CLOSED.to_string(),
+    };
+    sandbox.write("sysroot/run/ai-dlp-test-proxy", format!("{addr} 600 200\n"));
+    proxy
 }
 
 fn table_loaded(sandbox: &Sandbox) -> bool {
@@ -217,18 +242,6 @@ fn status_without_an_answer_says_unknown() {
         );
         assert_eq!(got.code, 0);
     }
-}
-
-/// Runs 0.6.0's `on` and Rust's from the same unit states.
-fn switch_on(sandbox: &Sandbox, change: &str) -> (Ran, Ran) {
-    units(sandbox, "inactive", "inactive", change);
-    let want = run_args(old_wrapper(sandbox), &["on"], None);
-    let elevated = take_calls(sandbox, "pkexec");
-    units(sandbox, "inactive", "inactive", change);
-    let got = sandbox.run(&["on"]);
-    assert_eq!(take_calls(sandbox, "pkexec"), elevated);
-    assert_eq!(elevated.len(), 1);
-    (got, want)
 }
 
 #[cfg(feature = "test-harness")]
@@ -335,12 +348,24 @@ fn off_never_claims_what_did_not_happen() {
     units(&sandbox, "active", "active", "");
     sandbox.fake("pkexec", "exit 126");
     let got = sandbox.run(&["off"]);
-    assert_eq!((got.code, got.stdout().as_str()), (126, IS_ON));
+    assert_eq!(
+        (got.code, got.stdout().as_str()),
+        (126, unchecked("active").as_str())
+    );
     assert_eq!(got.stderr(), by_hand);
     std::fs::remove_file(sandbox.path("bin/pkexec")).unwrap();
     let got = sandbox.run(&["off"]);
-    assert_eq!((got.code, got.stdout().as_str()), (127, IS_ON));
+    assert_eq!(
+        (got.code, got.stdout().as_str()),
+        (127, unchecked("active").as_str())
+    );
     assert!(got.stderr().ends_with(by_hand), "{}", got.stderr());
+    // Rules loaded with the unit inactive: not called off.
+    units(&sandbox, "active", "inactive", "");
+    sandbox.write("units/table", "");
+    sandbox.fake("pkexec", "exit 126");
+    let got = sandbox.run(&["off"]);
+    assert_eq!((got.code, got.stdout()), (126, unchecked("inactive")));
     // systemctl fails: the rules go, but the unit is still enabled.
     units(&sandbox, "active", "active", "exit 5");
     let got = sandbox.run(&["off"]);
@@ -392,93 +417,204 @@ fn firewall_down_reads_only_the_test_root_and_tz() {
     );
 }
 
+/// A systemctl or nft that never ends does not keep the rules loaded.
+#[cfg(feature = "test-harness")]
+#[test]
+fn off_does_not_wait_for_ever() {
+    let sandbox = Sandbox::new("off-stuck");
+    units(&sandbox, "active", "active", "exec /usr/bin/sleep 300");
+    let start = Instant::now();
+    let got = sandbox.run(&["off"]);
+    assert!(!table_loaded(&sandbox));
+    assert_eq!(got.code, 3);
+    assert_eq!(
+        got.stderr(),
+        "ai-dlp: systemctl disable --now ai-dlp-firewall: did not end in 20 s\n"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(40),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 #[cfg(feature = "test-harness")]
 #[test]
 fn on_turns_routing_on() {
     let sandbox = Sandbox::new("on");
     ca(&sandbox, true);
-    let (got, want) = switch_on(&sandbox, "");
-    same("on", &got, &want);
-    assert_eq!(got.code, 0);
-    assert!(got.stdout().ends_with(NOTICE), "{}", got.stdout());
+    let _proxy = listener(&sandbox, true);
+    let helper = [
+        display(&sandbox, "sysroot/usr/bin/ai-dlp"),
+        "admin".into(),
+        "turn-on".into(),
+    ];
+    for (proxy, routing) in [
+        ("inactive", "inactive"),
+        ("active", "failed"),
+        ("active", "active"),
+    ] {
+        units(&sandbox, proxy, routing, "");
+        let want = run_args(old_wrapper(&sandbox), &["on"], None);
+        take_calls(&sandbox, "pkexec");
+        units(&sandbox, proxy, routing, "");
+        let got = sandbox.run(&["on"]);
+        same("on", &got, &want);
+        assert_eq!(got.code, 0);
+        assert!(got.stdout().ends_with(NOTICE), "{}", got.stdout());
+        assert!(table_loaded(&sandbox));
+        assert_eq!(
+            take_calls(&sandbox, "pkexec"),
+            std::slice::from_ref(&helper)
+        );
+    }
     // In a terminal, through sudo.
     units(&sandbox, "inactive", "inactive", "");
     let got = common::run_on_pty(sandbox.ai_dlp(&["on"]), OnPty::Stdin);
     assert_eq!(got.code, 0);
-    assert_eq!(
-        take_calls(&sandbox, "sudo"),
-        [[
-            "systemctl",
-            "enable",
-            "--now",
-            "ai-dlp-proxy",
-            "ai-dlp-firewall"
-        ]]
-    );
+    assert_eq!(take_calls(&sandbox, "sudo"), [helper]);
 }
 
-/// The notice that HTTPS goes through the proxy comes only when it does, and the exit code
-/// is not 0 otherwise (0.6.0 printed it, and gave 0, in any case).
+/// The routing unit stays active when its rules are gone (`nft flush ruleset`), and starting
+/// it again does nothing: `on` looks for the rules, and loads them.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_loads_rules_that_an_active_unit_lost() {
+    let sandbox = Sandbox::new("on-flushed");
+    let _proxy = listener(&sandbox, true);
+    sandbox.write("etc/ai-dlp.nft", "base\n");
+    let flushed = || {
+        units(&sandbox, "active", "active", "");
+        std::fs::remove_file(sandbox.path("units/table")).unwrap();
+    };
+    flushed();
+    let got = sandbox.run(&["on"]);
+    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
+    assert!(table_loaded(&sandbox) && got.stdout().ends_with(NOTICE));
+    // They cannot be loaded: not on, and nothing half done.
+    std::fs::remove_file(sandbox.path("etc/ai-dlp.nft")).unwrap();
+    flushed();
+    let got = sandbox.run(&["on"]);
+    assert_eq!(got.code, 5, "{}", got.stdout());
+    assert!(!got.stdout().contains("goes through"), "{}", got.stdout());
+    assert!(got.stdout().ends_with(IS_OFF), "{}", got.stdout());
+    assert!(got.stdout().contains("\nrouting:  inactive\n"));
+}
+
+/// Every way the proxy can fail to be there. With routing off, it stays off or is taken
+/// down again; with routing on, it stays on, and the last lines say that HTTPS is blocked.
+#[cfg(feature = "test-harness")]
+#[test]
+fn on_never_routes_to_a_proxy_that_does_not_answer() {
+    let sandbox = Sandbox::new("on-proxy");
+    let dies = "echo $RANDOM$RANDOM > \"$units/invocation\"";
+    let dies_later = "n=$(< \"$units/n\"); echo $((n + 1)) > \"$units/n\"\n\
+                      (( n < 3 )) || echo failed > \"$units/ai-dlp-proxy\"";
+    let dies_once_routed =
+        "[[ $3 != ai-dlp-firewall ]] || echo activating > \"$units/ai-dlp-proxy\"";
+    for (what, answers, change, show) in [
+        ("nothing listens", false, "", ""),
+        ("it keeps dying", true, "", dies),
+        ("it dies a little later", true, "", dies_later),
+        (
+            "its start fails",
+            true,
+            "[[ $3 != ai-dlp-proxy ]] || exit 1",
+            "echo failed > \"$units/ai-dlp-proxy\"",
+        ),
+        ("it dies once routed", true, dies_once_routed, ""),
+    ] {
+        for routed in [false, true] {
+            let _proxy = listener(&sandbox, answers);
+            let state = if routed { "active" } else { "inactive" };
+            units(&sandbox, "inactive", state, change);
+            sandbox.write("units/n", "0\n");
+            sandbox.write("units/show.sh", show);
+            let got = sandbox.run(&["on"]);
+            let out = got.stdout();
+            let what = format!("{what}, routed {routed}: {out}{}", got.stderr());
+            assert!(!out.contains("now goes through the proxy"), "{what}");
+            assert!(got.stderr().starts_with("ai-dlp: "), "{what}");
+            assert_eq!(table_loaded(&sandbox), routed, "{what}");
+            if routed {
+                assert_eq!(got.code, 6, "{what}");
+                assert!(out.contains("\nHTTPS IS BLOCKED: "), "{what}");
+                assert!(out.trim_end().ends_with("ai-dlp off"), "{what}");
+            } else {
+                assert_eq!(got.code, 5, "{what}");
+                assert!(out.contains("\nrouting:  inactive\n"), "{what}");
+                assert!(out.ends_with(IS_OFF), "{what}");
+            }
+        }
+    }
+}
+
+/// The routing cannot be started, or taken down again; and the root part does not run.
 #[cfg(feature = "test-harness")]
 #[test]
 fn on_never_claims_what_did_not_happen() {
     let sandbox = Sandbox::new("on-fails");
-    let (got, want) = switch_on(&sandbox, "exit 1");
-    assert_eq!((want.code, want.stdout().as_str()), (0, NOTICE));
-    assert_eq!((got.code, got.stdout().as_str()), (1, IS_OFF));
+    let _proxy = listener(&sandbox, true);
+    let no_routing = "[[ \"$1 $3\" != 'enable ai-dlp-firewall' ]] || exit 1";
+    units(&sandbox, "inactive", "inactive", no_routing);
+    let got = sandbox.run(&["on"]);
+    assert_eq!(got.code, 5, "{}", got.stdout());
+    assert!(got.stdout().ends_with(IS_OFF), "{}", got.stdout());
     assert_eq!(
         got.stderr(),
-        "ai-dlp: routing was not turned on; to do it by hand: \
-         sudo systemctl enable --now ai-dlp-proxy ai-dlp-firewall\n"
+        "ai-dlp: systemctl enable --now ai-dlp-firewall: exit code 1\n"
     );
+    // It was on: it stays, and the proxy answers.
+    units(&sandbox, "active", "active", no_routing);
+    let got = sandbox.run(&["on"]);
+    assert_eq!(got.code, 7, "{}", got.stdout());
+    assert!(table_loaded(&sandbox));
+    assert!(got.stdout().ends_with(
+        "Routing is on, as it was before, and the proxy answers; but not everything asked for \
+         was done (see above).\n"
+    ));
+    // nft does not say: nothing is started, nothing claimed.
     units(&sandbox, "inactive", "inactive", "");
-    std::fs::remove_file(sandbox.path("bin/pkexec")).unwrap();
+    nft(&sandbox, "exit 1");
     let got = sandbox.run(&["on"]);
-    assert_eq!((got.code, got.stdout().as_str()), (127, IS_OFF));
-    // systemctl says it is done: routing is not on, or the proxy is not running.
-    for (proxy, firewall, last) in [
-        ("active", "inactive", "Routing is off: "),
-        ("active", "failed", "Routing may still be on: "),
-        ("active", "activating", "Routing is changing (activating): "),
-        (
-            "failed",
-            "active",
-            "Routing is on, but the proxy is not running (failed): ",
-        ),
-        (
-            "activating",
-            "active",
-            "Routing is on, but the proxy is not running (activating): ",
-        ),
-    ] {
-        let change = format!(
-            "echo {proxy} > \"$units/ai-dlp-proxy\"; echo {firewall} > \"$units/ai-dlp-firewall\"; exit 0"
-        );
-        let (got, _) = switch_on(&sandbox, &change);
-        let out = got.stdout();
-        assert_eq!(got.code, 1, "{proxy}, {firewall}: {out}");
-        assert!(out.lines().last().unwrap().starts_with(last), "{out}");
-        assert!(!out.contains("now goes through the proxy"), "{out}");
-    }
-}
-
-/// A proxy that dies as soon as it has started is not one that runs.
-#[cfg(feature = "test-harness")]
-#[test]
-fn on_sees_a_proxy_that_dies_at_once() {
-    let sandbox = Sandbox::new("on-dies");
-    units(
-        &sandbox,
-        "inactive",
-        "inactive",
-        "for u in ai-dlp-proxy ai-dlp-firewall; do echo active > \"$units/$u\"; done\n\
-         { /usr/bin/sleep 0.4; echo activating > \"$units/ai-dlp-proxy\"; } >/dev/null 2>&1 & exit 0",
-    );
-    let got = sandbox.run(&["on"]);
-    assert_eq!(got.code, 1, "{}", got.stdout());
+    assert_eq!(got.code, 4, "{}", got.stdout());
     assert!(
         got.stdout()
-            .contains("the proxy is not running (activating)")
+            .ends_with("Routing may still be on: its rules could not be removed.\n")
+    );
+
+    let by_hand = "ai-dlp: routing was not turned on; try again, or as root: \
+                   ai-dlp admin turn-on\n";
+    units(&sandbox, "inactive", "inactive", "");
+    sandbox.write("units/table", "");
+    sandbox.fake("pkexec", "exit 126");
+    let got = sandbox.run(&["on"]);
+    assert_eq!((got.code, got.stdout()), (126, unchecked("inactive")));
+    assert_eq!(got.stderr(), by_hand);
+    std::fs::remove_file(sandbox.path("bin/pkexec")).unwrap();
+    let got = sandbox.run(&["on"]);
+    assert_eq!((got.code, got.stdout()), (127, unchecked("inactive")));
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn turn_on_reads_only_the_test_root_and_tz() {
+    let sandbox = Sandbox::new("on-env");
+    let _proxy = listener(&sandbox, true);
+    let run = || common::run_admin_checking_env(sandbox.ai_dlp(&["admin", "turn-on"]), None);
+    units(&sandbox, "inactive", "failed", "");
+    assert_eq!(run().code, 0);
+    units(&sandbox, "inactive", "inactive", "exit 1");
+    assert_eq!(run().code, 3, "the routing could not be disabled either");
+    // Without the test's address a test harness build looks nowhere: never at the host.
+    std::fs::remove_file(sandbox.path("sysroot/run/ai-dlp-test-proxy")).unwrap();
+    units(&sandbox, "active", "inactive", "");
+    let got = run();
+    assert_eq!(got.code, 5);
+    assert!(
+        got.stderr().contains("no ai-dlp-test-proxy"),
+        "{}",
+        got.stderr()
     );
 }
 

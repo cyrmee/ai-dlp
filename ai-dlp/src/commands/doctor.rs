@@ -367,6 +367,14 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
                 paths.container_rules.display()
             ),
         ),
+        (Containers::Refused, _) => say(
+            Level::Fail,
+            format!(
+                "container networks NOT inspected: containers is on, but nft refused the rules \
+                 in {} (run the installer again)",
+                paths.container_rules.display()
+            ),
+        ),
         (Containers::Off, Some(engine)) => say(
             Level::Skip,
             format!(

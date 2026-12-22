@@ -624,6 +624,14 @@ fn containers() {
     std::fs::write(&rules, "# nothing\n").unwrap();
     has(&alone().stdout(), &missing);
     std::fs::write(&rules, "table inet ai_dlp {\n}\n").unwrap();
+    let marker = sandbox.write("sysroot/run/ai-dlp-containers-refused", "");
+    let refused = format!(
+        "  FAIL  container networks NOT inspected: containers is on, but nft refused the rules in \
+         {} (run the installer again)",
+        rules.display()
+    );
+    has(&alone().stdout(), &refused);
+    std::fs::remove_file(marker).unwrap();
     for value in ["on", "true", "yes", "1"] {
         sandbox.write("etc/options.conf", format!("containers = {value}\n"));
         has(&quiet(&sandbox), on);

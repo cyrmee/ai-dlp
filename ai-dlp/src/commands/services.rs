@@ -6,13 +6,15 @@
 //!   the settings broken or the CA gone.
 //! - `off` elevates `admin firewall-down`, which removes the rules even when systemd would
 //!   not, and looks whether they are gone. Its last line says what routing is.
-//! - `on` prints 0.6.0's notice only when routing is on and the proxy runs, else what
-//!   routing is.
+//! - `on` elevates `admin turn-on`, which routes only to a proxy that answers. 0.6.0's
+//!   notice comes only when it is so.
+//! - Only a root helper's look at the rules leads to the word "off".
 //! - When the state is not the one asked for, the exit code is not 0.
 
 use super::config::options_in_effect;
 use super::doctor::{BUNDLES, in_bundles};
-use crate::admin::firewall_down::{COMES_BACK, STILL_ON};
+use crate::admin::firewall_down::{COMES_BACK, OFF, STILL_ON};
+use crate::admin::turn_on::{BLOCKED, NOT_ON, ON, STAYS_ON};
 use crate::elevate::{self, Tty};
 use crate::net::{Client, Environment, Roots};
 use crate::out::Out;
@@ -29,10 +31,6 @@ const ROUTING: &str = "ai-dlp-firewall";
 
 /// How long systemctl and journalctl may take to answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long after a start `on` looks at the proxy: systemd calls it active as soon as it is
-/// started, and one that cannot run has ended by then.
-const SETTLE: Duration = Duration::from_secs(1);
 
 /// The page GitHub redirects to the latest release's.
 const RELEASES: &str = "https://github.com/cyrmee/ai-dlp/releases/latest";
@@ -94,24 +92,17 @@ fn shown_state(unit: &str) -> String {
 
 const IS_OFF: &str = "Routing is off: AI traffic goes out unscanned.";
 
-/// What routing is by the units' states, for a person.
-fn routing_line(proxy: &str, routing: &str) -> String {
-    match routing {
-        "active" if proxy == "active" => {
-            "Routing is on: HTTPS from your apps goes to the proxy.".to_string()
-        }
-        "active" => format!(
-            "Routing is on, but the proxy is not running ({proxy}): HTTPS from your apps cannot \
-             connect. See why with: ai-dlp log; stop routing with: ai-dlp off"
-        ),
-        "inactive" => IS_OFF.to_string(),
-        // The unit's start or stop failed: whether nft has its rules is not known here.
-        "failed" => "Routing may still be on: ai-dlp-firewall failed. See why with: systemctl \
-                     status ai-dlp-firewall; make sure it is off with: ai-dlp off"
-            .to_string(),
-        "unknown" => "Cannot tell whether routing is on: systemctl did not say.".to_string(),
-        state => format!("Routing is changing ({state}): see ai-dlp status in a moment."),
-    }
+const STILL_ON_LINE: &str = "Routing may still be on: its rules could not be removed.";
+
+const COMES_BACK_LINE: &str = "Routing is off now, but it comes back at the next start: \
+                               ai-dlp-firewall could not be disabled (sudo systemctl disable \
+                               ai-dlp-firewall).";
+
+/// What is known when the root part did not run: the unit's state, which does not say whether
+/// nft has the rules (only root can look).
+fn unchecked_line() -> String {
+    let state = shown_state(ROUTING);
+    format!("{ROUTING} is {state}; whether its rules are loaded was not checked.")
 }
 
 /// Elevates `argv`; its exit code (elevate's own when it could not be run).
@@ -124,23 +115,18 @@ fn elevate_for_code(argv: &[OsString]) -> i32 {
 pub fn off_command(paths: &UserPaths) -> i32 {
     let mut out = Out::stdout();
     let code = elevate_for_code(&elevate::admin_argv("firewall-down", &[]));
-    let (proxy, routing) = (shown_state(PROXY), shown_state(ROUTING));
     match code {
-        0 => {
-            print_status(paths, &proxy, &routing, &mut out);
+        OFF => {
+            print_status(paths, &shown_state(PROXY), &shown_state(ROUTING), &mut out);
             out.line(IS_OFF);
-            return out.exit_code(0);
-        }
-        COMES_BACK => {
-            out.line(
-                "Routing is off now, but it comes back at the next start: ai-dlp-firewall could \
-                 not be disabled (sudo systemctl disable ai-dlp-firewall).",
-            );
             return out.exit_code(code);
         }
-        STILL_ON => out.line("Routing may still be on: its rules could not be removed."),
-        // The helper did not run.
-        _ => out.line(routing_line(&proxy, &routing)),
+        COMES_BACK => {
+            out.line(COMES_BACK_LINE);
+            return out.exit_code(code);
+        }
+        STILL_ON => out.line(STILL_ON_LINE),
+        _ => out.line(unchecked_line()),
     }
     eprintln!(
         "ai-dlp: routing was not turned off; to do it by hand: sudo systemctl disable --now \
@@ -149,33 +135,39 @@ pub fn off_command(paths: &UserPaths) -> i32 {
     out.exit_code(code)
 }
 
-/// `ai-dlp on`: exit 0 only when routing is on and the proxy runs.
+/// `ai-dlp on`: exit 0 only when routing is on and the proxy answers.
 pub fn on_command(paths: &UserPaths) -> i32 {
     let mut out = Out::stdout();
-    let argv = ["systemctl", "enable", "--now", PROXY, ROUTING];
-    let code = elevate_for_code(&argv.map(OsString::from));
-    if code != 0 {
-        eprintln!(
-            "ai-dlp: routing was not turned on; to do it by hand: sudo {}",
-            argv.join(" ")
-        );
-        out.line(routing_line(&shown_state(PROXY), &shown_state(ROUTING)));
-        return out.exit_code(code);
-    }
-    std::thread::sleep(SETTLE);
-    let (proxy, routing) = (shown_state(PROXY), shown_state(ROUTING));
-    print_status(paths, &proxy, &routing, &mut out);
-    let on = proxy == "active" && routing == "active";
-    if on {
-        out.write(
+    let code = elevate_for_code(&elevate::admin_argv("turn-on", &[]));
+    let last = match code {
+        ON => {
             "\nAll HTTPS from your apps now goes through the proxy; only the listed domains\n\
              (ai-dlp domains) are decrypted and inspected. AI apps started before the\n\
-             current certificate was installed cannot connect: restart them.\n",
-        );
-    } else {
-        out.line(routing_line(&proxy, &routing));
-    }
-    out.exit_code(i32::from(!on))
+             current certificate was installed cannot connect: restart them."
+        }
+        NOT_ON => IS_OFF,
+        BLOCKED => {
+            "\nHTTPS IS BLOCKED: routing is on, as it was before, but the proxy does not answer.\n\
+             Your apps cannot connect until it is back. See why with: ai-dlp log\n\
+             To let them connect without ai-dlp (AI traffic goes out unscanned): ai-dlp off"
+        }
+        STAYS_ON => {
+            "Routing is on, as it was before, and the proxy answers; but not everything asked \
+             for was done (see above)."
+        }
+        COMES_BACK => COMES_BACK_LINE,
+        STILL_ON => STILL_ON_LINE,
+        _ => {
+            eprintln!(
+                "ai-dlp: routing was not turned on; try again, or as root: ai-dlp admin turn-on"
+            );
+            out.line(unchecked_line());
+            return out.exit_code(code);
+        }
+    };
+    print_status(paths, &shown_state(PROXY), &shown_state(ROUTING), &mut out);
+    out.line(last);
+    out.exit_code(code)
 }
 
 /// `ai-dlp version`: always exit 0. GitHub is asked last, when the rest is printed.
