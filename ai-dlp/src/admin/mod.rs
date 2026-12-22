@@ -24,6 +24,8 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod firewall_up;
+pub mod set_option;
 
 use crate::paths;
 use std::ffi::{OsStr, OsString};
@@ -32,7 +34,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 
 /// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
 pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
@@ -82,6 +86,10 @@ pub struct AdminPaths {
     pub ca: PathBuf,
     /// /etc/ai-dlp/owner: the installer's account.
     pub owner: PathBuf,
+    /// /etc/ai-dlp/ai-dlp.nft: the routing rules.
+    pub nft: PathBuf,
+    /// /etc/ai-dlp/ai-dlp-containers.nft: the container networks' rules.
+    pub nft_containers: PathBuf,
     /// /etc/ai-dlp/policy: the team policy's files.
     pub policy_dir: PathBuf,
     /// /var/lib/ai-dlp: the proxy user's folder. Root reads marker.key there and writes
@@ -120,6 +128,8 @@ impl AdminPaths {
             domains: at("/etc/ai-dlp/domains.txt"),
             ca: at("/etc/ai-dlp/ca.pem"),
             owner: at("/etc/ai-dlp/owner"),
+            nft: at("/etc/ai-dlp/ai-dlp.nft"),
+            nft_containers: at("/etc/ai-dlp/ai-dlp-containers.nft"),
             policy_dir: at("/etc/ai-dlp/policy"),
             state_dir: at("/var/lib/ai-dlp"),
             marker_key: at("/var/lib/ai-dlp/marker.key"),
@@ -157,6 +167,8 @@ fn helper(args: &[OsString]) -> i32 {
     };
     match name {
         "allow-values" => allow_values::run(rest),
+        "set-option" => set_option::run(rest),
+        "firewall-up" => firewall_up::run(&AdminPaths::get()),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
             2
@@ -423,6 +435,21 @@ pub fn error_text(e: &io::Error, path: &Path) -> String {
     } else {
         e.to_string()
     }
+}
+
+/// One line for an error about `path` (never what it holds): `ai-dlp: <what>: <error>` on
+/// stderr. Gives exit 1.
+fn fail(what: &str, e: &io::Error, path: &Path) -> i32 {
+    eprintln!("ai-dlp: {what}: {}", error_text(e, path));
+    1
+}
+
+/// The exit code of a helper that ends with the program it ran: the program's own, or 128
+/// plus the signal that ended it, as bash.
+fn status_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
 fn not_regular(path: &Path) -> io::Error {

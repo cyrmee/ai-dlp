@@ -1,0 +1,802 @@
+//! `ai-dlp admin set-option` and `admin firewall-up` (0.6.0's root helpers linux/set-option
+//! and linux/firewall-up), and the user commands that change or show one option: `reveal`,
+//! `pii`, `containers`, `workers`, `engine`, `scan-memory` (linux/ai-dlp).
+//!
+//! The reference is this checkout's own script, patched to the sandbox's paths
+//! (tests/common/shell.rs). sudo, pkexec, systemctl and nft are recording fakes; the real
+//! ones are never run.
+#![cfg_attr(not(feature = "test-harness"), allow(dead_code, unused_imports))]
+
+mod common;
+#[path = "common/shell.rs"]
+mod shell;
+
+use common::{OnPty, Ran, Sandbox};
+use shell::{reference, run_args, system_fake, take_calls};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+/// The usage 0.6.0's set-option prints for anything it refuses.
+const SET_OPTION_USAGE: &str = "\
+usage: set-option reveal|containers|pii-<category> on|off
+       set-option email-allow DOMAIN[,DOMAIN...]   (empty to clear)
+       set-option scan-workers auto|0-16
+       set-option scan-engine auto|rust|python
+       set-option scan-memory auto|64M-16384M|1G-16G
+";
+
+/// Every option with two values set-option takes.
+const OPTIONS: &[(&str, [&str; 2])] = &[
+    ("reveal", ["on", "off"]),
+    ("containers", ["on", "off"]),
+    ("pii-phone", ["on", "off"]),
+    ("pii-email", ["on", "off"]),
+    ("pii-card", ["on", "off"]),
+    ("pii-iban", ["on", "off"]),
+    ("pii-tin", ["on", "off"]),
+    ("pii-bank-account", ["on", "off"]),
+    ("pii-passport", ["on", "off"]),
+    ("pii-names", ["on", "off"]),
+    ("scan-workers", ["auto", "16"]),
+    ("scan-engine", ["rust", "python"]),
+    ("scan-memory", ["64m", "16g"]),
+    ("email-allow", ["Example.ORG,a-b.example", ""]),
+];
+
+fn display(sandbox: &Sandbox, rel: &str) -> String {
+    sandbox.path(rel).display().to_string()
+}
+
+/// 0.6.0's set-option on the sandbox's options.conf; its systemctl is the fake, by path.
+fn old_set_option(sandbox: &Sandbox) -> Command {
+    let systemctl = format!("  {} ", display(sandbox, "bin/systemctl"));
+    reference(
+        sandbox,
+        "set-option",
+        &[
+            (
+                "/etc/ai-dlp/options.conf",
+                &display(sandbox, "etc/options.conf"),
+            ),
+            ("  systemctl ", &systemctl),
+        ],
+    )
+}
+
+fn new_set_option(sandbox: &Sandbox) -> Command {
+    sandbox.ai_dlp(&["admin", "set-option"])
+}
+
+/// Puts options.conf at `text` with `mode` (None: no file).
+fn set_options(sandbox: &Sandbox, text: Option<&[u8]>, mode: u32) {
+    let path = sandbox.path("etc/options.conf");
+    let _ = std::fs::remove_file(&path);
+    if let Some(text) = text {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+/// options.conf's bytes and mode, or None when there is none.
+fn options_state(sandbox: &Sandbox) -> Option<(Vec<u8>, u32)> {
+    let path = sandbox.path("etc/options.conf");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    Some((
+        std::fs::read(&path).unwrap(),
+        meta.permissions().mode() & 0o7777,
+    ))
+}
+
+/// Checks two runs printed the same and ended the same.
+fn same(what: &str, got: &Ran, want: &Ran) {
+    assert_eq!(got.stdout(), want.stdout(), "{what}");
+    assert_eq!(got.stderr(), want.stderr(), "{what}");
+    assert_eq!(got.code, want.code, "{what}");
+}
+
+/// options.conf texts for option `key`, by name. Each ends in a newline, or its last line
+/// is one of `key`'s: a text whose last line is another's without a newline is
+/// [`a_new_line_after_a_file_without_a_final_newline`].
+fn odd_files(key: &str) -> Vec<(&'static str, Option<Vec<u8>>)> {
+    let upper = key.to_uppercase();
+    let text = |s: String| Some(s.into_bytes());
+    vec![
+        ("missing", None),
+        ("empty", text(String::new())),
+        ("set", text(format!("# ai-dlp\n\n{key} = x\n"))),
+        (
+            "duplicates",
+            text(format!("{key} = a\nother = 1\n{key}=b\n  {key}  =  c  \n")),
+        ),
+        (
+            "commented out",
+            text(format!("# {key} = on\n#{key} = on\n")),
+        ),
+        ("CRLF", text(format!("a = 1\r\n{key} = on\r\nb = 2\r\n"))),
+        ("CR inside", text(format!("a = 1\r{key} = on\rb = 2\n"))),
+        ("tabs", text(format!("\t{key}\t=\ton\t\n"))),
+        (
+            "all the blanks",
+            text(format!(" \t\r\x0b\x0c{key} \t\r\x0b\x0c= x\n")),
+        ),
+        ("upper case", text(format!("{upper} = on\n"))),
+        (
+            "a trailing comment",
+            text(format!("{key} = on # caf\u{e9} = {key} = x\n")),
+        ),
+        ("no value", text(format!("{key} =\n{key}=\n"))),
+        ("no equals sign", text(format!("{key}\n{key} on\n"))),
+        (
+            "other keys that hold it",
+            text(format!(
+                "{key}x = 1\nx{key} = 1\nx-{key} = 1\n{key}-x = 1\n"
+            )),
+        ),
+        (
+            "no final newline after its own line",
+            text(format!("a = 1\n{key} = on")),
+        ),
+        ("a non-breaking space", text(format!("\u{a0}{key} = on\n"))),
+        ("only blank lines", text("\n \n\t\n".to_string())),
+    ]
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn set_option_matches_0_6_0_on_odd_files() {
+    let sandbox = Sandbox::new("set-option");
+    system_fake(&sandbox, "systemctl", "exit 0");
+    for (key, values) in OPTIONS {
+        for (name, file) in odd_files(key) {
+            for (value, mode) in values.iter().zip([0o644, 0o600]) {
+                let what = format!("{key} = {value:?}, {name}");
+                set_options(&sandbox, file.as_deref(), mode);
+                let want = run_args(old_set_option(&sandbox), &[*key, value], None);
+                let want_file = options_state(&sandbox);
+                let want_calls = take_calls(&sandbox, "systemctl");
+                assert_eq!(want.code, 0, "{what}: {}", want.stderr());
+
+                set_options(&sandbox, file.as_deref(), mode);
+                let got = run_args(new_set_option(&sandbox), &[*key, value], None);
+                same(&what, &got, &want);
+                assert_eq!(options_state(&sandbox), want_file, "{what}");
+                assert_eq!(want_file.map(|f| f.1), Some(0o644), "{what}");
+                assert_eq!(take_calls(&sandbox, "systemctl"), want_calls, "{what}");
+                assert!(!sandbox.path("etc/.options.conf.tmp").exists(), "{what}");
+            }
+        }
+    }
+}
+
+/// Bytes that are not UTF-8 on the option's own line go with the line, and stay anywhere
+/// else, as sed does it in the C locale (pkexec's).
+#[cfg(feature = "test-harness")]
+#[test]
+fn set_option_keeps_bytes_that_are_not_utf8() {
+    let sandbox = Sandbox::new("set-option-bytes");
+    let file = b"# caf\xe9\nreveal = on # \xff\xfe\nx = \xe9\n";
+    set_options(&sandbox, Some(file), 0o644);
+    let mut old = reference(
+        &sandbox,
+        "set-option",
+        &[(
+            "/etc/ai-dlp/options.conf",
+            &display(&sandbox, "etc/options.conf"),
+        )],
+    );
+    old.env("LC_ALL", "C");
+    let want = run_args(old, &["reveal", "off"], None);
+    let want_file = options_state(&sandbox);
+    set_options(&sandbox, Some(file), 0o644);
+    let got = run_args(new_set_option(&sandbox), &["reveal", "off"], None);
+    same("bytes", &got, &want);
+    assert_eq!(options_state(&sandbox), want_file);
+    assert_eq!(want_file.unwrap().0, b"# caf\xe9\nreveal = off\nx = \xe9\n");
+}
+
+/// 0.6.0 glued the new line to a last line that has no newline, which spoiled both; here
+/// the newline comes first (README, "Differences from 0.6.0").
+#[cfg(feature = "test-harness")]
+#[test]
+fn a_new_line_after_a_file_without_a_final_newline() {
+    let sandbox = Sandbox::new("set-option-eof");
+    set_options(&sandbox, Some(b"scan-workers = 4"), 0o644);
+    let got = run_args(new_set_option(&sandbox), &["reveal", "on"], None);
+    assert_eq!(got.code, 0, "{}", got.stderr());
+    assert_eq!(got.stdout(), "reveal = on\n");
+    assert_eq!(
+        options_state(&sandbox).unwrap().0,
+        b"scan-workers = 4\nreveal = on\n"
+    );
+}
+
+/// Every pair here gets the same verdict from both; `written` says which.
+#[cfg(feature = "test-harness")]
+#[test]
+fn set_option_refuses_what_0_6_0_refuses() {
+    let sandbox = Sandbox::new("set-option-refuse");
+    system_fake(&sandbox, "systemctl", "exit 0");
+    let long = "a".repeat(100_000) + "_";
+    let refused: Vec<Vec<&[u8]>> = vec![
+        vec![],
+        vec![b"reveal"],
+        vec![b""],
+        vec![b"", b"on"],
+        vec![b"reveal", b""],
+        vec![b"reveal", b"On"],
+        vec![b"reveal", b"on "],
+        vec![b"reveal", b" on"],
+        vec![b"reveal", b"on\n"],
+        vec![b"reveal", b"on\nreveal = off"],
+        vec![b"reveal", b"true"],
+        vec![b"reveal", b"\xff"],
+        vec![b"Reveal", b"on"],
+        vec![b"reveal ", b"on"],
+        vec![b"rev.al", b"on"],
+        vec![b"reveal\n", b"on"],
+        vec![b"pii-", b"on"],
+        vec![b"pii-bogus", b"on"],
+        vec![b"pii-phone=x", b"on"],
+        vec![b"scan-wrkers", b"auto"],
+        vec!["scan-workers".as_bytes(), "\u{ff11}\u{ff16}".as_bytes()],
+        vec!["scan-workers".as_bytes(), "\u{663}".as_bytes()],
+        vec![b"scan-workers", b"016"],
+        vec![b"scan-workers", b"17"],
+        vec![b"scan-workers", b"-1"],
+        vec![b"scan-workers", b"+1"],
+        vec![b"scan-workers", b""],
+        vec![b"scan-workers", b"auto "],
+        vec![b"scan-workers", b"AUTO"],
+        vec![b"scan-engine", b"pypy"],
+        vec![b"scan-engine", b"Rust"],
+        vec![b"scan-memory", b"63M"],
+        vec![b"scan-memory", b"16385M"],
+        vec![b"scan-memory", b"99999M"],
+        vec![b"scan-memory", b"100000M"],
+        vec![b"scan-memory", b"17G"],
+        vec![b"scan-memory", b"0G"],
+        vec![b"scan-memory", b"064M"],
+        vec![b"scan-memory", b"512"],
+        vec![b"scan-memory", b"512K"],
+        vec![b"scan-memory", b"512MB"],
+        vec![b"scan-memory", b"G"],
+        vec![b"scan-memory", b"auto "],
+        vec!["scan-memory".as_bytes(), "\u{ff11}G".as_bytes()],
+        vec![b"scan-memory", b"1G\n"],
+        vec![b"email-allow", b"a,b,"],
+        vec![b"email-allow", b"a,,b"],
+        vec![b"email-allow", b","],
+        vec![b"email-allow", b"a b"],
+        vec![b"email-allow", b"@a.org"],
+        vec![b"email-allow", b"a/e;w x"],
+        vec![b"email-allow", b"a&b"],
+        vec![b"email-allow", b"a\\1"],
+        vec![b"email-allow", b"a.org\nreveal = on"],
+        vec![b"email-allow", b"a=b"],
+        vec!["email-allow".as_bytes(), "caf\u{e9}.org".as_bytes()],
+        vec![b"email-allow", b"a\xff"],
+        vec![b"email-allow", long.as_bytes()],
+    ];
+    for args in &refused {
+        let args: Vec<&OsStr> = args.iter().map(|a| OsStr::from_bytes(a)).collect();
+        let what: String = format!("{args:?}").chars().take(100).collect();
+        let want = run_args(old_set_option(&sandbox), &args, None);
+        assert_eq!(want.code, 2, "{what}: {}", want.stdout());
+        assert_eq!(options_state(&sandbox), None, "{what}");
+        let got = run_args(new_set_option(&sandbox), &args, None);
+        same(&what, &got, &want);
+        assert_eq!(got.stderr(), SET_OPTION_USAGE, "{what}");
+        assert_eq!(options_state(&sandbox), None, "{what}");
+    }
+    assert!(take_calls(&sandbox, "systemctl").is_empty());
+
+    // The edges both take. (`,x` is one: the first name of the list may be empty.)
+    for args in [
+        &["scan-workers", "0"][..],
+        &["scan-workers", "9"],
+        &["scan-workers", "10"],
+        &["scan-memory", "auto"],
+        &["scan-memory", "64M"],
+        &["scan-memory", "16384m"],
+        &["scan-memory", "1g"],
+        &["scan-memory", "16G"],
+        &["email-allow", ",x"],
+        &["email-allow", "-.-"],
+        &["email-allow"],
+        // More arguments are ignored.
+        &["reveal", "on", "off"],
+    ] {
+        set_options(&sandbox, None, 0);
+        let want = run_args(old_set_option(&sandbox), args, None);
+        assert_eq!(want.code, 0, "{args:?}");
+        let want_file = options_state(&sandbox);
+        set_options(&sandbox, None, 0);
+        let got = run_args(new_set_option(&sandbox), args, None);
+        same(&format!("{args:?}"), &got, &want);
+        assert_eq!(options_state(&sandbox), want_file, "{args:?}");
+    }
+    // Stricter: ASCII only. In a UTF-8 locale bash lower-cases U+212A (the Kelvin sign) to
+    // `k`; here it is refused.
+    set_options(&sandbox, None, 0);
+    let got = run_args(
+        new_set_option(&sandbox),
+        &["email-allow", "\u{212a}.org"],
+        None,
+    );
+    assert_eq!((got.code, got.stderr().as_str()), (2, SET_OPTION_USAGE));
+    assert_eq!(options_state(&sandbox), None);
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn email_allow_lowercased() {
+    let sandbox = Sandbox::new("email-allow");
+    let got = run_args(
+        new_set_option(&sandbox),
+        &["email-allow", "Example.ORG,B.Example"],
+        None,
+    );
+    assert_eq!(got.stdout(), "email-allow = example.org,b.example\n");
+    assert_eq!(
+        options_state(&sandbox).unwrap().0,
+        b"email-allow = example.org,b.example\n"
+    );
+    let got = run_args(new_set_option(&sandbox), &["email-allow", ""], None);
+    assert_eq!(got.stdout(), "email-allow = \n");
+    assert_eq!(options_state(&sandbox).unwrap().0, b"email-allow = \n");
+}
+
+/// `containers` restarts the firewall unit (only when it runs: `try-restart`) with the
+/// fixed systemctl, not one on PATH; its output and exit code are the helper's. No other
+/// option runs anything.
+#[cfg(feature = "test-harness")]
+#[test]
+fn containers_restarts_the_firewall() {
+    let sandbox = Sandbox::new("containers-restart");
+    system_fake(&sandbox, "systemctl", "echo out; echo err >&2; exit 5");
+    let restart = vec![vec!["try-restart", "ai-dlp-firewall.service"]];
+    let want = run_args(old_set_option(&sandbox), &["containers", "on"], None);
+    assert_eq!(take_calls(&sandbox, "systemctl"), restart);
+    set_options(&sandbox, None, 0);
+    let got = run_args(new_set_option(&sandbox), &["containers", "on"], None);
+    same("a failing restart", &got, &want);
+    assert_eq!(got.code, 5);
+    assert_eq!(got.stdout(), "containers = on\nout\n");
+    assert_eq!(take_calls(&sandbox, "systemctl"), restart);
+    assert_eq!(options_state(&sandbox).unwrap().0, b"containers = on\n");
+
+    run_args(new_set_option(&sandbox), &["reveal", "on"], None);
+    assert!(take_calls(&sandbox, "systemctl").is_empty());
+
+    // Only on PATH: not run, 127 as bash, and one line that says so.
+    std::fs::remove_file(sandbox.path("sysroot/usr/bin/systemctl")).unwrap();
+    let got = run_args(new_set_option(&sandbox), &["containers", "off"], None);
+    assert_eq!(got.code, 127);
+    assert_eq!(got.stdout(), "containers = off\n");
+    assert_eq!(
+        got.stderr(),
+        "ai-dlp: cannot restart the routing: systemctl not found\n"
+    );
+    assert!(take_calls(&sandbox, "systemctl").is_empty());
+}
+
+/// What a helper must not follow or overwrite, and what it cannot write.
+#[cfg(feature = "test-harness")]
+#[test]
+fn set_option_follows_no_link_and_says_what_it_cannot_write() {
+    let sandbox = Sandbox::new("set-option-links");
+    let outside = sandbox.write("outside.conf", "reveal = on\n");
+    let options = sandbox.path("etc/options.conf");
+    let tmp = sandbox.path("etc/.options.conf.tmp");
+    // At the temp name: removed, not written through.
+    std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+    let got = run_args(new_set_option(&sandbox), &["reveal", "off"], None);
+    assert_eq!(got.code, 0, "{}", got.stderr());
+    assert!(std::fs::symlink_metadata(&tmp).is_err());
+    assert_eq!(options_state(&sandbox).unwrap().0, b"reveal = off\n");
+    // At options.conf, and a folder there: refused, one line, exit 1.
+    std::fs::remove_file(&options).unwrap();
+    std::os::unix::fs::symlink(&outside, &options).unwrap();
+    let refused = |what: &str| {
+        let got = run_args(new_set_option(&sandbox), &["reveal", "off"], None);
+        assert_eq!(got.code, 1, "{what}");
+        assert_eq!(got.stdout(), "", "{what}");
+        let err = got.stderr();
+        assert!(
+            err.starts_with("ai-dlp: cannot read the settings: ") && err.lines().count() == 1,
+            "{what}: {err}"
+        );
+        assert!(!tmp.exists(), "{what}");
+    };
+    refused("a link");
+    assert!(options.is_symlink());
+    std::fs::remove_file(&options).unwrap();
+    std::fs::create_dir(&options).unwrap();
+    refused("a folder");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"reveal = on\n");
+}
+
+/// The option's whole path: an existing file, the restart, and the environment read.
+#[cfg(feature = "test-harness")]
+#[test]
+fn the_helpers_read_only_the_test_root_and_tz() {
+    let sandbox = Sandbox::new("options-env");
+    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "nft", "exit 0");
+    set_options(&sandbox, Some(b"containers = off\n"), 0o600);
+    let mut cmd = new_set_option(&sandbox);
+    cmd.args(["containers", "on"]);
+    let got = common::run_admin_checking_env(cmd, None);
+    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
+    assert_eq!(take_calls(&sandbox, "systemctl").len(), 1);
+
+    sandbox.write("etc/ai-dlp.nft", "one\n");
+    sandbox.write("etc/ai-dlp-containers.nft", "two\n");
+    let got = common::run_admin_checking_env(sandbox.ai_dlp(&["admin", "firewall-up"]), None);
+    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
+    assert_eq!(take_calls(&sandbox, "nft"), [["-f", "-"]]);
+    // And with nothing it needs.
+    std::fs::remove_file(sandbox.path("etc/ai-dlp.nft")).unwrap();
+    let got = common::run_admin_checking_env(sandbox.ai_dlp(&["admin", "firewall-up"]), None);
+    assert_eq!(got.code, 1);
+}
+
+/// The fake nft: keeps what it was fed in `<sandbox>/fakes/nft.stdin`.
+fn fake_nft(sandbox: &Sandbox, code: i32) {
+    let to = display(sandbox, "fakes/nft.stdin");
+    system_fake(
+        sandbox,
+        "nft",
+        &format!("/usr/bin/cat > '{to}'; echo loaded; exit {code}"),
+    );
+}
+
+/// What nft was fed, forgotten (None: it did not run).
+fn take_nft(sandbox: &Sandbox) -> Option<Vec<u8>> {
+    let file = sandbox.path("fakes/nft.stdin");
+    let got = std::fs::read(&file).ok();
+    let _ = std::fs::remove_file(&file);
+    got
+}
+
+fn old_firewall_up(sandbox: &Sandbox) -> Command {
+    reference(
+        sandbox,
+        "firewall-up",
+        &[
+            ("/etc/ai-dlp/", &format!("{}/", display(sandbox, "etc"))),
+            ("/usr/bin/nft", &display(sandbox, "bin/nft")),
+        ],
+    )
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn firewall_up_matches_0_6_0() {
+    let sandbox = Sandbox::new("firewall-up");
+    fake_nft(&sandbox, 0);
+    let base = b"table inet ai_dlp {\n}\n# \xff no newline";
+    let containers = b"table inet ai_dlp_containers {\n}\n";
+    sandbox.write("etc/ai-dlp.nft", base);
+    sandbox.write("etc/ai-dlp-containers.nft", containers);
+    let both = [&base[..], containers].concat();
+    let cases: &[(Option<&str>, bool)] = &[
+        (None, false),
+        (Some(""), false),
+        (Some("containers = on\n"), true),
+        (Some("containers = true\n"), true),
+        (Some("containers = yes\n"), true),
+        (Some("containers = 1\n"), true),
+        (Some("containers = on # x\n"), true),
+        (Some("containers=on#x"), true),
+        (Some("\tcontainers\t=\ton\t\r\n"), true),
+        (Some("a = 1\ncontainers = on\ncontainers = off\n"), true),
+        (Some("containers = on x\n"), false),
+        (Some("containers = off\n"), false),
+        (Some("containers = only\n"), false),
+        (Some("containers = 10\n"), false),
+        (Some("containers = On\n"), false),
+        (Some("Containers = on\n"), false),
+        (Some("containers =\n"), false),
+        (Some("# containers = on\n"), false),
+        (Some("xcontainers = on\n"), false),
+        (Some("containers on\n"), false),
+    ];
+    for (options, with_containers) in cases {
+        let what = format!("{options:?}");
+        set_options(&sandbox, options.map(str::as_bytes), 0o644);
+        let want = common::run(old_firewall_up(&sandbox), None);
+        let want_rules = take_nft(&sandbox);
+        let got = sandbox.run(&["admin", "firewall-up"]);
+        same(&what, &got, &want);
+        let rules = take_nft(&sandbox);
+        assert_eq!(rules, want_rules, "{what}");
+        let expected = if *with_containers { &both[..] } else { base };
+        assert_eq!(rules.as_deref(), Some(expected), "{what}");
+        assert_eq!(take_calls(&sandbox, "nft"), [["-f", "-"], ["-f", "-"]]);
+    }
+    // nft's own failure is the helper's.
+    fake_nft(&sandbox, 3);
+    let want = common::run(old_firewall_up(&sandbox), None);
+    let got = sandbox.run(&["admin", "firewall-up"]);
+    same("nft fails", &got, &want);
+    assert_eq!(got.code, 3);
+}
+
+/// Rules that cannot be read whole are not loaded in part (0.6.0 fed nft what it had, and
+/// failed after).
+#[cfg(feature = "test-harness")]
+#[test]
+fn firewall_up_loads_all_or_nothing() {
+    let sandbox = Sandbox::new("firewall-missing");
+    fake_nft(&sandbox, 0);
+    sandbox.write("etc/ai-dlp.nft", "base\n");
+    set_options(&sandbox, Some(b"containers = on\n"), 0o644);
+    let got = sandbox.run(&["admin", "firewall-up"]);
+    let file = display(&sandbox, "sysroot/etc/ai-dlp/ai-dlp-containers.nft");
+    assert_eq!(got.code, 1);
+    assert_eq!(got.stdout(), "");
+    assert_eq!(
+        got.stderr(),
+        format!(
+            "ai-dlp: cannot read the routing rules: [Errno 2] No such file or directory: '{file}'\n"
+        )
+    );
+    assert_eq!(take_nft(&sandbox), None);
+    // Settings that cannot be read: the base rules load all the same (routing must not stay
+    // off), and one line says so.
+    std::fs::remove_file(sandbox.path("etc/options.conf")).unwrap();
+    std::fs::create_dir(sandbox.path("etc/options.conf")).unwrap();
+    let got = sandbox.run(&["admin", "firewall-up"]);
+    assert_eq!(got.code, 0);
+    assert_eq!(take_nft(&sandbox).as_deref(), Some(&b"base\n"[..]));
+    let err = got.stderr();
+    assert!(
+        err.starts_with("ai-dlp: cannot read the settings, containers are not routed: ")
+            && err.lines().count() == 1,
+        "{err}"
+    );
+    // No nft: 127, as bash.
+    std::fs::remove_file(sandbox.path("sysroot/usr/bin/nft")).unwrap();
+    std::fs::remove_dir(sandbox.path("etc/options.conf")).unwrap();
+    let got = sandbox.run(&["admin", "firewall-up"]);
+    assert_eq!(got.code, 127);
+    assert_eq!(
+        got.stderr(),
+        "ai-dlp: cannot load the routing rules: nft not found\n"
+    );
+}
+
+/// 0.6.0's wrapper on the sandbox's files, elevating the program `/HELPERS/<name>`.
+fn old_wrapper(sandbox: &Sandbox) -> Command {
+    reference(
+        sandbox,
+        "ai-dlp",
+        &[
+            (
+                "CA=/etc/ai-dlp/ca.pem",
+                &format!("CA={}", display(sandbox, "etc/ca.pem")),
+            ),
+            (
+                "/etc/ai-dlp/options.conf",
+                &display(sandbox, "etc/options.conf"),
+            ),
+            ("/usr/local/lib/ai-dlp/", "/HELPERS/"),
+            ("/usr/bin/python3", "/NO-PYTHON"),
+        ],
+    )
+}
+
+/// Each setter's command line: what the wrapper elevates, or how it refuses. The Rust
+/// command elevates `<root>/usr/bin/ai-dlp admin <helper> ...` with the same arguments, and
+/// ends with the elevated program's exit code.
+#[cfg(feature = "test-harness")]
+#[test]
+fn setters_elevate_the_right_argv() {
+    let sandbox = Sandbox::new("setters");
+    sandbox.fake("pkexec", "echo elevated; exit 7");
+    sandbox.fake("sudo", "exit 99");
+    let exe = display(&sandbox, "sysroot/usr/bin/ai-dlp");
+    let elevating: &[&[&str]] = &[
+        &["reveal", "on"],
+        &["reveal", "off", "more"],
+        &["pii", "phone", "on"],
+        &["pii", "email", "off"],
+        &["pii", "card", "on"],
+        &["pii", "iban", "on"],
+        &["pii", "tin", "on"],
+        &["pii", "bank-account", "on"],
+        &["pii", "passport", "on"],
+        &["pii", "names", "on"],
+        &["pii", "email-allow", "Example.org,b"],
+        &["pii", "email-allow", ",x"],
+        &["pii", "email-allow", ""],
+        &["pii", "email-allow"],
+        &["containers", "on"],
+        &["containers", "off"],
+        &["workers", "auto"],
+        &["workers", "0"],
+        &["workers", "16"],
+        &["engine", "auto"],
+        &["engine", "rust"],
+        &["engine", "python"],
+        &["scan-memory", "auto"],
+        &["scan-memory", "512m"],
+        // The wrapper checks the form only; the helper refuses the size.
+        &["scan-memory", "63M"],
+        &["scan-memory", "99999G"],
+    ];
+    for args in elevating {
+        let want = run_args(old_wrapper(&sandbox), args, None);
+        let mut want_calls = take_calls(&sandbox, "pkexec");
+        assert_eq!(want_calls.len(), 1, "{args:?}: {}", want.stderr());
+        let got = run_args(sandbox.ai_dlp(&[]), args, None);
+        same(&format!("{args:?}"), &got, &want);
+        assert_eq!(got.code, 7, "{args:?}");
+        assert_eq!(want_calls[0].remove(0), "/HELPERS/set-option");
+        let mut argv = vec![exe.clone(), "admin".to_string(), "set-option".to_string()];
+        argv.append(&mut want_calls[0]);
+        assert_eq!(take_calls(&sandbox, "pkexec"), [argv], "{args:?}");
+    }
+    let refused: Vec<Vec<&[u8]>> = vec![
+        vec![b"reveal"],
+        vec![b"reveal", b""],
+        vec![b"reveal", b"ON"],
+        vec![b"reveal", b"on\n"],
+        vec![b"pii", b"bogus", b"on"],
+        vec![b"pii", b"phone"],
+        vec![b"pii", b"phone", b"maybe"],
+        vec![b"pii", b"PHONE", b"on"],
+        vec![b"pii", b"phone\n", b"on"],
+        vec![b"pii", b"\xff", b"on"],
+        vec![b"pii", b"email-allow", b"a,b,"],
+        vec![b"pii", b"email-allow", b"a b"],
+        vec![b"pii", b"email-allow", b"a\nb"],
+        vec!["pii".as_bytes(), b"email-allow", "\u{e9}".as_bytes()],
+        vec![b"containers", b"yes"],
+        vec![b"containers", b"on "],
+        vec![b"workers", b"17"],
+        vec![b"workers", b"01"],
+        vec!["workers".as_bytes(), "\u{ff11}".as_bytes()],
+        vec![b"workers", b"auto\n"],
+        vec![b"engine", b"pypy"],
+        vec![b"scan-memory", b"0G"],
+        vec![b"scan-memory", b"512"],
+        vec![b"scan-memory", b"100000M"],
+    ];
+    for args in &refused {
+        let args: Vec<&OsStr> = args.iter().map(|a| OsStr::from_bytes(a)).collect();
+        let want = run_args(old_wrapper(&sandbox), &args, None);
+        let got = run_args(sandbox.ai_dlp(&[]), &args, None);
+        same(&format!("{args:?}"), &got, &want);
+        assert_eq!(got.code, 2, "{args:?}");
+        assert!(got.stderr().starts_with("usage: ai-dlp "), "{args:?}");
+    }
+    assert!(take_calls(&sandbox, "pkexec").is_empty());
+    assert!(take_calls(&sandbox, "sudo").is_empty());
+}
+
+/// In a terminal a setter elevates through sudo, in this process's own process group (the
+/// foreground one), where sudo can ask for the password.
+#[cfg(feature = "test-harness")]
+#[test]
+fn setters_run_sudo_in_the_foreground_group() {
+    let sandbox = Sandbox::new("setters-tty");
+    sandbox.fake("pkexec", "exit 99");
+    // /proc/<pid>/stat: pid (comm) state ppid pgrp ...
+    sandbox.fake(
+        "sudo",
+        "read -r _ _ _ _ mine _ < /proc/$$/stat\n\
+         read -r _ _ _ _ parents _ < /proc/$PPID/stat\n\
+         [[ -t 0 && $mine == \"$parents\" ]] || exit 98\n\
+         exec \"$@\"",
+    );
+    system_fake(&sandbox, "systemctl", "exit 0");
+    let got = common::run_on_pty(sandbox.ai_dlp(&["containers", "on"]), OnPty::Stdin);
+    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
+    assert_eq!(got.stdout(), "containers = on\n");
+    assert_eq!(options_state(&sandbox).unwrap().0, b"containers = on\n");
+    assert_eq!(take_calls(&sandbox, "systemctl").len(), 1);
+    assert_eq!(take_calls(&sandbox, "sudo").len(), 1);
+    assert!(take_calls(&sandbox, "pkexec").is_empty());
+}
+
+/// `workers`, `engine` and `scan-memory` without a value: the last line sed finds, or auto.
+#[cfg(feature = "test-harness")]
+#[test]
+fn readers_match_the_wrapper() {
+    let sandbox = Sandbox::new("readers");
+    for (command, key) in [
+        ("workers", "scan-workers"),
+        ("engine", "scan-engine"),
+        ("scan-memory", "scan-memory"),
+    ] {
+        let mut files = odd_files(key);
+        for text in [
+            format!("{key} = 4#x\n"),
+            format!("{key} = 1\n{key} = 2 3\n"),
+            format!("{key} = 1\n{key} =\n"),
+            format!("{key} = # none\n"),
+            format!("{key} == 5\n"),
+            format!("{key} = \u{e9}\u{fe}\n"),
+        ] {
+            files.push(("more", Some(text.into_bytes())));
+        }
+        for (name, file) in files {
+            set_options(&sandbox, file.as_deref(), 0o644);
+            for args in [&[command][..], &[command, ""], &[command, "", "x"]] {
+                let what = format!(
+                    "{args:?}, {name}: {:?}",
+                    file.as_deref().map(OsStr::from_bytes)
+                );
+                let want = run_args(old_wrapper(&sandbox), args, None);
+                let got = run_args(sandbox.ai_dlp(&[]), args, None);
+                if command == "engine" {
+                    // Linux has one engine: the note after the value is Rust's own.
+                    let value = want.stdout();
+                    let value = value.split("  (change with: ").next().unwrap();
+                    assert_eq!(
+                        got.stdout(),
+                        format!(
+                            "{value}  (Linux has one scan engine; the setting is kept so older \
+                             options.conf files keep working)\n"
+                        ),
+                        "{what}"
+                    );
+                    assert_eq!(
+                        (got.code, got.stderr()),
+                        (want.code, want.stderr()),
+                        "{what}"
+                    );
+                } else {
+                    same(&what, &got, &want);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn containers_listing_text() {
+    let sandbox = Sandbox::new("containers-list");
+    for (text, on) in [
+        (None, false),
+        (Some("containers = off\n"), false),
+        (Some("containers = on\n"), true),
+        (Some("  containers=on # x\n"), true),
+        (Some("# containers = on\n"), false),
+        (Some("containers = on\ncontainers = off\n"), true),
+        (Some("Containers = on\n"), false),
+    ] {
+        set_options(&sandbox, text.map(str::as_bytes), 0o644);
+        for args in [&["containers"][..], &["containers", ""]] {
+            let want = run_args(old_wrapper(&sandbox), args, None);
+            let got = run_args(sandbox.ai_dlp(&[]), args, None);
+            same(&format!("{text:?}"), &got, &want);
+            let first = if on {
+                "containers: inspected (HTTPS from"
+            } else {
+                "containers: NOT inspected (turn on"
+            };
+            assert!(got.stdout().starts_with(first), "{text:?}");
+            assert_eq!(got.code, 0);
+        }
+    }
+}
+
+/// `pii ""` lists the settings, as `pii` does.
+#[cfg(feature = "test-harness")]
+#[test]
+fn pii_with_an_empty_argument_still_lists() {
+    let sandbox = Sandbox::new("pii-empty");
+    sandbox.fake("pkexec", "exit 0");
+    let list = sandbox.run(&["pii"]);
+    assert_eq!(list.code, 0);
+    assert!(list.stdout().starts_with("  phone "), "{}", list.stdout());
+    same("pii \"\"", &sandbox.run(&["pii", ""]), &list);
+    same("pii \"\" on", &sandbox.run(&["pii", "", "on"]), &list);
+    assert!(take_calls(&sandbox, "pkexec").is_empty());
+}

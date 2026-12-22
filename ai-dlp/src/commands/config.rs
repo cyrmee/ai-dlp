@@ -331,10 +331,3 @@ pub fn pii(options: &Path) -> i32 {
     out.line(format!("  email addresses never redacted at: {allow}"));
     out.exit_code(0)
 }
-
-/// `ai-dlp pii` with arguments: setting a category or `email-allow` elevates
-/// `set-option`, which comes with the option setters (phase 4 Task 9).
-pub fn pii_set(_args: &[std::ffi::OsString]) -> i32 {
-    eprintln!("ai-dlp: pii: setting a category or email-allow is not in this build yet");
-    2
-}

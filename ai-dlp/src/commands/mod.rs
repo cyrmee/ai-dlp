@@ -4,6 +4,7 @@
 pub mod allow;
 pub mod config;
 pub mod domains;
+pub mod options;
 pub mod proxy;
 pub mod selftest;
 pub mod stats;

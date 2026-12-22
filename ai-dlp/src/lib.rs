@@ -109,11 +109,24 @@ pub fn run(args: Vec<OsString>) -> i32 {
             commands::config::check_config(&paths::UserPaths::from_process_env())
         }
         // linux/ai-dlp: `pii` with no first argument (`${1:-}` is empty: none, or "")
-        // lists the options; Task 9's setters must keep that.
+        // lists the options.
         Some("pii") if rest.first().is_none_or(|a| a.is_empty()) => {
             commands::config::pii(&paths::UserPaths::from_process_env().options)
         }
-        Some("pii") => commands::config::pii_set(&rest),
+        Some("pii") => commands::options::pii_command(&rest),
+        Some("reveal") => commands::options::reveal_command(&rest),
+        Some("containers") => {
+            commands::options::containers_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("workers") => {
+            commands::options::workers_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("engine") => {
+            commands::options::engine_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("scan-memory") => {
+            commands::options::scan_memory_command(&paths::UserPaths::from_process_env(), &rest)
+        }
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),

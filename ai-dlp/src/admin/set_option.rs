@@ -1,0 +1,227 @@
+//! `ai-dlp admin set-option KEY VALUE`: 0.6.0's linux/set-option, which `ai-dlp reveal`,
+//! `pii`, `containers`, `workers`, `engine` and `scan-memory` elevate.
+//!
+//! - Only the known options and well-formed values ([`validate`]); anything else is the
+//!   usage on stderr, exit 2, and nothing is read or written.
+//! - Every line of options.conf that sets KEY becomes `KEY = VALUE`; with none, that line is
+//!   appended ([`apply`]). The other lines stay byte for byte. The file is root:root 0644
+//!   afterwards, whatever it was: the proxy must be able to read what was set.
+//! - Prints `KEY = VALUE`. `containers` lives in the firewall rules, so it also restarts
+//!   ai-dlp-firewall.service when that runs; systemctl's exit code is then the helper's.
+
+use super::{AdminPaths, INPUT_LIMIT, Owner};
+use crate::out::Out;
+use aidlp_scan::pypatterns::PII_CATEGORIES;
+use std::ffi::OsString;
+use std::io;
+use std::process::Command;
+
+/// What 0.6.0 prints for anything it refuses.
+const USAGE: &str = "\
+usage: set-option reveal|containers|pii-<category> on|off
+       set-option email-allow DOMAIN[,DOMAIN...]   (empty to clear)
+       set-option scan-workers auto|0-16
+       set-option scan-engine auto|rust|python
+       set-option scan-memory auto|64M-16384M|1G-16G
+";
+
+/// The option and its value as they are written (email-allow in lower case, a scan-memory
+/// unit in upper case), or None when 0.6.0 refuses them. ASCII only.
+pub fn validate(key: &str, value: &str) -> Option<(String, String)> {
+    let on_off = matches!(key, "reveal" | "containers")
+        || key.strip_prefix("pii-").is_some_and(is_pii_category);
+    let value = match key {
+        _ if on_off => is_on_off(value).then(|| value.to_string()),
+        "scan-workers" => is_workers(value).then(|| value.to_string()),
+        "scan-engine" => is_engine(value).then(|| value.to_string()),
+        "scan-memory" if value == "auto" => Some(value.to_string()),
+        "scan-memory" => memory_size(value).and_then(|(n, unit)| {
+            let fits = match unit {
+                'G' => n <= 16,
+                _ => (64..=16384).contains(&n),
+            };
+            fits.then(|| format!("{n}{unit}"))
+        }),
+        "email-allow" => is_domain_list(value).then(|| value.to_ascii_lowercase()),
+        _ => None,
+    }?;
+    Some((key.to_string(), value))
+}
+
+/// `phone`, `email`, ...: what follows `pii-` in an option's name.
+pub fn is_pii_category(name: &str) -> bool {
+    PII_CATEGORIES.iter().any(|(category, _)| *category == name)
+}
+
+pub fn is_on_off(value: &str) -> bool {
+    matches!(value, "on" | "off")
+}
+
+/// `^(auto|[0-9]|1[0-6])$`.
+pub fn is_workers(value: &str) -> bool {
+    matches!(
+        value.as_bytes(),
+        b"auto" | [b'0'..=b'9'] | [b'1', b'0'..=b'6']
+    )
+}
+
+/// `^(auto|rust|python)$`.
+pub fn is_engine(value: &str) -> bool {
+    matches!(value, "auto" | "rust" | "python")
+}
+
+/// `^([1-9][0-9]{0,4})([MmGg])$`: the number, and the unit in upper case. Not whether the
+/// size is one ai-dlp takes.
+pub fn memory_size(value: &str) -> Option<(u32, char)> {
+    let (&unit, digits) = value.as_bytes().split_last()?;
+    let unit = match unit {
+        b'M' | b'm' => 'M',
+        b'G' | b'g' => 'G',
+        _ => return None,
+    };
+    let well_formed = (1..=5).contains(&digits.len())
+        && digits[0] != b'0'
+        && digits.iter().all(u8::is_ascii_digit);
+    if !well_formed {
+        return None;
+    }
+    Some((value[..digits.len()].parse().ok()?, unit))
+}
+
+/// `^[A-Za-z0-9.-]*(,[A-Za-z0-9.-]+)*$`: only the first name may be empty.
+pub fn is_domain_list(value: &str) -> bool {
+    value.split(',').enumerate().all(|(i, name)| {
+        (i == 0 || !name.is_empty())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    })
+}
+
+/// sed's `\s` within a line.
+pub fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
+}
+
+/// What follows the `=` when `line` sets `key` (`^\s*KEY\s*=`, case and all).
+pub fn value_part<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let skip = |s: &'a [u8]| {
+        let at = s.iter().position(|&b| !is_blank(b)).unwrap_or(s.len());
+        &s[at..]
+    };
+    skip(skip(line).strip_prefix(key.as_bytes())?).strip_prefix(b"=")
+}
+
+/// options.conf's `text` with `key` set to `value`: each line that sets it replaced whole
+/// (its CR and comment too, not its newline), or, when none does, a line appended, after a
+/// newline where the text does not end in one.
+pub fn apply(text: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let setting = format!("{key} = {value}");
+    let mut out = Vec::with_capacity(text.len() + setting.len() + 2);
+    let mut found = false;
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        let (body, end) = match line.strip_suffix(b"\n") {
+            Some(body) => (body, &b"\n"[..]),
+            None => (line, &b""[..]),
+        };
+        if value_part(body, key).is_some() {
+            found = true;
+            out.extend_from_slice(setting.as_bytes());
+            out.extend_from_slice(end);
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    if !found {
+        if out.last().is_some_and(|&b| b != b'\n') {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(setting.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+/// The helper: see the module doc. Arguments after the second are ignored, as in 0.6.0.
+pub fn run(args: &[OsString]) -> i32 {
+    // An argument that is not UTF-8 is no option and no value.
+    let arg = |i: usize| args.get(i).map_or(Some(""), |a| a.to_str());
+    let valid = arg(0)
+        .zip(arg(1))
+        .and_then(|(key, value)| validate(key, value));
+    let Some((key, value)) = valid else {
+        eprint!("{USAGE}");
+        return 2;
+    };
+    let path = AdminPaths::get().options;
+    let text = match super::read_private(&path, INPUT_LIMIT) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return super::fail("cannot read the settings", &e, &path),
+    };
+    if let Err(e) = super::write_atomic(&path, &apply(&text, &key, &value), 0o644, Owner::Root) {
+        return super::fail("cannot write the settings", &e, &path);
+    }
+    let mut out = Out::stdout();
+    out.line(format!("{key} = {value}"));
+    let code = if key == "containers" {
+        restart_routing()
+    } else {
+        0
+    };
+    out.exit_code(code)
+}
+
+/// `systemctl try-restart ai-dlp-firewall.service`: loads the rules again when routing is
+/// on. Its exit code; 127 when there is no systemctl.
+fn restart_routing() -> i32 {
+    const WHAT: &str = "cannot restart the routing";
+    let Some(systemctl) = super::system_tool("systemctl") else {
+        eprintln!("ai-dlp: {WHAT}: systemctl not found");
+        return 127;
+    };
+    match Command::new(&systemctl)
+        .args(["try-restart", "ai-dlp-firewall.service"])
+        .status()
+    {
+        Ok(status) => super::status_code(status),
+        Err(e) => super::fail(WHAT, &e, &systemctl),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_as_they_are_written() {
+        let written = |k: &str, v: &str| validate(k, v).map(|(_, v)| v);
+        assert_eq!(written("scan-memory", "512m").as_deref(), Some("512M"));
+        assert_eq!(written("scan-memory", "16g").as_deref(), Some("16G"));
+        assert_eq!(written("email-allow", "A.b,C").as_deref(), Some("a.b,c"));
+        assert_eq!(written("email-allow", "").as_deref(), Some(""));
+        assert_eq!(written("pii-tin", "off").as_deref(), Some("off"));
+        for (k, v) in [
+            ("scan-memory", "m"),
+            ("scan-memory", ""),
+            ("scan-memory", "\u{e9}M"),
+            ("scan-memory", "1\u{212a}"),
+            ("pii-", "on"),
+            ("pii-reveal", "on"),
+            ("email-allow", "a,"),
+        ] {
+            assert_eq!(validate(k, v), None, "{k} {v}");
+        }
+    }
+
+    #[test]
+    fn only_the_options_own_lines_change() {
+        let after = |text: &[u8]| apply(text, "reveal", "off");
+        assert_eq!(after(b""), b"reveal = off\n");
+        assert_eq!(after(b"x"), b"x\nreveal = off\n");
+        assert_eq!(after(b"\n"), b"\nreveal = off\n");
+        assert_eq!(after(b" reveal=on\r\nx\r\n"), b"reveal = off\nx\r\n");
+        assert_eq!(after(b"a\0\xff\nreveal ="), b"a\0\xff\nreveal = off");
+        assert_eq!(after(b"revealed = 1\n"), b"revealed = 1\nreveal = off\n");
+    }
+}
