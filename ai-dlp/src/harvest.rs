@@ -58,6 +58,10 @@ const MAX_BYTES: usize = 32 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
     Folder,
+    /// A listed folder with nothing in it: a disk that is not mounted looks so.
+    Empty,
+    /// Fewer listed folders gave values than before: told by the root helper, not the scan.
+    Gave,
     File,
     Size,
     Walk,
@@ -69,6 +73,12 @@ impl Gap {
     /// Every gap, with its letter in the child's result line and its words.
     const ALL: &[(Gap, u8, &str)] = &[
         (Gap::Folder, b'd', "a folder is missing or cannot be read"),
+        (Gap::Empty, b'e', "a listed folder is empty"),
+        (
+            Gap::Gave,
+            b'g',
+            "a listed folder that gave values gives none now",
+        ),
         (Gap::File, b'f', "a file cannot be read"),
         (Gap::Size, b's', "a settings file is over 256 KiB"),
         (Gap::Walk, b'w', "too many files, folders or values"),
@@ -86,36 +96,113 @@ pub fn gap_words(gaps: &BTreeSet<Gap>) -> String {
         .join("; ")
 }
 
-/// How the last line of a scan for the root helper starts: the scan's own word that it
-/// came to its end. Its gaps' letters follow.
-const RESULT: &[u8] = b"\0harvest done:";
-
-/// The result line of a scan with these gaps.
-pub fn result_line(gaps: &BTreeSet<Gap>) -> Vec<u8> {
+/// The letters of `gaps`.
+fn gap_letters(gaps: &BTreeSet<Gap>) -> String {
     let letters = Gap::ALL.iter().filter(|(gap, ..)| gaps.contains(gap));
-    let mut line = RESULT.to_vec();
-    line.extend(letters.map(|(_, letter, _)| letter));
-    line.push(b'\n');
-    line
+    letters.map(|(_, letter, _)| *letter as char).collect()
 }
 
-/// The values and the gaps in what a scan for the root helper printed; None when it does
-/// not end with a whole result line.
-pub fn split_result(output: &[u8]) -> Option<(&[u8], BTreeSet<Gap>)> {
+/// The gaps of `letters`; None when one is no gap's.
+fn gaps_of(letters: &str) -> Option<BTreeSet<Gap>> {
+    let gap = |letter: u8| Gap::ALL.iter().find(|(_, l, _)| *l == letter);
+    letters
+        .bytes()
+        .map(|b| gap(b).map(|(gap, ..)| *gap))
+        .collect()
+}
+
+/// How many folders are listed, and how many of them gave values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Folders {
+    pub gave: usize,
+    pub listed: usize,
+}
+
+impl Folders {
+    /// Whether a folder that gave values at `last` gives none now, and is still listed as far
+    /// as the numbers tell: fewer gave, and no fewer are listed. (One taken off the list as
+    /// another is put on looks so too, and an emptied folder is missed when another starts to
+    /// give at the same scan.)
+    pub fn lost_one_since(self, last: Folders) -> bool {
+        self.gave < last.gave && self.listed >= last.listed
+    }
+
+    fn parse(text: &str) -> Option<Folders> {
+        let (gave, listed) = text.split_once(' ')?;
+        let number = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse().ok())?
+        };
+        Some(Folders {
+            gave: number(gave)?,
+            listed: number(listed)?,
+        })
+    }
+}
+
+/// How the last line of a scan for the root helper starts: the scan's own word that it
+/// came to its end. Its gaps' letters follow, then its folders' numbers.
+const RESULT: &str = "\0harvest done:";
+
+/// The result line of a scan with these gaps and folders.
+pub fn result_line(gaps: &BTreeSet<Gap>, folders: Folders) -> String {
+    let Folders { gave, listed } = folders;
+    format!("{RESULT}{} {gave} {listed}\n", gap_letters(gaps))
+}
+
+/// The values, the gaps and the folders in what a scan for the root helper printed; None
+/// when it does not end with a whole result line.
+pub fn split_result(output: &[u8]) -> Option<(&[u8], BTreeSet<Gap>, Folders)> {
     let body = output.strip_suffix(b"\n")?;
     let start = body
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |at| at + 1);
-    let letters = body[start..].strip_prefix(RESULT)?;
-    let gap = |letter: &u8| {
-        Gap::ALL
-            .iter()
-            .find(|(_, l, _)| l == letter)
-            .map(|(gap, ..)| *gap)
-    };
-    let gaps = letters.iter().map(gap).collect::<Option<_>>()?;
-    Some((&output[..start], gaps))
+    let line = std::str::from_utf8(&body[start..]).ok()?;
+    let (letters, folders) = line.strip_prefix(RESULT)?.split_once(' ')?;
+    Some((
+        &output[..start],
+        gaps_of(letters)?,
+        Folders::parse(folders)?,
+    ))
+}
+
+/// How the last harvest went: what `admin harvest` leaves in /etc/ai-dlp/harvest-status for
+/// itself and the doctor. Letters and numbers alone: no path, no value.
+#[derive(Default)]
+pub struct Status {
+    pub gaps: BTreeSet<Gap>,
+    /// Whether values were left out of the list.
+    pub full: bool,
+    /// The folders at the last complete scan.
+    pub folders: Option<Folders>,
+}
+
+impl Status {
+    pub fn text(&self) -> Vec<u8> {
+        let mut text = format!("gaps {}\n", gap_letters(&self.gaps));
+        if self.full {
+            text += "full\n";
+        }
+        if let Some(Folders { gave, listed }) = self.folders {
+            text += &format!("folders {gave} {listed}\n");
+        }
+        text.into_bytes()
+    }
+
+    /// The status in `text`; a line that is none is passed over.
+    pub fn parse(text: &[u8]) -> Status {
+        let mut status = Status::default();
+        for line in String::from_utf8_lossy(text).lines() {
+            match line.split_once(' ') {
+                Some(("gaps", letters)) => status.gaps = gaps_of(letters).unwrap_or_default(),
+                Some(("folders", numbers)) => status.folders = Folders::parse(numbers),
+                _ => status.full |= line == "full",
+            }
+        }
+        status
+    }
 }
 
 /// `HARVEST_SKIP_DIRS`; folders whose name starts with a dot are skipped too.
@@ -488,6 +575,28 @@ pub struct Harvest {
     pub files: usize,
     /// Why the scan is not complete; empty when it is.
     pub gaps: BTreeSet<Gap>,
+    /// Where, the first [`MAX_PLACES`]: for the user's own eyes, never the root helper's.
+    pub places: Vec<(Gap, PathBuf)>,
+    pub folders: Folders,
+}
+
+/// The most places a scan names.
+const MAX_PLACES: usize = 20;
+
+/// The gaps of a scan, and where they are.
+#[derive(Default)]
+struct Gaps {
+    kinds: BTreeSet<Gap>,
+    places: Vec<(Gap, PathBuf)>,
+}
+
+impl Gaps {
+    fn at(&mut self, gap: Gap, path: &Path) {
+        self.kinds.insert(gap);
+        if self.places.len() < MAX_PLACES {
+            self.places.push((gap, path.to_path_buf()));
+        }
+    }
 }
 
 /// The values in `home`'s .pgpass and .netrc, and in every matching file under `folders`.
@@ -495,38 +604,46 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
     let mut walk = Walk {
         files: Vec::new(),
         entries: MAX_ENTRIES,
-        gaps: BTreeSet::new(),
+        gaps: Gaps::default(),
     };
     for name in [".pgpass", ".netrc"] {
         walk.files.push(home.join(name));
     }
+    // Where each listed folder's files start.
+    let mut starts = Vec::with_capacity(folders.len());
     for top in folders {
+        starts.push(walk.files.len());
         walk.folder(top);
     }
+    let mut gave = vec![false; folders.len()];
     let (mut found, mut files, mut bytes, mut gaps) = (Found::default(), 0, 0, walk.gaps);
-    for path in &walk.files {
+    for (n, path) in walk.files.iter().enumerate() {
         if bytes > MAX_BYTES {
-            gaps.insert(Gap::Walk);
+            gaps.at(Gap::Walk, path);
             break;
         }
         let text = match read(path) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
             Err(gap) => {
-                gaps.insert(gap);
+                gaps.at(gap, path);
                 continue;
             }
         };
         files += 1;
         let name = path.file_name().unwrap_or_default();
         let mut values = harvest_text(&decode_surrogateescape(name.as_bytes()), &text);
+        let folder = starts.partition_point(|&start| start <= n);
+        if folder > 0 && !values.is_empty() {
+            gave[folder - 1] = true;
+        }
         if values.len() > FILE_VALUES {
-            gaps.insert(Gap::FileValues);
+            gaps.at(Gap::FileValues, path);
             values.truncate(FILE_VALUES);
         }
         for value in values {
             if value.len() > MAX_VALUE {
-                gaps.insert(Gap::Long);
+                gaps.at(Gap::Long, path);
                 continue;
             }
             bytes += value.len() + 1;
@@ -536,7 +653,12 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
     Harvest {
         values: found.list,
         files,
-        gaps,
+        gaps: gaps.kinds,
+        places: gaps.places,
+        folders: Folders {
+            gave: gave.iter().filter(|gave| **gave).count(),
+            listed: folders.len(),
+        },
     }
 }
 
@@ -545,7 +667,7 @@ struct Walk {
     files: Vec<PathBuf>,
     /// How many more entries may be looked at.
     entries: usize,
-    gaps: BTreeSet<Gap>,
+    gaps: Gaps,
 }
 
 impl Walk {
@@ -559,19 +681,21 @@ impl Walk {
                 Err(e) => {
                     // A folder below that has just gone is no gap.
                     if depth == 0 || !gone(&e) {
-                        self.gaps.insert(Gap::Folder);
+                        self.gaps.at(Gap::Folder, &dir);
                     }
                     continue;
                 }
             };
             let first = todo.len();
+            let mut empty = true;
             for entry in entries {
+                empty = false;
                 let Ok(entry) = entry else {
-                    self.gaps.insert(Gap::Folder);
+                    self.gaps.at(Gap::Folder, &dir);
                     break;
                 };
                 if self.entries == 0 {
-                    self.gaps.insert(Gap::Walk);
+                    self.gaps.at(Gap::Walk, &dir);
                     return;
                 }
                 self.entries -= 1;
@@ -579,7 +703,7 @@ impl Walk {
                     Ok(kind) => kind,
                     Err(e) => {
                         if !gone(&e) {
-                            self.gaps.insert(Gap::File);
+                            self.gaps.at(Gap::File, &entry.path());
                         }
                         continue;
                     }
@@ -591,11 +715,14 @@ impl Walk {
                     }
                 } else if kind.is_file() && wanted_file(&name) {
                     if self.files.len() == MAX_FILES {
-                        self.gaps.insert(Gap::Walk);
+                        self.gaps.at(Gap::Walk, &dir);
                         return;
                     }
                     self.files.push(dir.join(name));
                 }
+            }
+            if empty && depth == 0 {
+                self.gaps.at(Gap::Empty, &dir);
             }
             // The first folder found is walked first.
             todo[first..].reverse();
@@ -712,10 +839,13 @@ mod tests {
             let mut walk = Walk {
                 files: vec![PathBuf::new(); files],
                 entries,
-                gaps: BTreeSet::new(),
+                gaps: Gaps::default(),
             };
             walk.folder(dir.path());
-            (walk.files.len() - files, walk.gaps.contains(&Gap::Walk))
+            (
+                walk.files.len() - files,
+                walk.gaps.kinds.contains(&Gap::Walk),
+            )
         };
         assert_eq!(walked(10, 0), (10, false));
         assert_eq!(walked(9, 0), (9, true));
@@ -757,21 +887,69 @@ mod tests {
         assert!(found[0] == b"ab12\xffcd", "another value");
     }
 
-    /// A scan's result line comes back as it was; output cut anywhere has none.
+    /// A scan's result line comes back as it was, and so does a status; output cut anywhere
+    /// has none.
     #[test]
     fn result_lines() {
         let all: BTreeSet<Gap> = Gap::ALL.iter().map(|(gap, ..)| *gap).collect();
-        assert_eq!(all.len(), 6);
+        let folders = Folders {
+            gave: 2,
+            listed: 13,
+        };
         for gaps in [BTreeSet::new(), BTreeSet::from([Gap::File]), all] {
             for values in [&b""[..], b"one\n", b"one\ntwo\n"] {
-                let output = [values, &result_line(&gaps)].concat();
-                assert!(split_result(&output) == Some((values, gaps.clone())));
+                let output = [values, result_line(&gaps, folders).as_bytes()].concat();
+                assert!(split_result(&output) == Some((values, gaps.clone(), folders)));
                 for cut in 0..output.len() {
                     assert!(split_result(&output[..cut]).is_none(), "cut at {cut}");
                 }
             }
+            for (full, folders) in [(false, None), (true, Some(folders))] {
+                let status = Status {
+                    gaps: gaps.clone(),
+                    full,
+                    folders,
+                };
+                let back = Status::parse(&status.text());
+                assert_eq!(
+                    (back.gaps, back.full, back.folders),
+                    (gaps.clone(), full, folders)
+                );
+            }
         }
-        assert!(split_result(b"\0harvest done:x\n").is_none());
-        assert!(split_result(b"a\0harvest done:\n").is_none());
+        for bad in [
+            "\0harvest done:x 1 1\n",
+            "a\0harvest done: 1 1\n",
+            "\0harvest done:\n",
+        ] {
+            assert!(split_result(bad.as_bytes()).is_none(), "{bad:?}");
+        }
+        for bad in [
+            "\0harvest done: 1 \n",
+            "\0harvest done: +1 1\n",
+            "\0harvest done: 1 1 1\n",
+        ] {
+            assert!(split_result(bad.as_bytes()).is_none(), "{bad:?}");
+        }
+        let odd = Status::parse(b"gaps zz\nfolders x\n\xff\nfuller\n");
+        assert!(odd.gaps.is_empty() && !odd.full && odd.folders.is_none());
+    }
+
+    #[test]
+    fn a_folder_that_gives_no_more() {
+        let last = Folders { gave: 2, listed: 3 };
+        for (gave, listed, lost) in [
+            (2, 3, false),
+            (1, 3, true),
+            (0, 4, true),
+            (1, 2, false),
+            (3, 3, false),
+        ] {
+            assert_eq!(
+                Folders { gave, listed }.lost_one_since(last),
+                lost,
+                "{gave} {listed}"
+            );
+        }
     }
 }

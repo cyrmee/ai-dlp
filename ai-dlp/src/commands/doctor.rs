@@ -11,7 +11,7 @@ use crate::events::{self, Kind, Summary};
 use crate::out::Out;
 use crate::paths::UserPaths;
 use crate::run::{capture, which_on_path};
-use crate::{py, team, time};
+use crate::{harvest, py, team, time};
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::inputs::{cpu_count, pii_settings, rust_scan_limits, total_ram};
 use proxy::pytext::{is_space, py_splitlines_str, py_strip};
@@ -61,6 +61,7 @@ pub fn doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, S
         format!("ai-dlp {} on linux", aidlp_scan::VERSION),
     );
     let routing = check_units(say);
+    check_harvest(paths, say);
     check_ca(paths, say);
     check_gitleaks(paths, say);
     let on_path = |tool: &&str| which_on_path(tool).is_some();
@@ -159,6 +160,30 @@ fn check_units(say: &mut dyn FnMut(Level, String)) -> bool {
         );
     }
     routing
+}
+
+/// What the last harvest told ([`harvest::Status`]): nothing to say when it was complete and
+/// all had a place, or has not run yet.
+fn check_harvest(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
+    let status = harvest::Status::parse(&std::fs::read(&paths.harvest_status).unwrap_or_default());
+    if !status.gaps.is_empty() {
+        let why = harvest::gap_words(&status.gaps);
+        say(
+            Level::Warn,
+            format!(
+                "the last harvest was not complete ({why}): it took no value off its list. See \
+                 where with: ai-dlp harvest-values ~/.config/ai-dlp/harvest.conf > /dev/null"
+            ),
+        );
+    }
+    if status.full {
+        say(
+            Level::Warn,
+            "the harvested list is full: values were left out and are not redacted by it (list \
+             fewer folders)"
+                .into(),
+        );
+    }
 }
 
 /// The CA: there, valid for long enough, trusted by the system and by Node.

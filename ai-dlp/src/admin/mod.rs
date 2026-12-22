@@ -93,6 +93,8 @@ pub struct AdminPaths {
     pub secrets: PathBuf,
     /// /etc/ai-dlp/harvested.txt.
     pub harvested: PathBuf,
+    /// /etc/ai-dlp/harvest-status: how the last harvest went, for the doctor.
+    pub harvest_status: PathBuf,
     /// /etc/ai-dlp/domains.txt.
     pub domains: PathBuf,
     /// /etc/ai-dlp/ca.pem.
@@ -144,6 +146,7 @@ impl AdminPaths {
             allow: at("/etc/ai-dlp/allow.txt"),
             secrets: at("/etc/ai-dlp/secrets.txt"),
             harvested: at("/etc/ai-dlp/harvested.txt"),
+            harvest_status: at("/etc/ai-dlp/harvest-status"),
             domains: at("/etc/ai-dlp/domains.txt"),
             ca: at("/etc/ai-dlp/ca.pem"),
             owner: at("/etc/ai-dlp/owner"),
