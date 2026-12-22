@@ -496,6 +496,18 @@ fn child_system_get() {
     println!("child: {got:?}");
 }
 
+/// What [`child_system_get`] says of `url`, run in `sandbox`.
+fn system_get(sandbox: &Sandbox, url: &str) -> String {
+    let mut child = sandbox.command(std::env::current_exe().unwrap());
+    child
+        .args(["child_system_get", "--exact", "--ignored", "--nocapture"])
+        .env("AIDLP_CHILD_URL", url);
+    let ran = common::run(child, None);
+    let out = ran.stdout();
+    let line = out.lines().find(|l| l.contains("child: ")).expect(&out);
+    line.to_string()
+}
+
 /// The system's store as root uses it: its bundle and the hash-named files of its folders,
 /// found under the test root, whatever `SSL_CERT_FILE` and `SSL_CERT_DIR` say; and of these
 /// only certificates of CAs.
@@ -523,13 +535,7 @@ fn system_store() {
         // The process's own variables name the server's CA: root must not see them.
         sandbox.write("etc/system-ca.pem", good);
         sandbox.write("etc/system-ca/0123abcd.0", good);
-        let mut child = sandbox.command(std::env::current_exe().unwrap());
-        child
-            .args(["child_system_get", "--exact", "--ignored", "--nocapture"])
-            .env("AIDLP_CHILD_URL", &url);
-        let ran = common::run(child, None);
-        let out = ran.stdout();
-        let line = out.lines().find(|l| l.contains("child: ")).expect(&out);
+        let line = system_get(&sandbox, &url);
         assert_eq!(line.contains("child: Ok("), trusted, "{files:?}: {line}");
         assert!(trusted || line.contains("UnknownIssuer"), "{line}");
     }
@@ -635,6 +641,18 @@ except ssl.SSLCertVerificationError as e:
             let got = Client::new(roots, vars, Duration::from_secs(20))
                 .and_then(|client| client.get(&url, LIMIT));
             assert_eq!(got.is_ok(), trusted, "{by}, {how}: {got:?}");
+        }
+        // The system's own store, with nothing from the environment: root's.
+        for place in ["cert.pem", "certs/0123abcd.0"] {
+            let root = Sandbox::new("net-anchors-root");
+            let pem = read(format!("{by}.pem"));
+            root.write(&format!("sysroot/etc/ssl/{place}"), pem);
+            let line = system_get(&root, &url);
+            assert_eq!(
+                line.contains("child: Ok("),
+                trusted,
+                "{by}, {place}: {line}"
+            );
         }
     }
 }
