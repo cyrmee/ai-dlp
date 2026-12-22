@@ -3,8 +3,8 @@
 //!
 //! - Only the known options and well-formed values ([`validate`]); anything else is the
 //!   usage on stderr, exit 2, and nothing is read or written.
-//! - Every line of options.conf that sets KEY becomes `KEY = VALUE`; with none, that line is
-//!   appended ([`apply`]). The other lines stay byte for byte. The file is root:root 0644
+//! - Every line of options.conf that the proxy reads as setting KEY becomes `KEY = VALUE`;
+//!   with none, that line is appended ([`apply`]). The other lines stay byte for byte. The file is root:root 0644
 //!   afterwards, whatever it was: the proxy must be able to read what was set.
 //! - Prints `KEY = VALUE`. `containers` lives in the firewall rules, so it also restarts
 //!   ai-dlp-firewall.service when that runs; systemctl's exit code is then the helper's.
@@ -12,6 +12,8 @@
 use super::{AdminPaths, INPUT_LIMIT, Owner};
 use crate::out::Out;
 use aidlp_scan::pypatterns::PII_CATEGORIES;
+use proxy::inputs::parse_options_ordered;
+use proxy::pytext::py_splitlines;
 use std::ffi::OsString;
 use std::io;
 use std::process::Command;
@@ -98,48 +100,45 @@ pub fn is_domain_list(value: &str) -> bool {
     })
 }
 
-/// sed's `\s` within a line.
-pub fn is_blank(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
-}
-
-/// What follows the `=` when `line` sets `key` (`^\s*KEY\s*=`, case and all).
-pub fn value_part<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
-    let skip = |s: &'a [u8]| {
-        let at = s.iter().position(|&b| !is_blank(b)).unwrap_or(s.len());
-        &s[at..]
-    };
-    skip(skip(line).strip_prefix(key.as_bytes())?).strip_prefix(b"=")
-}
-
-/// options.conf's `text` with `key` set to `value`: each line that sets it replaced whole
-/// (its CR and comment too, not its newline), or, when none does, a line appended, after a
-/// newline where the text does not end in one.
+/// options.conf's `text` with `key` set to `value`: every line the proxy reads as setting
+/// it (its own parser, [`parse_options_ordered`]: names in any case, Python's blanks and
+/// line ends) replaced whole, or, when none does, a line appended, after a newline where
+/// the text does not end in one. So `value` is the value in effect. The other lines stay
+/// byte for byte; a replaced line that ended in CR LF ends in LF, as sed left it.
 pub fn apply(text: &[u8], key: &str, value: &str) -> Vec<u8> {
-    let setting = format!("{key} = {value}");
-    let mut out = Vec::with_capacity(text.len() + setting.len() + 2);
+    let line_set = format!("{key} = {value}");
+    let mut out = Vec::with_capacity(text.len() + line_set.len() + 2);
     let mut found = false;
-    for line in text.split_inclusive(|&b| b == b'\n') {
-        let (body, end) = match line.strip_suffix(b"\n") {
-            Some(body) => (body, &b"\n"[..]),
-            None => (line, &b""[..]),
-        };
-        if value_part(body, key).is_some() {
+    let lines = py_splitlines(text);
+    // Each line is a slice of `text`; its end is what lies before the next one.
+    let start = |line: &[u8]| line.as_ptr() as usize - text.as_ptr() as usize;
+    for (i, line) in lines.iter().enumerate() {
+        let next = lines.get(i + 1).map_or(text.len(), |next| start(next));
+        let end = &text[start(line) + line.len()..next];
+        if sets(line, key) {
             found = true;
-            out.extend_from_slice(setting.as_bytes());
-            out.extend_from_slice(end);
+            out.extend_from_slice(line_set.as_bytes());
+            out.extend_from_slice(if end == b"\r\n" { b"\n" } else { end });
         } else {
             out.extend_from_slice(line);
+            out.extend_from_slice(end);
         }
     }
     if !found {
         if out.last().is_some_and(|&b| b != b'\n') {
             out.push(b'\n');
         }
-        out.extend_from_slice(setting.as_bytes());
+        out.extend_from_slice(line_set.as_bytes());
         out.push(b'\n');
     }
     out
+}
+
+/// Whether the proxy reads the one line `line` as setting `key`.
+fn sets(line: &[u8], key: &str) -> bool {
+    parse_options_ordered(&String::from_utf8_lossy(line))
+        .iter()
+        .any(|(name, _)| name == key)
 }
 
 /// The helper: see the module doc. Arguments after the second are ignored, as in 0.6.0.
@@ -222,6 +221,7 @@ mod tests {
         assert_eq!(after(b"\n"), b"\nreveal = off\n");
         assert_eq!(after(b" reveal=on\r\nx\r\n"), b"reveal = off\nx\r\n");
         assert_eq!(after(b"a\0\xff\nreveal ="), b"a\0\xff\nreveal = off");
+        assert_eq!(after(b"x\rREVEAL=on\x0cy"), b"x\rreveal = off\x0cy");
         assert_eq!(after(b"revealed = 1\n"), b"revealed = 1\nreveal = off\n");
     }
 }

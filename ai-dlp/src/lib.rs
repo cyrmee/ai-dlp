@@ -111,7 +111,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         // linux/ai-dlp: `pii` with no first argument (`${1:-}` is empty: none, or "")
         // lists the options.
         Some("pii") if rest.first().is_none_or(|a| a.is_empty()) => {
-            commands::config::pii(&paths::UserPaths::from_process_env().options)
+            commands::config::pii(&paths::UserPaths::from_process_env())
         }
         Some("pii") => commands::options::pii_command(&rest),
         Some("reveal") => commands::options::reveal_command(&rest),

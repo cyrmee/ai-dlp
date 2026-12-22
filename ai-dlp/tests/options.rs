@@ -100,7 +100,6 @@ fn same(what: &str, got: &Ran, want: &Ran) {
 /// is one of `key`'s: a text whose last line is another's without a newline is
 /// [`a_new_line_after_a_file_without_a_final_newline`].
 fn odd_files(key: &str) -> Vec<(&'static str, Option<Vec<u8>>)> {
-    let upper = key.to_uppercase();
     let text = |s: String| Some(s.into_bytes());
     vec![
         ("missing", None),
@@ -115,13 +114,7 @@ fn odd_files(key: &str) -> Vec<(&'static str, Option<Vec<u8>>)> {
             text(format!("# {key} = on\n#{key} = on\n")),
         ),
         ("CRLF", text(format!("a = 1\r\n{key} = on\r\nb = 2\r\n"))),
-        ("CR inside", text(format!("a = 1\r{key} = on\rb = 2\n"))),
         ("tabs", text(format!("\t{key}\t=\ton\t\n"))),
-        (
-            "all the blanks",
-            text(format!(" \t\r\x0b\x0c{key} \t\r\x0b\x0c= x\n")),
-        ),
-        ("upper case", text(format!("{upper} = on\n"))),
         (
             "a trailing comment",
             text(format!("{key} = on # caf\u{e9} = {key} = x\n")),
@@ -138,9 +131,105 @@ fn odd_files(key: &str) -> Vec<(&'static str, Option<Vec<u8>>)> {
             "no final newline after its own line",
             text(format!("a = 1\n{key} = on")),
         ),
-        ("a non-breaking space", text(format!("\u{a0}{key} = on\n"))),
         ("only blank lines", text("\n \n\t\n".to_string())),
     ]
+}
+
+/// Files whose `key` lines the proxy reads and sed does not, or the other way round: 0.6.0
+/// left such a line in effect, or lost what followed it. By name, with what the lines that
+/// do not set `key` must still be afterwards.
+fn files_sed_misreads(key: &str) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let upper = key.to_uppercase();
+    let case = |name, text: String, kept: &str| (name, text.into_bytes(), kept.as_bytes().to_vec());
+    vec![
+        case("upper case", format!("{upper} = x\n"), ""),
+        case(
+            "upper case after its own line",
+            format!("{key} = x\na = 1\n{upper} = y\n"),
+            "a = 1\n",
+        ),
+        case(
+            "a non-breaking space",
+            format!("\u{a0}{key}\u{3000}= x\n"),
+            "",
+        ),
+        case(
+            "CR ends a line",
+            format!("a = 1\r{key} = x\rb = 2\n"),
+            "a = 1\rb = 2\n",
+        ),
+        case("CR after it", format!("{key} = x\rb = 2\n"), "b = 2\n"),
+        case(
+            "line ends of Python's own",
+            format!("a = 1\u{2028}{key} = x\x0c{upper} = y\u{85}b = 2"),
+            "a = 1\u{2028}b = 2",
+        ),
+        case(
+            "blanks that end lines",
+            format!(" \t\r\x0b\x0c{key} \t\r\x0b\x0c= x\n"),
+            &format!(" \t\r\x0b\x0c{key} \t\r\x0b\x0c= x\n"),
+        ),
+    ]
+}
+
+/// `key`'s value as the proxy reads options.conf.
+fn in_effect(sandbox: &Sandbox, key: &str) -> Option<String> {
+    let (text, _) = options_state(sandbox).expect("options.conf");
+    proxy::inputs::parse_options_ordered(&String::from_utf8_lossy(&text))
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+/// R-4.4: once set, a value is the one the proxy takes, whatever the file held.
+#[cfg(feature = "test-harness")]
+#[test]
+fn the_value_set_is_the_value_in_effect() {
+    let sandbox = Sandbox::new("set-option-effect");
+    system_fake(&sandbox, "systemctl", "exit 0");
+    for (key, values) in OPTIONS {
+        let odd = odd_files(key)
+            .into_iter()
+            .map(|(name, file)| (name, file, None));
+        let misread = files_sed_misreads(key)
+            .into_iter()
+            .map(|(name, file, kept)| (name, Some(file), Some(kept)));
+        for (name, file, kept) in odd.chain(misread) {
+            for value in values {
+                let what = format!("{key} = {value:?}, {name}");
+                set_options(&sandbox, file.as_deref(), 0o644);
+                let got = run_args(new_set_option(&sandbox), &[*key, value], None);
+                assert_eq!((got.code, got.stderr().as_str()), (0, ""), "{what}");
+                assert_eq!(
+                    in_effect(&sandbox, key),
+                    Some(value.to_lowercase()),
+                    "{what}"
+                );
+                // Its own lines aside, the file is as it was.
+                let Some(kept) = &kept else { continue };
+                let after = String::from_utf8(options_state(&sandbox).unwrap().0).unwrap();
+                let line = got.stdout().trim_end_matches('\n').to_string();
+                assert!(after.contains(&line), "{what}");
+                let rest = without_line(&after, &line);
+                assert_eq!(rest.as_bytes(), kept, "{what}: {after:?}");
+            }
+        }
+    }
+}
+
+/// `text` without each `line` and the line end after it.
+fn without_line(text: &str, line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(line) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + line.len()..];
+        let mut chars = rest.chars();
+        chars.next();
+        rest = chars.as_str();
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(feature = "test-harness")]
@@ -492,7 +581,6 @@ fn firewall_up_matches_0_6_0() {
         (Some("containers = on # x\n"), true),
         (Some("containers=on#x"), true),
         (Some("\tcontainers\t=\ton\t\r\n"), true),
-        (Some("a = 1\ncontainers = on\ncontainers = off\n"), true),
         (Some("containers = on x\n"), false),
         (Some("containers = off\n"), false),
         (Some("containers = only\n"), false),
@@ -703,46 +791,53 @@ fn setters_run_sudo_in_the_foreground_group() {
     assert!(take_calls(&sandbox, "pkexec").is_empty());
 }
 
-/// `workers`, `engine` and `scan-memory` without a value: the last line sed finds, or auto.
+/// Checks a getter's line: `KEY = VALUE  (note)`, the note 0.6.0's but for `engine` (Linux
+/// has one engine).
+fn getter_line(command: &str, key: &str, value: &str) -> String {
+    let note = match command {
+        "workers" => "change with: ai-dlp workers auto|N; takes effect at the next request",
+        "engine" => {
+            "Linux has one scan engine; the setting is kept so older options.conf files keep \
+             working"
+        }
+        _ => {
+            "change with: ai-dlp scan-memory auto|SIZE, SIZE from 64M to 16G; takes effect at \
+             the next request"
+        }
+    };
+    format!("{key} = {value}  ({note})\n")
+}
+
+/// `workers`, `engine` and `scan-memory` without a value, on files both read alike.
 #[cfg(feature = "test-harness")]
 #[test]
 fn readers_match_the_wrapper() {
     let sandbox = Sandbox::new("readers");
-    for (command, key) in [
-        ("workers", "scan-workers"),
-        ("engine", "scan-engine"),
-        ("scan-memory", "scan-memory"),
+    for (command, key, a, b) in [
+        ("workers", "scan-workers", "4", "auto"),
+        ("engine", "scan-engine", "rust", "python"),
+        ("scan-memory", "scan-memory", "512M", "2G"),
     ] {
-        let mut files = odd_files(key);
-        for text in [
-            format!("{key} = 4#x\n"),
-            format!("{key} = 1\n{key} = 2 3\n"),
-            format!("{key} = 1\n{key} =\n"),
-            format!("{key} = # none\n"),
-            format!("{key} == 5\n"),
-            format!("{key} = \u{e9}\u{fe}\n"),
-        ] {
-            files.push(("more", Some(text.into_bytes())));
-        }
-        for (name, file) in files {
-            set_options(&sandbox, file.as_deref(), 0o644);
+        let files = [
+            (None, "auto"),
+            (Some(String::new()), "auto"),
+            (Some(format!("{key} = {a}\n")), a),
+            (Some(format!("{key} = {a}\nx = 1\n\t{key}={b}#x\n")), b),
+            (Some(format!("# {key} = {a}\n{key}x = {a}\n")), "auto"),
+            (Some(format!("{key} = {a}\r\n")), a),
+            (Some(format!("{key} = {a}\n{key} =\n")), "auto"),
+            (Some(format!("{key} = # none\n")), "auto"),
+        ];
+        for (file, value) in files {
+            set_options(&sandbox, file.as_ref().map(|f| f.as_bytes()), 0o644);
             for args in [&[command][..], &[command, ""], &[command, "", "x"]] {
-                let what = format!(
-                    "{args:?}, {name}: {:?}",
-                    file.as_deref().map(OsStr::from_bytes)
-                );
+                let what = format!("{args:?}, {file:?}");
                 let want = run_args(old_wrapper(&sandbox), args, None);
                 let got = run_args(sandbox.ai_dlp(&[]), args, None);
+                assert_eq!(got.stdout(), getter_line(command, key, value), "{what}");
                 if command == "engine" {
-                    // Linux has one engine: the note after the value is Rust's own.
-                    let value = want.stdout();
-                    let value = value.split("  (change with: ").next().unwrap();
-                    assert_eq!(
-                        got.stdout(),
-                        format!(
-                            "{value}  (Linux has one scan engine; the setting is kept so older \
-                             options.conf files keep working)\n"
-                        ),
+                    assert!(
+                        want.stdout().starts_with(&format!("{key} = {value}  (")),
                         "{what}"
                     );
                     assert_eq!(
@@ -758,6 +853,113 @@ fn readers_match_the_wrapper() {
     }
 }
 
+/// R-4.5: where 0.6.0's sed and the proxy read a file differently, the getters say what the
+/// proxy takes: names in any case, the last line, and auto for a value that is not valid.
+#[cfg(feature = "test-harness")]
+#[test]
+fn readers_show_the_value_in_effect() {
+    let sandbox = Sandbox::new("readers-effect");
+    for (command, key, text, value) in [
+        (
+            "workers",
+            "scan-workers",
+            "scan-workers = 2\nSCAN-WORKERS = 5\n",
+            "5",
+        ),
+        ("workers", "scan-workers", "\u{a0}scan-workers = 3\n", "3"),
+        ("workers", "scan-workers", "scan-workers = 17\n", "auto"),
+        ("workers", "scan-workers", "scan-workers = 2 3\n", "auto"),
+        (
+            "workers",
+            "scan-workers",
+            "scan-workers = 2\nscan-workers = many\n",
+            "auto",
+        ),
+        ("workers", "scan-workers", "scan-workers = AUTO\n", "auto"),
+        ("engine", "scan-engine", "Scan-Engine = Python\n", "python"),
+        ("engine", "scan-engine", "scan-engine = pypy\n", "auto"),
+        ("scan-memory", "scan-memory", "scan-memory = 512m\n", "512M"),
+        ("scan-memory", "scan-memory", "scan-memory = 63M\n", "auto"),
+        ("scan-memory", "scan-memory", "scan-memory = Auto\n", "auto"),
+    ] {
+        set_options(&sandbox, Some(text.as_bytes()), 0o644);
+        let got = sandbox.run(&[command]);
+        assert_eq!(got.stdout(), getter_line(command, key, value), "{text:?}");
+        assert_eq!((got.code, got.stderr().as_str()), (0, ""), "{text:?}");
+    }
+}
+
+/// R-4.5: the listing says what firewall-up does with the same file; and where the last
+/// `containers` line in any case is off, neither loads the container rules (0.6.0 loaded
+/// them for any line that said on).
+#[cfg(feature = "test-harness")]
+#[test]
+fn the_containers_listing_says_what_the_firewall_loads() {
+    let sandbox = Sandbox::new("containers-effect");
+    fake_nft(&sandbox, 0);
+    sandbox.write("etc/ai-dlp.nft", "base\n");
+    sandbox.write("etc/ai-dlp-containers.nft", "containers\n");
+    for (text, on) in [
+        ("containers = true\n", true),
+        ("containers = yes # x\n", true),
+        ("containers=1", true),
+        ("containers = off\ncontainers = on\n", true),
+        ("containers = on\nCONTAINERS = on\n", true),
+        ("containers = on\ncontainers = off\n", false),
+        ("containers = on\nContainers = OFF\n", false),
+        ("containers = on\ncontainers =\n", false),
+        ("containers = only\n", false),
+        ("containers = on x\n", false),
+        // On to the proxy's reading, but 0.6.0 never loaded rules for these.
+        ("Containers = on\n", false),
+        ("containers = On\n", false),
+        ("containers = off\nCONTAINERS = on\n", false),
+        ("a = 1\rcontainers = on\n", false),
+    ] {
+        set_options(&sandbox, Some(text.as_bytes()), 0o644);
+        assert_eq!(sandbox.run(&["admin", "firewall-up"]).code, 0, "{text:?}");
+        let rules = take_nft(&sandbox).unwrap();
+        let expected: &[u8] = if on { b"base\ncontainers\n" } else { b"base\n" };
+        assert_eq!(rules, expected, "{text:?}");
+        let listing = sandbox.run(&["containers"]).stdout();
+        let first = if on {
+            "containers: inspected ("
+        } else {
+            "containers: NOT inspected ("
+        };
+        assert!(listing.starts_with(first), "{text:?}: {listing}");
+    }
+}
+
+/// R-4.5: `pii` lists what a team policy's options leave in effect, as the proxy reads both.
+#[cfg(feature = "test-harness")]
+#[test]
+fn pii_lists_a_policys_options_too() {
+    let sandbox = Sandbox::new("pii-policy");
+    set_options(
+        &sandbox,
+        Some(b"pii-phone = off\nemail-allow = a.org\n"),
+        0o644,
+    );
+    sandbox.write(
+        "etc/policy/options.conf",
+        "pii-phone = on\nemail-allow = b.org\nbogus = 1\n",
+    );
+    let got = sandbox.run(&["pii"]);
+    assert!(
+        got.stdout().contains("  phone         on "),
+        "{}",
+        got.stdout()
+    );
+    assert!(
+        got.stdout().ends_with("never redacted at: b.org\n"),
+        "{}",
+        got.stdout()
+    );
+    // The policy's own problems are not this file's.
+    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
+}
+
 #[cfg(feature = "test-harness")]
 #[test]
 fn containers_listing_text() {
@@ -768,7 +970,6 @@ fn containers_listing_text() {
         (Some("containers = on\n"), true),
         (Some("  containers=on # x\n"), true),
         (Some("# containers = on\n"), false),
-        (Some("containers = on\ncontainers = off\n"), true),
         (Some("Containers = on\n"), false),
     ] {
         set_options(&sandbox, text.map(str::as_bytes), 0o644);

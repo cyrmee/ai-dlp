@@ -9,8 +9,8 @@
 //! - The files are root's own, in root's folder, so a link there is followed, as in 0.6.0.
 //! - Otherwise nft's exit code; 127 when there is no nft.
 
-use super::set_option::{is_blank, value_part};
 use super::{AdminPaths, INPUT_LIMIT};
+use proxy::inputs::parse_options_ordered;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -53,21 +53,35 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
     super::read_bounded(File::open(path)?, INPUT_LIMIT)
 }
 
-/// Whether a line of `options` matches
-/// `^\s*containers\s*=\s*(on|true|yes|1)\s*(#.*)?$` (one line that does is enough).
-fn containers_on(options: &[u8]) -> bool {
-    options.split(|&b| b == b'\n').any(|line| {
-        let Some(value) = value_part(line, "containers") else {
-            return false;
-        };
-        let value = value.split(|&b| b == b'#').next().unwrap_or_default();
-        let start = value.iter().position(|&b| !is_blank(b)).unwrap_or(0);
-        let end = value
-            .iter()
-            .rposition(|&b| !is_blank(b))
-            .map_or(0, |i| i + 1);
-        matches!(&value[start.min(end)..end], b"on" | b"true" | b"yes" | b"1")
-    })
+/// Whether options.conf's text `options` has the container rules loaded: `containers` is on
+/// as the proxy reads options (the last line, names in any case), and a line says so in the
+/// form 0.6.0's helper looks for, so no rules are loaded that it would not have loaded.
+pub fn containers_on(options: &[u8]) -> bool {
+    let on = parse_options_ordered(&String::from_utf8_lossy(options))
+        .iter()
+        .any(|(key, value)| {
+            key == "containers" && matches!(value.as_str(), "on" | "true" | "yes" | "1")
+        });
+    on && options.split(|&b| b == b'\n').any(line_says_on)
+}
+
+/// `^\s*containers\s*=\s*(on|true|yes|1)\s*(#.*)?$`.
+fn line_says_on(line: &[u8]) -> bool {
+    let line = line.split(|&b| b == b'#').next().unwrap_or_default();
+    let words: Vec<&[u8]> = line.splitn(2, |&b| b == b'=').collect();
+    fn trimmed(s: &[u8]) -> &[u8] {
+        let blank = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | 0x0b | 0x0c);
+        let start = s.iter().position(|b| !blank(b)).unwrap_or(s.len());
+        let end = s.iter().rposition(|b| !blank(b)).map_or(start, |i| i + 1);
+        &s[start..end]
+    }
+    match words[..] {
+        [key, value] => {
+            trimmed(key) == b"containers"
+                && matches!(trimmed(value), b"on" | b"true" | b"yes" | b"1")
+        }
+        _ => false,
+    }
 }
 
 /// Runs `nft -f -` on `rules`; its exit code.

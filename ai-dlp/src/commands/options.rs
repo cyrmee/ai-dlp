@@ -4,25 +4,26 @@
 //! - A value is checked with the wrapper's own pattern first: the usage line on stderr and
 //!   exit 2, before anything is elevated. Then `<ADMIN_EXE> admin set-option KEY VALUE` runs
 //!   through sudo or pkexec, and its exit code is the command's.
-//! - Without a value, `workers`, `engine` and `scan-memory` print the option's last line in
-//!   the options.conf the proxy reads ([`UserPaths`]), and `containers` whether it is on and
-//!   how a container comes to trust the CA. (An empty value is none, as in the wrapper.)
+//! - Without a value, `workers`, `engine` and `scan-memory` print the value in effect, and
+//!   `containers` whether the firewall loads the container rules, and how a container comes
+//!   to trust the CA. (An empty value is none, as in the wrapper.)
 //! - Arguments after the ones a command takes are ignored.
 //!
 //! The functions are named `*_command`: the check that no root helper reads the environment
 //! (tests/dispatch.rs `admin_reads_no_environment`) goes by names, and `engine` or
 //! `containers` alone would match half the program.
 
+use super::config::options_in_effect;
+use crate::admin::firewall_up::containers_on;
 use crate::admin::set_option::{
-    is_blank, is_domain_list, is_engine, is_on_off, is_pii_category, is_workers, memory_size,
-    value_part,
+    is_domain_list, is_engine, is_on_off, is_pii_category, is_workers, memory_size,
 };
 use crate::elevate::{self, Tty};
 use crate::out::Out;
 use crate::paths::UserPaths;
+use proxy::inputs::option_problems;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 /// `args[i]`: `""` when there is none (bash's `${1:-}`), None when it is not UTF-8 (which no
 /// pattern here matches).
@@ -74,7 +75,8 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
         _ => return usage("containers [on|off]"),
     }
     let mut out = Out::stdout();
-    out.line(if containers_on(&paths.options) {
+    let on = std::fs::read(&paths.options).is_ok_and(|text| containers_on(&text));
+    out.line(if on {
         "containers: inspected (HTTPS from Docker/Podman networks goes through the proxy)"
     } else {
         "containers: NOT inspected (turn on with: ai-dlp containers on)"
@@ -93,18 +95,6 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
         .concat(),
     );
     out.exit_code(0)
-}
-
-/// `grep -qE '^\s*containers\s*=\s*on'`.
-fn containers_on(options: &Path) -> bool {
-    std::fs::read(options).is_ok_and(|text| {
-        text.split(|&b| b == b'\n').any(|line| {
-            value_part(line, "containers").is_some_and(|value| {
-                let at = value.iter().position(|&b| !is_blank(b));
-                at.is_some_and(|at| value[at..].starts_with(b"on"))
-            })
-        })
-    })
 }
 
 /// What the wrapper prints under the listing, cut where the CA's path goes.
@@ -132,7 +122,7 @@ services, which also means nothing leaves unscanned.
 pub fn workers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
     match arg(args, 0) {
         Some("") => show(
-            &paths.options,
+            paths,
             "scan-workers",
             "change with: ai-dlp workers auto|N; takes effect at the next request",
         ),
@@ -145,7 +135,7 @@ pub fn workers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
 pub fn engine_command(paths: &UserPaths, args: &[OsString]) -> i32 {
     match arg(args, 0) {
         Some("") => show(
-            &paths.options,
+            paths,
             "scan-engine",
             "Linux has one scan engine; the setting is kept so older options.conf files keep \
              working",
@@ -160,7 +150,7 @@ pub fn engine_command(paths: &UserPaths, args: &[OsString]) -> i32 {
 pub fn scan_memory_command(paths: &UserPaths, args: &[OsString]) -> i32 {
     match arg(args, 0) {
         Some("") => show(
-            &paths.options,
+            paths,
             "scan-memory",
             "change with: ai-dlp scan-memory auto|SIZE, SIZE from 64M to 16G; takes effect at \
              the next request",
@@ -172,21 +162,18 @@ pub fn scan_memory_command(paths: &UserPaths, args: &[OsString]) -> i32 {
     }
 }
 
-/// `KEY = VALUE  (note)`: the value of the last line of `options` that sets `key`, up to a
-/// blank or `#`; `auto` when it is empty or there is none.
-fn show(options: &Path, key: &str, note: &str) -> i32 {
-    let text = std::fs::read(options).unwrap_or_default();
-    let value = text
-        .split(|&b| b == b'\n')
-        .filter_map(|line| value_part(line, key))
-        .next_back()
-        .and_then(|value| {
-            let start = value.iter().position(|&b| !is_blank(b))?;
-            value[start..].split(|&b| is_blank(b) || b == b'#').next()
-        })
-        .filter(|value| !value.is_empty())
-        .unwrap_or(b"auto");
+/// `KEY = VALUE  (note)`: the value of `key` in effect, as the proxy reads the options:
+/// `auto` when it is not set or not valid. A size's unit is shown in upper case.
+fn show(paths: &UserPaths, key: &str, note: &str) -> i32 {
+    let value = options_in_effect(paths)
+        .remove(key)
+        .filter(|value| option_problems(&[(key.to_string(), value.clone())]).is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    let value = match memory_size(&value) {
+        Some(_) => value.to_ascii_uppercase(),
+        None => value,
+    };
     let mut out = Out::stdout();
-    out.line([key.as_bytes(), b" = ", value, b"  (", note.as_bytes(), b")"].concat());
+    out.line(format!("{key} = {value}  ({note})"));
     out.exit_code(0)
 }

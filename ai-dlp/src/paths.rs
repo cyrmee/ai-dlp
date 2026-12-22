@@ -43,6 +43,9 @@ pub struct UserPaths {
     /// `AI_DLP_OPTIONS`, default `<config_dir>/options.conf`: the options the proxy reads
     /// (linux/ai-dlp hard-codes /etc/ai-dlp/options.conf).
     pub options: PathBuf,
+    /// `AI_DLP_POLICY_DIR`, default `<config_dir>/policy`: its options.conf, a team policy's
+    /// options, which win over `options`.
+    pub policy_options: PathBuf,
     /// `AI_DLP_ALLOW`, default `<config_dir>/allow.txt`: the fingerprints of values marked
     /// as not secret.
     pub allow: PathBuf,
@@ -89,6 +92,8 @@ impl UserPaths {
             domains: path("AI_DLP_DOMAINS", config_dir.join("domains.txt")),
             ca: path("AI_DLP_CA", config_dir.join("ca.pem")),
             options: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
+            policy_options: path("AI_DLP_POLICY_DIR", config_dir.join("policy"))
+                .join("options.conf"),
             allow: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             team_conf: config_dir.join("team.conf"),
@@ -185,6 +190,10 @@ mod tests {
         assert_eq!(p.domains, Path::new("/etc/ai-dlp/domains.txt"));
         assert_eq!(p.ca, Path::new("/etc/ai-dlp/ca.pem"));
         assert_eq!(p.options, Path::new("/etc/ai-dlp/options.conf"));
+        assert_eq!(
+            p.policy_options,
+            Path::new("/etc/ai-dlp/policy/options.conf")
+        );
         assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
         assert_eq!(p.gitleaks_config, Path::new("/etc/ai-dlp/gitleaks.toml"));
         assert_eq!(p.team_conf, Path::new("/etc/ai-dlp/team.conf"));
