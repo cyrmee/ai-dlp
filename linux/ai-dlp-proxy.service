@@ -2,13 +2,15 @@
 Description=ai-dlp: secret-redacting proxy for traffic to AI services
 After=network-online.target
 Wants=network-online.target
+# Never give up restarting: with routing on, a proxy that stays down blocks all HTTPS.
+StartLimitIntervalSec=0
 
 [Service]
+# A program that cannot be executed fails the start.
+Type=exec
 User=ai-dlp
 Group=ai-dlp
 Environment=HOME=/var/lib/ai-dlp
-# Unbuffered, so mitmproxy messages (e.g. TLS handshake failures) reach the journal immediately.
-Environment=PYTHONUNBUFFERED=1
 # Keep OCR from taking every CPU core.
 Environment=OMP_THREAD_LIMIT=2
 # Keep the last 50 inspected requests (redacted) for the bar widget's detail view; 0 = off.
@@ -23,12 +25,19 @@ UMask=0022
 # there; it is loaded before the proxy starts and removed after it stops.
 ExecStartPre=+/usr/bin/nft -f /etc/ai-dlp/ai-dlp-guard.nft
 ExecStopPost=+-/usr/bin/nft delete table inet ai_dlp_guard
-ExecStart=/usr/bin/mitmdump --mode transparent --mode transparent@0.0.0.0:18444 \
-    --listen-host 127.0.0.1 --listen-port 18443 \
-    --set confdir=/var/lib/ai-dlp --set upstream_cert=false --set flow_detail=0 --set termlog_verbosity=info \
-    -s /etc/ai-dlp/ai_dlp.py
+# Listens on 127.0.0.1:18443 and 0.0.0.0:18444.
+ExecStart=/usr/bin/ai-dlp proxy --confdir=/var/lib/ai-dlp
 Restart=always
 RestartSec=1
+# The proxy takes up to 5 s to finish open requests. A kill during that looks like a crash.
+TimeoutStopSec=15
+# Running out of memory in gitleaks or tesseract must not stop the proxy. No MemoryMax or
+# MemoryHigh: scan-memory limits the scans, and a limit here would turn load into an outage.
+OOMPolicy=continue
+# 4,096 connections need 20,544 files (proxy/src/limits.rs).
+LimitNOFILE=65536
+# No MemoryDenyWriteExecute: the scan engine compiles its patterns to machine code.
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

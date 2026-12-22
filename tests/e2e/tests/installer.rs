@@ -217,3 +217,207 @@ fn real_0_6_0_reboot() {
     assert_eq!(ai_dlp(Some(INSTALLER), &["test"], "").code, 0);
     assert_eq!(upstream_log(), "", "the service received a request");
 }
+
+/// `ai-dlp admin renew-ca` (the packaged build, as real root) on a machine 0.6.0 installed:
+/// with the real runuser and p11-kit it keeps 0.6.0's CA, replaces it when the domains
+/// change, and leaves exactly one ai-dlp CA trusted; mitmproxy and 0.6.0 take the new one.
+#[test]
+#[ignore = "installer: tests/e2e/container/run-arch.sh"]
+fn renew_ca_with_the_real_trust_store() {
+    container_or_skip!();
+    install_060();
+    root_ok("install -m 755 /e2e/ai-dlp /usr/bin/ai-dlp");
+    let ca = || std::fs::read_to_string(CA_PEM).expect("ca.pem");
+    let state = || root_ok("cat /var/lib/ai-dlp/mitmproxy-* | sha256sum");
+    // The ai-dlp CAs p11-kit trusts, and whether the bundle programs read has ca.pem.
+    let one_trusted = |when: &str| {
+        let list = root_ok("trust list --filter=ca-anchors");
+        let count = list.matches("label: ai-dlp local inspection CA").count();
+        assert_eq!(count, 1, "{when}: trusted ai-dlp CAs");
+        let bundle = std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap();
+        assert!(
+            bundle.contains(ca().trim()),
+            "{when}: ca.pem is not trusted"
+        );
+        assert!(
+            root("ls /etc/ai-dlp/.ca.pem*").code != 0,
+            "{when}: left over"
+        );
+    };
+    let renew = || root_ok("/usr/bin/ai-dlp admin renew-ca");
+    one_trusted("0.6.0");
+
+    let (old, before) = (ca(), state());
+    let said = renew();
+    assert!(said.ends_with("\nca: kept\n"), "{said}");
+    assert_eq!((ca(), state()), (old.clone(), before));
+    one_trusted("kept");
+
+    root_ok("echo added.example.com >> /etc/ai-dlp/domains.txt");
+    let said = renew();
+    assert!(said.ends_with("\nca: new\n"), "{said}");
+    assert_ne!(ca(), old);
+    one_trusted("new");
+    let modes = root_ok(
+        "stat -c '%n %a %U:%G' /etc/ai-dlp/ca.pem /var/lib/ai-dlp /var/lib/ai-dlp/mitmproxy-*",
+    );
+    assert_eq!(
+        modes.lines().collect::<Vec<_>>(),
+        [
+            "/etc/ai-dlp/ca.pem 644 root:root",
+            "/var/lib/ai-dlp 700 ai-dlp:ai-dlp",
+            "/var/lib/ai-dlp/mitmproxy-ca-cert.pem 644 ai-dlp:ai-dlp",
+            "/var/lib/ai-dlp/mitmproxy-ca.pem 600 ai-dlp:ai-dlp",
+        ]
+    );
+
+    // A run that was killed before it removed the old CA: the next one does.
+    std::fs::write("/etc/ai-dlp/.ca.pem.old", &old).unwrap();
+    root_ok("trust anchor --store /etc/ai-dlp/.ca.pem.old");
+    let said = renew();
+    assert!(said.ends_with("\nca: kept\n"), "{said}");
+    one_trusted("after a killed run");
+
+    // Back to 0.6.0: its helper keeps the CA, and mitmproxy signs with it (the client
+    // trusts ca.pem alone).
+    let new = ca();
+    let said = root_ok("/usr/local/lib/ai-dlp/renew-ca");
+    assert!(said.contains("ca: kept"), "{said}");
+    assert_eq!(ca(), new);
+    root_ok("systemctl restart ai-dlp-proxy");
+    let on = ai_dlp(None, &["on"], "");
+    assert_eq!(on.code, 0, "{}{}", on.stdout, on.stderr);
+    wait_ready(READY_TIMEOUT);
+    assert!(echo_redacts(INSTALLER), "mitmproxy does not use the CA");
+}
+
+/// `install.sh --check` and the units it would install (phase 5 Task 3).
+mod check {
+    use super::*;
+
+    /// alice's `cargo`: it "builds" /e2e/ai-dlp, wrapped so that `make-ca --verify` is
+    /// 0.6.0's own check until the program has the command.
+    // Stand-in: when `ai-dlp make-ca` is merged, copy /e2e/ai-dlp itself.
+    const FAKE_CARGO: &str = r#"set -e
+runuser -u alice -- mkdir -p /home/alice/.cargo/bin
+cat > /home/alice/.cargo/bin/cargo <<'CARGO'
+#!/bin/bash
+while (( $# )); do [[ $1 == --target-dir ]] && target=$2; shift; done
+mkdir -p "$target/release"
+cat > "$target/release/ai-dlp" <<'PROGRAM'
+#!/bin/bash
+[[ $1 == make-ca ]] && exec /usr/bin/python3 -I -B /etc/ai-dlp/make_ca.py "${@:2}"
+exec /e2e/ai-dlp "$@"
+PROGRAM
+chmod 755 "$target/release/ai-dlp"
+CARGO
+chmod 755 /home/alice/.cargo/bin/cargo"#;
+
+    /// Every file and folder of the machine but alice's `ai-dlp/target`: type, mode, owner,
+    /// size, times and link target. A change of content changes the ctime. Left out: the
+    /// kernel's file systems, systemd's own state and the journal, which change by themselves.
+    fn everything() -> String {
+        root_ok(
+            "find / \\( -path /proc -o -path /sys -o -path /dev -o -path /run/systemd \
+               -o -path /run/log -o -path /var/log/journal -o -path /src -o -path /src060 -o -path /e2e \
+               -o -path /home/alice/ai-dlp/ai-dlp/target \\) -prune \
+               -o -printf '%p %y %m %U:%G %s %T@ %C@ %l\\n' | sort
+             nft list ruleset; systemctl list-units --all --plain --no-legend 'ai-dlp*'
+             systemctl show -p MainPID ai-dlp-proxy",
+        )
+    }
+
+    fn run_check() -> CmdOut {
+        // Not runuser, which records a login in /var/lib/lastlog.
+        root(
+            "setpriv --reuid alice --regid alice --init-groups env -C /home/alice/ai-dlp \
+               HOME=/home/alice USER=alice ./linux/install.sh --check",
+        )
+    }
+
+    /// Lines only in one of the two.
+    fn difference(before: &str, after: &str) -> Vec<String> {
+        let only = |a: &str, b: &str| {
+            let b: std::collections::HashSet<&str> = b.lines().collect();
+            a.lines()
+                .filter(|l| !b.contains(l))
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        [only(before, after), only(after, before)].concat()
+    }
+
+    /// On a real 0.6.0 with routing on, as alice: it passes, and nothing on the machine is
+    /// different afterwards. With a domain added after the CA was made it says the upgrade
+    /// would stop, and still changes nothing.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn check_changes_nothing() {
+        container_or_skip!();
+        install_060();
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        assert!(echo_redacts(INSTALLER));
+        root_ok(FAKE_CARGO);
+        // The folder the build may write to, made here so that its parent does not change.
+        root_ok("runuser -u alice -- mkdir -p /home/alice/ai-dlp/ai-dlp/target");
+        root_ok("systemctl stop ai-dlp-harvest.timer"); // would write harvested.txt
+
+        let before = everything();
+        assert!(before.contains("/etc/ai-dlp/ca.pem f 644"), "{before}");
+        let out = run_check();
+        let after = everything();
+        println!("{}{}", out.stdout, out.stderr);
+        assert_eq!(out.code, 0);
+        assert_eq!(difference(&before, &after), Vec::<String>::new());
+        for line in [
+            "  PASS  ai-dlp 0.6.0 is installed: it would be switched to the Rust version",
+            "  PASS  the certificate authority fits domains.txt",
+            "  PASS  routing is on",
+            "\nNo FAIL: ",
+        ] {
+            assert!(out.stdout.contains(line), "no {line:?}");
+        }
+
+        root_ok("echo added.example >> /etc/ai-dlp/domains.txt");
+        let before = everything();
+        let out = run_check();
+        let after = everything();
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.stdout.contains("  FAIL  the certificate authority"),
+            "{}",
+            out.stdout
+        );
+        assert_eq!(difference(&before, &after), Vec::<String>::new());
+        assert!(echo_redacts(INSTALLER));
+    }
+
+    /// The three units run the Rust program in place of 0.6.0's: systemd has no complaint
+    /// about them, and the proxy redacts under the unit's limits.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rust_units_run() {
+        container_or_skip!();
+        install_060();
+        root_ok(
+            "install -m755 /e2e/ai-dlp /usr/bin/ai-dlp
+             cd /src/linux && install -m644 ai-dlp-proxy.service ai-dlp-firewall.service \
+               ai-dlp-harvest.service /etc/systemd/system/",
+        );
+        let verify = root_ok(
+            "systemd-analyze verify /etc/systemd/system/ai-dlp-{proxy,firewall,harvest}.service 2>&1",
+        );
+        assert_eq!(verify, "");
+        root_ok("systemctl daemon-reload && systemctl restart ai-dlp-proxy");
+        wait_ready(READY_TIMEOUT);
+        root_ok("systemctl enable --now ai-dlp-firewall");
+        assert!(unit_property(PROXY_UNIT, "ExecStart").contains("path=/usr/bin/ai-dlp "));
+        assert!(echo_redacts(INSTALLER));
+        let status = root_ok("cat /proc/$(systemctl show -P MainPID ai-dlp-proxy)/{status,limits}");
+        assert!(status.contains("CapBnd:\t0000000000000000"), "{status}");
+        let files = status.lines().find(|l| l.starts_with("Max open files"));
+        assert!(files.is_some_and(|l| l.contains(" 65536 ")), "{files:?}");
+        root_ok("systemctl stop ai-dlp-proxy");
+        assert_eq!(unit_property(PROXY_UNIT, "Result"), "success");
+    }
+}

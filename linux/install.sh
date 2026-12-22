@@ -4,13 +4,47 @@
 # you on Debian, Ubuntu, Fedora and the like, with mitmproxy, Python and gitleaks
 # bundled in /opt/ai-dlp.
 # Run as root:  sudo ./linux/install.sh
+# First, without root:  ./linux/install.sh --check
 # Installs and starts the proxy. Routing is turned on separately (`ai-dlp on`); if it
 # is already on, re-running this reloads the rules. Safe to run again, for example
 # after editing /etc/ai-dlp/domains.txt.
 set -euo pipefail
 
-[[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 SRC=$(dirname "$(readlink -f "$0")")
+
+# --check, without root: builds ai-dlp in this checkout, then says whether this machine can
+# take it and what the install would do. It changes nothing outside ai-dlp/target/.
+check_only() {
+  local owner binary
+  source "$SRC/lib/build.sh"
+  source "$SRC/lib/check.sh"
+  # shellcheck disable=SC2034  # build_binary reads it
+  BUILD_FETCH=0
+  owner=$(install_owner)
+  set_builder "$owner" || exit 1
+  binary=$(build_binary "$owner" "$CHECKOUT") || exit 1
+  refuse_harness "$binary" || exit 1
+  echo "Built $binary"
+  echo
+  if run_checks "$binary"; then
+    printf '\nNo FAIL: the install could go ahead. Only ai-dlp/target/ was written.\n'
+  else
+    printf '\nThe install would stop at the FAIL lines above. Only ai-dlp/target/ was written.\n'
+    exit 1
+  fi
+}
+case "$#:${1:-}" in
+  0:) ;;
+  1:--check) check_only; exit 0 ;;
+  *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
+
+# The units in this checkout already run the Rust program, which the code below does not
+# install: it would leave a proxy that cannot start. Phase 5 Task 4 replaces all of it.
+echo "This checkout cannot install yet: only ./linux/install.sh --check works. Nothing was changed." >&2
+exit 1
+
+[[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 CORE=$(readlink -f "$SRC/../core")
 STATE=/var/lib/ai-dlp
 ETC=/etc/ai-dlp
