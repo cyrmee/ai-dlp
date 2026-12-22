@@ -87,6 +87,7 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
     };
     let end = owner.iter().rposition(|&b| b != b'\n').map_or(0, |n| n + 1);
     if end == 0 {
+        nothing_to_do(admin)?;
         return Ok("harvest: no owner recorded (re-run the installer)".to_string());
     }
     let owner = account_name(&owner[..end]).ok_or_else(|| {
@@ -124,6 +125,7 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
         ))
     })?;
     if status.code() == Some(NO_LIST) {
+        nothing_to_do(admin)?;
         let conf = conf.to_string_lossy();
         return Ok(format!("harvest: {conf} not found; nothing to do"));
     }
@@ -176,13 +178,7 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
         folders: if gaps.is_empty() { Some(folders) } else { last },
         gaps: gaps.clone(),
     };
-    let status = status.text();
-    super::write_atomic(&lock, &admin.harvest_status, &status, 0o644, Owner::Root).map_err(
-        |e| {
-            let why = super::error_text(&e, &admin.harvest_status);
-            fail(format!("cannot write the status: {why}"))
-        },
-    )?;
+    write_status(&lock, admin, &status)?;
     for line in scan.stderr.split(|&b| b == b'\n') {
         if is_count_line(line) {
             eprintln!("{}", String::from_utf8_lossy(line));
@@ -200,6 +196,34 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
     }
     let count = chosen.count;
     Ok(format!("harvested list now holds {count} value(s)"))
+}
+
+fn write_status(
+    lock: &super::Lock,
+    admin: &AdminPaths,
+    status: &Status,
+) -> Result<(), (i32, String)> {
+    let path = &admin.harvest_status;
+    super::write_atomic(lock, path, &status.text(), 0o644, Owner::Root).map_err(|e| {
+        let why = super::error_text(&e, path);
+        (1, format!("cannot write the status: {why}"))
+    })
+}
+
+/// No folder is scanned any more: what the last scan missed or left out is no longer news.
+/// The folders' numbers stay, for when they are listed again. Without a status, none is made.
+fn nothing_to_do(admin: &AdminPaths) -> Result<(), (i32, String)> {
+    let old = || super::read_private(&admin.harvest_status, 4 << 10);
+    let told = |status: &Status| status.full || !status.gaps.is_empty();
+    if !old().is_ok_and(|text| told(&Status::parse(&text))) {
+        return Ok(());
+    }
+    let lock = super::lock().map_err(|code| (code, String::new()))?;
+    let status = Status {
+        folders: Status::parse(&old().unwrap_or_default()).folders,
+        ..Status::default()
+    };
+    write_status(&lock, admin, &status)
 }
 
 /// Runs `harvest-values` as `owner`.

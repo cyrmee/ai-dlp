@@ -3,7 +3,8 @@
 //! - `check-policy FILE`: for admins, whether a policy file is valid before it is signed
 //!   (`aidlp_tool.py check-policy`).
 //!
-//! `policy`, `report` and `sync` run as root and come with phase 4's Tasks 10 and 13.
+//! `policy`, `report` and `sync` run as root and come later (phase 4's Tasks 10 and 13): each
+//! says so, exit 2. Another word is the usage, exit 2.
 
 use crate::out::Out;
 use crate::paths::UserPaths;
@@ -18,11 +19,14 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
     match arg(0).to_str() {
         Some("") => team_status(paths),
         Some("check-policy") => check_policy(paths, Path::new(arg(1))),
-        _ => {
-            eprintln!(
-                "ai-dlp: team: only `team` and `team check-policy FILE` are in this build yet"
-            );
+        Some(name @ ("policy" | "report" | "sync")) => {
+            eprintln!("ai-dlp: `ai-dlp team {name}` is not in this build yet; nothing was changed");
             2
+        }
+        _ => {
+            let mut out = Out::stdout();
+            out.write(crate::USAGE);
+            out.exit_code(2)
         }
     }
 }

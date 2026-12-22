@@ -593,24 +593,152 @@ fn drift_every_variable_is_set_by_the_sandbox() {
     }
 }
 
-/// `AIDLP_TEST_ROOT` is compiled into test harness builds only: a packaged build never
-/// reads it, and its name is not in the binary.
+/// The variables only a test harness build reads, all of them
+/// (`only_the_harness_build_has_its_names` finds any that is missing here).
+const HARNESS_VARS: &[&str] = &[
+    "AIDLP_TEST_CLAUDE_TIMEOUT",
+    "AIDLP_TEST_ENV_READS",
+    "AIDLP_TEST_PASSTHROUGH",
+    "AIDLP_TEST_PROC_NET",
+    "AIDLP_TEST_ROOT",
+    "AIDLP_TEST_WORKER_TIMEOUT",
+];
+
+/// The proxy's flags only a test harness build takes, all of them.
+const HARNESS_FLAGS: &[&str] = &[
+    "--connect-listen",
+    "--no-address-lookup",
+    "--trust-upstream-ca",
+];
+
+/// What else only a test harness build does or says: the fault header, what it logs, its
+/// refusal to connect elsewhere, its files under the test root.
+const HARNESS_TEXT: &[&str] = &[
+    "x-ai-dlp-test-fault",
+    "ai-dlp: test harness: ",
+    "CONNECT proxy (test harness) listening at ",
+    "test harness build",
+    "ai-dlp test harness: environment ",
+    "harvest-seconds",
+    "/run/ai-dlp-test-proxy",
+];
+
+/// What the tests use to steer ai-dlp is compiled into test harness builds only: every name
+/// of it is in that binary, and none in a packaged one. The variables and the flags are
+/// taken from the sources and from the harness build's own usage, so a new one fails here
+/// until it is on its list.
 #[test]
-fn test_root_is_only_in_harness_builds() {
+fn only_the_harness_build_has_its_names() {
+    let harness = cfg!(feature = "test-harness");
     let bytes = std::fs::read(env!("CARGO_BIN_EXE_ai-dlp")).expect("the ai-dlp binary");
-    // The test root, the self-test's overrides, the refusal to connect elsewhere than to
-    // this machine, and the report of the environment a helper read.
-    for name in [
-        "AIDLP_TEST_ROOT",
-        "AIDLP_TEST_PASSTHROUGH",
-        "AIDLP_TEST_CLAUDE_TIMEOUT",
-        "a test harness build connects only to this machine",
-        "--no-address-lookup",
-        common::ENV_READS_VAR,
-        common::ENV_READS_PREFIX,
-    ] {
-        let has = bytes.windows(name.len()).any(|w| w == name.as_bytes());
-        assert_eq!(has, cfg!(feature = "test-harness"), "{name}");
+    let has = |name: &str| bytes.windows(name.len()).any(|w| w == name.as_bytes());
+    for name in [HARNESS_VARS, HARNESS_FLAGS, HARNESS_TEXT].concat() {
+        assert_eq!(has(name), harness, "{name}");
+    }
+    // Whatever its name, and wherever it comes from.
+    assert_eq!(has("AIDLP_TEST"), harness);
+
+    let mut vars = Vec::<String>::new();
+    for (_, source) in program_sources() {
+        for (at, _) in source.match_indices("AIDLP_TEST") {
+            let name = source[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_');
+            vars.push(name.collect());
+        }
+    }
+    vars.sort();
+    vars.dedup();
+    assert_eq!(vars, HARNESS_VARS, "HARNESS_VARS is not the sources' list");
+
+    let sandbox = Sandbox::new("dispatch-harness-flags");
+    let usage = sandbox.run(&["proxy", "--help"]).stdout();
+    let mut flags: Vec<&str> = match usage.split_once("test harness build only:") {
+        Some((_, own)) => own
+            .split_whitespace()
+            .filter(|word| word.starts_with("--"))
+            .map(|word| word.split('=').next().unwrap_or_default())
+            .collect(),
+        None => Vec::new(),
+    };
+    flags.sort();
+    flags.dedup();
+    let want = if harness { HARNESS_FLAGS } else { &[] };
+    assert_eq!(
+        flags, want,
+        "HARNESS_FLAGS is not the usage's list:\n{usage}"
+    );
+}
+
+/// Every line of the usage text is a command that is there: none answers with the usage, as
+/// an unknown one does. The three the build does not have yet say so in one line, exit 2.
+#[cfg(feature = "test-harness")]
+#[test]
+fn every_command_of_the_usage_is_there() {
+    let sandbox = Sandbox::new("dispatch-every");
+    sandbox.fake("pkexec", "echo elevated; exit 1");
+    sandbox.fake("systemctl", "exit 1");
+    sandbox.fake("journalctl", "echo ai-dlp harvest");
+    sandbox.write("etc/domains.txt", "anthropic.com\n");
+    let folder = sandbox.path("home").display().to_string();
+    let policy = sandbox.write("policy.json", "{}").display().to_string();
+    let mut seen = 0;
+    for line in aidlp_cli::USAGE.lines() {
+        let Some(line) = line.strip_prefix("  ai-dlp ") else {
+            continue;
+        };
+        // The command as its line gives it, up to the text, with a value for each word.
+        let shown = line.split("  ").next().unwrap_or_default();
+        let shown =
+            shown.trim_end_matches(" apply the policy at URL, signed by KEY (an SSH public key,");
+        let mut args: Vec<&str> = Vec::new();
+        for word in shown.split(' ') {
+            let first = word.split('|').next().unwrap_or_default();
+            args.push(match first {
+                _ if word.starts_with('[') || first == "..." => continue,
+                "DIR" => &folder,
+                "FILE" => &policy,
+                "CATEGORY" => "email",
+                "DOMAIN,..." => "example.org",
+                "URL" => "https://policy.example/p.json",
+                "KEY" => "ssh-ed25519 AAAA",
+                word => word,
+            });
+        }
+        let got = sandbox.run(&args);
+        seen += 1;
+        let (out, err) = (got.stdout(), got.stderr());
+        assert!(
+            !out.contains("redact secrets from everything"),
+            "{args:?} is unknown"
+        );
+        assert!(!(out + &err).is_empty(), "{args:?} says nothing");
+        let absent =
+            args[0] == "team" && ["policy", "report", "sync"].contains(args.get(1).unwrap_or(&""));
+        if absent {
+            assert_eq!(got.code, 2, "{args:?}");
+            assert_eq!(
+                err,
+                format!(
+                    "ai-dlp: `ai-dlp team {}` is not in this build yet; nothing was changed\n",
+                    args[1]
+                )
+            );
+        } else {
+            assert!(!err.contains("not in this build"), "{args:?}: {err}");
+        }
+    }
+    assert_eq!(seen, aidlp_cli::USAGE.matches("\n  ai-dlp ").count());
+    // Another word is the usage, exit 2, as in 0.6.0.
+    let got = sandbox.run(&["team", "bogus"]);
+    assert_eq!((got.code, got.stdout().as_str()), (2, aidlp_cli::USAGE));
+    // The root helpers behind them.
+    for helper in ["team-set", "team-sync"] {
+        let got = sandbox.run(&["admin", helper]);
+        assert_eq!(got.code, 2);
+        let want =
+            format!("ai-dlp: admin {helper} is not in this build yet; nothing was changed\n");
+        assert_eq!(got.stderr(), want);
     }
 }
 

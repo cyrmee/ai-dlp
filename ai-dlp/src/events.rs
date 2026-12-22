@@ -207,12 +207,15 @@ pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
 /// The notes of the test events (`ai-dlp test`, the doctor's live test) since `since_ms`,
 /// each once, as first seen; None when there is no such event to read.
 pub fn test_notes(path: &Path, since_ms: i64) -> Option<Vec<String>> {
-    let tests = read(path, |event| {
-        truthy(get(event, "test")) && in_range(event, since_ms, None)
-    });
-    if tests.is_empty() {
-        return None;
-    }
+    let tests = || {
+        let tests = read(path, |event| {
+            truthy(get(event, "test")) && in_range(event, since_ms, None)
+        });
+        (!tests.is_empty()).then_some(tests)
+    };
+    // `<path>.1` is read first: a log rotated between the two reads has taken the event to
+    // where it was not yet. So once more.
+    let tests = tests().or_else(tests)?;
     let mut all = Vec::new();
     for note in tests.iter().filter_map(|event| notes(event).ok()).flatten() {
         if !all.contains(&note) {

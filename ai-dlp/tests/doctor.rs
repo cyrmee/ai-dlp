@@ -527,6 +527,9 @@ fn files_that_cannot_be_read() {
     sandbox.write("etc/team.conf", "report-url = https://r.example/\n");
     sandbox.write("log/events.jsonl", event(1, "allowed", ""));
     sandbox.write("log/events.jsonl.1", "");
+    // An option turned off, a team and a container engine: each has its lines.
+    sandbox.write("etc/options.conf", "pii-phone = off\ncontainers = off\n");
+    sandbox.fake("docker", "exit 9");
     lacks(&quiet(&sandbox), "cannot read");
     let run = || {
         let got = sandbox.run(&["doctor", "--no-live"]);
@@ -549,6 +552,18 @@ fn files_that_cannot_be_read() {
         assert!(out.contains(&line), "no {line:?} in:\n{out}");
         assert_eq!(out.matches("  WARN  ").count(), 1, "{out}");
         assert_eq!(out.contains("settings are valid"), file.starts_with("log"));
+        // What the file would have said is left out, not told from the defaults.
+        let options = file != "etc/options.conf";
+        for line in [
+            "personal data redacted",
+            "scans run in",
+            "container networks",
+        ] {
+            assert_eq!(out.contains(line), options, "{file}, {line}:\n{out}");
+        }
+        let team = file != "etc/team.conf";
+        assert_eq!(out.contains("r.example"), team, "{file}:\n{out}");
+        lacks(&out, "no team policy");
         mode(&path, 0o644);
     }
     mode(&sandbox.path("log"), 0o000);
@@ -984,6 +999,33 @@ fn live_events() {
         }
         std::fs::remove_file(path).unwrap();
     }
+}
+
+/// The log is rotated between the doctor's reads of its two files (another request filled it):
+/// the event of the live test is still found. The first `.1` is a FIFO, so the read of it
+/// waits here until the log has moved.
+#[test]
+fn a_rotation_during_the_read_hides_no_event() {
+    let sandbox = Sandbox::new("doctor-rotation");
+    let log = sandbox.write("log/events.jsonl", event(0, "redacted", ", \"test\": true"));
+    let rotated = sandbox.path("log/events.jsonl.1");
+    let name = std::ffi::CString::new(rotated.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo reads the NUL-terminated path only.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let since = (now() - Duration::from_secs(3600)).as_millis() as i64;
+    let notes = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| aidlp_cli::events::test_notes(&log, since));
+        // Opened once the reader has it open too.
+        let fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&rotated)
+            .unwrap();
+        std::fs::rename(&log, &rotated).unwrap();
+        std::fs::write(&log, "").unwrap();
+        drop(fifo);
+        reader.join().unwrap()
+    });
+    assert_eq!(notes, Some(Vec::new()));
 }
 
 /// The files the proxy reads, where a variable names another (README, "Differences from
