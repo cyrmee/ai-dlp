@@ -49,13 +49,31 @@ mark() {   # mark NAME TEXT
 say() { printf '%s\n' "$@" 2>/dev/null || true; }
 die() { say "" "$*" >&2; exit 1; }
 
+# Copies LOG from byte FROM on to this script's output, in a process of its own that Ctrl-C
+# does not end. It goes on to LOG_END; when the script is killed, until the recovery is done
+# too, whose outcome the user then sees. A killed script can stay as a zombie while its caller
+# waits for this very output to close, so its state is looked at, not only whether it is there.
+relay() {
+  local copy state self=$BASHPID
+  trap '' INT TERM HUP
+  tail -c "+$1" -f "$LOG" 2>/dev/null | sed -u "/^$LOG_END\$/Q" &
+  copy=$!
+  while kill -0 "$copy" 2>/dev/null; do
+    state=$(sed 's/.*) //; s/ .*//' "/proc/$$/stat" 2>/dev/null)
+    if [[ ${state:-Z} == Z ]] && ! systemctl is-active -q "$RECOVER"; then
+      sleep 0.5
+      break
+    fi
+    sleep 0.2
+  done
+  pkill -KILL -P "$self"   # they ignore the other signals too
+}
 start_log() {   # start_log OWNER: who may read it, besides root
   local from
   touch "$LOG" && chmod 600 "$LOG"
   setfacl -b -m "u:$1:r" "$LOG" 2>/dev/null || true
   from=$(( $(stat -c %s "$LOG") + 1 ))
-  # Its own process, which Ctrl-C does not end: the outcome is still to come.
-  ( trap '' INT TERM HUP; tail -c "+$from" -f --pid=$$ "$LOG" 2>/dev/null | sed -u "/^$LOG_END\$/Q" ) 9>&- &
+  relay "$from" 9>&- &
   RELAY=$!
   exec >> "$LOG" 2>&1 </dev/null
   say "" "---- $(date -Is) $0 ----"
@@ -67,7 +85,7 @@ end_log() {   # lets the copy to the terminal catch up
     kill -0 "$RELAY" 2>/dev/null || break
     sleep 0.1
   done
-  pkill -P "$RELAY" 2>/dev/null
+  return 0
 }
 # On disk, the renames too: after a power loss no unit may name a program that is not there.
 flush() { sync -f /usr/bin /usr/local /etc /var/lib; }

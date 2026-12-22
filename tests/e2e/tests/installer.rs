@@ -1204,7 +1204,7 @@ mod undo {
         root_ok(
             "for f in $(find /etc/ai-dlp /usr/local/bin /usr/local/lib/ai-dlp /usr/lib/ai-dlp \
                  /usr/bin/ai-dlp /usr/bin/.ai-dlp* /etc/sysusers.d /etc/systemd/system 2>/dev/null \
-                 | grep -vE '/(domains.txt|allow.txt|options.conf|ca.pem|owner|secrets.txt|harvested.txt|harvest-status|e2e-.*)$' \
+                 | grep -vE '/(domains.txt|allow.txt|options.conf|ca.pem|owner|secrets.txt|harvested.txt|harvest-status|__pycache__(/.*)?|e2e-.*)$' \
                  | sort); do
                echo \"$f $(stat -c '%F %a %U:%G' $f) $(readlink $f) $([ -f $f ] && sha256sum < $f)\"
              done
@@ -1856,8 +1856,15 @@ mod undo {
         assert_eq!(kept(), data);
         assert_one_ca();
         assert_routed_and_redacting();
-        // The same with a kill, right after the renewal.
-        assert_eq!(killed(INSTALL, "switch", "").code, -1);
+        // The same with a kill, right after the renewal. Whoever still reads the output sees
+        // how it ended.
+        let out = killed(INSTALL, "switch", "");
+        assert_eq!(out.code, -1);
+        assert!(
+            out.stdout.contains("The version from before is back"),
+            "{}",
+            out.stdout
+        );
         wait_recovered();
         assert_eq!(kept(), data);
         assert_one_ca();
@@ -1892,7 +1899,7 @@ mod undo {
         upgradable();
         std::fs::write(
             "/root/trace.sh",
-            "exec 19>/run/trace; BASH_XTRACEFD=19; PS4='+ '; set -x\n",
+            "unset BASH_ENV; exec 19>/run/trace; BASH_XTRACEFD=19; PS4='+ '; set -x\n",
         )
         .unwrap();
         let traced = |script: &str, order: &[&str]| {
