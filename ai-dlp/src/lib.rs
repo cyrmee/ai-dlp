@@ -114,6 +114,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             commands::config::pii(&paths::UserPaths::from_process_env().options)
         }
         Some("pii") => commands::config::pii_set(&rest),
+        Some("doctor") => commands::doctor::run(&paths::UserPaths::from_process_env(), &rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),

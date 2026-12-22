@@ -24,6 +24,7 @@ use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::domains::Lists;
 use proxy::inputs::{option_problems, parse_options_ordered, pii_settings};
 use proxy::pytext::{first_word, py_splitlines_str, py_strip};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A check's verdict, as 0.6.0's tool prints it.
@@ -296,11 +297,9 @@ fn pii_what(category: &str) -> &'static str {
     }
 }
 
-/// `ai-dlp pii` (no arguments): the categories of `options` (`UserPaths::options` alone, as
-/// 0.6.0's `Options(path)` without the team policy), each `  {category:<13} {on |off}
-/// {what}`, then the email domains never redacted. Its option problems go to stderr, as
-/// 0.6.0's `Options.get` logs them (`ai-dlp: <path>: <problem>`).
-pub fn pii(options: &Path) -> i32 {
+/// 0.6.0's `Options(path)` as its first `get` reads it: the file's options (none when it
+/// cannot be read), its problems named on stderr (`ai-dlp: <path>: <problem>`).
+pub fn read_options(options: &Path) -> HashMap<String, String> {
     let values = std::fs::read(options)
         .map(|raw| parse_options_ordered(&String::from_utf8_lossy(&raw)))
         .unwrap_or_default();
@@ -308,7 +307,14 @@ pub fn pii(options: &Path) -> i32 {
     for problem in option_problems(&values) {
         eprintln!("ai-dlp: {shown}: {problem}");
     }
-    let (enabled, allow) = pii_settings(&values.into_iter().collect());
+    values.into_iter().collect()
+}
+
+/// `ai-dlp pii` (no arguments): the categories of `options` (`UserPaths::options` alone, as
+/// 0.6.0's `Options(path)` without the team policy), each `  {category:<13} {on |off}
+/// {what}`, then the email domains never redacted.
+pub fn pii(options: &Path) -> i32 {
+    let (enabled, allow) = pii_settings(&read_options(options));
     let mut out = Out::stdout();
     for (category, (rule, default)) in PII_CATEGORIES {
         let state = if enabled.iter().any(|r| r == rule) {
