@@ -608,3 +608,28 @@ fn check_config_and_pii_honour_the_proxys_variables() {
         got.stdout()
     );
 }
+
+/// gitleaks.toml nested as deep as the parser's own caps let it, in keys and inline tables
+/// together: a FAIL line. (It ended the process: a stack overflow aborts.)
+#[test]
+fn deep_gitleaks_toml_is_a_problem_not_a_crash() {
+    let sandbox = Sandbox::new("config-deep");
+    clean_config(&sandbox);
+    let key = format!("{{{} = ", ["a"; 79].join("."));
+    let path = sandbox.write(
+        "etc/gitleaks.toml",
+        format!("x = {}1{}\n", key.repeat(79), "}".repeat(79)),
+    );
+    let got = sandbox.run(&["check-config"]);
+    assert_eq!(
+        got.stdout(),
+        format!(
+            "  FAIL  {}: not valid TOML (nested deeper than 100 levels): gitleaks fails and only \
+             ai-dlp's built-in rules run\n",
+            path.display()
+        ),
+        "{}",
+        got.stderr()
+    );
+    assert_eq!((got.code, got.stderr().as_str()), (1, ""));
+}

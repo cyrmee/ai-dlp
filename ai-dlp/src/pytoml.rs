@@ -14,15 +14,132 @@ pub fn read_text(raw: &[u8]) -> Result<String, String> {
     }
 }
 
+/// The deepest value [`loads`] returns: tables and arrays inside each other, the document
+/// counted. What goes through one afterwards (comparing, showing, dropping it) recurses at
+/// most this far.
+pub const MAX_DEPTH: usize = 100;
+
+/// The deepest value the parser can build. Its caps (toml_edit 0.22, `RecursionCheck`,
+/// `LIMIT` 80) are one by one: at most 79 parts in a key or a table header, and 79 arrays and
+/// inline tables inside each other. So: the document (1); a header's parts, each at most an
+/// array and its table (2 x 79); the tables of the key's parts but the last, which names the
+/// value (78); then 79 inline tables, each with those of its own key (79 x 79).
+const PARSER_DEPTH: usize = 1 + 2 * 79 + 78 + 79 * 79;
+
+/// The stack of the thread that parses: 40 KiB for each of [`PARSER_DEPTH`] levels (252 MiB).
+/// The deepest document took about 8 KiB a level in a debug build and 3 KiB in a release one
+/// (`the_deepest_document` below runs it in a quarter of this). Only the pages used are ever
+/// allocated.
+const STACK: usize = PARSER_DEPTH * (40 << 10);
+
 /// `tomllib.loads(text)`: `\r\n` is a line end and a lone `\r` is not; a byte order mark is a
 /// character, which tomllib refuses. Err is the parser's message on one line, with where.
+///
+/// Refused although tomllib takes them: an integer beyond 64 bits, a float that overflows, a
+/// value deeper than [`MAX_DEPTH`] (or than the parser's own caps), and a key the parser
+/// marks its own dates with.
+///
+/// The parser, the conversion and the drop of what they build all recurse, and a stack
+/// overflow ends the process. They run on a thread of their own, whose stack holds the
+/// deepest value the parser can build; a deeper one than [`MAX_DEPTH`] is dropped there, so
+/// the caller's stack never sees it.
 pub fn loads(text: &str) -> Result<toml::Table, String> {
     let text = text.replace("\r\n", "\n");
     if text.starts_with('\u{feff}') {
         return Err("Invalid statement (at line 1, column 1)".to_string());
     }
-    text.parse::<toml::Table>()
-        .map_err(|e| toml_error(&text, &e))
+    // tomllib takes a `\r` nowhere; the parser would take one the replacement put before a
+    // `\n` (`\r\r\n`) as a line end.
+    if let Some(at) = text.find('\r') {
+        let line = text[..at].matches('\n').count() + 1;
+        return Err(format!("Found invalid character '\\r' (at line {line})"));
+    }
+    if names_private_key(&text) {
+        return Err(format!("the key {PRIVATE_KEY} is reserved"));
+    }
+    on_big_stack(|| {
+        let doc = text
+            .parse::<toml::Table>()
+            .map_err(|e| toml_error(&text, &e))?;
+        check_values(&doc)?;
+        Ok(doc)
+    })
+}
+
+/// Runs `parse` on a thread with [`STACK`]. A thread that cannot be made, or a panic there,
+/// is an error: the text counts as refused.
+fn on_big_stack<T: Send>(parse: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("toml".to_string())
+            .stack_size(STACK)
+            .spawn_scoped(scope, parse)
+            .map_err(|e| format!("no thread to parse it: {e}"))?
+            .join()
+            .unwrap_or_else(|_| Err("the parser failed".to_string()))
+    })
+}
+
+/// Refuses what the parser takes and tomllib does not, at any depth: a date in year 0 and a
+/// time with second 60 (the rest of the two grammars agree); and a value deeper than
+/// [`MAX_DEPTH`]. Goes through the values with a list, not by recursion.
+fn check_values(doc: &toml::Table) -> Result<(), String> {
+    let mut todo: Vec<(&toml::Value, usize)> = doc.values().map(|v| (v, 2)).collect();
+    while let Some((value, depth)) = todo.pop() {
+        match value {
+            toml::Value::Array(_) | toml::Value::Table(_) if depth > MAX_DEPTH => {
+                return Err(format!("nested deeper than {MAX_DEPTH} levels"));
+            }
+            toml::Value::Array(items) => todo.extend(items.iter().map(|v| (v, depth + 1))),
+            toml::Value::Table(items) => todo.extend(items.values().map(|v| (v, depth + 1))),
+            toml::Value::Datetime(d)
+                if d.date.is_some_and(|d| d.year == 0) || d.time.is_some_and(|t| t.second > 59) =>
+            {
+                return Err(format!("Invalid date or datetime {d}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The key of the table the toml crate passes a date as: a table in the text with this key
+/// would be read as a date.
+const PRIVATE_KEY: &str = "$__toml_private_datetime";
+
+/// Whether `text` holds [`PRIVATE_KEY`], plain or with characters as `\uXXXX` or `\UXXXXXXXX`
+/// escapes. Every such escape is read, whatever is around it: text that only looks like one
+/// (in a literal string) is refused too, and no key is missed.
+fn names_private_key(text: &str) -> bool {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let digits = match rest.as_bytes().get(1) {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            _ => 0,
+        };
+        let escaped = rest
+            .get(2..2 + digits)
+            .filter(|_| digits > 0)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        let len = match escaped {
+            Some(c) => {
+                plain.push(c);
+                2 + digits
+            }
+            None => {
+                plain.push('\\');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    plain.push_str(rest);
+    plain.contains(PRIVATE_KEY)
 }
 
 /// `doc.get("rules", [])` taken as a list of rules (dicts), or the error Python raises
@@ -359,6 +476,108 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document [`PARSER_DEPTH`] levels deep.
+    fn deepest() -> String {
+        let path = |k: &str, n: usize| vec![k; n].join(".");
+        let headers: String = (1..=79)
+            .map(|n| format!("[[{}]]\n", path("a", n)))
+            .collect();
+        let open = format!("{{{} = ", path("c", 79));
+        format!(
+            "{headers}{} = {}1{}\n",
+            path("b", 79),
+            open.repeat(79),
+            "}".repeat(79)
+        )
+    }
+
+    /// How deep `value` goes, itself counted.
+    fn depth(value: &toml::Value) -> usize {
+        let (mut most, mut todo) = (0, vec![(value, 1)]);
+        while let Some((v, n)) = todo.pop() {
+            match v {
+                toml::Value::Array(a) => todo.extend(a.iter().map(|v| (v, n + 1))),
+                toml::Value::Table(t) => todo.extend(t.values().map(|v| (v, n + 1))),
+                _ => continue,
+            }
+            most = most.max(n);
+        }
+        most
+    }
+
+    /// The bound [`STACK`] rests on: the parser builds [`PARSER_DEPTH`] levels, refuses one
+    /// more of each kind, and a quarter of the stack is enough to parse, convert and drop
+    /// them. A new version of the crate that changes any of these fails here.
+    #[test]
+    fn the_deepest_document() {
+        let text = deepest();
+        let got = std::thread::Builder::new()
+            .stack_size(STACK / 4)
+            .spawn(move || {
+                let doc = text.parse::<toml::Table>().expect("within every cap");
+                depth(&toml::Value::Table(doc))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(got, PARSER_DEPTH);
+        // Each cap by itself: 79 is taken, 80 is not.
+        let key = |n: usize| vec!["a"; n].join(".");
+        let forms: [&dyn Fn(usize) -> String; 6] = [
+            &|n| format!("{} = 1", key(n)),
+            &|n| format!("[{}]", key(n)),
+            &|n| format!("[[{}]]", key(n)),
+            &|n| format!("x = {{{} = 1}}", key(n)),
+            &|n| format!("x = {}{}", "[".repeat(n), "]".repeat(n)),
+            &|n| format!("x = {}1{}", "{a = ".repeat(n), "}".repeat(n)),
+        ];
+        for form in forms {
+            assert!(loads(&form(79)).is_ok(), "{}", form(79));
+            assert!(loads(&form(80)).is_err(), "{}", form(80));
+        }
+        // Arrays and inline tables share one count.
+        let mixed = |n: usize| format!("x = {}{}", "[{a = [".repeat(n), "]}]".repeat(n));
+        assert!(loads(&mixed(26)).is_ok() && loads(&mixed(27)).is_err());
+    }
+
+    /// [`MAX_DEPTH`] itself is taken, one more is not.
+    #[test]
+    fn depth_limit() {
+        let nested = |n: usize| {
+            let keys = vec!["k"; n - 60].join(".");
+            format!("{keys} = {}{}", "[".repeat(60), "]".repeat(60))
+        };
+        let doc = loads(&nested(MAX_DEPTH)).unwrap();
+        assert_eq!(depth(&toml::Value::Table(doc)), MAX_DEPTH);
+        assert_eq!(
+            loads(&nested(MAX_DEPTH + 1)),
+            Err("nested deeper than 100 levels".to_string())
+        );
+    }
+
+    #[test]
+    fn private_key_however_written() {
+        for bad in [
+            "$__toml_private_datetime",
+            "\\u0024__toml_private_datetime",
+            "\\\\u0024__toml_private_date\\U00000074ime",
+        ] {
+            assert!(names_private_key(bad), "{bad}");
+        }
+        for fine in [
+            "",
+            "\\",
+            "\\u",
+            "\\u00",
+            "\\u00é9",
+            "\\Uffffffff",
+            "$__toml_private",
+            "\\\\d+\\.x",
+        ] {
+            assert!(!names_private_key(fine), "{fine}");
+        }
+    }
 
     #[test]
     fn float_repr_like_python() {
