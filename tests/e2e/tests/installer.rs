@@ -238,6 +238,79 @@ fn real_0_6_0_reboot() {
     assert_eq!(upstream_log(), "", "the service received a request");
 }
 
+/// `ai-dlp admin renew-ca` (the packaged build, as real root) on a machine 0.6.0 installed:
+/// with the real runuser and p11-kit it keeps 0.6.0's CA, replaces it when the domains
+/// change, and leaves exactly one ai-dlp CA trusted; mitmproxy and 0.6.0 take the new one.
+#[test]
+#[ignore = "installer: tests/e2e/container/run-arch.sh"]
+fn renew_ca_with_the_real_trust_store() {
+    container_or_skip!();
+    install_060();
+    root_ok("install -m 755 /e2e/ai-dlp /usr/bin/ai-dlp");
+    let ca = || std::fs::read_to_string(CA_PEM).expect("ca.pem");
+    let state = || root_ok("cat /var/lib/ai-dlp/mitmproxy-* | sha256sum");
+    // The ai-dlp CAs p11-kit trusts, and whether the bundle programs read has ca.pem.
+    let one_trusted = |when: &str| {
+        let list = root_ok("trust list --filter=ca-anchors");
+        let count = list.matches("label: ai-dlp local inspection CA").count();
+        assert_eq!(count, 1, "{when}: trusted ai-dlp CAs");
+        let bundle = std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap();
+        assert!(
+            bundle.contains(ca().trim()),
+            "{when}: ca.pem is not trusted"
+        );
+        assert!(
+            root("ls /etc/ai-dlp/.ca.pem*").code != 0,
+            "{when}: left over"
+        );
+    };
+    let renew = || root_ok("/usr/bin/ai-dlp admin renew-ca");
+    one_trusted("0.6.0");
+
+    let (old, before) = (ca(), state());
+    let said = renew();
+    assert!(said.ends_with("\nca: kept\n"), "{said}");
+    assert_eq!((ca(), state()), (old.clone(), before));
+    one_trusted("kept");
+
+    root_ok("echo added.example.com >> /etc/ai-dlp/domains.txt");
+    let said = renew();
+    assert!(said.ends_with("\nca: new\n"), "{said}");
+    assert_ne!(ca(), old);
+    one_trusted("new");
+    let modes = root_ok(
+        "stat -c '%n %a %U:%G' /etc/ai-dlp/ca.pem /var/lib/ai-dlp /var/lib/ai-dlp/mitmproxy-*",
+    );
+    assert_eq!(
+        modes.lines().collect::<Vec<_>>(),
+        [
+            "/etc/ai-dlp/ca.pem 644 root:root",
+            "/var/lib/ai-dlp 700 ai-dlp:ai-dlp",
+            "/var/lib/ai-dlp/mitmproxy-ca-cert.pem 644 ai-dlp:ai-dlp",
+            "/var/lib/ai-dlp/mitmproxy-ca.pem 600 ai-dlp:ai-dlp",
+        ]
+    );
+
+    // A run that was killed before it removed the old CA: the next one does.
+    std::fs::write("/etc/ai-dlp/.ca.pem.old", &old).unwrap();
+    root_ok("trust anchor --store /etc/ai-dlp/.ca.pem.old");
+    let said = renew();
+    assert!(said.ends_with("\nca: kept\n"), "{said}");
+    one_trusted("after a killed run");
+
+    // Back to 0.6.0: its helper keeps the CA, and mitmproxy signs with it (the client
+    // trusts ca.pem alone).
+    let new = ca();
+    let said = root_ok("/usr/local/lib/ai-dlp/renew-ca");
+    assert!(said.contains("ca: kept"), "{said}");
+    assert_eq!(ca(), new);
+    root_ok("systemctl restart ai-dlp-proxy");
+    let on = ai_dlp(None, &["on"], "");
+    assert_eq!(on.code, 0, "{}{}", on.stdout, on.stderr);
+    wait_ready(READY_TIMEOUT);
+    assert!(echo_redacts(INSTALLER), "mitmproxy does not use the CA");
+}
+
 /// `install.sh --check` and the units it would install (phase 5 Task 3).
 mod check {
     use super::*;

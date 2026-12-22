@@ -95,10 +95,10 @@ ai-dlp team policy https://intranet.example/ai-dlp/policy.json ~/.ssh/admin_ed25
 
 ### The certificate authority
 
-To read HTTPS, the proxy signs certificates with a local CA that your system trusts. That CA is **name-constrained**: it can only vouch for the domains in `domains.txt`. Even if its private key were stolen, it could not be used to impersonate your bank or any other site.
+To read HTTPS, the proxy signs certificates with a local CA that your system trusts. That CA is **name-constrained**: the only site names it can vouch for are the domains in `domains.txt` and their subdomains. Even if its private key were stolen, it could not be used to impersonate your bank or any other site by name. It could be used to impersonate a server you reach by its bare IP address (`https://203.0.113.7`), because the constraint does not cover addresses.
 - The key is readable only by the proxy (Linux) or root/SYSTEM (macOS/Windows).
 - The installer issues a new CA whenever the domain list changes.
-- The CA deliberately has no IP-address constraint: some clients, Claude Code among them, cannot check one and reject every certificate from a CA that has it.
+- The CA deliberately has no IP-address constraint, although one would close that gap: some clients, Claude Code among them, cannot check one and reject every certificate from a CA that has it.
 
 A listed domain is only intercepted once the CA covers it, so editing the list never breaks a site; `ai-dlp domains` shows which are covered.
 
