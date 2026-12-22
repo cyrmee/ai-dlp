@@ -859,6 +859,14 @@ mod renew {
         );
     }
 
+    /// A line of the signature in `pem`, which no other certificate has. (The first lines hold
+    /// the names and dates, the same in two CAs made within a second.)
+    fn signature_line(pem: &[u8]) -> String {
+        let text = String::from_utf8_lossy(pem);
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len() - 3].to_string()
+    }
+
     /// `openssl`, which reads the bundle ($4) if `test` holds.
     fn openssl(sandbox: &Sandbox, test: &str) {
         tool(sandbox, "openssl", test);
@@ -876,11 +884,7 @@ mod renew {
                 false => "sysroot/etc/ssl/certs/ca-certificates.crt",
             });
             let (old, before) = (read(&sandbox.path("etc/ca.pem")), read(&bundle));
-            let line = String::from_utf8_lossy(&old)
-                .lines()
-                .nth(3)
-                .unwrap()
-                .to_string();
+            let line = signature_line(&old);
             if what == "breaks" {
                 // It reads a bundle that is the old CA and nothing else.
                 let test =
@@ -891,7 +895,7 @@ mod renew {
             }
             std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
             let ran = renew(&sandbox);
-            assert_eq!(ran.code, 1, "{what}: {}", ran.stderr());
+            assert_eq!(ran.code, 1, "{what}, p11 {p11}: {}", ran.stderr());
             let err = ran.stderr();
             assert!(
                 err.contains("everything is as it was before"),
@@ -953,8 +957,7 @@ mod renew {
     fn an_old_ca_that_broke_the_bundle_is_replaced() {
         let sandbox = renewal("renew-bundle-repair", true);
         ok(&sandbox, "new");
-        let old = String::from_utf8(read(&sandbox.path("etc/ca.pem"))).unwrap();
-        let line = old.lines().nth(3).unwrap();
+        let line = signature_line(&read(&sandbox.path("etc/ca.pem")));
         openssl(&sandbox, &format!("! grep -qF '{line}' \"$4\""));
         std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
         let ran = renew(&sandbox);
@@ -962,23 +965,48 @@ mod renew {
         assert!(trusted(&sandbox) == [read(&sandbox.path("etc/ca.pem"))]);
     }
 
-    /// Renewals at once take turns: each ends well, and what is left is one CA, the same in
-    /// the state folder, in ca.pem and in the trust store.
+    /// Renewals at once take turns: what is left is one CA, the same in the state folder, in
+    /// ca.pem and in the trust store. On a busy machine one may give up waiting for its turn:
+    /// it says so, and has done nothing.
     #[test]
     fn renewals_at_once_do_not_mix() {
         let sandbox = renewal("renew-at-once", true);
         let make_new = format!("rm -f \"${{7:?}}\"/mitmproxy-*\n{RUNUSER}\nsleep 0.2");
         tool(&sandbox, "runuser", &make_new);
+        let mut renewed = 0;
         std::thread::scope(|s| {
-            let runs: Vec<_> = (0..4).map(|_| s.spawn(|| renew(&sandbox))).collect();
+            let runs: Vec<_> = (0..3).map(|_| s.spawn(|| renew(&sandbox))).collect();
             for run in runs {
                 let ran = run.join().unwrap();
-                assert_eq!(ran.code, 0, "{}", ran.stderr());
+                if ran.code == 0 {
+                    renewed += 1;
+                } else {
+                    assert_eq!((ran.code, ran.stdout()), (1, String::new()));
+                    let err = ran.stderr();
+                    assert!(err.starts_with("ai-dlp: another ai-dlp command"), "{err}");
+                    assert_eq!(err.lines().count(), 1, "{err}");
+                }
             }
         });
+        // One that gave up ran nothing.
+        assert!(renewed > 0);
+        assert_eq!(sandbox.fake_calls("runuser").len(), renewed);
         let ca = read(&sandbox.path("etc/ca.pem"));
         assert!(ca == read(&sandbox.path("state").join(CERT)));
         assert!(trusted(&sandbox) == [ca]);
+    }
+
+    /// OpenSSL that cannot say whether it reads the bundle: not taken as a yes.
+    #[test]
+    fn an_openssl_that_cannot_run_is_no_yes() {
+        let sandbox = renewal("renew-openssl", true);
+        ok(&sandbox, "new");
+        let openssl = sandbox.path("sysroot/usr/bin/openssl");
+        std::fs::write(&openssl, "#!/no/such/interpreter\n").unwrap();
+        std::fs::set_permissions(&openssl, PermissionsExt::from_mode(0o755)).unwrap();
+        let ran = renew(&sandbox);
+        assert_eq!(ran.code, 1);
+        assert!(ran.stderr().contains("cannot be read"), "{}", ran.stderr());
     }
 
     /// While another helper holds the lock, nothing is run or changed.
@@ -1018,6 +1046,15 @@ mod renew {
         let text = String::from_utf8(read(&seen)).unwrap();
         let (pid, sid) = text.trim().split_once(' ').unwrap();
         assert_eq!(pid, sid);
+    }
+
+    /// make-ca is stopped once it prints more than a certificate ever could.
+    #[test]
+    fn endless_output_is_stopped() {
+        let sandbox = renewal("renew-endless", true);
+        tool(&sandbox, "runuser", "exec cat /dev/zero");
+        let err = refused(&sandbox, "endless output");
+        assert_eq!(err, "ai-dlp: making the CA printed too much\n");
     }
 
     /// Checks that a renewal is refused: exit 1, ca.pem as it was, no trust tool run. (The

@@ -45,6 +45,9 @@ use std::time::Duration;
 /// other helpers wait for the lock meanwhile, so the proxy's user must not hold it longer.
 const MAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long OpenSSL may take to read the bundle (a tenth of a second, as a rule).
+const OPENSSL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// PATH for the programs run here: update-ca-trust and update-ca-certificates are scripts,
 /// and must not find the caller's programs.
 const SAFE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -193,7 +196,8 @@ impl Bundle {
 }
 
 /// Whether `openssl` reads every certificate in `bundle`. Its own reader is asked because no
-/// other is as strict. True when there is no openssl, or it gives no answer.
+/// other is as strict. True when there is no openssl; false when it cannot be run or gives
+/// no answer, since the bundle is then not known to be good.
 fn openssl_reads(bundle: &Path) -> bool {
     let Some(openssl) = system_tool("openssl") else {
         return true;
@@ -204,10 +208,8 @@ fn openssl_reads(bundle: &Path) -> bool {
     cmd.args(["crl2pkcs7", "-nocrl", "-certfile"])
         .arg(bundle)
         .args(["-out", "/dev/null"]);
-    match crate::run::capture(&mut cmd, None, super::ANSWER_TIMEOUT) {
-        Ok(ran) => ran.status.is_none_or(|status| status.success()),
-        Err(_) => true,
-    }
+    crate::run::capture(&mut cmd, None, OPENSSL_TIMEOUT)
+        .is_ok_and(|ran| ran.status.is_some_and(|status| status.success()))
 }
 
 /// Takes the CA in ca.pem out of the trust store again, and puts back `ca_pem` and
