@@ -361,9 +361,10 @@ fn deep_toml_is_refused_not_fatal() {
             assert_eq!(ran.stderr(), "", "{shown}");
         }
     }
-    // The base rules are read the same way.
+    // The base rules are read the same way (for a policy with a rule of its own).
     sandbox.write("etc/gitleaks.toml", &deepest);
-    let file = sandbox.write("p.json", doc(""));
+    let rule = "[[rules]]\nid = \"own\"\nregex = 'x'\n";
+    let file = sandbox.write("p.json", rules(rule));
     let ran = sandbox.run(&["team", "check-policy", file.to_str().unwrap()]);
     assert_eq!(ran.code, 1, "{}", ran.stderr());
     assert!(ran.stdout().contains(refused), "{}", ran.stdout());
@@ -394,7 +395,7 @@ fn stricter_than_0_6_0() {
 }
 
 /// The base rules' ids fail closed: a gitleaks.toml that is there and cannot be used refuses
-/// every policy (0.6.0 takes it as having no ids, so a policy could reuse one). A missing
+/// every policy with rules of its own (0.6.0 takes it as having no ids, so a policy could reuse one). A missing
 /// one is no ids, as in 0.6.0.
 #[test]
 fn unusable_base_rules_refuse_the_policy() {
@@ -445,10 +446,10 @@ fn unusable_base_rules_refuse_the_policy() {
         ran.stdout(),
         format!("{start}[Errno 21] Is a directory: '{shown}'\n")
     );
-    // A policy without rules is refused too.
+    // A policy without rules needs no ids: it is accepted, as in 0.6.0.
     let plain = sandbox.write("plain.json", doc(""));
     let ran = sandbox.run(&["team", "check-policy", plain.to_str().unwrap()]);
-    assert_eq!((ran.code, ran.stdout().lines().count()), (1, 1));
+    assert_eq!(ran.code, 0, "{}", ran.stdout());
 }
 
 /// A policy at the sync's 1 MiB limit is checked in a moment, whatever fills it: the bound

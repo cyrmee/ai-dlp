@@ -100,8 +100,9 @@ pub fn parse(raw: &[u8]) -> Result<Node, String> {
 
 /// The policy in `doc` (from [`parse`]) and its problems, in 0.6.0's order and words.
 /// `base_ids`: the ids of ai-dlp's own rules ([`base_rule_ids`]), which a policy's rules may
-/// not use; when they are not known, that is a problem too, whatever the policy
-/// holds. "Expired" is by today's local date.
+/// not use; when they are not known, a policy with rules of its own has a problem. One
+/// without needs no ids, so a broken gitleaks.toml never blocks a policy that, say, only
+/// turns an option off. "Expired" is by today's local date.
 pub fn validate(doc: Option<&Node>, base_ids: &BaseIds) -> (Policy, Vec<String>) {
     let mut problems = Vec::new();
     let mut policy = Policy::default();
@@ -165,7 +166,9 @@ pub fn validate(doc: Option<&Node>, base_ids: &BaseIds) -> (Policy, Vec<String>)
             shown(py::chars(&why, 120))
         ));
     }
-    if let Err(why) = base_ids {
+    if !policy.rules.is_empty()
+        && let Err(why) = base_ids
+    {
         problems.push(format!("rules: {why}"));
     }
     (policy, problems)
@@ -316,7 +319,7 @@ pub type BaseIds = Result<Vec<toml::Value>, String>;
 /// The ids of ai-dlp's own rules, from `read`, the caller's read of gitleaks.toml at `path`.
 /// None when there is no such file, as in 0.6.0. Err when it is there and cannot be read, or
 /// is not a rules file: a policy's rule could then take the id of one of ai-dlp's unseen, so
-/// no policy is accepted (0.6.0 takes such a file as having no ids). A rule without an id
+/// no policy with rules is accepted (0.6.0 takes such a file as having no ids). A rule without an id
 /// counts for nothing: no policy rule can equal it.
 pub fn base_rule_ids(read: io::Result<Vec<u8>>, path: &Path) -> BaseIds {
     let missing = |e: &io::Error| {
