@@ -14,7 +14,7 @@
 use super::config::options_in_effect;
 use super::doctor::{BUNDLES, in_bundles};
 use crate::admin::firewall_down::{COMES_BACK, OFF, STILL_ON};
-use crate::admin::turn_on::{BLOCKED, NOT_ON, ON, STAYS_ON};
+use crate::admin::turn_on::{BLOCKED, NOT_ON, ON, STAYS_ON, TAKEN, UNCHANGED};
 use crate::elevate::{self, Tty};
 use crate::net::{Client, Environment, Roots};
 use crate::out::Out;
@@ -128,8 +128,12 @@ pub fn off_command(paths: &UserPaths) -> i32 {
         STILL_ON => out.line(STILL_ON_LINE),
         _ => out.line(unchecked_line()),
     }
+    let what = match code {
+        STILL_ON => "routing was not turned off",
+        _ => "`off` did not finish",
+    };
     eprintln!(
-        "ai-dlp: routing was not turned off; to do it by hand: sudo systemctl disable --now \
+        "ai-dlp: {what}; to do it by hand: sudo systemctl disable --now \
          {ROUTING}; sudo nft delete table inet ai_dlp"
     );
     out.exit_code(code)
@@ -155,12 +159,16 @@ pub fn on_command(paths: &UserPaths) -> i32 {
             "Routing is on, as it was before, and the proxy answers; but not everything asked \
              for was done (see above)."
         }
+        TAKEN => {
+            "\nANOTHER PROGRAM HAS THE PROXY'S PORT: routing is on, as it was before, so HTTPS from\n\
+             your apps goes to that program, not to ai-dlp (see above). Stop it, then run ai-dlp on\n\
+             again; or turn routing off (AI traffic goes out unscanned): ai-dlp off"
+        }
+        UNCHANGED => "The routing was not changed (see above): try again in a moment.",
         COMES_BACK => COMES_BACK_LINE,
         STILL_ON => STILL_ON_LINE,
         _ => {
-            eprintln!(
-                "ai-dlp: routing was not turned on; try again, or as root: ai-dlp admin turn-on"
-            );
+            eprintln!("ai-dlp: `on` did not finish; try again, or as root: ai-dlp admin turn-on");
             out.line(unchecked_line());
             return out.exit_code(code);
         }
