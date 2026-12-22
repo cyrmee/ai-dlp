@@ -156,6 +156,15 @@ fn client_hello(sni: &str) -> Vec<u8> {
 /// `dir`, with `extra_env`, and waits until it listens. Its stderr is `dir/proxy.log`.
 fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemon, SocketAddr) {
     list_no_domain(dir);
+    spawn_daemon_as_listed(dir, extra_env, wrap)
+}
+
+/// [`spawn_daemon`] with the domains.txt that is in `dir`.
+fn spawn_daemon_as_listed(
+    dir: &Path,
+    extra_env: &[(&str, &str)],
+    wrap: &[&str],
+) -> (Daemon, SocketAddr) {
     let log = std::fs::File::create(dir.join("proxy.log")).unwrap();
     let bin = packaged_binary();
     let mut cmd = match wrap.split_first() {
@@ -247,6 +256,70 @@ fn direct_connection_to_listener_is_refused_not_looped() {
             "{what}: the proxy tried an upstream connection:\n{}",
             lines.join("\n")
         );
+    }
+}
+
+/// A `getaddrinfo` that writes the name it is asked for to the file `LOOKUP_LOG` names, one
+/// per line, and finds nothing: with it preloaded, no lookup leaves the process.
+const LOGGING_GETADDRINFO: &str = r#"
+#include <fcntl.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints,
+                struct addrinfo **res) {
+    char line[512];
+    int n = snprintf(line, sizeof line, "%s\n", node ? node : "(none)");
+    int fd = open(getenv("LOOKUP_LOG"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (n < 0 || n >= (int)sizeof line || fd < 0 || write(fd, line, n) != n)
+        abort();
+    close(fd);
+    return EAI_NONAME;
+}
+"#;
+
+/// The packaged proxy looks up the domains it lists as it starts (0.6.0's `running`), each
+/// with its `api.` and `www.` forms. Every other test turns the lookups off or lists no
+/// domain, so only this one fails when the loop is not started. If the preload did not work,
+/// the only names a name server could be asked for are of the reserved `.invalid`.
+#[test]
+fn packaged_proxy_looks_up_the_listed_domains() {
+    let dir = scratch("lookup");
+    let (source, library) = (dir.join("lookup.c"), dir.join("lookup.so"));
+    std::fs::write(&source, LOGGING_GETADDRINFO).unwrap();
+    let built = common::command("cc", &dir, &[])
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&library, &source])
+        .status()
+        .expect("this test needs a C compiler (cc)");
+    assert!(built.success(), "cc failed: {built}");
+    std::fs::write(dir.join("domains.txt"), "lookup.invalid\n").unwrap();
+    let names = dir.join("names");
+    let (_daemon, _addr) = spawn_daemon_as_listed(
+        &dir,
+        &[
+            ("LD_PRELOAD", library.to_str().unwrap()),
+            ("LOOKUP_LOG", names.to_str().unwrap()),
+        ],
+        &[],
+    );
+    let want = ["api.lookup.invalid", "lookup.invalid", "www.lookup.invalid"];
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(&names).unwrap_or_default();
+        let mut asked: Vec<&str> = text.lines().collect();
+        asked.sort_unstable();
+        if asked == want {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "asked for {asked:?}, log:\n{}",
+            log_lines(&dir).join("\n")
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
