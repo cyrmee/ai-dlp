@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// What one event says (0.6.0's `record_event` arguments).
 pub(crate) struct Event<'a> {
     /// `redacted`, `allowed`, `rejected` (a refused certificate) or `refused` (a request the
-    /// proxy itself refused; no 0.6.0 action, which `ai-dlp stats` and the widget skip).
+    /// proxy itself refused; no 0.6.0 action: its `ai-dlp stats` skips it, this version's counts it apart).
     pub action: &'static str,
     pub host: &'a str,
     pub method: &'a str,

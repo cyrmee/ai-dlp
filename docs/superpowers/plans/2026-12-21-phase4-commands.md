@@ -326,7 +326,7 @@ Everything else is byte-identical. Each item goes into tests/e2e/README.md: the 
     - `  declined     N  by design: scanned in every readable form with all rules`;
     - `  last resort  N  the engine failed or did not answer in time: built-in rules and listed values only`;
     - `  crash guard  N  the body crashed the proxy on an earlier try: built-in rules and listed values only`.
-  - stats, when not 0, after `certificates refused`: `  requests refused        N  (ai-dlp could not decode them exactly; nothing was sent)`.
+  - stats, when not 0, after `certificates refused`: `  requests refused        N  (by ai-dlp itself, nothing was sent; repeats in 10 minutes count once)`.
   - doctor: `  WARN  the last resort redacted N request(s) in the last day (failed F, busy B, hung H, crash guard C): see the proxy's log`.
   - doctor: `  WARN  requests refused by ai-dlp in the last day: N (nothing was sent; see the proxy's log)`.
   - The kinds come from the notes in README "Differences from 0.6.0", "Never unscanned":

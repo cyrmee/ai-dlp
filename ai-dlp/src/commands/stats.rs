@@ -66,7 +66,7 @@ fn print(out: &mut Out, s: &Summary) {
     out.line(format!("  certificates refused    {}", s.rejected.total()));
     if s.refused > 0 {
         out.line(format!(
-            "  requests refused        {}  (ai-dlp could not decode them exactly; nothing was sent)",
+            "  requests refused        {}  (by ai-dlp itself, nothing was sent; repeats in 10 minutes count once)",
             s.refused
         ));
     }
@@ -124,7 +124,9 @@ fn print(out: &mut Out, s: &Summary) {
     }
     if !s.days.is_empty() {
         out.line("\nPer day (inspected, with redactions, certificates refused):");
-        for (day, c) in &s.days {
+        let mut days: Vec<_> = s.days.iter().collect();
+        days.sort_by(|a, b| a.0.cmp(&b.0));
+        for (day, c) in days {
             out.line(format!(
                 "  {day}  {:>6}  {:>5}  {:>4}",
                 c.allowed + c.redacted,

@@ -32,6 +32,7 @@ pub mod listen;
 pub mod log;
 mod looselog;
 mod lru;
+pub mod notes;
 mod ocr;
 pub mod passthrough;
 pub mod pytext;

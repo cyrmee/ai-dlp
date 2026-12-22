@@ -228,6 +228,8 @@ fn days_argument() {
         &["--days", "400"],
         &["--days", "99999999999999999999999"],
         &["--days", " +3 "],
+        &["--days", "\u{1f}7"],
+        &["--days", "\u{1f}１"],
         &["--days", "1_0"],
         &["--days", "１６"],
         &["--days", "٣"],
@@ -277,8 +279,8 @@ fn stats_kinds_and_refused() {
     assert!(out.contains("  requests inspected      13\n"), "{out}");
     assert!(
         out.contains(
-            "  certificates refused    0\n  requests refused        2  (ai-dlp could not decode \
-             them exactly; nothing was sent)\n"
+            "  certificates refused    0\n  requests refused        2  (by ai-dlp itself, \
+             nothing was sent; repeats in 10 minutes count once)\n"
         ),
         "{out}"
     );

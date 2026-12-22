@@ -393,6 +393,8 @@ fn refused_record(note: &str, test: bool) -> Record {
 // its RUST_BUSY_NOTE and RUST_HUNG_NOTE whole, and those say "scanned by the Python
 // engine"). tests/e2e/README.md "Differences from 0.6.0" maps every note to its kind.
 
+use crate::notes;
+
 /// Why a body went to the last resort: its note's first part. What the last resort then
 /// did is the rest ([`Why::redacted`], [`Why::failed`], [`Why::timed_out`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,27 +403,23 @@ struct Why(String);
 impl Why {
     /// An engine error (`error`) or a panic (`panic`).
     fn failed(kind: &str) -> Why {
-        Why(format!("Rust scan engine failed ({kind})"))
+        Why(format!("{}{kind})", notes::FAILED))
     }
 
     /// The deadline passed and no other scan ended meanwhile, or the watchdog found the
     /// engine hung (0.6.0's RUST_HUNG_NOTE case).
     fn hung(secs: u64) -> Why {
-        Why(format!(
-            "Rust scan engine did not answer in {secs} s and no other scan ended (hung)"
-        ))
+        Why(format!("{}{secs} s {}", notes::NO_ANSWER, notes::HUNG))
     }
 
     /// The deadline passed while other scans ended (0.6.0's RUST_BUSY_NOTE case).
     fn busy(secs: u64) -> Why {
-        Why(format!(
-            "Rust scan engine did not answer in {secs} s while busy"
-        ))
+        Why(format!("{}{secs} s {}", notes::NO_ANSWER, notes::BUSY))
     }
 
     /// A body the crash guard remembers (new; 0.6.0 has no crash guard).
     fn crash() -> Why {
-        Why("Rust scan engine failed (crash on an earlier try)".into())
+        Why::failed(notes::CRASH)
     }
 
     fn note(&self, what: &str) -> Vec<Vec<u8>> {
@@ -459,7 +457,7 @@ impl Why {
 
 /// A declined body, and what was done (`what`).
 fn declined_notes(reason: &str, what: &str) -> Vec<Vec<u8>> {
-    vec![format!("Rust scan engine declined ({reason}); {what}").into_bytes()]
+    vec![format!("{}{reason}); {what}", notes::DECLINED).into_bytes()]
 }
 
 /// The note of a body whose last resort stopped the proxy (new).
@@ -2361,6 +2359,19 @@ mod tests {
             Why::failed("error").redacted()[0].starts_with(b"Rust scan engine failed (error); ")
         );
         assert!(Why::crash().redacted()[0].starts_with(b"Rust scan engine failed ("));
+        // The whole texts, which the event log and the README keep.
+        assert_eq!(
+            Why::crash().0,
+            "Rust scan engine failed (crash on an earlier try)"
+        );
+        assert_eq!(
+            Why::busy(9).0,
+            "Rust scan engine did not answer in 9 s while busy"
+        );
+        assert_eq!(
+            Why::hung(9).0,
+            "Rust scan engine did not answer in 9 s and no other scan ended (hung)"
+        );
         // What the last resort did, after the reason; the stats prefix stays.
         let why = Why::failed("error");
         for note in [

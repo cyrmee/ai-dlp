@@ -510,7 +510,7 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
 - **A closed output ends quietly with exit 0 (phase 4).** When the reader of a command's output goes away (`ai-dlp domains | head -0`), the command stops writing and exits with its usual code, 0 here, and prints nothing more. 0.6.0 stops with a BrokenPipeError traceback (exit 1) or fails at its final flush (exit 120). Any other write error prints one line and exits 1 (ai-dlp/src/out.rs, `epipe_stops_quietly`).
 - **`ai-dlp stats` (phase 4).** For the same event log it prints what 0.6.0 prints, except:
   - The section `Scanned by the Python engine instead of the Rust engine:` is gone. The requests the engine alone did not scan are counted under `Not scanned by the engine alone (see the proxy's log):`, by the notes under "Never unscanned". 0.6.0's own notes, which end in `; scanned by the Python engine` and stay in the log after an upgrade, are counted nowhere: those requests were scanned in full.
-  - `refused` events are counted in a line of their own, `  requests refused        N  (...)`, and in nothing else.
+  - `refused` events are counted in a line of their own, `  requests refused        N  (...)`, and in nothing else. The proxy writes at most one such event per host and reason in 600 s, so N is a lower bound of the requests refused.
   - An event 0.6.0 stops at with a traceback (`notes` or `rules` of a type the proxy never writes, a time past the calendar) gives `ai-dlp: cannot read the event log: ...`, exit 1.
   - A host or rule with a lone surrogate is shown escaped (`\udXXX`), where Python may fail to print it. A line nested deeper than 500 levels is skipped.
   - Pinned by ai-dlp/tests/stats.rs.

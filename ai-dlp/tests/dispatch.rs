@@ -864,8 +864,8 @@ fn program_fns(sources: &[(String, String)]) -> (Vec<ProgramFn>, Vec<(String, St
                         } else {
                             None
                         },
+                        body: format!("{}\n", &line[at + 3 + ident.len()..]),
                         name: ident,
-                        body: String::new(),
                     });
                     current = Some(fns.len() - 1);
                     continue;
@@ -890,11 +890,14 @@ struct EnvReaders {
 
 /// Whether `text` (code only) of file `file`, whose `use` declarations are `uses`, in an
 /// `impl` of `owner`, names the reader `r`:
-/// - a method: `Type::name`, or `Self::name`/`self.name(` in the same type's impl;
+/// - a method: `Type::name`, `.name(` on any value (its type is not known here), or `Self::name`/`self.name(` in the same type's impl;
 /// - a function of the same file: its name;
 /// - a function of another file: `module::name`, or its name where the file's `use`
 ///   declarations import it (by name, or `module::*`);
 /// - any reader whose name no other function of the program has: its name.
+///
+/// Not seen: a module renamed by `use ... as`, and a `static` whose initialiser reads. The
+/// run-time record of reads (`common::run_admin_checking_env`) covers those.
 fn names_reader(
     text: &str,
     file: &str,
@@ -909,7 +912,8 @@ fn names_reader(
     }
     match &r.owner {
         Some(ty) => {
-            has_word(text, &format!("{ty}::{name}"))
+            text.contains(&format!(".{name}("))
+                || has_word(text, &format!("{ty}::{name}"))
                 || (owner == Some(ty.as_str())
                     && (has_word(text, &format!("Self::{name}"))
                         || text.contains(&format!("self.{name}("))))
@@ -1113,6 +1117,10 @@ fn env_readers_reach_every_caller() {
             "ai-dlp/src/top.rs",
             "pub fn top() {\n    crate::mid::middle();\n}\n",
         ),
+        (
+            "ai-dlp/src/one.rs",
+            "pub fn line() -> P { std::env::temp_dir() }\n",
+        ),
     ]
     .iter()
     .map(|(rel, s)| (rel.to_string(), s.to_string()))
@@ -1123,6 +1131,7 @@ fn env_readers_reach_every_caller() {
         shown,
         [
             "Deep::with_limits",
+            "one::line",
             "Deep::new",
             "user::helper",
             "mid::middle",
@@ -1135,6 +1144,8 @@ fn env_readers_reach_every_caller() {
         "use crate::mid::*;\nfn f() { middle(); }",
         "use crate::mid::{middle as m};",
         "let d = proxy::deep::Deep::new();",
+        "value.with_limits(3);",
+        "let p = crate::one::line();",
     ] {
         assert!(
             !admin_env_problems("x.rs", bad, &readers).is_empty(),

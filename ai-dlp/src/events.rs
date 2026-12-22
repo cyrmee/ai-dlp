@@ -5,7 +5,8 @@
 use crate::py;
 use crate::time;
 use aidlp_scan::json::{self, Node};
-use std::collections::{BTreeMap, HashMap};
+use proxy::notes;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::Path;
 
@@ -53,6 +54,11 @@ impl<K: Clone + Eq + Hash> Counter<K> {
         self.items.is_empty()
     }
 
+    /// `counter.items()`: as first seen.
+    pub fn iter(&self) -> impl Iterator<Item = &(K, i128)> {
+        self.items.iter()
+    }
+
     /// `counter.most_common(n)`: the highest counts first, equal ones as first seen.
     pub fn most_common(&self, n: usize) -> Vec<&(K, i128)> {
         let mut items: Vec<_> = self.items.iter().collect();
@@ -84,21 +90,21 @@ pub fn kind(note: &str) -> Option<Kind> {
     if note.ends_with("; scanned by the Python engine") {
         return None;
     }
-    if note.starts_with("Rust scan engine declined (") {
+    if note.starts_with(notes::DECLINED) {
         return Some(Kind::Declined);
     }
-    if note.starts_with("Rust scan engine failed (crash on an earlier try)") {
-        return Some(Kind::CrashGuard);
+    if let Some(why) = note.strip_prefix(notes::FAILED) {
+        return Some(match why.strip_prefix(notes::CRASH) {
+            Some(rest) if rest.starts_with(')') => Kind::CrashGuard,
+            _ => Kind::Failed,
+        });
     }
-    if note.starts_with("Rust scan engine failed (") {
-        return Some(Kind::Failed);
-    }
-    let rest = note.strip_prefix("Rust scan engine did not answer in ")?;
+    let rest = note.strip_prefix(notes::NO_ANSWER)?;
     // The reason ends at the first `;`; what was done about it follows.
     let reason = rest.split(';').next().unwrap_or(rest);
-    if reason.contains("while busy") {
+    if reason.ends_with(notes::BUSY) {
         Some(Kind::Busy)
-    } else if reason.contains("(hung)") {
+    } else if reason.ends_with(notes::HUNG) {
         Some(Kind::Hung)
     } else {
         None
@@ -117,7 +123,7 @@ pub fn get<'a>(event: &'a Node, key: &str) -> Option<&'a Node> {
 }
 
 /// `bool(value)`; false for a missing one.
-fn truthy(value: Option<&Node>) -> bool {
+pub fn truthy(value: Option<&Node>) -> bool {
     match value {
         None | Some(Node::Null) => false,
         Some(Node::Bool(b)) => *b,
@@ -131,7 +137,7 @@ fn truthy(value: Option<&Node>) -> bool {
 
 /// The value of a Python int (a bool is one); None for another type. Past 128 bits it
 /// saturates.
-fn int(value: &Node) -> Option<i128> {
+pub fn int(value: &Node) -> Option<i128> {
     match value {
         Node::Bool(b) => Some(i128::from(*b)),
         Node::Int(i) => Some(i.parse().unwrap_or(if i.starts_with('-') {
@@ -144,7 +150,7 @@ fn int(value: &Node) -> Option<i128> {
 }
 
 /// `str(value)` of a parsed JSON value (an object is a dict).
-fn py_str(value: &Node) -> Vec<u8> {
+pub fn py_str(value: &Node) -> Vec<u8> {
     match value {
         Node::Str(s) => s.clone(),
         other => {
@@ -205,25 +211,36 @@ pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
         // `read_text(encoding="utf-8", errors="replace").splitlines()`.
         let text = String::from_utf8_lossy(&bytes);
         for line in proxy::pytext::py_splitlines_str(&text) {
-            // 0.6.0 parses text, so a NUL or a byte order mark is an error, not a sign of
-            // UTF-16 or UTF-8-SIG as in bytes.
-            if line.contains('\0') || line.starts_with('\u{feff}') {
-                continue;
-            }
-            let Ok(event @ Node::Object(_)) = json::parse(line.as_bytes()) else {
-                continue;
-            };
-            let event = event.collapse_dups();
-            if !truthy(get(&event, "test"))
-                && get(&event, "time")
-                    .and_then(int)
-                    .is_some_and(|t| t >= i128::from(since_ms))
+            if let Some(event) = parse_line(line)
+                && is_event(&event, since_ms, None)
             {
                 out.push(event);
             }
         }
     }
     out
+}
+
+/// `json.loads(line)` when it is an object; None for anything else.
+pub fn parse_line(line: &str) -> Option<Node> {
+    // 0.6.0 parses text, so a NUL or a byte order mark is an error, not a sign of UTF-16
+    // or UTF-8-SIG as in bytes.
+    if line.contains('\0') || line.starts_with('\u{feff}') {
+        return None;
+    }
+    match json::parse(line.as_bytes()) {
+        Ok(event @ Node::Object(_)) => Some(event.collapse_dups()),
+        _ => None,
+    }
+}
+
+/// Whether `event` counts: not a test, with an int time from `since_ms` on, and before
+/// `until_ms` when there is one (the team report's day).
+pub fn is_event(event: &Node, since_ms: i64, until_ms: Option<i64>) -> bool {
+    !truthy(get(event, "test"))
+        && get(event, "time").and_then(int).is_some_and(|t| {
+            t >= i128::from(since_ms) && until_ms.is_none_or(|until| t < i128::from(until))
+        })
 }
 
 /// The three actions 0.6.0 counts, per day.
@@ -243,7 +260,8 @@ pub struct Summary {
     pub hosts: Counter<Vec<u8>>,
     pub redacted_hosts: Counter<Vec<u8>>,
     pub rejected: Counter<Vec<u8>>,
-    pub days: BTreeMap<String, Day>,
+    /// Per local date, as first seen (`stats` sorts them).
+    pub days: Vec<(String, Day)>,
     pub degraded: Counter<&'static str>,
     /// Requests the engine alone did not scan, by why.
     pub fallback: Counter<Kind>,
@@ -274,7 +292,16 @@ pub fn summarize(events: &[Node]) -> Result<Summary, String> {
             .and_then(|t| i64::try_from(t).ok())
             .and_then(time::local)
             .ok_or("an event's time is out of range")?;
-        let day = s.days.entry(time::fmt_ymd(&day)).or_default();
+        let day = time::fmt_ymd(&day);
+        // From the end: events are mostly in order, and a log holds few days.
+        let at = match s.days.iter().rposition(|(d, _)| *d == day) {
+            Some(at) => at,
+            None => {
+                s.days.push((day, Day::default()));
+                s.days.len() - 1
+            }
+        };
+        let day = &mut s.days[at].1;
         match action {
             b"allowed" => day.allowed += 1,
             b"redacted" => day.redacted += 1,
@@ -366,14 +393,53 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_is_read_before_the_semicolon() {
-        // What was done about it never decides the kind.
-        let note = "Rust scan engine did not answer in 9 s while busy; x (hung)";
-        assert_eq!(kind(note), Some(Kind::Busy));
-        assert_eq!(
-            kind("Rust scan engine did not answer in 9 s; while busy"),
-            None
-        );
-        assert_eq!(kind("gitleaks failed (x)"), None);
+    fn every_note_has_its_kind() {
+        let end = "redacted with ai-dlp's built-in rules only";
+        for (reason, want) in [
+            ("declined (deep; busy) x", Kind::Declined),
+            ("failed (error)", Kind::Failed),
+            ("failed (panic)", Kind::Failed),
+            ("failed (crash on an earlier try)", Kind::CrashGuard),
+            ("did not answer in 360 s while busy", Kind::Busy),
+            (
+                "did not answer in 360 s and no other scan ended (hung)",
+                Kind::Hung,
+            ),
+        ] {
+            let note = format!("Rust scan engine {reason}; {end}");
+            assert_eq!(kind(&note), Some(want), "{note}");
+        }
+        for note in [
+            "Rust scan engine did not answer in 9 s; while busy",
+            "Rust scan engine failed (error); scanned by the Python engine",
+            "gitleaks failed (x)",
+            "",
+        ] {
+            assert_eq!(kind(note), None, "{note}");
+        }
+    }
+
+    #[test]
+    fn counts_and_days_keep_the_order_they_were_seen_in() {
+        let day = 86_400_000i64;
+        let line = |time: i64, note: &str| {
+            format!("{{\"time\":{time},\"action\":\"allowed\",\"notes\":[\"{note}\"]}}")
+        };
+        let events: Vec<Node> = [
+            line(40 * day, "sent without OCR"),
+            line(20 * day, "scanner error (x)"),
+            line(40 * day, "scanner error (x)"),
+        ]
+        .iter()
+        .map(|l| parse_line(l).unwrap())
+        .collect();
+        let s = summarize(&events).unwrap();
+        let counts: Vec<_> = s.degraded.iter().map(|(_, n)| *n).collect();
+        assert_eq!(counts, [1, 2]);
+        assert_eq!(s.days.len(), 2);
+        assert!(s.days[0].0 > s.days[1].0, "{:?}", s.days);
+        let at = |since, until| is_event(&events[0], since, until);
+        assert!(at(40 * day, None) && !at(40 * day + 1, None));
+        assert!(at(0, Some(40 * day + 1)) && !at(0, Some(40 * day)));
     }
 }

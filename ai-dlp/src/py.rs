@@ -75,7 +75,11 @@ pub fn len(s: impl AsRef<[u8]>) -> usize {
 /// between them; None where Python raises ValueError. Past 128 bits it saturates.
 pub fn int(s: &str) -> Option<i128> {
     use aidlp_scan::text::PyChar;
-    let s = proxy::pytext::py_strip(s);
+    // int() strips the C library's six spaces and the ones past ASCII, but not
+    // U+001C..U+001F, which str.strip() does.
+    let s = s.trim_matches(|c: char| {
+        matches!(c, ' ' | '\t'..='\r') || (!c.is_ascii() && proxy::pytext::is_space(c))
+    });
     let (negative, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
