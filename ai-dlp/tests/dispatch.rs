@@ -896,8 +896,10 @@ struct EnvReaders {
 ///   declarations import it (by name, or `module::*`);
 /// - any reader whose name no other function of the program has: its name.
 ///
-/// Not seen: a module renamed by `use ... as`, and a `static` whose initialiser reads. The
-/// run-time record of reads (`common::run_admin_checking_env`) covers those.
+/// Not seen: a module renamed by `use ... as`, and a `static` whose initialiser reads. In
+/// ai-dlp/ the run-time record of reads (`common::run_admin_checking_env`) covers those: it
+/// holds what `crate::env::var` was asked for. In proxy/ and scan/, which read `std::env`
+/// directly, neither check sees them.
 fn names_reader(
     text: &str,
     file: &str,
@@ -1039,7 +1041,7 @@ fn reader_words(uses: &str, readers: &EnvReaders) -> Vec<String> {
 /// - any other `env::` (`std::env`, `crate::env`, a `use ... env::...`), `env as`, `getenv`,
 ///   or a `var(`/`var_os(` call;
 /// - the words of [`ADMIN_FORBIDDEN_WORDS`], and any function of `readers`, called or
-///   named ([`reader_words`]);
+///   named ([`reader_words`]), a method also as `.name(` on any value;
 /// - code after the tests module (which the other checks skip).
 fn admin_env_problems(rel: &str, source: &str, readers: &EnvReaders) -> Vec<String> {
     let mut problems = Vec::new();
@@ -1076,6 +1078,14 @@ fn admin_env_problems(rel: &str, source: &str, readers: &EnvReaders) -> Vec<Stri
         {
             if has_word(&rest, word) {
                 problems.push(format!("{rel}:{}: `{word}` in `{}`", n + 1, line.trim()));
+            }
+        }
+        // A method reader called on a value, whose type is not known here: refused even
+        // when another type's method has the same name.
+        for r in readers.readers.iter().filter(|r| r.owner.is_some()) {
+            let call = format!(".{}(", r.name);
+            if rest.contains(&call) {
+                problems.push(format!("{rel}:{}: `{call}` in `{}`", n + 1, line.trim()));
             }
         }
     }
@@ -1121,6 +1131,10 @@ fn env_readers_reach_every_caller() {
             "ai-dlp/src/one.rs",
             "pub fn line() -> P { std::env::temp_dir() }\n",
         ),
+        (
+            "ai-dlp/src/two.rs",
+            "impl Reads {\n    pub fn go(&self) -> P { std::env::temp_dir() }\n}\nimpl Plain {\n    pub fn go(&self) {}\n    pub fn stay(&self) {}\n}\n",
+        ),
     ]
     .iter()
     .map(|(rel, s)| (rel.to_string(), s.to_string()))
@@ -1132,6 +1146,7 @@ fn env_readers_reach_every_caller() {
         [
             "Deep::with_limits",
             "one::line",
+            "Reads::go",
             "Deep::new",
             "user::helper",
             "mid::middle",
@@ -1146,6 +1161,9 @@ fn env_readers_reach_every_caller() {
         "let d = proxy::deep::Deep::new();",
         "value.with_limits(3);",
         "let p = crate::one::line();",
+        // A method whose name another type has too: the value's type is not known here.
+        "a.go();",
+        "let p = crate::two::Reads::go(&a);",
     ] {
         assert!(
             !admin_env_problems("x.rs", bad, &readers).is_empty(),
@@ -1156,6 +1174,7 @@ fn env_readers_reach_every_caller() {
     for fine in [
         "let o = Other::new(); let v = Vec::new();",
         "let t = top_level(); let m = middle_of(1);",
+        "a.stay(); a.going(); let g = a.go; crate::two::Plain::go(&a);",
     ] {
         assert!(
             admin_env_problems("x.rs", fine, &readers).is_empty(),
