@@ -1,10 +1,14 @@
-//! The full tier's helper, run inside the container (tests/e2e/container/run.sh):
+//! The full tier's helper, run inside the containers (tests/e2e/container/run.sh and
+//! run-arch.sh):
 //!
 //! - `e2e-helper make-ca DIR`: makes the fake AI service's CA (DIR/upstream-ca.pem and
 //!   DIR/upstream-ca.key), which run.sh then has the system and mitmproxy trust.
 //! - `e2e-helper send`: sends one request, described as JSON on stdin, straight to its
 //!   destination (the firewall redirects it to the proxy), and prints the answer as JSON.
 //!   The tests run it as alice or bob (`runuser`), so the connection is that account's.
+//! - `e2e-helper serve`: the fake AI service, until killed: run-arch.sh's
+//!   `e2e-upstream.service`. Each body it receives is a line of /run/e2e-upstream.log.
+//! - `e2e-helper install-060`: installs the real 0.6.0 in run-arch.sh's container.
 
 use std::io::Read;
 use std::path::Path;
@@ -25,8 +29,10 @@ fn main() {
                 .expect("read the job from stdin");
             println!("{}", aidlp_e2e::system::run_job(&job));
         }
+        ["serve"] => aidlp_e2e::system::serve(),
+        ["install-060"] => print!("{}", aidlp_e2e::system::install_060()),
         _ => {
-            eprintln!("usage: e2e-helper make-ca DIR | e2e-helper send < job.json");
+            eprintln!("usage: e2e-helper make-ca DIR | send < job.json | serve | install-060");
             std::process::exit(2);
         }
     }
