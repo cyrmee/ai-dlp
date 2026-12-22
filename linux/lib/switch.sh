@@ -54,16 +54,16 @@ die() { say "" "$*" >&2; exit 1; }
 # too, whose outcome the user then sees. A killed script can stay as a zombie while its caller
 # waits for this very output to close, so its state is looked at, not only whether it is there.
 relay() {
-  local copy state self=$BASHPID
+  local copy state self=$BASHPID quiet=0
   trap '' INT TERM HUP
   tail -c "+$1" -f "$LOG" 2>/dev/null | sed -u "/^$LOG_END\$/Q" &
   copy=$!
   while kill -0 "$copy" 2>/dev/null; do
     state=$(sed 's/.*) //; s/ .*//' "/proc/$$/stat" 2>/dev/null)
-    if [[ ${state:-Z} == Z ]] && ! systemctl is-active -q "$RECOVER"; then
-      sleep 0.5
-      break
-    fi
+    # A busy systemd can fail to answer once: 5 s without the service, or 1 s with nothing
+    # pending either.
+    if [[ ${state:-Z} == Z ]] && ! systemctl is-active -q "$RECOVER"; then quiet=$(( quiet + 1 )); else quiet=0; fi
+    if (( quiet >= 25 )) || { (( quiet >= 5 )) && [[ ! -e $PENDING ]]; }; then break; fi
     sleep 0.2
   done
   pkill -KILL -P "$self"   # they ignore the other signals too

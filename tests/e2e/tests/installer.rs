@@ -124,9 +124,26 @@ fn echo_redacts(user: &str) -> bool {
 }
 
 /// A key nothing has seen before.
+///
+/// Never one the rule leaves alone: gitleaks, and so both versions, skips a key with an
+/// entropy under 3.0, about one random key in 5,000. `ai-dlp test` avoids them as well.
 fn new_key() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    Gen::new(nanos.as_nanos() as u64).aws_key()
+    loop {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let key = Gen::new(nanos.as_nanos() as u64).aws_key();
+        if entropy(&key) >= 3.3 {
+            return key;
+        }
+    }
+}
+
+/// Shannon entropy, in bits per character.
+fn entropy(text: &str) -> f64 {
+    let mut counts = BTreeMap::new();
+    text.chars()
+        .for_each(|c| *counts.entry(c).or_insert(0.0) += 1.0);
+    let n = text.len() as f64;
+    counts.values().map(|c: &f64| -c / n * (c / n).log2()).sum()
 }
 
 /// Sends `text` as `user` in a request to a listed name, trusting the ai-dlp CA only. With
@@ -764,9 +781,26 @@ mod install {
         let mut sent = sent.into_inner().unwrap();
         sent.sort_by_key(|(at, ..)| *at);
         let log = upstream_log();
-        for (_, key, _) in &sent {
-            assert!(!log.contains(key.as_str()), "a key went out unredacted");
+        let leaked = sent.iter().filter(|(_, key, _)| log.contains(key.as_str()));
+        let leaked: Vec<_> = leaked.collect();
+        if !leaked.is_empty() {
+            // The times tell what the machine was doing.
+            let (now, wall) = (Instant::now(), SystemTime::now());
+            for (at, key, _) in &leaked {
+                let at = (wall - (now - *at)).duration_since(UNIX_EPOCH).unwrap();
+                let bits = entropy(key);
+                println!(
+                    "unredacted: sent at {:.3}, entropy {bits:.2}",
+                    at.as_secs_f64()
+                );
+            }
+            let units = "journalctl -u ai-dlp-proxy -u ai-dlp-firewall -o short-unix --no-pager";
+            println!(
+                "{}",
+                root(&format!("{units} | grep -E 'systemd|Loading| running$'")).stdout
+            );
         }
+        assert!(leaked.is_empty(), "a key went out unredacted");
         let live = log.lines().filter(|l| l.contains("live ")).count();
         assert!(log
             .lines()
