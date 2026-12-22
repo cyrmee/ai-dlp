@@ -715,6 +715,65 @@ fn firewall_up_loads_the_base_rules_whatever_the_container_rules_are() {
     );
 }
 
+/// Container rules nft refuses (a file cut short): the base rules load alone, with one
+/// warning and exit 0, and the listing says so until rules of both kinds load.
+#[cfg(feature = "test-harness")]
+#[test]
+fn firewall_up_loads_the_base_rules_when_nft_refuses_the_others() {
+    let sandbox = Sandbox::new("firewall-refused");
+    let to = display(&sandbox, "fakes/nft.stdin");
+    system_fake(
+        &sandbox,
+        "nft",
+        &format!(
+            "text=$(/usr/bin/cat; echo x); [[ $text != *broken* ]] || {{ echo 'syntax error' >&2; exit 1; }}\n\
+             printf '%s' \"${{text%x}}\" > '{to}'"
+        ),
+    );
+    let base = sandbox.write("etc/ai-dlp.nft", "base\n");
+    let containers = sandbox.write("etc/ai-dlp-containers.nft", "broken\n");
+    set_options(&sandbox, Some(b"containers = on\n"), 0o644);
+    let warning = "ai-dlp: containers are NOT inspected, only this machine's own traffic: nft \
+                   refuses the rules in ";
+    let first = || {
+        let out = sandbox.run(&["containers"]).stdout();
+        out.lines().next().unwrap().to_string()
+    };
+    let up = |code: i32, rules: Option<&[u8]>| {
+        let got = sandbox.run(&["admin", "firewall-up"]);
+        assert_eq!(got.code, code, "{}", got.stderr());
+        assert_eq!(take_nft(&sandbox).as_deref(), rules);
+        got.stderr()
+    };
+    let err = up(0, Some(b"base\n"));
+    assert!(
+        err.starts_with("syntax error\n") && err.contains(warning),
+        "{err}"
+    );
+    let refused = format!(
+        "containers: NOT inspected: containers is on, but nft refused the rules in {} (run the \
+         installer again)",
+        containers.display()
+    );
+    assert_eq!(first(), refused);
+    // The setter too: the option is set, the warning is there.
+    system_fake(&sandbox, "systemctl", "echo active");
+    let got = run_args(new_set_option(&sandbox), &["containers", "on"], None);
+    assert_eq!(got.code, 0);
+    assert!(got.stderr().contains(warning), "{}", got.stderr());
+    assert_eq!(take_nft(&sandbox).as_deref(), Some(&b"base\n"[..]));
+    // Base rules nft refuses too: its exit code, and no word of what loaded.
+    std::fs::write(&base, "broken\n").unwrap();
+    let err = up(1, None);
+    assert!(!err.contains(warning), "{err}");
+    std::fs::write(&base, "base\n").unwrap();
+    // Good rules again.
+    std::fs::write(&containers, "good\n").unwrap();
+    assert_eq!(first(), refused, "not loaded yet");
+    assert_eq!(up(0, Some(b"base\ngood\n")), "");
+    assert!(first().starts_with("containers: inspected ("));
+}
+
 /// 0.6.0's wrapper on the sandbox's files, elevating the program `/HELPERS/<name>`.
 fn old_wrapper(sandbox: &Sandbox) -> Command {
     reference(

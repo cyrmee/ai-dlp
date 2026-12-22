@@ -3,7 +3,7 @@
 //! `containers` on, as one nftables transaction: `nft -f -` with both files on its stdin.
 //!
 //! - Base rules that cannot be read, or are blank: one line, exit 1, and nft is not run.
-//! - Container rules that cannot be read, or are blank: the base rules load all the same, one
+//! - Container rules that cannot be read, are blank, or are refused by nft: the base rules load all the same, one
 //!   line says so, and the exit code is nft's. A failure here would leave the unit failed
 //!   with its rules loaded, and stopping a failed unit does not remove them.
 //! - Settings that are there but cannot be read: the base rules are loaded all the same, as
@@ -15,8 +15,16 @@ use super::{AdminPaths, INPUT_LIMIT};
 use proxy::inputs::parse_options_ordered;
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// There while the rules that are loaded lack the container rules because nft refused them.
+/// In /run: only root can make a file there, and it goes at a reboot, as the rules do.
+pub const REFUSED: &str = "/run/ai-dlp-containers-refused";
+
+const NOT_CONTAINERS: &str =
+    "ai-dlp: containers are NOT inspected, only this machine's own traffic";
 
 /// The helper: see the module doc.
 pub fn run(paths: &AdminPaths) -> i32 {
@@ -37,21 +45,48 @@ pub fn run(paths: &AdminPaths) -> i32 {
             false
         }
     };
+    let base = rules.clone();
+    let mut both = false;
     if containers {
         match read_rules(&paths.nft_containers) {
-            Ok(more) => rules.extend(more),
-            Err(why) => eprintln!(
-                "ai-dlp: containers are NOT inspected, only this machine's own traffic: {why}"
-            ),
+            Ok(more) => {
+                rules.extend(more);
+                both = true;
+            }
+            Err(why) => eprintln!("{NOT_CONTAINERS}: {why}"),
         }
     }
     let Some(nft) = super::system_tool("nft") else {
         eprintln!("ai-dlp: {WHAT}: nft not found");
         return 127;
     };
-    match load(&nft, &rules) {
+    let loaded = |rules: &[u8]| match load(&nft, rules) {
         Ok(code) => code,
         Err(e) => super::fail(WHAT, &e, &nft),
+    };
+    let mut code = loaded(&rules);
+    // One transaction: with either file refused, none of it was loaded.
+    let refused = both && code != 0;
+    if refused {
+        code = loaded(&base);
+    }
+    if code == 0 {
+        note_refused(&paths.containers_refused, refused);
+        if refused {
+            let file = paths.nft_containers.display();
+            eprintln!("{NOT_CONTAINERS}: nft refuses the rules in {file} (see above)");
+        }
+    }
+    code
+}
+
+/// Leaves, or removes, the file that tells `ai-dlp containers` and `doctor`, which cannot ask
+/// nft, that the container rules were refused. Best effort: the rules matter more.
+fn note_refused(file: &Path, refused: bool) {
+    let _ = std::fs::remove_file(file);
+    if refused {
+        let mut new = std::fs::OpenOptions::new();
+        let _ = new.write(true).create_new(true).mode(0o644).open(file);
     }
 }
 
