@@ -789,13 +789,8 @@ mod install {
         assert!(runs(PYTHON) && echo_redacts(INSTALLER));
     }
 
-    /// A CA that ends within 30 days is replaced, as 0.6.0's installer would not do: the
-    /// user is told before and after, and a second run keeps the new one.
-    #[test]
-    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
-    fn upgrade_renews_a_ca_near_its_end() {
-        container_or_skip!();
-        upgradable();
+    /// Gives 0.6.0 a CA of its own making that ends in 10 days.
+    fn age_the_ca() {
         root_ok(
             "set -e; cp -r /src060/core /tmp/core; sed -i 's/days=3650/days=10/' /tmp/core/make_ca.py
              rm /var/lib/ai-dlp/mitmproxy-ca*; chmod 644 /tmp/core/make_ca.py
@@ -804,6 +799,36 @@ mod install {
              systemctl restart ai-dlp-proxy",
         );
         wait_ready(READY_TIMEOUT);
+    }
+
+    /// renew-ca says `ca: new` and then fails: the installer must not go on with that CA.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn a_failed_renewal_stops_before_the_switch() {
+        container_or_skip!();
+        upgradable();
+        age_the_ca();
+        let before = pid();
+        broken("admin renew-ca", "echo 'ca: new'; exit 1");
+        let out = install_binary("/tmp/broken", &[]);
+        assert_eq!(out.code, 1);
+        assert!(out.stderr.contains("could not be made"));
+        assert!(!out.stdout.contains("A new certificate authority was made"));
+        assert!(runs(PYTHON));
+        assert_eq!(pid(), before);
+        assert_routed_and_redacting();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_routed_and_redacting();
+    }
+
+    /// A CA that ends within 30 days is replaced, as 0.6.0's installer would not do: the
+    /// user is told before and after, and a second run keeps the new one.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_renews_a_ca_near_its_end() {
+        container_or_skip!();
+        upgradable();
+        age_the_ca();
         let old = std::fs::read_to_string(CA_PEM).unwrap();
         let out = install_rust(&[]);
         assert_eq!(out.code, 0);
@@ -1015,4 +1040,100 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         assert_eq!(root_ok(saved), copy, "0.6.0's saved files changed");
         assert_rust_only();
     }
+}
+
+/// Certificates OpenSSL cannot read, which p11-kit takes and which then make OpenSSL refuse
+/// the whole bundle: renew-ca refuses each. A new CA with which the bundle does not load is
+/// taken out again, and a bundle that was broken before is reported as such.
+#[test]
+#[ignore = "installer: tests/e2e/container/run-arch.sh"]
+fn renew_ca_keeps_the_system_bundle_readable() {
+    container_or_skip!();
+    install_060();
+    root_ok("install -m 755 /e2e/ai-dlp /usr/bin/ai-dlp");
+    const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+    let loads = || {
+        let out = root(&format!(
+            "openssl crl2pkcs7 -nocrl -certfile {BUNDLE} -out /dev/null"
+        ));
+        out.code == 0
+    };
+    let bundle = || std::fs::read_to_string(BUNDLE).unwrap();
+    let ca = || std::fs::read_to_string(CA_PEM).unwrap();
+    let renew = || root("/usr/bin/ai-dlp admin renew-ca");
+    let ours = || {
+        let list = root_ok("trust list --filter=ca-anchors");
+        list.matches("label: ai-dlp local inspection CA").count()
+    };
+    let list = "/etc/ai-dlp/domains.txt";
+    std::fs::write(list, "a.test\nb.test\n").unwrap();
+    let first = renew();
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert!(loads());
+
+    std::fs::write(
+        "/tmp/unreadable.py",
+        "exec(open('/src/ai-dlp/tests/certs.py').read())\nmake_unreadable()\n",
+    )
+    .unwrap();
+    root_ok("mkdir /tmp/certs && python3 -I /tmp/unreadable.py /tmp/certs");
+    // The proxy's account answers with whatever is in /tmp/answer.
+    std::fs::write(
+        "/tmp/runuser.fake",
+        "#!/bin/sh\ncat /tmp/answer\necho ca: new\n",
+    )
+    .unwrap();
+    root_ok("cp /usr/bin/runuser /tmp/runuser.real; cp /tmp/runuser.fake /usr/bin/runuser");
+    let before = (ca(), bundle());
+    for name in ["empty-serial", "padded-serial", "no-seconds"] {
+        let file = format!("/tmp/certs/odd-der-{name}");
+        // By hand: p11-kit takes it, and OpenSSL reads nothing any more.
+        root_ok(&format!("trust anchor --store {file} && update-ca-trust"));
+        assert!(!loads(), "{name}: OpenSSL reads the bundle");
+        root_ok(&format!("trust anchor --remove {file} && update-ca-trust"));
+        assert!(loads(), "{name}: still broken");
+        // From the account: refused, and nothing has changed.
+        root_ok(&format!("cp {file} /tmp/answer"));
+        let out = renew();
+        assert_eq!(out.code, 1, "{name}: {}", out.stdout);
+        assert!(out.stderr.contains("Refusing to trust"), "{}", out.stderr);
+        assert!((ca(), bundle()) == before, "{name}: changed");
+    }
+    root_ok("cp /tmp/runuser.real /usr/bin/runuser");
+
+    // An openssl that reads the bundle only while it has no second CA of ai-dlp.
+    std::fs::write(
+        "/tmp/openssl.fake",
+        "#!/bin/sh\nn=$(trust list --filter=ca-anchors | grep -c 'label: ai-dlp local')\n[ $n -lt 2 ]\n",
+    )
+    .unwrap();
+    root_ok("cp /usr/bin/openssl /tmp/openssl.real; cp /tmp/openssl.fake /usr/bin/openssl");
+    std::fs::write(list, "a.test\nb.test\nc.test\n").unwrap();
+    let out = renew();
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.stderr.contains("everything is as it was before"),
+        "{}",
+        out.stderr
+    );
+    root_ok("cp /tmp/openssl.real /usr/bin/openssl");
+    assert!((ca(), bundle()) == before, "not put back");
+    assert_eq!(ours(), 1);
+
+    // A bundle that was broken before: the new CA is stored, the old one goes, and it says
+    // so. The certificate that broke it is not in ca.pem, so it stays.
+    let bad = "/tmp/certs/odd-der-empty-serial";
+    root_ok(&format!("trust anchor --store {bad} && update-ca-trust"));
+    let out = renew();
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.stderr.contains("already so before this run"),
+        "{}",
+        out.stderr
+    );
+    root_ok(&format!("trust anchor --remove {bad} && update-ca-trust"));
+    assert!(loads());
+    assert_eq!(ours(), 1);
+    assert!(bundle().contains(ca().trim()));
+    assert_eq!(renew().code, 0);
 }

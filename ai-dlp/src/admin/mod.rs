@@ -118,6 +118,8 @@ pub struct AdminPaths {
     pub team_state_dir: PathBuf,
     /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
     pub ca_install: PathBuf,
+    /// The system's CA bundles, by distribution: a machine has the first that exists.
+    pub bundles: [PathBuf; 3],
     /// /run/ai-dlp-containers-refused ([`firewall_up::REFUSED`]).
     pub containers_refused: PathBuf,
     /// /run/ai-dlp-admin.lock ([`lock`](mod@lock)).
@@ -154,6 +156,7 @@ impl AdminPaths {
             events: at("/var/log/ai-dlp/events.jsonl"),
             team_state_dir: at("/var/lib/ai-dlp-team"),
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
+            bundles: crate::commands::doctor::BUNDLES.map(at),
             containers_refused: at(firewall_up::REFUSED),
             lock: at("/run/ai-dlp-admin.lock"),
             admin_exe: at(ADMIN_EXE),

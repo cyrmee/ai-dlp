@@ -165,8 +165,12 @@ units() {
   local file said
   mv -fT "$NEW" "$RUST"
   if [[ $ca_plan == renew ]]; then
-    said=$("$RUST" admin renew-ca)
-    grep -E '^ca: ' <<< "$said"
+    # Its exit code decides: it prints `ca: new` before its last check, which can undo it.
+    if ! said=$("$RUST" admin renew-ca); then
+      echo "The new certificate authority could not be made (above)." >&2
+      return 1
+    fi
+    grep -E '^ca: ' <<< "$said" || true
     NEW_CA=1
   fi
   # So that a later 0.6.0 does not drop the learned values as if they were 0.4.1's.
