@@ -184,6 +184,22 @@ pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
     capture_with(cmd, stdin, timeout, wait_unreaped)
 }
 
+/// [`capture`] of a program run as a less trusted user, with no input: in a session of its
+/// own (`setsid`; so also a group of its own, killed at the timeout), without this process's
+/// terminal, into which it could otherwise push input (TIOCSTI).
+pub fn capture_in_new_session(cmd: &mut Command, timeout: Duration) -> io::Result<Captured> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child between fork and exec and calls only setsid,
+    // which is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    collect_output(cmd, None, timeout, wait_unreaped)
+}
+
 /// [`capture`], with `wait` in place of [`wait_unreaped`] (tests).
 fn capture_with(
     cmd: &mut Command,
@@ -192,6 +208,16 @@ fn capture_with(
     wait: fn(libc::pid_t) -> io::Result<()>,
 ) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
+    collect_output(cmd.process_group(0), stdin, timeout, wait)
+}
+
+/// The rest of [`capture`]: `cmd` must put itself in a process group of its own.
+fn collect_output(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    wait: fn(libc::pid_t) -> io::Result<()>,
+) -> io::Result<Captured> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     let deadline = Instant::now() + timeout;
     cmd.stdout(Stdio::piped())
@@ -200,8 +226,7 @@ fn capture_with(
             Stdio::piped()
         } else {
             Stdio::null()
-        })
-        .process_group(0);
+        });
     let mut child = cmd.spawn()?;
     let pid = child.id() as libc::pid_t;
     let (tx, rx) = channel();
