@@ -306,7 +306,7 @@ pub const ENGINE_LINES: &[&str] = &[
 
 /// Lines only the Rust version prints: the requests its engine alone did not scan (declined,
 /// the last resort, the crash guard) and the ones the proxy refused, which both `stats` and
-/// `doctor` say count once in 10 minutes. Each prefix is copied from ai-dlp/src/commands
+/// `doctor` say count once in 10 minutes; and what only this doctor looks at. Each prefix is copied from ai-dlp/src/commands
 /// (`stats` and `doctor`).
 pub const RUST_ONLY_LINES: &[&str] = &[
     "Not scanned by the engine alone (see the proxy's log):",
@@ -319,6 +319,9 @@ pub const RUST_ONLY_LINES: &[&str] = &[
     "  WARN  cannot read a file: ",
     "  FAIL  the live test's scan was incomplete (",
     "  WARN  the live test's scan could not be confirmed: ",
+    "  WARN  the last harvest was not complete (",
+    "  WARN  the harvested list is full: ",
+    "  FAIL  container networks NOT inspected: ",
 ];
 
 /// Lines that name the platform the commands run on: the doctor's first line, which on 0.6.0
