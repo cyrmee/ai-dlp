@@ -181,7 +181,7 @@ pub fn make_upstream_ca(dir: &Path) {
 use std::os::unix::fs::OpenOptionsExt;
 
 /// The fake service's CA, as `make_upstream_ca` saved it in `E2E_DIR`.
-fn load_upstream_ca() -> TestCa {
+pub(crate) fn load_upstream_ca() -> TestCa {
     let read = |name: &str| {
         std::fs::read_to_string(Path::new(E2E_DIR).join(name))
             .unwrap_or_else(|e| panic!("read {E2E_DIR}/{name} (made by e2e-helper make-ca): {e}"))

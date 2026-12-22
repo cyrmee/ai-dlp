@@ -4,10 +4,12 @@
 #   tests/e2e/container/run-arch.sh installer [FILTER...]      tests/installer.rs
 #   tests/e2e/container/run-arch.sh system-python [FILTER...]  tests/system.rs on 0.6.0
 #   tests/e2e/container/run-arch.sh system-rust [FILTER...]    tests/system.rs on the Rust version
+#   tests/e2e/container/run-arch.sh soak [SECONDS]            mixed traffic, by hand (README)
 # AIDLP_E2E_NO_SCAN=1 (system-rust, and installer routes::) takes the routing away after the
 # setup: every test that says something is redacted or refused must then fail.
 # installer gives each test a container of its own; a test whose name ends in _reboot runs
-# twice in it, with `podman restart` between, as AIDLP_E2E_PHASE=1 and then 2.
+# twice in it, with `podman restart` between, as AIDLP_E2E_PHASE=1 and then 2. When it ends
+# in _hard_reboot, the container is killed instead, and started again.
 #
 # The programs and the image come from build-arch.sh, run first (AIDLP_E2E_NO_BUILD=1 skips
 # it). Inside: /src (this checkout), /src060 (v0.6.0) and /e2e (the programs), all
@@ -22,11 +24,11 @@
 # whatever happens.
 set -euo pipefail
 
-usage() { echo "usage: run-arch.sh installer|system-python|system-rust [TEST-FILTER...]" >&2; exit 2; }
+usage() { echo "usage: run-arch.sh installer|system-python|system-rust [TEST-FILTER...] | soak [SECONDS]" >&2; exit 2; }
 suite=${1:-}; [[ -n $suite ]] || usage
 shift
 case $suite in
-  installer|system-python|system-rust) ;;
+  installer|system-python|system-rust|soak) ;;
   *) usage ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -38,6 +40,14 @@ OUT=$E2E/target/arch
 [[ -f $OUT/image && -x $OUT/bin/$( [[ $suite == installer ]] && echo installer || echo system ) ]] \
   || { echo "no programs in $OUT: run build-arch.sh" >&2; exit 1; }
 img=$(< "$OUT/image")
+if [[ $suite == soak && ! -d $OUT/soak-images ]]; then
+  command -v magick >/dev/null || { echo "soak needs ImageMagick, for its images" >&2; exit 1; }
+  mkdir "$OUT/soak-images"
+  for size in 400 1200 2400; do
+    magick -size "${size}x$(( size / 4 ))" xc:white -fill black -pointsize $(( size / 30 )) \
+      -annotate "+20+$(( size / 8 ))" "The meeting is at noon on page $size" "$OUT/soak-images/$size.png"
+  done
+fi
 # For alice: this checkout as it is now, uncommitted changes included, without .git or any
 # build output (deleted files are left out).
 (cd "$ROOT" && git ls-files -co --exclude-standard -z \
@@ -138,7 +148,7 @@ systemctl enable -q --now ai-dlp-firewall'
   exit 0
 fi
 
-if [[ $suite == system-rust ]]; then
+if [[ $suite == system-rust || $suite == soak ]]; then
   step "the Rust version installed by alice; its proxy is the test-harness build, which trusts the fake service's CA"
   machine
   run_in 'set -e
@@ -152,6 +162,20 @@ UNIT
 systemctl daemon-reload
 systemctl restart ai-dlp-proxy
 systemctl enable -q --now ai-dlp-firewall'
+  if [[ $suite == soak ]]; then
+    # The helper is root, for port 443, so root is routed too here, and is the account whose
+    # requests are stored. The images hold a line of text each.
+    run_in 'set -e
+sed "/skuid 0 /d" /etc/ai-dlp/ai-dlp.nft | nft -f -
+printf "[Service]\nEnvironment=AI_DLP_REQUESTS_UID=0\n" > /etc/systemd/system/ai-dlp-proxy.service.d/z-soak.conf
+systemctl daemon-reload; systemctl restart ai-dlp-proxy'
+    podman cp "$OUT/soak-images" "$name:/tmp/images"
+    step "mixed traffic for ${1:-1200} s"
+    podman exec "$name" bash -c '/e2e/e2e-helper soak "$1" /tmp/images/*.png' soak "${1:-1200}" \
+      || { proxy_log; exit 1; }
+    run_in 'journalctl -u ai-dlp-proxy -o cat --no-pager | sed "s/[0-9a-f]\{12,\}//g; s/[0-9][0-9.]*/N/g" | sort | uniq -c | sort -rn | head -n 30'
+    exit 0
+  fi
   step "tests/system.rs on the Rust version"
   target=rust
   run_tests system "$@" || { proxy_log; exit 1; }
@@ -169,7 +193,13 @@ for t in $tests; do
   if [[ $t == *_reboot ]]; then
     phase=1; run_tests installer --exact "$t" || ok=0
     if (( ok )); then
-      podman restart -t 30 "$name" >/dev/null
+      if [[ $t == *_hard_reboot ]]; then
+        podman kill -s KILL "$name" >/dev/null
+        podman wait "$name" >/dev/null
+        podman start "$name" >/dev/null
+      else
+        podman restart -t 30 "$name" >/dev/null
+      fi
       wait_booted
       phase=2; run_tests installer --exact "$t" || ok=0
     fi

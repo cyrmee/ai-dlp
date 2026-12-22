@@ -384,7 +384,8 @@ commands that need root or systemd, and a proxy killed mid-request. From the che
 v0.6.0 tag, installed by its own `linux/install.sh` as alice.
 
 - `installer`: tests/installer.rs, a new container per test. A test named `..._reboot` runs twice
-  in its container, `podman restart` between, with `AIDLP_E2E_PHASE=1` and then `2`.
+  in its container, `podman restart` between (`podman kill` and `start` for `..._hard_reboot`), with
+  `AIDLP_E2E_PHASE=1` and then `2`.
   `check_changes_nothing` compares every file of the machine before and after `install.sh --check`,
   with a stand-in for cargo. `tests/test_install_lib.sh` covers the build and each check with fakes.
   `mod install` is the real installer with the packaged program: a new install, the switch from 0.6.0,
@@ -400,6 +401,14 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   or a bridge would make the host load a module. It needs /dev/net/tun, which run-arch.sh passes in when the host has it.
 - `system-python`: tests/system.rs against 0.6.0.
 - `system-rust`: the same tests against the Rust version, see "The full tier on rust".
+- `soak [SECONDS]`: a long run by hand (20 minutes by default), no test. The test-harness proxy gets
+  small requests, bodies of 1 to 20 MB, WebSockets, images and an unlisted site at once
+  (src/load.rs), and every 10 s its memory, open files and threads are printed. It fails when a key
+  gets through. It needs ImageMagick on this machine.
+- `mod lifecycle` in tests/installer.rs: a reboot and a hard stop (`podman kill`, which loses /run and
+  every process, but not what was only in the page cache: no power loss), crashes, out-of-memory
+  kills, a restart in mid-request, the harvest timer with the real runuser, and the bar widget's
+  `dlpwatch`, unchanged. A service sends requests as alice from `network-pre.target` on.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,
   with this machine's Rust 1.100.0 and crate cache. `AIDLP_E2E_JOBS` is cargo's `-j` (6);

@@ -11,6 +11,7 @@
 //! - `e2e-helper probe tcp|udp ADDRESS`: opens a connection, or sends a datagram, and prints
 //!   `ok` (udp: something came back), `refused`, `reset` or `timeout`.
 //! - `e2e-helper tun-pair NAME PID`: a link to another network namespace (src/tun.rs).
+//! - `e2e-helper traffic FILE` and `e2e-helper soak SECONDS PNG...`: src/load.rs.
 //! - `e2e-helper install-060`: installs the real 0.6.0 in run-arch.sh's container.
 
 use std::io::Read;
@@ -36,6 +37,8 @@ fn main() {
         ["probe", protocol, address] => {
             println!("{}", aidlp_e2e::system::run_probe(protocol, address));
         }
+        ["traffic", file] => aidlp_e2e::load::traffic(file),
+        ["soak", seconds, images @ ..] => aidlp_e2e::load::soak(seconds, images),
         ["tun-pair", name, pid] => {
             if let Err(e) = aidlp_e2e::tun::run_pair(name, pid) {
                 eprintln!("tun-pair: {e}");
@@ -46,7 +49,8 @@ fn main() {
         _ => {
             eprintln!(
                 "usage: e2e-helper make-ca DIR | send < job.json | serve | install-060 | \
-                 probe tcp|udp ADDRESS | tun-pair NAME PID"
+                 probe tcp|udp ADDRESS | tun-pair NAME PID | \
+                 traffic FILE | soak SECONDS PNG..."
             );
             std::process::exit(2);
         }

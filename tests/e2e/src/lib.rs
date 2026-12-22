@@ -19,6 +19,7 @@ pub mod cmd;
 pub mod fingerprint;
 pub mod fixtures;
 pub mod gen;
+pub mod load;
 pub mod sse;
 pub mod system;
 pub mod target;
