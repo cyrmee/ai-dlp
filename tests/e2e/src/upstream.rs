@@ -10,6 +10,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -68,25 +69,55 @@ impl FakeUpstream {
             ip.is_loopback(),
             "fake upstreams listen only on 127.0.0.0/8, not {ip}"
         );
-        FakeUpstream::listen(SocketAddr::from((ip, 0)), names, ca, reply)
+        FakeUpstream::listen(SocketAddr::from((ip, 0)), names, ca, reply, None)
     }
 
     /// Like `start`, on a fixed address: for the full tier only, which runs inside a
     /// container and puts the fake AI service on 203.0.113.10:443 (TEST-NET-3, an address
-    /// the firewall redirects). Panics on any other address outside 127.0.0.0/8.
+    /// the firewall redirects), or on 2001:db8::/32. Panics on any other address outside
+    /// 127.0.0.0/8.
     pub fn start_at(addr: SocketAddr, names: &[&str], ca: &TestCa, reply: Reply) -> FakeUpstream {
+        FakeUpstream::start_checked(addr, names, ca, reply, None)
+    }
+
+    /// Like `start_at`, but each body received, cut off or not, is written to `log` as a
+    /// line of its own before the answer goes out, and nothing is kept in memory
+    /// (`requests` stays empty): for a service that runs as long as its container.
+    pub fn start_logged(
+        addr: SocketAddr,
+        names: &[&str],
+        ca: &TestCa,
+        reply: Reply,
+        log: std::fs::File,
+    ) -> FakeUpstream {
+        FakeUpstream::start_checked(addr, names, ca, reply, Some(log))
+    }
+
+    fn start_checked(
+        addr: SocketAddr,
+        names: &[&str],
+        ca: &TestCa,
+        reply: Reply,
+        log: Option<std::fs::File>,
+    ) -> FakeUpstream {
         let ok = match addr.ip() {
             std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.octets()[..3] == [203, 0, 113],
-            std::net::IpAddr::V6(_) => false,
+            std::net::IpAddr::V6(ip) => ip.segments()[..2] == [0x2001, 0xdb8],
         };
         assert!(
             ok,
-            "fake upstreams listen only on 127.0.0.0/8 (or 203.0.113.0/24 in the full tier's container), not {addr}"
+            "fake upstreams listen only on 127.0.0.0/8 (or 203.0.113.0/24 and 2001:db8::/32 in the full tier's containers), not {addr}"
         );
-        FakeUpstream::listen(addr, names, ca, reply)
+        FakeUpstream::listen(addr, names, ca, reply, log)
     }
 
-    fn listen(addr: SocketAddr, names: &[&str], ca: &TestCa, reply: Reply) -> FakeUpstream {
+    fn listen(
+        addr: SocketAddr,
+        names: &[&str],
+        ca: &TestCa,
+        reply: Reply,
+        log: Option<std::fs::File>,
+    ) -> FakeUpstream {
         let (chain, key) = ca.leaf(names);
         let mut config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
             .with_safe_default_protocol_versions()
@@ -106,6 +137,7 @@ impl FakeUpstream {
             reply: Arc::new(reply),
             recorded: recorded.clone(),
             tasks: tasks.clone(),
+            log: log.map(Arc::new),
         };
         let accept = rt().spawn(async move {
             let mut connections = JoinSet::new(); // dropped (and so aborted) with this task
@@ -190,6 +222,7 @@ struct Shared {
     reply: Arc<Reply>,
     recorded: Arc<Mutex<Vec<Recorded>>>,
     tasks: Arc<Mutex<Vec<AbortHandle>>>,
+    log: Option<Arc<std::fs::File>>,
 }
 
 async fn serve(acceptor: TlsAcceptor, tcp: tokio::net::TcpStream, shared: Shared) {
@@ -231,18 +264,24 @@ async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<B
         }
     }
     let cut_off = body_error.is_some();
-    shared.recorded.lock().unwrap().push(Recorded {
-        method: parts.method.to_string(),
-        path: parts
-            .uri
-            .path_and_query()
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "/".into()),
-        version: parts.version,
-        headers: parts.headers.clone(),
-        body,
-        body_error,
-    });
+    if let Some(log) = &shared.log {
+        // One write to a file opened for appending: lines of parallel requests never mix.
+        body.push(b'\n');
+        (&**log).write_all(&body).expect("the upstream's log");
+    } else {
+        shared.recorded.lock().unwrap().push(Recorded {
+            method: parts.method.to_string(),
+            path: parts
+                .uri
+                .path_and_query()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "/".into()),
+            version: parts.version,
+            headers: parts.headers.clone(),
+            body,
+            body_error,
+        });
+    }
     if cut_off {
         return Ok(respond(
             400,
