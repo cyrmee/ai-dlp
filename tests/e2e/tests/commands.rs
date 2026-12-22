@@ -11,7 +11,7 @@
 
 use aidlp_e2e::cli_or_skip;
 use aidlp_e2e::client::Req;
-use aidlp_e2e::cmd::{compare_golden, normalize, ENGINE_LINES, PLATFORM_LINES};
+use aidlp_e2e::cmd::{compare_golden, normalize, ENGINE_LINES, PLATFORM_LINES, RUST_ONLY_LINES};
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::target::TargetKind;
@@ -125,12 +125,12 @@ fn stats_run(kind: TargetKind) {
     assert_eq!(bad.code, 2);
     assert_eq!(bad.stderr.trim(), "--days needs a number");
 
-    const ALLOWED_DIFFS: &[&str] = ENGINE_LINES;
+    let allowed_diffs = [ENGINE_LINES, RUST_ONLY_LINES].concat();
     compare_golden(
         kind,
         "stats",
         &normalize(&out.stdout, cli.root()),
-        ALLOWED_DIFFS,
+        &allowed_diffs,
     );
 }
 

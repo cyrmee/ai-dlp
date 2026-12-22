@@ -71,6 +71,44 @@ pub fn len(s: impl AsRef<[u8]>) -> usize {
     py_len(s.as_ref())
 }
 
+/// `int(s)`: Python's whitespace around it, a sign, digits of any script with single `_`
+/// between them; None where Python raises ValueError. Past 128 bits it saturates.
+pub fn int(s: &str) -> Option<i128> {
+    use aidlp_scan::text::PyChar;
+    let s = proxy::pytext::py_strip(s);
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (mut n, mut count, mut after_digit) = (0i128, 0, false);
+    for c in digits.chars() {
+        if c == '_' && after_digit {
+            after_digit = false;
+            continue;
+        }
+        n = n.saturating_mul(10).saturating_add(digit(c)?);
+        count += 1;
+        after_digit = true;
+    }
+    if !after_digit || count > aidlp_scan::json::INT_MAX_STR_DIGITS {
+        return None;
+    }
+    return Some(if negative { -n } else { n });
+
+    /// `unicodedata.decimal(c)`: each script's digits are a run from 0 to 9 (the
+    /// mathematical ones, five runs end to end).
+    fn digit(c: char) -> Option<i128> {
+        let decimal = |c: char| PyChar::Char(c).is_decimal();
+        if c.is_ascii() || !decimal(c) {
+            return c.to_digit(10).map(i128::from);
+        }
+        let before = (1..c as u32)
+            .take_while(|i| char::from_u32(c as u32 - i).is_some_and(decimal))
+            .count();
+        Some(before as i128 % 10)
+    }
+}
+
 /// `sorted()` of values read as Python reads them (`raw.decode("utf-8",
 /// "surrogateescape")`): by code point, so a byte that is not UTF-8 (U+DC80..U+DCFF) sorts
 /// after U+D7FF and before U+E000, not by its byte value. Equal values keep their order.
@@ -233,6 +271,27 @@ mod tests {
         assert_eq!(chars(&text, 2), &text[..4]);
         assert_eq!(chars(&text[..], 3), &text[..5]);
         assert_eq!(rjust(text, 5), [b" ".as_slice(), &text].concat());
+    }
+
+    #[test]
+    fn int_like_python() {
+        for (s, want) in [
+            ("7", Some(7)),
+            (" +1_0\n", Some(10)),
+            ("-3", Some(-3)),
+            ("１６", Some(16)),
+            ("٣", Some(3)),
+            ("𝟗𝟎", Some(90)),
+            ("", None),
+            ("_1", None),
+            ("1_", None),
+            ("1__0", None),
+            ("- 1", None),
+            ("²", None),
+            ("1.5", None),
+        ] {
+            assert_eq!(int(s), want, "{s:?}");
+        }
     }
 
     #[test]

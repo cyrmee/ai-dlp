@@ -11,12 +11,14 @@
 //! - [`commands`]: one module per command family.
 //! - [`admin`]: the root helpers (`ai-dlp admin <name>`), and [`elevate`], how the user
 //!   commands run them.
+//! - [`events`]: the event log, and the counts `stats` and `doctor` take from it.
 //! - [`time`]: local dates.
 
 pub mod admin;
 pub mod commands;
 pub mod elevate;
 pub mod env;
+pub mod events;
 pub mod out;
 pub mod paths;
 pub mod py;
@@ -104,6 +106,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             commands::config::pii(&paths::UserPaths::from_process_env().options)
         }
         Some("pii") => commands::config::pii_set(&rest),
+        Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {

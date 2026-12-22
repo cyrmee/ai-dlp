@@ -6,32 +6,64 @@ unsafe extern "C" {
     fn tzset();
 }
 
-/// `time.strftime('%Y-%m-%d')`: today's date in the local time zone.
-pub fn today() -> String {
-    // SAFETY: time(NULL) only returns the current time.
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
-    date(now)
+/// A local date and time (Python's `struct_time`, the parts the commands show).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tm {
+    pub year: i64,
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub minute: i32,
 }
 
-/// `time.strftime('%Y-%m-%d', time.localtime(t))`. A time past the C library's year range
-/// (which Python refuses with OverflowError) is shown as its number of seconds.
-pub fn date(t: libc::time_t) -> String {
+/// `int(time.time() * 1000)`.
+pub fn now_ms() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+/// `time.localtime(ms / 1000)`; None past the C library's year range, where Python raises.
+pub fn local(ms: i64) -> Option<Tm> {
+    let t = ms.div_euclid(1000) as libc::time_t;
     // SAFETY: tzset reads the time zone settings into the C library's own state, as Python's
     // time module does at import; localtime_r writes only into `tm`, a zeroed struct of ours.
     let tm = unsafe {
         tzset();
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&t, &mut tm).is_null() {
-            return format!("{t}");
+            return None;
         }
         tm
     };
-    format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year as i64 + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    )
+    Some(Tm {
+        year: i64::from(tm.tm_year) + 1900,
+        month: tm.tm_mon + 1,
+        day: tm.tm_mday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+    })
+}
+
+/// `time.strftime('%Y-%m-%d', tm)`.
+pub fn fmt_ymd(tm: &Tm) -> String {
+    format!("{:04}-{:02}-{:02}", tm.year, tm.month, tm.day)
+}
+
+/// `time.strftime('%Y-%m-%d %H:%M', tm)`.
+pub fn fmt_ymd_hm(tm: &Tm) -> String {
+    format!("{} {:02}:{:02}", fmt_ymd(tm), tm.hour, tm.minute)
+}
+
+/// `time.strftime('%Y-%m-%d')`: today's date in the local time zone. A clock past the C
+/// library's year range is shown as its number of seconds.
+pub fn today() -> String {
+    let now = now_ms();
+    match local(now) {
+        Some(tm) => fmt_ymd(&tm),
+        None => format!("{}", now.div_euclid(1000)),
+    }
 }
 
 #[cfg(test)]
