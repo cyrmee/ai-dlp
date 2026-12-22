@@ -120,12 +120,14 @@ team_status_reports_the_settings
 # Phase 4, Task 7: `doctor`.
 doctor_reports_the_world_without_systemd
 
-# Still skipped on rust (every test not listed here), each with the phase that brings it:
-# - phase 5: the full tier (tests/system.rs, ignored outside the container: system_commands,
-#   system_learning_is_per_account, system_proxy_restart_keeps_traffic_safe,
-#   system_redirect_redacts_listed_and_passes_unlisted, request_store_keeps_redacted_body,
-#   reveal_fills_marker_in_streamed_tool_call, reveal_never_fills_text_blocks): the unit
-#   User=ai-dlp, the nft exemption, LimitNOFILE, IPv6 and LAN. The tests are wired for rust
-#   already (src/system.rs); list them here once phase 5 packages the binary (README, "The
-#   full tier on rust").
-# Every unprivileged test but the no-addon twins is listed above.
+# Phase 5, Task 7: the full tier (tests/system.rs), on the Rust version installed in
+# run-arch.sh's container (system-rust). Elsewhere these skip: they are ignored outside it.
+system_redirect_redacts_listed_and_passes_unlisted
+system_learning_is_per_account
+system_commands
+system_proxy_restart_keeps_traffic_safe
+reveal_fills_marker_in_streamed_tool_call
+reveal_never_fills_text_blocks
+request_store_keeps_redacted_body
+
+# Every test but the no-addon twins, which run mitmdump, is listed above.

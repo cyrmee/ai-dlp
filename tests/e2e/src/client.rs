@@ -223,12 +223,9 @@ impl Client {
     /// `CONNECT to`, TLS with `sni` (HTTP/1.1 only), then a WebSocket upgrade of `path` on
     /// host `sni`. Panics on any error.
     pub fn websocket(&self, sni: &str, to: SocketAddr, path: &str) -> WsConn {
-        let proxy = self
-            .proxy
-            .expect("Client::websocket needs an explicit proxy (Client::new)");
         let config = tls_config(&self.roots, true, Version::HTTP_11)
             .unwrap_or_else(|e| panic!("websocket TLS config: {e}"));
-        let fut = ws_connect(proxy, config, sni.to_string(), to, path.to_string());
+        let fut = ws_connect(self.proxy, config, sni.to_string(), to, path.to_string());
         let ws = rt()
             .block_on(async {
                 tokio::time::timeout(REQUEST_TIMEOUT, fut)
@@ -568,23 +565,27 @@ impl WsConn {
 }
 
 async fn ws_connect(
-    proxy: SocketAddr,
+    proxy: Option<SocketAddr>,
     config: ClientConfig,
     sni: String,
     to: SocketAddr,
     path: String,
 ) -> Result<WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>, String> {
-    let mut tcp = TcpStream::connect(proxy)
+    // Without an explicit proxy, straight there: the firewall redirects it.
+    let first = proxy.unwrap_or(to);
+    let mut tcp = TcpStream::connect(first)
         .await
-        .map_err(|e| format!("connect to the proxy {proxy}: {e}"))?;
+        .map_err(|e| format!("connect to {first}: {e}"))?;
     tcp.set_nodelay(true).ok();
-    tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("send CONNECT: {e}"))?;
-    let head = read_head(&mut tcp).await?;
-    let status_line = head.lines().next().unwrap_or_default();
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("CONNECT {to} refused: {status_line}"));
+    if proxy.is_some() {
+        tcp.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").as_bytes())
+            .await
+            .map_err(|e| format!("send CONNECT: {e}"))?;
+        let head = read_head(&mut tcp).await?;
+        let status_line = head.lines().next().unwrap_or_default();
+        if status_line.split_whitespace().nth(1) != Some("200") {
+            return Err(format!("CONNECT {to} refused: {status_line}"));
+        }
     }
     let server_name =
         ServerName::try_from(sni.clone()).map_err(|e| format!("server name {sni:?}: {e}"))?;

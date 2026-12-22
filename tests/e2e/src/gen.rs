@@ -52,10 +52,16 @@ impl Gen {
         }
     }
 
-    /// An AWS access key id: the access-key prefix and 16 base32 characters.
+    /// An AWS access key id: the access-key prefix and 16 base32 characters. The gitleaks rule
+    /// takes no key of less than 3 bits a character, which one in 4,000 would be.
     pub fn aws_key(&mut self) -> String {
         let prefix = ["AK", "IA"].concat();
-        format!("{prefix}{}", self.varied(BASE32, 16))
+        loop {
+            let key = format!("{prefix}{}", self.varied(BASE32, 16));
+            if entropy(&key) > 3.0 {
+                return key;
+            }
+        }
     }
 
     /// A GitHub personal access token: the classic-token prefix and 36 letters and digits.
@@ -171,6 +177,15 @@ pub fn verhoeff_ok(digits: &str) -> bool {
         c = VERHOEFF_D[c as usize][VERHOEFF_P[i % 8][(ch - b'0') as usize] as usize];
     }
     c == 0
+}
+
+/// Shannon entropy, in bits a character, as gitleaks counts it.
+fn entropy(text: &str) -> f64 {
+    let share = |c: char| text.matches(c).count() as f64 / text.len() as f64;
+    let mut seen: Vec<char> = text.chars().collect();
+    seen.sort_unstable();
+    seen.dedup();
+    seen.into_iter().map(|c| -share(c) * share(c).log2()).sum()
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@
 //! Texts are in surrogatepass form (text.rs). Raw-body forms are `_utf8` bytes (`py_utf8`).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sha2::{Digest, Sha256};
 
@@ -746,9 +746,11 @@ fn digest(text: &[u8], mode: Mode) -> [u8; 32] {
     }
 }
 
-/// One entry of the presence cache: the forms a text was checked for, those present.
+/// One entry of the presence cache: the forms a text was checked for, those present. It does
+/// not keep the forms alive: only [`form_sets`] does, so there are never more than
+/// `FORM_SETS_MAX` sets of them (each new learned value makes one of every value there is).
 struct Seen {
-    checked: Arc<Forms>,
+    checked: Weak<Forms>,
     present: Arc<FormSet>,
 }
 
@@ -788,7 +790,7 @@ fn canonical(set: FormSet) -> Arc<Forms> {
         return f.clone();
     }
     if sets.len() >= FORM_SETS_MAX {
-        sets.clear();
+        sets.remove(0);
     }
     let f = Arc::new(Forms::new(set));
     sets.push(f.clone());
@@ -812,17 +814,15 @@ pub fn present_each(
     let mut need_from: HashMap<usize, (Arc<Forms>, Arc<Forms>)> = HashMap::new();
     for &text in texts {
         let key = (kind, digest(text, mode));
-        let hit = cache.get(&key);
-        if let Some(h) = &hit {
-            if Arc::ptr_eq(&h.checked, &forms) {
-                out.push(h.present.clone());
-                continue;
-            }
+        // A text whose forms are gone is checked anew.
+        let hit = cache
+            .get(&key)
+            .and_then(|h| Some((h.checked.upgrade()?, h.present.clone())));
+        let (checked, present) = hit.unwrap_or_else(|| (no_forms(), none_present()));
+        if Arc::ptr_eq(&checked, &forms) {
+            out.push(present);
+            continue;
         }
-        let (checked, present) = match hit {
-            Some(h) => (h.checked.clone(), h.present.clone()),
-            None => (no_forms(), none_present()),
-        };
         let (_, need) = need_from
             .entry(Arc::as_ptr(&checked) as usize)
             .or_insert_with(|| {
@@ -839,7 +839,7 @@ pub fn present_each(
         cache.insert(
             key,
             Arc::new(Seen {
-                checked: forms.clone(),
+                checked: Arc::downgrade(&forms),
                 present: found.clone(),
             }),
         );
@@ -980,6 +980,29 @@ mod tests {
         let labels = BTreeSet::from(["x".to_string()]);
         let codes = pattern(&[], &[], &long, Mode::Text, false, false, &labels).unwrap();
         String::from_utf8(pattern_bytes(&codes, Mode::Text)).unwrap()
+    }
+
+    /// Each new learned value makes a new set of forms. The texts checked for an old one stay
+    /// in the cache without it: only the last `FORM_SETS_MAX` sets are kept.
+    #[test]
+    fn old_form_sets_are_let_go() {
+        let labels = Labels::default();
+        let look = |text: &[u8], n: usize| {
+            let forms = (0..=n).map(|i| format!("old-form-{i:04}-end").into_bytes());
+            present_each(&[text], forms.collect(), PresenceKind::Listed, &labels).unwrap()
+        };
+        let first = canonical(FormSet::from([b"old-form-0000-end".to_vec()]));
+        let held = Arc::downgrade(&first);
+        drop(first);
+        for n in 0..3 * FORM_SETS_MAX {
+            let text = format!("text {n} with old-form-{n:04}-end in it");
+            assert_eq!(look(text.as_bytes(), n)[0].len(), 1);
+        }
+        assert!(held.upgrade().is_none(), "the first set is still kept");
+        assert!(form_sets().lock().unwrap().len() <= FORM_SETS_MAX);
+        // A text whose forms are gone: checked anew, the same answer.
+        assert_eq!(look(b"text 0 with old-form-0000-end in it", 0)[0].len(), 1);
+        assert_eq!(look(b"text 0 with old-form-0000-end in it", 5)[0].len(), 1);
     }
 
     #[test]

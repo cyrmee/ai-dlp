@@ -92,9 +92,10 @@ CARGO
 ca() {   # ca DAYS: a certificate valid for that long; -1: expired
   local new=(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=t -keyout /dev/null)
   rm -f "$work/etc/ca.pem"
-  if [[ $1 == -1 ]]; then   # -not_after from OpenSSL 3.4; before it, -days could be negative
+  if [[ $1 == -1 ]]; then   # -not_after from OpenSSL 3.4; before it, `x509 -req` takes a negative -days
     "${new[@]}" -not_before 20200101000000Z -not_after 20200201000000Z -out "$work/etc/ca.pem" 2>/dev/null \
-      || "${new[@]}" -days -1 -out "$work/etc/ca.pem" 2>/dev/null
+      || { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=t -keyout "$work/k" -out "$work/csr" 2>/dev/null \
+           && openssl x509 -req -in "$work/csr" -signkey "$work/k" -days -1 -out "$work/etc/ca.pem" 2>/dev/null; }
   else
     "${new[@]}" -days "$1" -out "$work/etc/ca.pem" 2>/dev/null
   fi
