@@ -25,6 +25,7 @@ Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
   - The first run builds the image `localhost/aidlp-e2e-reference-ubuntu-24.04:<hash>` (apt and pip downloads). Later runs reuse it.
   - The fixture and the goldens hold on this stack. If it and your machine's stack disagree, the reference stack wins.
 - Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
+- Installer tests (tests/installer.rs) and the full tier on Arch: `container/run-arch.sh SUITE`, below.
 - Targets:
   - `python` (default): today's 0.6.0, mitmdump plus `core/ai_dlp.py`.
   - `rust`: the Rust proxy, `$AIDLP_E2E_RUST_BIN proxy`. `AIDLP_E2E_RUST_BIN` is the absolute path of an ai-dlp built with `cargo build --features test-harness` in ai-dlp/ (only that build has the CONNECT front-end the harness needs). Only the tests listed in `rust-ready.txt` run; every other test prints "skipped: rust target: not ready yet" (see "The rust target" below). For example: `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=$PWD/../../ai-dlp/target/debug/ai-dlp AIDLP_E2E_STRICT=1 cargo test --locked`.
@@ -374,6 +375,28 @@ commands that need root or systemd, and a proxy killed mid-request. From the che
 - The tests refuse to run outside a container (`/run/.containerenv`, `/.dockerenv` or
   `$container`). Elsewhere they are `#[ignore]`d, and skip when run with `--ignored`
   (`AIDLP_E2E_SYSTEM` is unset).
+
+### On Arch, with no network (container/run-arch.sh)
+
+`container/run-arch.sh SUITE [TEST-FILTER...]` runs in a systemd container of a dated Arch image
+(container/arch.Containerfile) with `--network none`, where ai-dlp 0.6.0 is the real one: the
+v0.6.0 tag, installed by its own `linux/install.sh` as alice.
+
+- `installer`: tests/installer.rs, a new container per test. A test named `..._reboot` runs twice
+  in its container, `podman restart` between, with `AIDLP_E2E_PHASE=1` and then `2`.
+- `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
+- It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
+  the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,
+  with this machine's Rust 1.100.0 and crate cache. `AIDLP_E2E_JOBS` is cargo's `-j` (6);
+  `AIDLP_E2E_NO_BUILD=1` skips the build. Building the image is the only step that uses the network.
+- 0.6.0's module is put in place before its installer runs, instead of being compiled by it in
+  every container. The installer runs with `AI_DLP_NO_PACMAN=1`: the image has the dependencies.
+- 203.0.113.10 and 2001:db8::10 are on lo, and api.anthropic.com, example.com and example.org name
+  the first. For `installer`, the fake service is a boot unit (`e2e-upstream.service`, `e2e-helper
+  serve`) that writes each body it receives as a line of /run/e2e-upstream.log.
+- Rootless podman only. The container is not `--privileged`: it gets no host device, and only
+  read-only host folders.
+- It is not part of CI.
 
 ### The full tier on rust (TODO, phase 5)
 
