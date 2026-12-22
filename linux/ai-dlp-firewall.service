@@ -8,7 +8,7 @@ Before=network-pre.target
 Type=oneshot
 RemainAfterExit=yes
 # The routing rules, plus the container rules when "containers = on" (options.conf).
-ExecStart=/usr/local/lib/ai-dlp/firewall-up
+ExecStart=/usr/bin/ai-dlp admin firewall-up
 ExecStop=/usr/bin/nft delete table inet ai_dlp
 
 [Install]
