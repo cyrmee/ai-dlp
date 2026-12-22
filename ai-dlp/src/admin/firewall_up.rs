@@ -2,8 +2,10 @@
 //! runs. Loads the routing rules, plus the container rules when options.conf turns
 //! `containers` on, as one nftables transaction: `nft -f -` with both files on its stdin.
 //!
-//! - A rules file that cannot be read: one line, exit 1, and nft is not run (0.6.0 fed nft
-//!   what it had).
+//! - Base rules that cannot be read, or are blank: one line, exit 1, and nft is not run.
+//! - Container rules that cannot be read, or are blank: the base rules load all the same, one
+//!   line says so, and the exit code is nft's. A failure here would leave the unit failed
+//!   with its rules loaded, and stopping a failed unit does not remove them.
 //! - Settings that are there but cannot be read: the base rules are loaded all the same, as
 //!   in 0.6.0, and one line says so. No routing at all would send AI traffic unscanned.
 //! - The files are root's own, in root's folder, so a link there is followed, as in 0.6.0.
@@ -18,27 +20,31 @@ use std::process::{Command, Stdio};
 
 /// The helper: see the module doc.
 pub fn run(paths: &AdminPaths) -> i32 {
-    let mut files = vec![&paths.nft];
-    match read(&paths.options) {
-        Ok(options) if containers_on(&options) => files.push(&paths.nft_containers),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            super::fail(
-                "cannot read the settings, containers are not routed",
-                &e,
-                &paths.options,
-            );
-        }
-    }
-    let mut rules = Vec::new();
-    for file in files {
-        match read(file) {
-            Ok(text) => rules.extend(text),
-            Err(e) => return super::fail("cannot read the routing rules", &e, file),
-        }
-    }
     const WHAT: &str = "cannot load the routing rules";
+    let mut rules = match read_rules(&paths.nft) {
+        Ok(rules) => rules,
+        Err(why) => {
+            eprintln!("ai-dlp: {WHAT}: {why}");
+            return 1;
+        }
+    };
+    let containers = match read(&paths.options) {
+        Ok(options) => containers_on(&options),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let what = "cannot read the settings, containers are not routed";
+            super::fail(what, &e, &paths.options);
+            false
+        }
+    };
+    if containers {
+        match read_rules(&paths.nft_containers) {
+            Ok(more) => rules.extend(more),
+            Err(why) => eprintln!(
+                "ai-dlp: containers are NOT inspected, only this machine's own traffic: {why}"
+            ),
+        }
+    }
     let Some(nft) = super::system_tool("nft") else {
         eprintln!("ai-dlp: {WHAT}: nft not found");
         return 127;
@@ -51,6 +57,22 @@ pub fn run(paths: &AdminPaths) -> i32 {
 
 fn read(path: &Path) -> io::Result<Vec<u8>> {
     super::read_bounded(File::open(path)?, INPUT_LIMIT)
+}
+
+/// The rules in `path`; why not, when it cannot be read or has none.
+fn read_rules(path: &Path) -> Result<Vec<u8>, String> {
+    let rules = read(path).map_err(|e| super::error_text(&e, path))?;
+    match has_rules(&rules) {
+        true => Ok(rules),
+        false => Err(format!("{} has no rules", path.display())),
+    }
+}
+
+/// Whether an nftables file's `text` has more than blank lines and comments.
+pub fn has_rules(text: &[u8]) -> bool {
+    text.split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .any(|line| !line.is_empty() && !line.starts_with(b"#"))
 }
 
 /// Whether options.conf's text `options` has the container rules loaded: `containers` is on

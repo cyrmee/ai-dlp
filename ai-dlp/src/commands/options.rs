@@ -14,7 +14,7 @@
 //! `containers` alone would match half the program.
 
 use super::config::options_in_effect;
-use crate::admin::firewall_up::containers_on;
+use crate::admin::firewall_up::{containers_on, has_rules};
 use crate::admin::set_option::{
     is_domain_list, is_engine, is_on_off, is_pii_category, is_workers, memory_size,
 };
@@ -75,11 +75,19 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
         _ => return usage("containers [on|off]"),
     }
     let mut out = Out::stdout();
-    let on = std::fs::read(&paths.options).is_ok_and(|text| containers_on(&text));
-    out.line(if on {
-        "containers: inspected (HTTPS from Docker/Podman networks goes through the proxy)"
-    } else {
-        "containers: NOT inspected (turn on with: ai-dlp containers on)"
+    out.line(match container_routing(paths) {
+        Containers::On => {
+            "containers: inspected (HTTPS from Docker/Podman networks goes through the proxy)"
+                .to_string()
+        }
+        Containers::Off => {
+            "containers: NOT inspected (turn on with: ai-dlp containers on)".to_string()
+        }
+        Containers::NoRules => format!(
+            "containers: NOT inspected: containers is on, but {} is missing or empty (run the \
+             installer again)",
+            paths.container_rules.display()
+        ),
     });
     let ca = paths.ca.as_os_str().as_bytes();
     // The text with the CA's path in its two places.
@@ -95,6 +103,27 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
         .concat(),
     );
     out.exit_code(0)
+}
+
+/// Whether container networks are inspected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Containers {
+    On,
+    Off,
+    /// The option is on, but its rules file is missing or has no rules.
+    NoRules,
+}
+
+/// What `admin firewall-up` does about containers with these files.
+pub fn container_routing(paths: &UserPaths) -> Containers {
+    if !std::fs::read(&paths.options).is_ok_and(|text| containers_on(&text)) {
+        return Containers::Off;
+    }
+    match std::fs::read(&paths.container_rules) {
+        Ok(rules) if !has_rules(&rules) => Containers::NoRules,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Containers::NoRules,
+        _ => Containers::On,
+    }
 }
 
 /// What the wrapper prints under the listing, cut where the CA's path goes.

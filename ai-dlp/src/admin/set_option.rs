@@ -6,17 +6,16 @@
 //! - Every line of options.conf that the proxy reads as setting KEY becomes `KEY = VALUE`;
 //!   with none, that line is appended ([`apply`]). The other lines stay byte for byte. The file is root:root 0644
 //!   afterwards, whatever it was: the proxy must be able to read what was set.
-//! - Prints `KEY = VALUE`. `containers` lives in the firewall rules, so it also restarts
-//!   ai-dlp-firewall.service when that runs; systemctl's exit code is then the helper's.
+//! - Prints `KEY = VALUE`. `containers` lives in the firewall rules, so while routing is on
+//!   they are loaded again; nft's exit code is then the helper's.
 
-use super::{AdminPaths, INPUT_LIMIT, Owner};
+use super::{AdminPaths, INPUT_LIMIT, Owner, firewall_up};
 use crate::out::Out;
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::inputs::parse_options_ordered;
 use proxy::pytext::py_splitlines;
 use std::ffi::OsString;
 use std::io;
-use std::process::Command;
 
 /// What 0.6.0 prints for anything it refuses.
 const USAGE: &str = "\
@@ -152,40 +151,43 @@ pub fn run(args: &[OsString]) -> i32 {
         eprint!("{USAGE}");
         return 2;
     };
-    let path = AdminPaths::get().options;
-    let text = match super::read_private(&path, INPUT_LIMIT) {
+    // Held until the rules are loaded: they must be those of the value written last.
+    let lock = match super::lock() {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
+    let paths = AdminPaths::get();
+    let path = &paths.options;
+    let text = match super::read_private(path, INPUT_LIMIT) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return super::fail("cannot read the settings", &e, &path),
+        Err(e) => return super::fail("cannot read the settings", &e, path),
     };
-    if let Err(e) = super::write_atomic(&path, &apply(&text, &key, &value), 0o644, Owner::Root) {
-        return super::fail("cannot write the settings", &e, &path);
+    let text = apply(&text, &key, &value);
+    if let Err(e) = super::write_atomic(&lock, path, &text, 0o644, Owner::Root) {
+        return super::fail("cannot write the settings", &e, path);
     }
     let mut out = Out::stdout();
     out.line(format!("{key} = {value}"));
-    let code = if key == "containers" {
-        restart_routing()
-    } else {
-        0
+    let code = match key.as_str() {
+        "containers" => reload_routing(&paths),
+        _ => 0,
     };
     out.exit_code(code)
 }
 
-/// `systemctl try-restart ai-dlp-firewall.service`: loads the rules again when routing is
-/// on. Its exit code; 127 when there is no systemctl.
-fn restart_routing() -> i32 {
-    const WHAT: &str = "cannot restart the routing";
-    let Some(systemctl) = super::system_tool("systemctl") else {
-        eprintln!("ai-dlp: {WHAT}: systemctl not found");
-        return 127;
+/// Loads the rules again ([`firewall_up`]: one transaction, no moment without rules) when
+/// ai-dlp-firewall.service is active; does nothing when it is not. 0.6.0 restarted the unit,
+/// which removed the rules first.
+fn reload_routing(paths: &AdminPaths) -> i32 {
+    let why = match super::unit_state("ai-dlp-firewall.service") {
+        Ok(state) if state == "active" => return firewall_up::run(paths),
+        Ok(state) if !state.is_empty() => return 0,
+        Ok(_) => "systemctl did not say whether routing is on".to_string(),
+        Err(why) => why,
     };
-    match Command::new(&systemctl)
-        .args(["try-restart", "ai-dlp-firewall.service"])
-        .status()
-    {
-        Ok(status) => super::status_code(status),
-        Err(e) => super::fail(WHAT, &e, &systemctl),
-    }
+    eprintln!("ai-dlp: containers is set, but the routing rules were not loaded again: {why}");
+    1
 }
 
 #[cfg(test)]

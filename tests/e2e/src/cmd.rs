@@ -82,6 +82,8 @@ pub const SYSROOT_LINKS: &[(&str, &str)] = &[
 /// host's own /etc/ai-dlp or /var/lib/ai-dlp.
 fn sysroot(root: &Path) -> PathBuf {
     let sysroot = root.join("sysroot");
+    // Where the root helpers keep their lock.
+    std::fs::create_dir_all(sysroot.join("run")).expect("sysroot folder");
     for (link, to) in SYSROOT_LINKS {
         let link = sysroot.join(link);
         std::fs::create_dir_all(link.parent().expect("a parent")).expect("sysroot folder");

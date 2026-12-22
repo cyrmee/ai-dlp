@@ -27,6 +27,9 @@ usage: set-option reveal|containers|pii-<category> on|off
        set-option scan-memory auto|64M-16384M|1G-16G
 ";
 
+/// A fake systemctl by whose word routing is off (it says nothing to 0.6.0's restart).
+const FIREWALL_OFF: &str = "[[ $1 != is-active ]] || { echo inactive; exit 3; }";
+
 /// Every option with two values set-option takes.
 const OPTIONS: &[(&str, [&str; 2])] = &[
     ("reveal", ["on", "off"]),
@@ -186,7 +189,7 @@ fn in_effect(sandbox: &Sandbox, key: &str) -> Option<String> {
 #[test]
 fn the_value_set_is_the_value_in_effect() {
     let sandbox = Sandbox::new("set-option-effect");
-    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "systemctl", FIREWALL_OFF);
     for (key, values) in OPTIONS {
         let odd = odd_files(key)
             .into_iter()
@@ -236,7 +239,7 @@ fn without_line(text: &str, line: &str) -> String {
 #[test]
 fn set_option_matches_0_6_0_on_odd_files() {
     let sandbox = Sandbox::new("set-option");
-    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "systemctl", FIREWALL_OFF);
     for (key, values) in OPTIONS {
         for (name, file) in odd_files(key) {
             for (value, mode) in values.iter().zip([0o644, 0o600]) {
@@ -252,7 +255,12 @@ fn set_option_matches_0_6_0_on_odd_files() {
                 same(&what, &got, &want);
                 assert_eq!(options_state(&sandbox), want_file, "{what}");
                 assert_eq!(want_file.map(|f| f.1), Some(0o644), "{what}");
-                assert_eq!(take_calls(&sandbox, "systemctl"), want_calls, "{what}");
+                // `containers`: 0.6.0 restarts the unit, Rust asks whether it runs.
+                assert_eq!(
+                    take_calls(&sandbox, "systemctl").len(),
+                    want_calls.len(),
+                    "{what}"
+                );
                 assert!(!sandbox.path("etc/.options.conf.tmp").exists(), "{what}");
             }
         }
@@ -306,7 +314,7 @@ fn a_new_line_after_a_file_without_a_final_newline() {
 #[test]
 fn set_option_refuses_what_0_6_0_refuses() {
     let sandbox = Sandbox::new("set-option-refuse");
-    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "systemctl", FIREWALL_OFF);
     let long = "a".repeat(100_000) + "_";
     let refused: Vec<Vec<&[u8]>> = vec![
         vec![],
@@ -437,38 +445,55 @@ fn email_allow_lowercased() {
     assert_eq!(options_state(&sandbox).unwrap().0, b"email-allow = \n");
 }
 
-/// `containers` restarts the firewall unit (only when it runs: `try-restart`) with the
-/// fixed systemctl, not one on PATH; its output and exit code are the helper's. No other
-/// option runs anything.
+/// While routing is on, `containers` loads the rules again in place, as firewall-up does:
+/// nothing stops the unit, so there is no moment without rules (0.6.0 restarted it). When
+/// routing is off it loads nothing. No other option asks.
 #[cfg(feature = "test-harness")]
 #[test]
-fn containers_restarts_the_firewall() {
-    let sandbox = Sandbox::new("containers-restart");
-    system_fake(&sandbox, "systemctl", "echo out; echo err >&2; exit 5");
-    let restart = vec![vec!["try-restart", "ai-dlp-firewall.service"]];
-    let want = run_args(old_set_option(&sandbox), &["containers", "on"], None);
-    assert_eq!(take_calls(&sandbox, "systemctl"), restart);
-    set_options(&sandbox, None, 0);
+fn containers_reloads_the_rules_in_place() {
+    let sandbox = Sandbox::new("containers-reload");
+    sandbox.write("etc/ai-dlp.nft", "base\n");
+    sandbox.write("etc/ai-dlp-containers.nft", "containers\n");
+    fake_nft(&sandbox, 0);
+    let asked = [["is-active", "ai-dlp-firewall.service"]];
+    system_fake(&sandbox, "systemctl", "echo active");
+    for (value, rules) in [("on", &b"base\ncontainers\n"[..]), ("off", b"base\n")] {
+        let got = run_args(new_set_option(&sandbox), &["containers", value], None);
+        assert_eq!((got.code, got.stderr().as_str()), (0, ""), "{value}");
+        assert_eq!(got.stdout(), format!("containers = {value}\nloaded\n"));
+        assert_eq!(take_nft(&sandbox).as_deref(), Some(rules), "{value}");
+        assert_eq!(take_calls(&sandbox, "systemctl"), asked, "{value}");
+    }
+    system_fake(&sandbox, "systemctl", "echo inactive; exit 3");
     let got = run_args(new_set_option(&sandbox), &["containers", "on"], None);
-    same("a failing restart", &got, &want);
-    assert_eq!(got.code, 5);
-    assert_eq!(got.stdout(), "containers = on\nout\n");
-    assert_eq!(take_calls(&sandbox, "systemctl"), restart);
-    assert_eq!(options_state(&sandbox).unwrap().0, b"containers = on\n");
-
+    assert_eq!((got.code, got.stdout().as_str()), (0, "containers = on\n"));
+    assert_eq!(take_nft(&sandbox), None);
+    take_calls(&sandbox, "systemctl");
     run_args(new_set_option(&sandbox), &["reveal", "on"], None);
     assert!(take_calls(&sandbox, "systemctl").is_empty());
 
-    // Only on PATH: not run, 127 as bash, and one line that says so.
+    // nft refuses the rules: its exit code; the rules there were stay (one transaction).
+    system_fake(&sandbox, "systemctl", "echo active");
+    fake_nft(&sandbox, 3);
+    let got = run_args(new_set_option(&sandbox), &["containers", "on"], None);
+    assert_eq!(got.code, 3);
+    // systemctl does not say, or is not there.
+    take_nft(&sandbox);
+    let cannot = |why: &str| {
+        let got = run_args(new_set_option(&sandbox), &["containers", "off"], None);
+        assert_eq!((got.code, got.stdout().as_str()), (1, "containers = off\n"));
+        assert_eq!(
+            got.stderr(),
+            format!(
+                "ai-dlp: containers is set, but the routing rules were not loaded again: {why}\n"
+            )
+        );
+        assert_eq!(take_nft(&sandbox), None);
+    };
+    system_fake(&sandbox, "systemctl", "exit 1");
+    cannot("systemctl did not say whether routing is on");
     std::fs::remove_file(sandbox.path("sysroot/usr/bin/systemctl")).unwrap();
-    let got = run_args(new_set_option(&sandbox), &["containers", "off"], None);
-    assert_eq!(got.code, 127);
-    assert_eq!(got.stdout(), "containers = off\n");
-    assert_eq!(
-        got.stderr(),
-        "ai-dlp: cannot restart the routing: systemctl not found\n"
-    );
-    assert!(take_calls(&sandbox, "systemctl").is_empty());
+    cannot("systemctl not found");
 }
 
 /// What a helper must not follow or overwrite, and what it cannot write.
@@ -512,7 +537,7 @@ fn set_option_follows_no_link_and_says_what_it_cannot_write() {
 #[test]
 fn the_helpers_read_only_the_test_root_and_tz() {
     let sandbox = Sandbox::new("options-env");
-    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "systemctl", FIREWALL_OFF);
     system_fake(&sandbox, "nft", "exit 0");
     set_options(&sandbox, Some(b"containers = off\n"), 0o600);
     let mut cmd = new_set_option(&sandbox);
@@ -613,26 +638,59 @@ fn firewall_up_matches_0_6_0() {
     assert_eq!(got.code, 3);
 }
 
-/// Rules that cannot be read whole are not loaded in part (0.6.0 fed nft what it had, and
-/// failed after).
+/// The container rules missing, blank or unreadable: the base rules load all the same, with
+/// one line, exit 0 (a unit that failed after loading could not be stopped). Only without
+/// base rules is nothing loaded.
 #[cfg(feature = "test-harness")]
 #[test]
-fn firewall_up_loads_all_or_nothing() {
+fn firewall_up_loads_the_base_rules_whatever_the_container_rules_are() {
     let sandbox = Sandbox::new("firewall-missing");
     fake_nft(&sandbox, 0);
-    sandbox.write("etc/ai-dlp.nft", "base\n");
+    let base = sandbox.write("etc/ai-dlp.nft", "base\n");
+    let containers = sandbox.path("etc/ai-dlp-containers.nft");
     set_options(&sandbox, Some(b"containers = on\n"), 0o644);
-    let got = sandbox.run(&["admin", "firewall-up"]);
-    let file = display(&sandbox, "sysroot/etc/ai-dlp/ai-dlp-containers.nft");
-    assert_eq!(got.code, 1);
-    assert_eq!(got.stdout(), "");
-    assert_eq!(
-        got.stderr(),
-        format!(
-            "ai-dlp: cannot read the routing rules: [Errno 2] No such file or directory: '{file}'\n"
-        )
+    let up = |what: &str, code: i32, rules: Option<&[u8]>, start: &str| {
+        let got = sandbox.run(&["admin", "firewall-up"]);
+        assert_eq!(got.code, code, "{what}: {}", got.stderr());
+        assert_eq!(take_nft(&sandbox).as_deref(), rules, "{what}");
+        let err = got.stderr();
+        assert!(
+            err.starts_with(start) && err.lines().count() == 1,
+            "{what}: {err}"
+        );
+    };
+    let listing = |first: &str| {
+        let got = sandbox.run(&["containers"]);
+        assert!(got.stdout().starts_with(first), "{}", got.stdout());
+    };
+    let not = format!(
+        "containers: NOT inspected: containers is on, but {} is missing or empty (run the \
+         installer again)\n\nA container",
+        containers.display()
     );
-    assert_eq!(take_nft(&sandbox), None);
+    let line = "ai-dlp: containers are NOT inspected, only this machine's own traffic: ";
+    up("missing", 0, Some(b"base\n"), line);
+    listing(&not);
+    for blank in ["", " \n\t\r\n", "# only a comment\n\n"] {
+        std::fs::write(&containers, blank).unwrap();
+        up("blank", 0, Some(b"base\n"), line);
+        listing(&not);
+    }
+    std::fs::remove_file(&containers).unwrap();
+    std::fs::create_dir(&containers).unwrap();
+    up("a folder", 0, Some(b"base\n"), line);
+    std::fs::remove_dir(&containers).unwrap();
+    std::fs::write(&containers, "containers\n").unwrap();
+    listing("containers: inspected (");
+
+    let refused = "ai-dlp: cannot load the routing rules: ";
+    for blank in ["", "\n", "#!/usr/sbin/nft -f\n"] {
+        std::fs::write(&base, blank).unwrap();
+        up("a blank base", 1, None, refused);
+    }
+    std::fs::remove_file(&base).unwrap();
+    up("no base", 1, None, refused);
+    std::fs::write(&base, "base\n").unwrap();
     // Settings that cannot be read: the base rules load all the same (routing must not stay
     // off), and one line says so.
     std::fs::remove_file(sandbox.path("etc/options.conf")).unwrap();
@@ -781,7 +839,7 @@ fn setters_run_sudo_in_the_foreground_group() {
          [[ -t 0 && $mine == \"$parents\" ]] || exit 98\n\
          exec \"$@\"",
     );
-    system_fake(&sandbox, "systemctl", "exit 0");
+    system_fake(&sandbox, "systemctl", FIREWALL_OFF);
     let got = common::run_on_pty(sandbox.ai_dlp(&["containers", "on"]), OnPty::Stdin);
     assert_eq!((got.code, got.stderr().as_str()), (0, ""));
     assert_eq!(got.stdout(), "containers = on\n");
@@ -964,6 +1022,7 @@ fn pii_lists_a_policys_options_too() {
 #[test]
 fn containers_listing_text() {
     let sandbox = Sandbox::new("containers-list");
+    sandbox.write("etc/ai-dlp-containers.nft", "containers\n");
     for (text, on) in [
         (None, false),
         (Some("containers = off\n"), false),

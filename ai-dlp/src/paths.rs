@@ -52,6 +52,8 @@ pub struct UserPaths {
     /// `AI_DLP_GITLEAKS_CONFIG`, default `<config_dir>/gitleaks.toml`: the extra gitleaks
     /// rules.
     pub gitleaks_config: PathBuf,
+    /// `<config_dir>/ai-dlp-containers.nft`: the container networks' routing rules.
+    pub container_rules: PathBuf,
     /// `<config_dir>/team.conf`: the team policy and report settings (0.6.0 has no variable
     /// for it).
     pub team_conf: PathBuf,
@@ -96,6 +98,7 @@ impl UserPaths {
                 .join("options.conf"),
             allow: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
+            container_rules: config_dir.join("ai-dlp-containers.nft"),
             team_conf: config_dir.join("team.conf"),
             config_dir,
             state_dir,

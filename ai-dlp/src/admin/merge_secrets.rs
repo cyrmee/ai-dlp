@@ -45,13 +45,17 @@ pub fn run(paths: &AdminPaths) -> i32 {
             return 1;
         }
     };
+    let lock = match super::lock() {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     let existing = match super::read_private(path, INPUT_LIMIT) {
         Ok(existing) => existing,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return fail("cannot read the secret list", &e, path),
     };
     let merged = merge(&existing, &new);
-    if let Err(e) = super::write_atomic(path, &merged, 0o640, Owner::RootGroup("ai-dlp")) {
+    if let Err(e) = super::write_atomic(&lock, path, &merged, 0o640, Owner::RootGroup("ai-dlp")) {
         return fail("cannot write the secret list", &e, path);
     }
     let count = merged.iter().filter(|&&b| b == b'\n').count();

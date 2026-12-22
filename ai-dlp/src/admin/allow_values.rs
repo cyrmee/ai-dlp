@@ -82,6 +82,10 @@ pub fn run(args: &[OsString]) -> i32 {
             fps.push(aidlp_scan::marker::fingerprint(&key, &text));
         }
     }
+    let lock = match super::lock() {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     let raw = match super::read_private(&paths.allow, super::INPUT_LIMIT) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -113,7 +117,7 @@ pub fn run(args: &[OsString]) -> i32 {
     for fp in &new {
         data.extend_from_slice(format!("{fp}  # {today}\n").as_bytes());
     }
-    if let Err(e) = super::write_atomic(&paths.allow, &data, 0o644, Owner::Keep) {
+    if let Err(e) = super::write_atomic(&lock, &paths.allow, &data, 0o644, Owner::Keep) {
         return fail("cannot write the allow list", &e, &paths.allow);
     }
     let mut out = Out::stdout();

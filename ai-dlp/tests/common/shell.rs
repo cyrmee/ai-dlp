@@ -13,7 +13,8 @@ use std::process::Command;
 
 /// What the scripts run besides bash's own commands.
 const TOOLS: &[&str] = &[
-    "awk", "cat", "chmod", "grep", "head", "mktemp", "mv", "rm", "sed", "tail", "touch", "wc",
+    "awk", "cat", "chmod", "grep", "head", "mktemp", "mv", "rm", "sed", "sort", "tail", "touch",
+    "tr", "wc",
 ];
 
 /// A copy of the checkout's linux/`script` in the sandbox, each `from` of `patches` (which

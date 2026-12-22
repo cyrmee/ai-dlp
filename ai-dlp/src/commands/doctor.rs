@@ -5,6 +5,7 @@
 //! (tests/e2e/README.md, ALLOWED_DIFFS).
 
 use super::config::{Level, all_problems, read_options};
+use super::options::{Containers, container_routing};
 use super::selftest::check_redaction;
 use crate::events::{self, Kind, Summary};
 use crate::out::Out;
@@ -347,26 +348,33 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     };
     say(Level::Pass, format!("personal data redacted: {names}"));
     say(Level::Pass, engine_line(&read_options(&paths.options)));
-    let options = read_options(&paths.options);
-    let on = options
-        .get("containers")
-        .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "yes" | "1"));
+    // 0.6.0 reads the options a third time here, and names their problems again.
+    read_options(&paths.options);
+    let containers = container_routing(paths);
     let engine = ["docker", "podman"]
         .into_iter()
         .find(|name| which_on_path(name).is_some());
-    match (on, engine) {
-        (true, _) => say(
+    match (containers, engine) {
+        (Containers::On, _) => say(
             Level::Pass,
             "container networks inspected (Docker/Podman; containers must trust the CA)".into(),
         ),
-        (false, Some(engine)) => say(
+        (Containers::NoRules, _) => say(
+            Level::Fail,
+            format!(
+                "container networks NOT inspected: containers is on, but {} is missing or empty \
+                 (run the installer again)",
+                paths.container_rules.display()
+            ),
+        ),
+        (Containers::Off, Some(engine)) => say(
             Level::Skip,
             format!(
                 "container networks not inspected ({engine} is installed; optional: ai-dlp \
                  containers on)"
             ),
         ),
-        (false, None) => {}
+        (Containers::Off, None) => {}
     }
 }
 
