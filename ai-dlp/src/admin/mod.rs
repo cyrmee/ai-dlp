@@ -26,6 +26,7 @@
 pub mod allow_values;
 pub mod firewall_down;
 pub mod firewall_up;
+pub mod harvest;
 pub mod lock;
 pub mod merge_secrets;
 pub mod renew_ca;
@@ -180,6 +181,7 @@ fn helper(args: &[OsString]) -> i32 {
     };
     match name {
         "allow-values" => allow_values::run(rest),
+        "harvest" => harvest::run(rest),
         "set-option" => set_option::run(rest),
         "merge-secrets" => merge_secrets::run(&AdminPaths::get()),
         "firewall-up" => firewall_up::run(&AdminPaths::get()),

@@ -11,6 +11,7 @@ pub mod engine;
 pub mod extract;
 pub mod gitleaks;
 pub mod json;
+pub mod listed;
 pub mod marker;
 pub mod mime;
 pub mod pool;
