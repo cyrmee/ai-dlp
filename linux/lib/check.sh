@@ -6,6 +6,9 @@ UNITS=/etc/systemd/system
 OS_RELEASE=/etc/os-release
 SYSTEMD_RUN=/run/systemd/system
 FREE_MB=200
+# Set by run_checks: none, python (0.6.x) or rust; and what happens to the CA: keep or renew.
+state=none
+ca_plan=keep
 
 pass() { echo "  PASS  $*"; }
 warn() { echo "  WARN  $*"; }
@@ -13,13 +16,13 @@ fail() { echo "  FAIL  $*"; failed=1; }
 
 # run_checks BINARY: prints `  PASS|WARN|FAIL  text` lines; 1 when there is a FAIL.
 run_checks() {
-  local PATH=$SYSTEM_PATH failed=0 binary=$1 state=none
+  local PATH=$SYSTEM_PATH failed=0 binary=$1
   if [[ -z $builder ]] && ! set_builder "$(install_owner)" 2>/dev/null; then
     fail "cannot tell whose account this is for: run it with sudo from your own account"
     return 1
   fi
   check_system
-  check_installed   # sets state: none, python or rust
+  check_installed
   check_tools
   check_ca
   check_running
@@ -43,6 +46,7 @@ check_system() {
 
 check_installed() {
   local unit=$UNITS/ai-dlp-proxy.service version="" new="" owner
+  state=none
   new=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$CHECKOUT/core/ai_dlp.py")
   if [[ -e $unit || -e $ETC/ai_dlp.py ]]; then
     state=python
@@ -96,33 +100,44 @@ check_tools() {
   command -v pdftotext >/dev/null || warn "poppler is missing: PDFs would not be scanned (sudo pacman -S poppler)"
 }
 
+# The CA is kept when nothing is wrong with it. One that is, apart from its domains, is made
+# again: 0.6.0's installer would keep it, so sending the user there would lead nowhere.
 check_ca() {
-  local ca=$ETC/ca.pem why
+  local ca=$ETC/ca.pem problems="" why
+  ca_plan=keep
   if [[ $state == none && ! -e $ca ]]; then
-    pass "a new certificate authority would be made and trusted"
+    ca_plan=renew
+    pass "a new certificate authority will be made and trusted"
     return
   fi
-  # openssl first: --verify says nothing about the dates. The proxy's CA is made again when
-  # it has less than 30 days left.
-  if ! openssl x509 -in "$ca" -noout -checkend 0 >/dev/null 2>&1; then
-    why="it is missing, unreadable or has expired"
-  elif ! openssl x509 -in "$ca" -noout -checkend $(( 30 * 86400 )) >/dev/null 2>&1; then
-    why="it expires within 30 days"
-  elif ! as_builder "$binary" make-ca --verify "$ca" "$ETC/domains.txt" >/dev/null 2>&1; then
-    why="it is not limited to exactly the domains in $ETC/domains.txt"
+  if [[ ! -e $ca ]]; then why="the present one is missing"
   else
-    pass "the certificate authority fits domains.txt and would be kept"
+    problems=$(as_builder "$binary" make-ca --verify "$ca" "$ETC/domains.txt" 2>&1 >/dev/null) \
+      || problems=${problems:-unknown}
+    if [[ $problems == *"differ from the domain list"* ]]; then why="domains.txt was changed after the present one was made"
+    elif ! openssl x509 -in "$ca" -noout -checkend 0 >/dev/null 2>&1; then why="the present one has expired or cannot be read"
+    elif [[ $problems == *"not valid now"* ]]; then
+      fail "the certificate authority is not valid yet: check this machine's clock"
+      return
+    elif [[ -n $problems ]]; then why="the present one is not as ai-dlp makes them"
+    elif ! openssl x509 -in "$ca" -noout -checkend $(( 30 * 86400 )) >/dev/null 2>&1; then
+      why="the present one ends within 30 days"
+    else
+      pass "the certificate authority fits domains.txt and will be kept"
+      return
+    fi
+  fi
+  if [[ $state == python && $why == domains.txt* ]]; then
+    fail "$why, so a new certificate authority is needed. Either undo the change in $ETC/domains.txt, or run 0.6.0's installer again first:
+          git -C $CHECKOUT worktree add $CHECKOUT-0.6.0 v0.6.0 && sudo $CHECKOUT-0.6.0/linux/install.sh"
     return
   fi
-  if [[ $state == python ]]; then
-    fail "the certificate authority ($ca) cannot be kept: $why. Run 0.6.0's own installer first, which makes a new one"
-  else
-    warn "a new certificate authority would be made: $why. Browsers and AI apps need a restart afterwards"
-  fi
+  ca_plan=renew
+  warn "a new certificate authority will be made: $why. Restart your browser and AI apps afterwards"
 }
 
 check_running() {
-  local port used=
+  local port used=""
   if systemctl is-active -q ai-dlp-proxy 2>/dev/null; then
     pass "the proxy is running: it would be restarted, and HTTPS connections fail for a second or two"
   else

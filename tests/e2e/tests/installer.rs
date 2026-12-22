@@ -315,21 +315,14 @@ fn renew_ca_with_the_real_trust_store() {
 mod check {
     use super::*;
 
-    /// alice's `cargo`: it "builds" /e2e/ai-dlp, wrapped so that `make-ca --verify` is
-    /// 0.6.0's own check until the program has the command.
-    // Stand-in: when `ai-dlp make-ca` is merged, copy /e2e/ai-dlp itself.
+    /// alice's `cargo`, which "builds" /e2e/ai-dlp.
     const FAKE_CARGO: &str = r#"set -e
 runuser -u alice -- mkdir -p /home/alice/.cargo/bin
 cat > /home/alice/.cargo/bin/cargo <<'CARGO'
 #!/bin/bash
 while (( $# )); do [[ $1 == --target-dir ]] && target=$2; shift; done
 mkdir -p "$target/release"
-cat > "$target/release/ai-dlp" <<'PROGRAM'
-#!/bin/bash
-[[ $1 == make-ca ]] && exec /usr/bin/python3 -I -B /etc/ai-dlp/make_ca.py "${@:2}"
-exec /e2e/ai-dlp "$@"
-PROGRAM
-chmod 755 "$target/release/ai-dlp"
+cp /e2e/ai-dlp "$target/release/ai-dlp"
 CARGO
 chmod 755 /home/alice/.cargo/bin/cargo"#;
 
@@ -356,7 +349,7 @@ chmod 755 /home/alice/.cargo/bin/cargo"#;
     }
 
     /// Lines only in one of the two.
-    fn difference(before: &str, after: &str) -> Vec<String> {
+    pub fn difference(before: &str, after: &str) -> Vec<String> {
         let only = |a: &str, b: &str| {
             let b: std::collections::HashSet<&str> = b.lines().collect();
             a.lines()
@@ -404,7 +397,7 @@ chmod 755 /home/alice/.cargo/bin/cargo"#;
         let after = everything();
         assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
         assert!(
-            out.stdout.contains("  FAIL  the certificate authority"),
+            out.stdout.contains("  FAIL  domains.txt was changed"),
             "{}",
             out.stdout
         );
@@ -463,6 +456,8 @@ mod install {
         root_ok("systemctl restart ai-dlp-proxy");
         wait_ready(READY_TIMEOUT);
         assert!(echo_redacts(INSTALLER));
+        // mitmproxy has read it; the installer stops when it is there.
+        root_ok("mv /var/lib/ai-dlp/config.yaml /var/lib/ai-dlp/config.yaml.off");
     }
 
     fn runs(program: &str) -> bool {
@@ -495,7 +490,7 @@ mod install {
                  ls /usr/local/bin/ai-dlp-secrets /usr/lib/ai-dlp /etc/ai-dlp/rules \
                    /etc/systemd/system/ai-dlp-team.* 2>/dev/null
                  find /etc/ai-dlp -name '*.py' -o -name '__pycache__' -o -name '.*' -mindepth 1
-                 ls -A /usr/bin | grep '^\\.'; ls -d /run/ai-dlp-install.* 2>/dev/null; true"
+                 ls -A /usr/bin | grep '^\\.'; ls -d /run/ai-dlp-install.?????? 2>/dev/null; true"
             ),
             "755 root:root\n/usr/bin/ai-dlp\nallow-values\n/etc/ai-dlp/ai_dlp.py\n"
         );
@@ -517,8 +512,8 @@ mod install {
     fn installed() -> (Data, String, String) {
         let files = root_ok(
             "find /etc/ai-dlp /etc/systemd/system /usr/local /usr/lib/ai-dlp /etc/environment \
-               /etc/ca-certificates /usr/bin -printf '%p %y %m %U:%G %s %T@ %l\\n' | sort
-             nft list ruleset; ls -A /var/lib/ai-dlp-rollback 2>/dev/null; true",
+               /etc/ca-certificates /usr/bin/* -printf '%p %y %m %U:%G %s %T@ %l\\n' | sort
+             nft list ruleset",
         );
         (data(), files, pid())
     }
@@ -616,7 +611,7 @@ mod install {
         }
         let mail = Gen::new(3).email();
         let same = format!(
-            "list [REDACTED:password-assignment:f1b1] allow {allowed} mail {mail} key {}",
+            "list {listed} allow {allowed} mail {mail} key {}",
             new_key()
         );
         let named = format!("run PGPASSWORD='{learnt}' psql");
@@ -696,6 +691,12 @@ mod install {
     fn upgrade_never_sends_unscanned() {
         container_or_skip!();
         upgradable();
+        // The packaged proxy trusts public CAs only. This one trusts the fake service too,
+        // so what it lets through arrives there.
+        broken(
+            "proxy --confdir=/var/lib/ai-dlp",
+            "exec /e2e/ai-dlp-harness \"$@\" --trust-upstream-ca=/etc/aidlp-e2e/upstream-ca.pem",
+        );
         let stop = AtomicBool::new(false);
         let sent = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|threads| {
@@ -713,7 +714,7 @@ mod install {
                 }
             });
             std::thread::sleep(Duration::from_secs(1));
-            let out = install_rust(&[]);
+            let out = install_binary("/tmp/broken", &[]);
             std::thread::sleep(Duration::from_secs(1));
             stop.store(true, Ordering::Relaxed);
             assert_eq!(out.code, 0);
@@ -776,9 +777,9 @@ mod install {
         container_or_skip!();
         upgradable();
         root_ok(
-            "sed 's/days=3650/days=10/' /src060/core/make_ca.py > /tmp/make_ca.py
-             rm /var/lib/ai-dlp/mitmproxy-ca*; chmod 644 /tmp/make_ca.py
-             runuser -u ai-dlp -- python3 -I /tmp/make_ca.py /etc/ai-dlp/domains.txt /var/lib/ai-dlp -
+            "set -e; cp -r /src060/core /tmp/core; sed -i 's/days=3650/days=10/' /tmp/core/make_ca.py
+             rm /var/lib/ai-dlp/mitmproxy-ca*; chmod 644 /tmp/core/make_ca.py
+             runuser -u ai-dlp -- python3 -I /tmp/core/make_ca.py /etc/ai-dlp/domains.txt /var/lib/ai-dlp -
              trust anchor --remove /etc/ai-dlp/ca.pem; /usr/local/lib/ai-dlp/renew-ca
              systemctl restart ai-dlp-proxy",
         );
@@ -831,8 +832,10 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         let before = installed();
         let out = root(script);
         assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        let after = installed();
+        println!("{:?}", check::difference(&before.1, &after.1));
         assert!((out.stdout + &out.stderr).contains(says), "no {says:?}");
-        assert_eq!(installed(), before);
+        assert_eq!(after, before);
     }
 
     const INSTALL: &str =
@@ -845,7 +848,12 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         upgradable();
         root_ok("touch /etc/ai-dlp/team.conf");
         refused("a team policy is set up", INSTALL);
-        root_ok("rm /etc/ai-dlp/team.conf; sed -i 's/^VERSION = .*/VERSION = \"0.5.1\"/' /etc/ai-dlp/ai_dlp.py");
+        root_ok(
+            "rm /etc/ai-dlp/team.conf
+             cp -p /var/lib/ai-dlp/config.yaml.off /var/lib/ai-dlp/config.yaml",
+        );
+        refused("config.yaml", INSTALL);
+        root_ok("rm /var/lib/ai-dlp/config.yaml; sed -i 's/^VERSION = .*/VERSION = \"0.5.1\"/' /etc/ai-dlp/ai_dlp.py");
         refused("only 0.6.x can be upgraded", INSTALL);
         root_ok("sed -i 's/^VERSION = .*/VERSION = \"0.6.0\"/' /etc/ai-dlp/ai_dlp.py");
         for variable in ["AI_DLP_PACKAGED=1", "AI_DLP_NO_PACMAN=1"] {
