@@ -590,7 +590,13 @@ fn system_commands() {
     // The design keeps workers, engine and scan-memory, but their report lines may differ in
     // the Rust version (one engine; scan-workers is the most scan threads): the lines that
     // name a scan setting, as set-option and `ai-dlp workers` print them.
-    const ALLOWED_DIFFS: &[&str] = &["scan-workers = ", "scan-engine = ", "scan-memory = "];
+    // `ai-dlp off` ends with a line of its own there: what routing is.
+    const ALLOWED_DIFFS: &[&str] = &[
+        "scan-workers = ",
+        "scan-engine = ",
+        "scan-memory = ",
+        "Routing is off: ",
+    ];
     compare_golden(
         kind,
         "system-commands",

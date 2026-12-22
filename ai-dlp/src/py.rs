@@ -71,6 +71,13 @@ pub fn len(s: impl AsRef<[u8]>) -> usize {
     py_len(s.as_ref())
 }
 
+/// `len(raw.decode("utf-8", "surrogateescape"))`: characters, each byte that is not UTF-8
+/// counted as one (so a surrogate's three bytes are three, where [`len`] of a text that
+/// holds the surrogate counts one).
+pub fn raw_len(raw: &[u8]) -> usize {
+    len(decode_surrogateescape(raw))
+}
+
 /// `int(s)`: Python's whitespace around it, a sign, digits of any script with single `_`
 /// between them; None where Python raises ValueError. Past 128 bits it saturates.
 pub fn int(s: &str) -> Option<i128> {
@@ -121,7 +128,7 @@ pub fn sort(values: &mut [Vec<u8>]) {
 }
 
 /// The code points of `raw` decoded with surrogateescape.
-fn code_points(raw: &[u8]) -> Vec<u32> {
+pub(crate) fn code_points(raw: &[u8]) -> Vec<u32> {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.chars().map(|c| c as u32).collect();
     }

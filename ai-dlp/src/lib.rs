@@ -109,13 +109,32 @@ pub fn run(args: Vec<OsString>) -> i32 {
             commands::config::check_config(&paths::UserPaths::from_process_env())
         }
         // linux/ai-dlp: `pii` with no first argument (`${1:-}` is empty: none, or "")
-        // lists the options; Task 9's setters must keep that.
+        // lists the options.
         Some("pii") if rest.first().is_none_or(|a| a.is_empty()) => {
-            commands::config::pii(&paths::UserPaths::from_process_env().options)
+            commands::config::pii(&paths::UserPaths::from_process_env())
         }
-        Some("pii") => commands::config::pii_set(&rest),
+        Some("pii") => commands::options::pii_command(&rest),
+        Some("reveal") => commands::options::reveal_command(&rest),
+        Some("containers") => {
+            commands::options::containers_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("workers") => {
+            commands::options::workers_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("engine") => {
+            commands::options::engine_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("scan-memory") => {
+            commands::options::scan_memory_command(&paths::UserPaths::from_process_env(), &rest)
+        }
+        Some("status") => commands::services::status_command(&paths::UserPaths::from_process_env()),
+        Some("version" | "--version") => commands::services::version_command(),
+        Some("on") => commands::services::on_command(&paths::UserPaths::from_process_env()),
+        Some("off") => commands::services::off_command(&paths::UserPaths::from_process_env()),
+        Some("log") => commands::log::log_command(&rest),
         Some("doctor") => commands::doctor::run(&paths::UserPaths::from_process_env(), &rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
+        Some("add-secrets") => commands::add_secrets::run(&rest),
         Some("allow") => commands::allow::run(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("team") => commands::team::run(&paths::UserPaths::from_process_env(), &rest),
