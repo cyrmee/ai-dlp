@@ -612,6 +612,7 @@ mod harness {
         let dir = PathBuf::from(std::env::var_os("AI_DLP_STATE_DIR").unwrap());
         let mut config = proxy::Config::from_env(dir).unwrap();
         config.extra_upstream_ca = std::env::var_os("AIDLP_CHILD_UPSTREAM_CA").map(PathBuf::from);
+        config.address_lookup = false;
         let listeners = proxy::Listeners {
             connect: vec![listen.to_str().unwrap().parse().unwrap()],
             transparent: vec![],

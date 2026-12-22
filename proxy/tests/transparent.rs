@@ -45,9 +45,16 @@ fn free_addr() -> SocketAddr {
     TcpListener::bind((ip, 0)).unwrap().local_addr().unwrap()
 }
 
+/// An empty domains.txt in `dir`: the proxy looks up the names it lists (the built-in ones
+/// when there is no such file), and a packaged build has no flag against that. No test here
+/// needs a listed name.
+fn list_no_domain(dir: &Path) {
+    std::fs::write(dir.join("domains.txt"), "").unwrap();
+}
+
 /// Settings that read nothing from the machine: a scratch confdir, `max` as the cap.
 fn config(dir: &Path, max: Option<usize>) -> Config {
-    std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
+    list_no_domain(dir);
     let dir = dir.to_path_buf();
     let max = max.map(|m| m.to_string());
     let vars = common::vars(&dir, &[("AI_DLP_MAX_CONNECTIONS", max)]);
@@ -148,6 +155,7 @@ fn client_hello(sni: &str) -> Vec<u8> {
 /// Starts `ai-dlp proxy --listen=<free port>` (the packaged build, as the unit runs it) in
 /// `dir`, with `extra_env`, and waits until it listens. Its stderr is `dir/proxy.log`.
 fn spawn_daemon(dir: &Path, extra_env: &[(&str, &str)], wrap: &[&str]) -> (Daemon, SocketAddr) {
+    list_no_domain(dir);
     let log = std::fs::File::create(dir.join("proxy.log")).unwrap();
     let bin = packaged_binary();
     let mut cmd = match wrap.split_first() {

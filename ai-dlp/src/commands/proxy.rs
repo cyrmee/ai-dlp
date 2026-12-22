@@ -16,7 +16,8 @@ const FAILURE: i32 = 1;
 const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR] [--listen=HOST:PORT]...";
 #[cfg(feature = "test-harness")]
 const PROXY_USAGE: &str = "ai-dlp proxy [--confdir=DIR] [--listen=HOST:PORT]... \
-                           [--connect-listen=HOST:PORT]... [--trust-upstream-ca=PEM]";
+                           [--connect-listen=HOST:PORT]... [--trust-upstream-ca=PEM] \
+                           [--no-address-lookup]";
 
 fn usage() -> String {
     format!(
@@ -37,7 +38,8 @@ const HARNESS_USAGE: &str = "";
 #[cfg(feature = "test-harness")]
 const HARNESS_USAGE: &str = "  test harness build only:\n\
      \x20 --connect-listen=HOST:PORT   an explicit-proxy CONNECT listener (repeatable)\n\
-     \x20 --trust-upstream-ca=PEM      also trust this CA for upstream TLS\n";
+     \x20 --trust-upstream-ca=PEM      also trust this CA for upstream TLS\n\
+     \x20 --no-address-lookup          do not look up the listed domains' addresses\n";
 
 /// A parsed `ai-dlp proxy` command line.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,6 +50,8 @@ struct ProxyArgs {
     connect_listen: Vec<std::net::SocketAddr>,
     #[cfg(feature = "test-harness")]
     trust_upstream_ca: Option<PathBuf>,
+    #[cfg(feature = "test-harness")]
+    no_address_lookup: bool,
 }
 
 /// What the command line asks for.
@@ -116,6 +120,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
                 parsed.trust_upstream_ca = Some(PathBuf::from(value));
                 continue;
             }
+            if arg == "--no-address-lookup" {
+                parsed.no_address_lookup = true;
+                continue;
+            }
         }
         return Err(format!("unknown argument: {arg}"));
     }
@@ -140,6 +148,7 @@ fn run_proxy(args: ProxyArgs) -> i32 {
     #[cfg(feature = "test-harness")]
     {
         config.extra_upstream_ca = args.trust_upstream_ca;
+        config.address_lookup = !args.no_address_lookup;
         listeners.connect = args.connect_listen;
     }
     if listeners.is_empty() {
@@ -246,7 +255,11 @@ mod tests {
     #[cfg(not(feature = "test-harness"))]
     #[test]
     fn harness_flags_are_unknown_without_the_feature() {
-        for flag in ["--connect-listen=127.0.0.1:1", "--trust-upstream-ca=/x.pem"] {
+        for flag in [
+            "--connect-listen=127.0.0.1:1",
+            "--trust-upstream-ca=/x.pem",
+            "--no-address-lookup",
+        ] {
             assert_eq!(
                 parse_strs(&[flag]),
                 Err(format!("unknown argument: {flag}"))
@@ -263,6 +276,7 @@ mod tests {
             "--connect-listen",
             "[::1]:8081",
             "--trust-upstream-ca=/up.pem",
+            "--no-address-lookup",
         ]);
         let want = Command::Proxy(ProxyArgs {
             confdir: Some(PathBuf::from("/s")),
@@ -272,6 +286,7 @@ mod tests {
                 "[::1]:8081".parse().unwrap(),
             ],
             trust_upstream_ca: Some(PathBuf::from("/up.pem")),
+            no_address_lookup: true,
         });
         assert_eq!(got, Ok(want));
         assert!(parse_strs(&["--connect-listen=localhost"]).is_err());

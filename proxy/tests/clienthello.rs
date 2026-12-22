@@ -24,7 +24,8 @@ fn start_proxy() -> (SocketAddr, common::Scratch) {
     let dir = common::Scratch::new_in("clienthello", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(dir.join("domains.txt"), "anthropic.com\n").unwrap();
     let vars = common::vars(&dir, &[]);
-    let config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
+    let mut config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
+    config.address_lookup = false;
     // Bound here and kept open: the port is the proxy's from the start (R-3.16).
     let (listener, addr) = common::loopback_listener();
     let bound = proxy::Bound {

@@ -86,6 +86,10 @@ pub struct Config {
     /// upstreams' CA. Used from the upstream TLS on (Task 3).
     #[cfg(feature = "test-harness")]
     pub extra_upstream_ca: Option<PathBuf>,
+    /// Whether the listed domains' addresses are looked up (`--no-address-lookup` turns it
+    /// off): a test must not ask a name server for real names.
+    #[cfg(feature = "test-harness")]
+    pub address_lookup: bool,
     /// The OCR tools (0.6.0's `OCR.__init__`): each found on PATH as `shutil.which` finds
     /// it, never from a request.
     pub ocr_tools: OcrTools,
@@ -232,6 +236,8 @@ impl Config {
             domains_file,
             #[cfg(feature = "test-harness")]
             extra_upstream_ca: None,
+            #[cfg(feature = "test-harness")]
+            address_lookup: true,
             ocr_tools: OcrTools::find(var("PATH")),
         })
     }

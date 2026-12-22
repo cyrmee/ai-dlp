@@ -45,6 +45,7 @@ fn packaged_build_has_no_test_flags() {
     for flag in [
         "--connect-listen=127.0.0.1:1",
         "--trust-upstream-ca=/nonexistent/upstream-ca.pem",
+        "--no-address-lookup",
     ] {
         let out = Command::new(&bin)
             .arg("proxy")
@@ -129,21 +130,25 @@ fn harness_build_requires_an_explicit_listener() {
     assert!(stderr.contains("usage: ai-dlp proxy"), "{stderr}");
 }
 
-/// The socket-table override of the account tests is compiled into test harness builds
-/// only: its name is in that binary, and nowhere in a packaged one.
+/// The socket-table override of the account tests, and the flag that turns address lookups
+/// off, are compiled into test harness builds only: their names are in that binary, and
+/// nowhere in a packaged one.
 #[test]
 fn packaged_build_has_no_proc_net_override() {
-    let name = b"AIDLP_TEST_PROC_NET";
+    for name in ["AIDLP_TEST_PROC_NET", "--no-address-lookup"] {
+        only_in_the_harness_build(name.as_bytes());
+    }
+}
+
+fn only_in_the_harness_build(name: &[u8]) {
+    let shown = String::from_utf8_lossy(name);
     let has = |bin: &Path| {
         let bytes = std::fs::read(bin).unwrap();
         bytes.windows(name.len()).any(|w| w == name)
     };
     assert!(
         has(&build("ai-dlp-harness", &["--features", "test-harness"])),
-        "the harness build lost the override (this test would prove nothing)"
+        "the harness build lost {shown} (this test would prove nothing)"
     );
-    assert!(
-        !has(&packaged_binary()),
-        "a packaged build reads AIDLP_TEST_PROC_NET"
-    );
+    assert!(!has(&packaged_binary()), "a packaged build has {shown}");
 }

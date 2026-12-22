@@ -236,6 +236,10 @@ async fn serve(
     if let Some(path) = &config.extra_upstream_ca {
         extra_roots = extra_upstream_roots(path)?;
     }
+    #[cfg(feature = "test-harness")]
+    let address_lookup = config.address_lookup;
+    #[cfg(not(feature = "test-harness"))]
+    let address_lookup = true;
     let upstream = Upstream::new(provider.clone(), extra_roots, own_listeners.clone())
         .map_err(|e| RunError::UpstreamTls(e.to_string()))?;
     let scanner = Arc::new(scan::Scanner::new(&config, &provider));
@@ -255,7 +259,9 @@ async fn serve(
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;
     // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
-    tokio::spawn(addresses::resolve_loop(shared.clone()));
+    if address_lookup {
+        tokio::spawn(addresses::resolve_loop(shared.clone()));
+    }
     // One watcher for every tunnelled WebSocket (crate::websocket, R-3.7).
     tokio::spawn(websocket::tunnel_watch_loop(shared.clone()));
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).

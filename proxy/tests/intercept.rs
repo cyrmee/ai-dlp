@@ -291,6 +291,7 @@ fn start_proxy_in(dir: &std::path::Path, ca: Option<&TestCa>, upstream_ca: &Test
     let vars = common::vars(dir, &[]);
     let mut config = Config::from_vars(dir.to_path_buf(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
+    config.address_lookup = false;
     // Bound here and kept open: the port is the proxy's from the start (R-3.16), and a
     // connection made before it serves waits in the backlog.
     let (listener, addr) = common::loopback_listener();

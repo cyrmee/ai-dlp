@@ -716,7 +716,9 @@ impl ProxyProcess {
                 cmd.arg("proxy")
                     .arg(format!("--confdir={}", paths.state.display()))
                     .arg(format!("--connect-listen={addr}"))
-                    .arg(format!("--trust-upstream-ca={}", upstream_ca.display()));
+                    .arg(format!("--trust-upstream-ca={}", upstream_ca.display()))
+                    // The worlds list real names: none is looked up.
+                    .arg("--no-address-lookup");
                 cmd
             }
             TargetKind::Python | TargetKind::PythonNoAddon => {

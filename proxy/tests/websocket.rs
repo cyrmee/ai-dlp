@@ -350,6 +350,7 @@ fn start_proxy(ca: &TestCa, upstream_ca: &TestCa, options: &str) -> (SocketAddr,
     let vars = common::vars(&dir, &[]);
     let mut config = proxy::Config::from_vars(dir.to_path_buf(), vars).unwrap();
     config.extra_upstream_ca = Some(upstream_ca_file);
+    config.address_lookup = false;
     // Bound here and kept open: the port is the proxy's from the start (R-3.16).
     let (listener, addr) = common::loopback_listener();
     let bound = proxy::Bound {
