@@ -10,6 +10,9 @@ use aidlp_scan::json::{self, Node};
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::domains::valid_domain;
 use proxy::inputs::option_problems;
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 
 /// The longest rules text, in bytes (`MAX_RULES_BYTES`).
 pub const MAX_RULES_BYTES: usize = 200_000;
@@ -97,8 +100,9 @@ pub fn parse(raw: &[u8]) -> Result<Node, String> {
 
 /// The policy in `doc` (from [`parse`]) and its problems, in 0.6.0's order and words.
 /// `base_ids`: the ids of ai-dlp's own rules ([`base_rule_ids`]), which a policy's rules may
-/// not use. "Expired" is by today's local date.
-pub fn validate(doc: Option<&Node>, base_ids: &[toml::Value]) -> (Policy, Vec<String>) {
+/// not use; when they are not known, that is a problem too, whatever the policy
+/// holds. "Expired" is by today's local date.
+pub fn validate(doc: Option<&Node>, base_ids: &BaseIds) -> (Policy, Vec<String>) {
     let mut problems = Vec::new();
     let mut policy = Policy::default();
     let Some(doc @ Node::Object(fields)) = doc.filter(|d| is_version_1(d)) else {
@@ -152,13 +156,17 @@ pub fn validate(doc: Option<&Node>, base_ids: &[toml::Value]) -> (Policy, Vec<St
             "rules: a TOML string of at most {MAX_RULES_BYTES} bytes"
         )),
     }
+    let known: &[toml::Value] = base_ids.as_deref().unwrap_or_default();
     if !policy.rules.is_empty()
-        && let Err(why) = rules(&policy.rules, base_ids, &mut problems)
+        && let Err(why) = rules(&policy.rules, known, &mut problems)
     {
         problems.push(format!(
             "rules: not valid TOML ({})",
             shown(py::chars(&why, 120))
         ));
+    }
+    if let Err(why) = base_ids {
+        problems.push(format!("rules: {why}"));
     }
     (policy, problems)
 }
@@ -212,13 +220,17 @@ fn options(value: Option<&Node>, problems: &mut Vec<String>) -> Vec<(String, Str
         }
     };
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
     for (k, v) in pairs {
         let Node::Str(v) = v else { continue };
         // A lone surrogate makes any option a problem, so its escape is only ever shown.
         let (k, v) = (shown(py_lower(k)), shown(py_lower(v)));
-        match out.iter_mut().find(|(have, _)| *have == k) {
-            Some(entry) => entry.1 = v,
-            None => out.push((k, v)),
+        match at.get(&k) {
+            Some(&n) => out[n].1 = v,
+            None => {
+                at.insert(k.clone(), out.len());
+                out.push((k, v));
+            }
         }
     }
     for (key, value) in &out {
@@ -298,24 +310,54 @@ fn rules(text: &str, base_ids: &[toml::Value], problems: &mut Vec<String>) -> Re
     Ok(())
 }
 
-/// The ids of ai-dlp's own rules, from the bytes of gitleaks.toml; none when it is not a
-/// rules file. (0.6.0's set also holds None for a rule without an id, which no policy rule
-/// can equal.)
-pub fn base_rule_ids(gitleaks_toml: &[u8]) -> Vec<toml::Value> {
-    let ids = || -> Result<Vec<toml::Value>, String> {
-        let doc = pytoml::loads(&pytoml::read_text(gitleaks_toml)?)?;
-        let ids: Vec<toml::Value> = pytoml::rule_tables(&doc)?
-            .iter()
-            .filter_map(|rule| rule.get("id").cloned())
-            .collect();
-        // Python cannot put a list or a table in a set.
-        match ids
-            .iter()
-            .find(|id| matches!(id, toml::Value::Array(_) | toml::Value::Table(_)))
-        {
-            Some(id) => Err(format!("unhashable type: '{}'", type_name(id))),
-            None => Ok(ids),
-        }
+/// The ids of ai-dlp's own rules, or why they are not known.
+pub type BaseIds = Result<Vec<toml::Value>, String>;
+
+/// The ids of ai-dlp's own rules, from `read`, the caller's read of gitleaks.toml at `path`.
+/// None when there is no such file, as in 0.6.0. Err when it is there and cannot be read, or
+/// is not a rules file: a policy's rule could then take the id of one of ai-dlp's unseen, so
+/// no policy is accepted (0.6.0 takes such a file as having no ids). A rule without an id
+/// counts for nothing: no policy rule can equal it.
+pub fn base_rule_ids(read: io::Result<Vec<u8>>, path: &Path) -> BaseIds {
+    let missing = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
     };
-    ids().unwrap_or_default()
+    let ids = match read {
+        Ok(raw) => ids_in(&raw),
+        Err(e) if missing(&e) => return Ok(Vec::new()),
+        Err(e) if e.raw_os_error().is_some() => Err(py::os_error(&e, path)),
+        Err(e) => Err(e.to_string()),
+    };
+    ids.map_err(|why| {
+        format!(
+            "cannot check their ids against {}: {}",
+            py::path(path),
+            shown(py::chars(&why, 300))
+        )
+    })
+}
+
+/// [`base_rule_ids`] of the file `path`, for the user commands (root reads it with
+/// `admin::read_private`).
+pub fn read_base_rule_ids(path: &Path) -> BaseIds {
+    base_rule_ids(std::fs::read(path), path)
+}
+
+fn ids_in(gitleaks_toml: &[u8]) -> BaseIds {
+    let doc = pytoml::loads(&pytoml::read_text(gitleaks_toml)?)?;
+    let ids: Vec<toml::Value> = pytoml::rule_tables(&doc)?
+        .iter()
+        .filter_map(|rule| rule.get("id").cloned())
+        .collect();
+    // Python cannot put a list or a table in a set.
+    match ids
+        .iter()
+        .find(|id| matches!(id, toml::Value::Array(_) | toml::Value::Table(_)))
+    {
+        Some(id) => Err(format!("unhashable type: '{}'", type_name(id))),
+        None => Ok(ids),
+    }
 }

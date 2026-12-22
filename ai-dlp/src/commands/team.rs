@@ -60,8 +60,8 @@ fn check_policy(paths: &UserPaths, file: &Path) -> i32 {
             return out.exit_code(1);
         }
     };
-    let rules = std::fs::read(&paths.gitleaks_config).unwrap_or_default();
-    let (policy, problems) = policy::validate(Some(&doc), &policy::base_rule_ids(&rules));
+    let base_ids = policy::read_base_rule_ids(&paths.gitleaks_config);
+    let (policy, problems) = policy::validate(Some(&doc), &base_ids);
     for problem in &problems {
         out.line(format!("  FAIL  {problem}"));
     }

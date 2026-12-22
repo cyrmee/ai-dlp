@@ -106,11 +106,11 @@ fn ago(ts: Option<&Node>) -> Result<String, String> {
         return Err("Invalid value NaN (not a number)".to_string());
     }
     let seconds = if ts > 1e11 { ts / 1e3 } else { ts }.floor();
-    // Far past any calendar, and within an i64 of milliseconds.
-    if seconds.abs() > 1e15 {
+    // Far past any calendar, and within an i64.
+    if seconds.abs() > 1e18 {
         return Err("timestamp out of range for platform time_t".to_string());
     }
-    time::local(seconds as i64 * 1_000)
+    time::local_seconds(seconds as i64)
         .map(|tm| time::fmt_ymd_hm(&tm))
         .ok_or_else(|| "year is out of range".to_string())
 }

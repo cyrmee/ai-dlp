@@ -32,7 +32,10 @@ fn rules(toml: &str) -> String {
     ))
 }
 
-/// The documents: every field right, wrong and at its limits.
+/// The documents: each field with values 0.6.0 takes and values it refuses, at the limits of
+/// serial, domains, allow and the rules' length; the rules with TOML dates and times, floats
+/// and nesting on which the two parsers agree. Not here: what Rust alone refuses
+/// (`stricter_than_0_6_0`), and dates and times in full (`toml_dates_match_tomllib`).
 fn documents() -> Vec<String> {
     let list = |n: usize, item: &str| vec![item; n].join(", ");
     let long = |n: usize| "a".repeat(n);
@@ -151,6 +154,17 @@ fn documents() -> Vec<String> {
         "rules = '''x\ry'''\n".into(),
         "# c\rd\n".into(),
         "a = 1\r".into(),
+        // Dates and times no calendar or clock has, at any depth.
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nd = 0000-01-01\n".into(),
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nd = 07:32:60\n".into(),
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nd = 2020-01-02T23:59:60\n".into(),
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nd = [1, {b.c = [0000-02-29T00:00:00Z]}]\n".into(),
+        "[[rules]]\nid = \"a\"\nregex = 'x'\n[rules.x.y]\nz = {t = 23:59:60.5}\n".into(),
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nd = [0001-01-01, 23:59:59.999999999, 2020-02-29 00:00:00-23:59]\n".into(),
+        // Floats and nesting both take.
+        "[[rules]]\nid = \"a\"\nregex = 'x'\nf = [1e308, -inf, nan, 5e-324, 1e-999]\n".into(),
+        format!("[[rules]]\nid = \"a\"\nregex = 'x'\nn = {}{}\n", "[".repeat(75), "]".repeat(75)),
+        format!("[[rules]]\nid = \"a\"\nregex = 'x'\nk.{} = {{a.b = {{c.d = 1}}}}\n", ["k"; 70].join(".")),
     ] {
         docs.push(rules(&toml));
     }
@@ -195,8 +209,8 @@ fn without_parser_text(text: &str) -> String {
 fn validate_matches_0_6_0() {
     let sandbox = Sandbox::new("team-validate");
     sandbox.write("etc/gitleaks.toml", BASE_RULES);
-    let base = policy::base_rule_ids(BASE_RULES.as_bytes());
-    assert_eq!(base.len(), 4, "{base:?}");
+    let base = policy::read_base_rule_ids(&sandbox.path("etc/gitleaks.toml"));
+    assert_eq!(base.as_ref().map(Vec::len), Ok(4), "{base:?}");
     let docs = documents();
     let mut args = vec![sandbox.etc().into_os_string()];
     for (n, text) in docs.iter().enumerate() {
@@ -256,6 +270,304 @@ fn validate_matches_0_6_0() {
         }
     }
     assert!(accepted > 20 && accepted < docs.len() - 30, "{accepted}");
+}
+
+/// A TOML text of `bytes` bytes at most, whose values nest as deep as the parser's own caps
+/// let them, all forms combined: arrays of tables on every part of a 79-part header, a
+/// 79-part key, then 79 inline tables of 79-part keys. Repeated until the size is reached.
+fn deepest_toml(bytes: usize) -> String {
+    let path = |k: &str| [k; 79].join(".");
+    let mut out = String::new();
+    for n in 1..=79 {
+        out += &format!("[[{}]]\n", ["a"; 79][..n].join("."));
+    }
+    let nested = format!(
+        "{}1{}",
+        format!("{{{} = ", path("c")).repeat(79),
+        "}".repeat(79)
+    );
+    let mut n = 0;
+    loop {
+        let line = format!("k{n}.{} = {nested}\n", ["b"; 78].join("."));
+        if out.len() + line.len() > bytes {
+            assert!(n > 0, "room for one");
+            return out;
+        }
+        out += &line;
+        n += 1;
+    }
+}
+
+/// No TOML text ends the process (a stack overflow aborts, and nothing can catch it): the
+/// deepest values the parser builds are refused, on a small stack too.
+#[test]
+fn deep_toml_is_refused_not_fatal() {
+    let sandbox = Sandbox::new("team-deep");
+    sandbox.write("etc/gitleaks.toml", BASE_RULES);
+    let deepest = deepest_toml(policy::MAX_RULES_BYTES);
+    assert!(deepest.len() > 180_000, "{}", deepest.len());
+    let nest =
+        |open: &str, n: usize, close: &str| format!("x = {}1{}\n", open.repeat(n), close.repeat(n));
+    let key = format!("{{{} = ", ["a"; 79].join("."));
+    let mixed = format!("[{{{} = ", ["a"; 79].join("."));
+    let refused = "nested deeper than 100 levels";
+    for (toml, want) in [
+        (deepest.clone(), refused),
+        // Cut off, so the parser fails with the values built.
+        (deepest[..deepest.len() - 2].to_string(), ""),
+        (nest(&key, 79, "}"), refused),
+        (nest(&key, 25, "}"), refused),
+        (nest(&mixed, 39, "}]"), refused),
+        (nest(&key, 5_000, "}"), ""),
+        (nest("[", 90_000, "]"), ""),
+        (format!("{} = 1\n", ["a"; 90_000].join(".")), ""),
+        // What only looks deep, in strings and comments, is not.
+        (
+            format!(
+                "# {}\nx = \"\"\"{}\"\"\"\n",
+                nest(&key, 9, "}").trim(),
+                deepest
+            ),
+            "ok",
+        ),
+    ] {
+        let shown: String = toml.chars().take(60).collect();
+        // The caller's stack does not matter.
+        let got = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn({
+                let toml = toml.clone();
+                move || pytoml::loads(&toml).map(|_| ())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        match want {
+            "ok" => assert_eq!(got, Ok(()), "{shown}"),
+            _ => assert!(
+                got.clone().is_err_and(|e| e.contains(want)),
+                "{shown}: {got:?}"
+            ),
+        }
+        if toml.len() <= policy::MAX_RULES_BYTES && want != "ok" {
+            let file = sandbox.write("p.json", rules(&toml));
+            let ran = sandbox.run(&["team", "check-policy", file.to_str().unwrap()]);
+            assert_eq!(ran.code, 1, "{shown}: {}", ran.stderr());
+            assert!(
+                ran.stdout().starts_with("  FAIL  rules: not valid TOML ("),
+                "{}",
+                ran.stdout()
+            );
+            assert_eq!(ran.stderr(), "", "{shown}");
+        }
+    }
+    // The base rules are read the same way.
+    sandbox.write("etc/gitleaks.toml", &deepest);
+    let file = sandbox.write("p.json", doc(""));
+    let ran = sandbox.run(&["team", "check-policy", file.to_str().unwrap()]);
+    assert_eq!(ran.code, 1, "{}", ran.stderr());
+    assert!(ran.stdout().contains(refused), "{}", ran.stdout());
+}
+
+/// What 0.6.0 accepts and Rust refuses in the rules (README "Differences").
+#[test]
+fn stricter_than_0_6_0() {
+    let sandbox = Sandbox::new("team-stricter");
+    let head = "[[rules]]\nid = \"a\"\nregex = 'x'\n";
+    for extra in [
+        "n = 9223372036854775808\n".to_string(),
+        "f = 1e999\n".into(),
+        format!("n = {}{}\n", "[".repeat(100), "]".repeat(100)),
+        // The key the parser marks its own dates with, however it is written.
+        "d = {\"$__toml_private_datetime\" = \"2020-01-02\"}\n".into(),
+        "d = {\"\\u0024__toml_private\\U0000005fdatetime\" = \"2020-01-02\"}\n".into(),
+    ] {
+        let file = sandbox.write("p.json", rules(&format!("{head}{extra}")));
+        let (got, want) = both_check(&sandbox, &[file.to_str().unwrap()], &[]);
+        assert_eq!((got.code, want.code), (1, 0), "{extra}: {}", want.stdout());
+        assert!(
+            got.stdout().starts_with("  FAIL  rules: not valid TOML ("),
+            "{}",
+            got.stdout()
+        );
+    }
+}
+
+/// The base rules' ids fail closed: a gitleaks.toml that is there and cannot be used refuses
+/// every policy (0.6.0 takes it as having no ids, so a policy could reuse one). A missing
+/// one is no ids, as in 0.6.0.
+#[test]
+fn unusable_base_rules_refuse_the_policy() {
+    let sandbox = Sandbox::new("team-base");
+    let clash = "[[rules]]\nid = \"base-rule\"\nregex = 'x'\n";
+    let file = sandbox.write("p.json", rules(clash));
+    let file = file.to_str().unwrap();
+    let ran = sandbox.run(&["team", "check-policy", file]);
+    assert_eq!(ran.code, 0, "no gitleaks.toml: {}", ran.stdout());
+    let rules_file = sandbox.path("etc/gitleaks.toml");
+    let shown = rules_file.display().to_string();
+    let start = format!("  FAIL  rules: cannot check their ids against {shown}: ");
+    for (extra, clashes) in [
+        ("n = 1e999\n", true),
+        ("n = 99999999999999999999\n", true),
+        ("not toml", false),
+        ("[[rules]]\nid = [1]\n", false),
+        ("[[rules]]\nid = 0000-01-01\n", false),
+        ("\u{feff}", false),
+    ] {
+        let text = if extra == "\u{feff}" {
+            format!("{extra}{clash}")
+        } else {
+            format!("{clash}{extra}")
+        };
+        sandbox.write("etc/gitleaks.toml", &text);
+        let (got, want) = both_check(&sandbox, &[file], &[]);
+        assert!(
+            got.stdout().starts_with(&start),
+            "{extra}: {}",
+            got.stdout()
+        );
+        assert_eq!((got.code, got.stdout().lines().count()), (1, 1), "{extra}");
+        assert_eq!(want.code == 1, clashes, "{extra}: {}", want.stdout());
+    }
+    // Not UTF-8, and a folder: there, and not readable as rules.
+    sandbox.write("etc/gitleaks.toml", b"\xff");
+    assert!(
+        sandbox
+            .run(&["team", "check-policy", file])
+            .stdout()
+            .starts_with(&start)
+    );
+    std::fs::remove_file(&rules_file).unwrap();
+    std::fs::create_dir(&rules_file).unwrap();
+    let ran = sandbox.run(&["team", "check-policy", file]);
+    assert_eq!(
+        ran.stdout(),
+        format!("{start}[Errno 21] Is a directory: '{shown}'\n")
+    );
+    // A policy without rules is refused too.
+    let plain = sandbox.write("plain.json", doc(""));
+    let ran = sandbox.run(&["team", "check-policy", plain.to_str().unwrap()]);
+    assert_eq!((ran.code, ran.stdout().lines().count()), (1, 1));
+}
+
+/// A policy at the sync's 1 MiB limit is checked in a moment, whatever fills it: the bound
+/// is far above what it takes (0.1 s) and far below what a quadratic check took.
+#[test]
+fn a_large_policy_is_checked_quickly() {
+    let options: Vec<String> = (0..85_000).map(|n| format!("\"K{n:05}\":\"\"")).collect();
+    let text = doc(&format!(",\"options\":{{{}}}", options.join(",")));
+    assert!(
+        text.len() > 1_000_000 && text.len() < 1 << 20,
+        "{}",
+        text.len()
+    );
+    let parsed = policy::parse(text.as_bytes()).unwrap();
+    let start = std::time::Instant::now();
+    let (got, problems) = policy::validate(Some(&parsed), &Ok(vec![]));
+    let took = start.elapsed();
+    assert_eq!((got.options.len(), problems.len()), (85_000, 170_000));
+    assert!(took.as_secs() < 15, "{took:?}");
+}
+
+/// TOML's dates and times, and what is close to one: the same texts taken, with the same
+/// value, as tomllib's.
+#[test]
+fn toml_dates_match_tomllib() {
+    let sandbox = Sandbox::new("toml-dates");
+    let mut texts: Vec<String> = [
+        "0000-01-01",
+        "0000-02-29",
+        "0001-01-01",
+        "9999-12-31",
+        "2020-02-29",
+        "2021-02-29",
+        "1900-02-29",
+        "2000-02-29",
+        "2020-04-31",
+        "0000-01-01T00:00:00Z",
+        "00:00:00",
+        "24:00:00",
+        "23:59:59",
+        "23:59:60",
+        "23:60:00",
+        "23:59",
+        "23:59:59.",
+        "23:59:59.5",
+        "1:02:03",
+        "23:59:59.123456789012",
+        "23:59:60.0",
+        "07:32:00Z",
+        "07:32:00+01:00",
+        "2020-01-02T03:04:05",
+        "2020-01-02t03:04:05z",
+        "2020-01-02 03:04:05",
+        "2020-01-02  03:04:05",
+        "2020-01-02\t03:04:05",
+        "2020-01-02T",
+        "2020-01-02 ",
+        "2020-01-02 # c",
+        "2020-01-02T03:04",
+        "2020-01-02T03:04:05.000001+00:00",
+        "2020-01-02T03:04:05-00:00",
+        "2020-01-02T03:04:05+24:00",
+        "2020-01-02T03:04:05-23:59",
+        "2020-01-02T03:04:05+23:60",
+        "2020-01-02T03:04:05+0100",
+        "2020-01-02T03:04:05 Z",
+        "2020-01-02T03:04:05Zz",
+        "2016-12-31T23:59:60Z",
+        "2020-1-2",
+        "20-01-02",
+        "02020-01-02",
+        "2020-01-021",
+        "+2020-01-02",
+        "2020-01-02_",
+        "2020_01-02",
+        "[0000-01-01]",
+        "{a = [{b = 23:59:60}]}",
+        "{a.b = 0000-01-01}",
+        "[2020-01-02, 07:32:59]",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // Every pair of characters replaced.
+    for base in ["2020-02-29T23:59:59.1+23:59", "0001-01-01", "19:59:50.12"] {
+        for (i, j) in (0..base.len()).flat_map(|i| (i..base.len()).map(move |j| (i, j))) {
+            for (c, d) in b"01369-:T. Z+"
+                .iter()
+                .flat_map(|c| b"0269-:Tz. +".map(|d| (*c, d)))
+            {
+                let mut text = base.as_bytes().to_vec();
+                (text[i], text[j]) = (c, d);
+                texts.push(String::from_utf8(text).unwrap());
+            }
+        }
+    }
+    let input = json::dumps(&Node::Array(
+        texts.iter().map(|t| Node::Str(t.clone().into())).collect(),
+    ));
+    let code = "import json, tomllib\n\
+                for s in json.load(sys.stdin):\n    \
+                try: print(repr(tomllib.loads('x = ' + s)['x']))\n    \
+                except ValueError: print('-')\n";
+    let want = common::run(sandbox.python_code(code, &[]), Some(&input));
+    assert_eq!(want.code, 0, "{}", want.stderr());
+    let want = want.stdout();
+    assert_eq!(want.lines().count(), texts.len());
+    let mut taken = 0;
+    for (text, want) in texts.iter().zip(want.lines()) {
+        let got =
+            pytoml::loads(&format!("x = {text}")).map_or("-".into(), |t| pytoml::repr(&t["x"]));
+        assert_eq!(got, want, "{text:?}");
+        taken += usize::from(want != "-");
+    }
+    assert!(
+        taken > 1_000 && taken < texts.len() / 2,
+        "{taken} of {}",
+        texts.len()
+    );
 }
 
 /// Text no file can hold (a lone surrogate): 0.6.0 stops with a traceback in the rules, and
@@ -709,6 +1021,8 @@ fn status_matches_0_6_0() {
         // Values of other types, as Python shows them.
         "{\"policy_error\": [1, \"a'b\", null], \"policy_serial\": {\"a\": true}, \"policy_sha256\": 12345678901234567890, \"policy_applied\": true, \"policy_checked\": -5, \"report_until\": 100000000000}",
         "{\"policy_error\": \"\", \"report_error\": 0, \"policy_serial\": null, \"policy_sha256\": null, \"policy_applied\": 0, \"policy_checked\": \"\", \"report_until\": 100000000001}",
+        // Years of other than four digits.
+        "{\"policy_applied\": -50000000000, \"policy_checked\": -62000000000, \"report_until\": 9223372036854775808}",
         // Times 0.6.0 stops at.
         "{\"policy_applied\": \"yesterday\", \"report_until\": \"now\"}",
         "{\"policy_checked\": [1], \"report_until\": {\"a\": 1}}",
@@ -763,6 +1077,8 @@ fn toml_line_ends() {
         "a = 1\rb = 2",
         "a = '''x\ry'''",
         "# c\rd\n",
+        "a = 1\r\r\n",
+        "a = '''x\r\r\n'''",
         "a = 1\r",
         "\u{feff}a = 1",
     ] {

@@ -5,9 +5,12 @@
 //! - [`state`]: the sync's last results, a Python dict kept as JSON;
 //! - [`status`]: what `ai-dlp team` says about them.
 //!
-//! `conf`, `policy` and `state` never read the environment, and take bytes the caller has
-//! read: root reads the files through `admin::read_private` and writes them through
-//! `admin::write_atomic`, the user commands read them as they are.
+//! `conf`, `policy` and `state` read no path from the environment, and take bytes the caller
+//! has read: root reads the files through `admin::read_private` and writes them through
+//! `admin::write_atomic`, the user commands read them as they are. One thing depends on the
+//! environment: `policy::validate` compares `expires` with today's local date
+//! ([`crate::isodate::today`]), for which the C library reads `TZ`. `ai-dlp admin` drops a
+//! `TZ` that names a file first (`env::drop_file_time_zone`).
 
 pub mod conf;
 pub mod policy;

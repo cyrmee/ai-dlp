@@ -24,9 +24,9 @@ pub fn now_ms() -> i64 {
     }
 }
 
-/// `time.localtime(ms / 1000)`; None past the C library's year range, where Python raises.
-pub fn local(ms: i64) -> Option<Tm> {
-    let t = ms.div_euclid(1000) as libc::time_t;
+/// `time.localtime(seconds)`; None past the C library's year range, where Python raises.
+pub fn local_seconds(seconds: i64) -> Option<Tm> {
+    let t = seconds as libc::time_t;
     // SAFETY: tzset reads the time zone settings into the C library's own state, as Python's
     // time module does at import; localtime_r writes only into `tm`, a zeroed struct of ours.
     let tm = unsafe {
@@ -46,9 +46,15 @@ pub fn local(ms: i64) -> Option<Tm> {
     })
 }
 
-/// `time.strftime('%Y-%m-%d', tm)`.
+/// `time.localtime(ms / 1000)`; None past the C library's year range, where Python raises.
+pub fn local(ms: i64) -> Option<Tm> {
+    local_seconds(ms.div_euclid(1000))
+}
+
+/// `time.strftime('%Y-%m-%d', tm)`: the C library's `%Y`, a year of fewer than four digits
+/// as it is.
 pub fn fmt_ymd(tm: &Tm) -> String {
-    format!("{:04}-{:02}-{:02}", tm.year, tm.month, tm.day)
+    format!("{}-{:02}-{:02}", tm.year, tm.month, tm.day)
 }
 
 /// `time.strftime('%Y-%m-%d %H:%M', tm)`.
