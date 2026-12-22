@@ -13,6 +13,7 @@
 
 use super::{ANSWER_TIMEOUT, status_code, system_tool};
 use std::process::Command;
+use std::time::Duration;
 
 /// The rules are not loaded, and will not be at the next start.
 pub const OFF: i32 = 0;
@@ -24,20 +25,30 @@ pub const STILL_ON: i32 = 4;
 const UNIT: &str = "ai-dlp-firewall";
 const TABLE: [&str; 3] = ["table", "inet", "ai_dlp"];
 
+/// How long systemctl may take to stop the unit, and nft to delete the table. A stuck one is
+/// killed, and the next step tried.
+const STOP_LIMIT: Duration = Duration::from_secs(20);
+
 /// The helper: see the module doc. It takes no arguments.
 pub fn run() -> i32 {
     let _lock = super::lock::try_lock();
-    let disabled = tool("systemctl", &["disable", "--now", UNIT]);
+    take_down()
+}
+
+/// The helper's work, for a caller that holds the lock.
+pub fn take_down() -> i32 {
+    let disabled = tool("systemctl", &["disable", "--now", UNIT], STOP_LIMIT);
     let mut loaded = table_loaded();
     if loaded != Ok(false) {
-        let deleted = tool("nft", &[&["delete"], &TABLE[..]].concat());
+        let delete = [&["delete"], &TABLE[..]].concat();
+        let deleted = tool("nft", &delete, STOP_LIMIT);
         loaded = table_loaded().or_else(|why| if deleted { Ok(false) } else { Err(why) });
     }
     // `failed` would stay the unit's state, though nothing is loaded.
     if let Ok(state) = super::unit_state(UNIT)
         && state == "failed"
     {
-        tool("systemctl", &["reset-failed", UNIT]);
+        tool("systemctl", &["reset-failed", UNIT], STOP_LIMIT);
     }
     match loaded {
         Ok(false) if disabled => OFF,
@@ -50,16 +61,17 @@ pub fn run() -> i32 {
     }
 }
 
-/// Runs the system program `name`; whether it ended well. If not, one line.
-fn tool(name: &str, args: &[&str]) -> bool {
+/// Runs the system program `name`; whether it ended well within `limit`. If not, one line.
+pub fn tool(name: &str, args: &[&str], limit: Duration) -> bool {
     let what = || format!("{name} {}", args.join(" "));
     let Some(program) = system_tool(name) else {
         eprintln!("ai-dlp: {}: {name} not found", what());
         return false;
     };
-    let why = match Command::new(&program).args(args).status() {
-        Ok(status) if status.success() => return true,
-        Ok(status) => format!("exit code {}", status_code(status)),
+    let why = match crate::run::status_within(Command::new(&program).args(args), limit) {
+        Ok(Some(status)) if status.success() => return true,
+        Ok(Some(status)) => format!("exit code {}", status_code(status)),
+        Ok(None) => format!("did not end in {} s", limit.as_secs()),
         Err(e) => super::error_text(&e, &program),
     };
     eprintln!("ai-dlp: {}: {why}", what());
@@ -67,7 +79,7 @@ fn tool(name: &str, args: &[&str]) -> bool {
 }
 
 /// Whether nft has ai-dlp's table; why not known, when it does not say.
-fn table_loaded() -> Result<bool, String> {
+pub fn table_loaded() -> Result<bool, String> {
     let nft = system_tool("nft").ok_or("nft not found")?;
     let mut cmd = Command::new(&nft);
     let ran = crate::run::capture(cmd.args(["list", "tables"]), None, ANSWER_TIMEOUT)
