@@ -31,6 +31,7 @@ pub mod lock;
 pub mod merge_secrets;
 pub mod renew_ca;
 pub mod set_option;
+pub mod turn_on;
 
 use crate::paths;
 pub use lock::{Lock, lock};
@@ -51,7 +52,7 @@ pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
 /// The proxy's account, and its group.
 pub const ACCOUNT: &str = "ai-dlp";
 
-/// The helpers, by 0.6.0's file names (`firewall-down` is new).
+/// The helpers, by 0.6.0's file names (`firewall-down` and `turn-on` are new).
 pub const HELPERS: &[&str] = &[
     "allow-values",
     "set-option",
@@ -62,10 +63,11 @@ pub const HELPERS: &[&str] = &[
     "team-sync",
     "firewall-up",
     "firewall-down",
+    "turn-on",
 ];
 
 /// The usage line for a name that is not a helper (exit 2).
-pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up|firewall-down ...";
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up|firewall-down|turn-on ...";
 
 /// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
 /// bound).
@@ -116,6 +118,8 @@ pub struct AdminPaths {
     pub team_state_dir: PathBuf,
     /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
     pub ca_install: PathBuf,
+    /// /run/ai-dlp-containers-refused ([`firewall_up::REFUSED`]).
+    pub containers_refused: PathBuf,
     /// /run/ai-dlp-admin.lock ([`lock`](mod@lock)).
     pub lock: PathBuf,
     /// [`ADMIN_EXE`].
@@ -150,6 +154,7 @@ impl AdminPaths {
             events: at("/var/log/ai-dlp/events.jsonl"),
             team_state_dir: at("/var/lib/ai-dlp-team"),
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
+            containers_refused: at(firewall_up::REFUSED),
             lock: at("/run/ai-dlp-admin.lock"),
             admin_exe: at(ADMIN_EXE),
         }
@@ -186,6 +191,7 @@ fn helper(args: &[OsString]) -> i32 {
         "merge-secrets" => merge_secrets::run(&AdminPaths::get()),
         "firewall-up" => firewall_up::run(&AdminPaths::get()),
         "firewall-down" => firewall_down::run(),
+        "turn-on" => turn_on::run(&AdminPaths::get()),
         "renew-ca" => renew_ca::run(),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");

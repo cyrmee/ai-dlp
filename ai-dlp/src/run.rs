@@ -50,6 +50,25 @@ pub fn system_tool_in(root: Option<&Path>, name: &str) -> Option<PathBuf> {
         })
 }
 
+/// Runs `cmd` with this process's stdin, stdout and stderr, and waits for its end; None when
+/// it had not ended within `limit`, and was killed. Not for a program that asks for a
+/// password: it has only `limit` for the answer.
+pub fn status_within(cmd: &mut Command, limit: Duration) -> io::Result<Option<ExitStatus>> {
+    let end = Instant::now() + limit;
+    let mut child = cmd.spawn()?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The most of each stream [`capture`] keeps: the programs the commands capture print a
 /// version, a few status lines or a page of journal. Past it the rest is read and dropped
 /// (so the program is never blocked on a full pipe), and [`Captured::truncated`] is set.
