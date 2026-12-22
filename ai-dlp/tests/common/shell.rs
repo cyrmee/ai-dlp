@@ -17,15 +17,20 @@ const TOOLS: &[&str] = &[
 ];
 
 /// A copy of the checkout's linux/`script` in the sandbox, each `from` of `patches` (which
-/// must be there) replaced by `to`, ready to run with the sandbox's environment.
-pub fn reference(sandbox: &Sandbox, script: &str, patches: &[(&str, &str)]) -> Command {
+/// must be there) replaced by `to`.
+pub fn patched(sandbox: &Sandbox, script: &str, patches: &[(&str, &str)]) -> PathBuf {
     let mut text = std::fs::read_to_string(common::checkout().join("linux").join(script))
         .expect("read the 0.6.0 script");
     for (from, to) in patches {
         assert!(text.contains(from), "{script} has no {from}");
         text = text.replace(from, to);
     }
-    let copy = sandbox.write(&format!("reference/{script}"), text);
+    sandbox.write(&format!("reference/{script}"), text)
+}
+
+/// The bash script `script`, [`patched`], ready to run with the sandbox's environment.
+pub fn reference(sandbox: &Sandbox, script: &str, patches: &[(&str, &str)]) -> Command {
+    let copy = patched(sandbox, script, patches);
     let tools = sandbox.path("reference/bin");
     if !tools.exists() {
         std::fs::create_dir_all(&tools).expect("reference bin");

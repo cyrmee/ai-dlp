@@ -25,6 +25,7 @@
 
 pub mod allow_values;
 pub mod firewall_up;
+pub mod merge_secrets;
 pub mod set_option;
 
 use crate::paths;
@@ -168,6 +169,7 @@ fn helper(args: &[OsString]) -> i32 {
     match name {
         "allow-values" => allow_values::run(rest),
         "set-option" => set_option::run(rest),
+        "merge-secrets" => merge_secrets::run(&AdminPaths::get()),
         "firewall-up" => firewall_up::run(&AdminPaths::get()),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
