@@ -142,7 +142,7 @@ impl Sandbox {
             "log",
             "lib",
             "proc-net",
-            "sysroot",
+            "sysroot/run",
             "home/.config",
             "home/.cache",
             "team-state",

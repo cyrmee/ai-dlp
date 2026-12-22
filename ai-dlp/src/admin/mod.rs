@@ -24,16 +24,25 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod firewall_down;
+pub mod firewall_up;
+pub mod lock;
+pub mod merge_secrets;
 pub mod renew_ca;
+pub mod set_option;
 
 use crate::paths;
+pub use lock::{Lock, lock};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::time::Duration;
 
 /// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
 pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
@@ -41,7 +50,7 @@ pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
 /// The proxy's account, and its group.
 pub const ACCOUNT: &str = "ai-dlp";
 
-/// The helpers, by 0.6.0's file names.
+/// The helpers, by 0.6.0's file names (`firewall-down` is new).
 pub const HELPERS: &[&str] = &[
     "allow-values",
     "set-option",
@@ -51,10 +60,11 @@ pub const HELPERS: &[&str] = &[
     "harvest",
     "team-sync",
     "firewall-up",
+    "firewall-down",
 ];
 
 /// The usage line for a name that is not a helper (exit 2).
-pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up ...";
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up|firewall-down ...";
 
 /// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
 /// bound).
@@ -86,6 +96,10 @@ pub struct AdminPaths {
     pub ca: PathBuf,
     /// /etc/ai-dlp/owner: the installer's account.
     pub owner: PathBuf,
+    /// /etc/ai-dlp/ai-dlp.nft: the routing rules.
+    pub nft: PathBuf,
+    /// /etc/ai-dlp/ai-dlp-containers.nft: the container networks' rules.
+    pub nft_containers: PathBuf,
     /// /etc/ai-dlp/policy: the team policy's files.
     pub policy_dir: PathBuf,
     /// /var/lib/ai-dlp: the proxy user's folder. Root reads marker.key there and writes
@@ -101,6 +115,8 @@ pub struct AdminPaths {
     pub team_state_dir: PathBuf,
     /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
     pub ca_install: PathBuf,
+    /// /run/ai-dlp-admin.lock ([`lock`](mod@lock)).
+    pub lock: PathBuf,
     /// [`ADMIN_EXE`].
     pub admin_exe: PathBuf,
 }
@@ -124,6 +140,8 @@ impl AdminPaths {
             domains: at("/etc/ai-dlp/domains.txt"),
             ca: at("/etc/ai-dlp/ca.pem"),
             owner: at("/etc/ai-dlp/owner"),
+            nft: at("/etc/ai-dlp/ai-dlp.nft"),
+            nft_containers: at("/etc/ai-dlp/ai-dlp-containers.nft"),
             policy_dir: at("/etc/ai-dlp/policy"),
             state_dir: at("/var/lib/ai-dlp"),
             marker_key: at("/var/lib/ai-dlp/marker.key"),
@@ -131,6 +149,7 @@ impl AdminPaths {
             events: at("/var/log/ai-dlp/events.jsonl"),
             team_state_dir: at("/var/lib/ai-dlp-team"),
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
+            lock: at("/run/ai-dlp-admin.lock"),
             admin_exe: at(ADMIN_EXE),
         }
     }
@@ -161,6 +180,10 @@ fn helper(args: &[OsString]) -> i32 {
     };
     match name {
         "allow-values" => allow_values::run(rest),
+        "set-option" => set_option::run(rest),
+        "merge-secrets" => merge_secrets::run(&AdminPaths::get()),
+        "firewall-up" => firewall_up::run(&AdminPaths::get()),
+        "firewall-down" => firewall_down::run(),
         "renew-ca" => renew_ca::run(),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
@@ -208,15 +231,22 @@ pub enum Owner {
     RootGroup(&'static str),
 }
 
-/// Replaces `path` with `data`: a temp file `.<name>.tmp` in the same folder (a stale one,
-/// or anything else at that name, is unlinked first, never followed), made
-/// `O_CREAT|O_EXCL|O_NOFOLLOW`; its owner (when root) and mode set on the descriptor; the
+/// Replaces `path` with `data`, under the helpers' `lock` (held since `path` was read, so
+/// no other helper's change is lost): a temp file `.<name>.<random>.tmp` in the same folder,
+/// made `O_CREAT|O_EXCL|O_NOFOLLOW` (what killed runs left is removed first);
+/// its owner (when root) and mode set on the descriptor; the
 /// data written and synced; then renamed over `path`. `mode` is a new file's mode, and
 /// every file's with [`Owner::Root`] and [`Owner::RootGroup`]. Nothing is ever written in
 /// [`AdminPaths::state_dir`] or [`AdminPaths::log_dir`], nor more than [`INPUT_LIMIT`]
 /// bytes (a short input can make a long list: each value becomes a line), and `path` must
 /// be a regular file when it exists.
-pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Result<()> {
+pub fn write_atomic(
+    _lock: &Lock,
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    owner: Owner,
+) -> io::Result<()> {
     writable(path, &AdminPaths::get())?;
     if data.len() as u64 > INPUT_LIMIT {
         return Err(io::Error::new(
@@ -251,7 +281,7 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
 }
 
 /// The first half of [`write_atomic`]: the temp file for `path`, written and synced, to be
-/// renamed over it; removed again when that fails. `ids`: its owner and group, set when
+/// renamed over it; removed again when that fails. What killed runs left is removed first. `ids`: its owner and group, set when
 /// root. It is 0600 from the moment it exists until `mode` is set, before any data. It has
 /// none of [`write_atomic`]'s checks: the CA maker, which runs as the proxy's user, writes
 /// that user's own files with it.
@@ -267,14 +297,11 @@ pub fn write_temp(
             format!("{}: not a file path", path.display()),
         ));
     };
+    remove_leftovers(dir, name);
     let mut tmp_name = OsString::from(".");
     tmp_name.push(name);
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{:016x}.tmp", random()?));
     let tmp = dir.join(tmp_name);
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
     // 0600 until the owner and mode are set below.
     let mut file = OpenOptions::new()
         .write(true)
@@ -300,6 +327,38 @@ pub fn write_temp(
         return Err(e);
     }
     Ok(tmp)
+}
+
+/// A random number, for a name nobody can guess.
+fn random() -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    // SAFETY: getrandom writes at most the length given into `bytes`.
+    let n = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if n != bytes.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+/// Removes the temp files that killed runs left for the file `name` of `dir` (best effort):
+/// under the lock none is in use (the CA maker runs under renew-ca's). A link among them is removed, not followed.
+fn remove_leftovers(dir: &Path, name: &OsStr) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let middle = file
+            .as_bytes()
+            .strip_prefix(b".")
+            .and_then(|rest| rest.strip_prefix(name.as_bytes()))
+            .and_then(|rest| rest.strip_suffix(b".tmp"));
+        let ours = middle.is_some_and(|middle| match middle {
+            [] => true,
+            [b'.', id @ ..] => id.len() == 16 && id.iter().all(u8::is_ascii_hexdigit),
+            _ => false,
+        });
+        if ours {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Whether root may write `path`: not in a folder the proxy user owns.
@@ -492,6 +551,37 @@ pub fn error_text(e: &io::Error, path: &Path) -> String {
     }
 }
 
+/// One line for an error about `path` (never what it holds): `ai-dlp: <what>: <error>` on
+/// stderr. Gives exit 1.
+fn fail(what: &str, e: &io::Error, path: &Path) -> i32 {
+    eprintln!("ai-dlp: {what}: {}", error_text(e, path));
+    1
+}
+
+/// How long a system program that only answers a question may take.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `systemctl is-active UNIT`: the state it prints, empty when it prints none. Err (why)
+/// when it cannot be run or does not end in time.
+fn unit_state(unit: &str) -> Result<String, String> {
+    let systemctl = system_tool("systemctl").ok_or("systemctl not found")?;
+    let mut cmd = Command::new(&systemctl);
+    let ran = crate::run::capture(cmd.args(["is-active", unit]), None, ANSWER_TIMEOUT)
+        .map_err(|e| error_text(&e, &systemctl))?;
+    if ran.timed_out() {
+        return Err("systemctl did not answer".to_string());
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout).trim().to_string())
+}
+
+/// The exit code of a helper that ends with the program it ran: the program's own, or 128
+/// plus the signal that ended it, as bash.
+fn status_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
 fn not_regular(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -522,6 +612,12 @@ pub fn py_arg(arg: &OsStr) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock of the test's own, in `dir`.
+    fn held(dir: &Path) -> Lock {
+        let lock = Lock::at(&dir.join("lock"), std::time::Duration::ZERO);
+        lock.unwrap().expect("nobody else has it")
+    }
 
     #[test]
     fn admin_paths_are_the_constants_or_under_the_root() {
@@ -617,15 +713,15 @@ mod tests {
         let file = dir.path().join("list.txt");
         fs::write(&file, b"before\n").unwrap();
         let big = vec![b'x'; INPUT_LIMIT as usize + 1];
-        let e = write_atomic(&file, &big, 0o644, Owner::Keep).unwrap_err();
+        let e = write_atomic(&held(dir.path()), &file, &big, 0o644, Owner::Keep).unwrap_err();
         assert_eq!(
             e.to_string(),
             format!("{} would be larger than 64 MiB", file.display())
         );
         assert_eq!(fs::read(&file).unwrap(), b"before\n");
-        assert!(!dir.path().join(".list.txt.tmp").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         let exact = vec![b'x'; INPUT_LIMIT as usize];
-        write_atomic(&file, &exact, 0o644, Owner::Keep).unwrap();
+        write_atomic(&held(dir.path()), &file, &exact, 0o644, Owner::Keep).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().len(), INPUT_LIMIT);
     }
 
@@ -633,20 +729,20 @@ mod tests {
     fn write_atomic_keeps_or_sets_the_mode() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("list.txt");
-        write_atomic(&file, b"one\n", 0o644, Owner::Keep).unwrap();
+        write_atomic(&held(dir.path()), &file, b"one\n", 0o644, Owner::Keep).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"one\n");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&file), 0o644);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        write_atomic(&file, b"two\n", 0o644, Owner::Keep).unwrap();
+        write_atomic(&held(dir.path()), &file, b"two\n", 0o644, Owner::Keep).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"two\n");
         assert_eq!(mode(&file), 0o600);
         // Not a regular file: refused, nothing written.
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(write_atomic(&link, b"x\n", 0o644, Owner::Keep).is_err());
+        assert!(write_atomic(&held(dir.path()), &link, b"x\n", 0o644, Owner::Keep).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"two\n");
-        assert!(!dir.path().join(".link.txt.tmp").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

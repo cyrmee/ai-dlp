@@ -21,19 +21,22 @@
 //! that is killed in between is finished by the next one ([`finish_removal`]). The new CA is
 //! stored before the old one goes: a CA that is kept is never untrusted on the way.
 
-use super::{ACCOUNT, AdminPaths, Owner, group_id, is_root, system_tool, user_id, write_atomic};
+use super::{
+    ACCOUNT, AdminPaths, Lock, Owner, group_id, is_root, status_code, system_tool, user_id,
+    write_atomic,
+};
 use crate::ca;
 use crate::out::Out;
 use std::fs::{self, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, fchown};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// How long making the CA may take: an RSA-3072 key takes seconds on a slow machine.
-const MAKE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long making the CA may take: an RSA-3072 key takes seconds on a slow machine. The
+/// other helpers wait for the lock meanwhile, so the proxy's user must not hold it longer.
+const MAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// PATH for the programs run here: update-ca-trust and update-ca-certificates are scripts,
 /// and must not find the caller's programs.
@@ -60,8 +63,11 @@ fn failed(what: &str, e: &io::Error, path: &Path) -> Stop {
 fn renew(p: &AdminPaths) -> Result<i32, Stop> {
     // Everything that can be missing, before anything changes.
     let tools = Tools::find()?;
-    // LOCK (ruling R-4.7): take the admin helpers' lock here and hold it to the end. Two
-    // renewals at once would share temp names and .ca.pem.old.
+    // Held to the end, over make-ca and the trust tools too (ruling R-4.7): two renewals at
+    // once would mix the signing CA of one with the ca.pem of the other. It cannot deadlock:
+    // nothing run here takes the lock (make-ca, run as the proxy's user, could not even open
+    // it) or inherits it, and make-ca is stopped at MAKE_TIMEOUT.
+    let lock = &super::lock().map_err(Stop)?;
     let current = match File::open(&p.ca).and_then(|f| super::read_bounded(f, 1 << 20)) {
         Ok(pem) => pem,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -95,7 +101,7 @@ fn renew(p: &AdminPaths) -> Result<i32, Stop> {
         match &old {
             Some(old) => {
                 let file = old_ca(p);
-                write_atomic(&file, ca::to_pem(old).as_bytes(), 0o644, Owner::Root)
+                write_atomic(lock, &file, ca::to_pem(old).as_bytes(), 0o644, Owner::Root)
                     .map_err(|e| failed("cannot write the old CA certificate", &e, &file))?;
                 remove_old = true;
             }
@@ -103,9 +109,9 @@ fn renew(p: &AdminPaths) -> Result<i32, Stop> {
             None => {}
         }
     }
-    write_atomic(&p.ca, pem.as_bytes(), 0o644, Owner::Root)
+    write_atomic(lock, &p.ca, pem.as_bytes(), 0o644, Owner::Root)
         .map_err(|e| failed("cannot write the CA certificate", &e, &p.ca))?;
-    tools.trust(p, &pem)?;
+    tools.trust(lock, p, &pem)?;
     if remove_old {
         remove(p, &tools)?;
     }
@@ -185,7 +191,7 @@ fn make_as_proxy_user(p: &AdminPaths, tools: &Tools) -> Result<Vec<u8>, Stop> {
     eprint!("{said}");
     match ran.status {
         Some(status) if status.success() => Ok(ran.stdout),
-        Some(status) => Err(Stop(code(status))),
+        Some(status) => Err(Stop(status_code(status))),
         None => Err(stop("ai-dlp: making the CA took too long")),
     }
 }
@@ -233,7 +239,7 @@ impl Tools {
 
     /// Has the system trust the CA in ca.pem, whose text is `pem`. One that is trusted
     /// already stays so throughout (p11-kit takes it a second time without a second copy).
-    fn trust(&self, p: &AdminPaths, pem: &str) -> Result<(), Stop> {
+    fn trust(&self, lock: &Lock, p: &AdminPaths, pem: &str) -> Result<(), Stop> {
         match self {
             Tools::P11 { trust, update, .. } => {
                 must(command(trust).args(["anchor", "--store"]).arg(&p.ca))?;
@@ -245,7 +251,7 @@ impl Tools {
                     .recursive(true)
                     .mode(0o755)
                     .create(install.parent().unwrap_or(Path::new("/")))
-                    .and_then(|()| write_atomic(install, pem.as_bytes(), 0o644, Owner::Root))
+                    .and_then(|()| write_atomic(lock, install, pem.as_bytes(), 0o644, Owner::Root))
                     .map_err(|e| failed("cannot install the CA certificate", &e, install))?;
                 must(command(update).arg("--fresh").stdout(Stdio::null()))
             }
@@ -279,15 +285,8 @@ fn must(cmd: &mut Command) -> Result<(), Stop> {
             eprintln!(
                 "ai-dlp: {program} failed ({status}); run it again: the system may not trust the CA yet"
             );
-            Err(Stop(code(status)))
+            Err(Stop(status_code(status)))
         }
         Err(e) => Err(stop(format!("ai-dlp: cannot run {program}: {e}"))),
     }
-}
-
-/// The exit code bash gives for `status`.
-fn code(status: ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }

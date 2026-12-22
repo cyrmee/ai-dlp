@@ -836,6 +836,44 @@ mod renew {
         assert!(trusted(&sandbox) == [read(&sandbox.path("etc/ca.pem"))]);
     }
 
+    /// Renewals at once take turns: each ends well, and what is left is one CA, the same in
+    /// the state folder, in ca.pem and in the trust store.
+    #[test]
+    fn renewals_at_once_do_not_mix() {
+        let sandbox = renewal("renew-at-once", true);
+        let make_new = format!("rm -f \"${{7:?}}\"/mitmproxy-*\n{RUNUSER}\nsleep 0.2");
+        tool(&sandbox, "runuser", &make_new);
+        std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4).map(|_| s.spawn(|| renew(&sandbox))).collect();
+            for run in runs {
+                let ran = run.join().unwrap();
+                assert_eq!(ran.code, 0, "{}", ran.stderr());
+            }
+        });
+        let ca = read(&sandbox.path("etc/ca.pem"));
+        assert!(ca == read(&sandbox.path("state").join(CERT)));
+        assert!(trusted(&sandbox) == [ca]);
+    }
+
+    /// While another helper holds the lock, nothing is run or changed.
+    #[test]
+    fn a_held_lock_stops_the_renewal() {
+        let sandbox = renewal("renew-locked", true);
+        let file = sandbox.path("sysroot/run/ai-dlp-admin.lock");
+        let _held = aidlp_cli::admin::Lock::at(&file, std::time::Duration::ZERO)
+            .unwrap()
+            .expect("free");
+        let ran = renew(&sandbox);
+        assert_eq!(ran.code, 1);
+        assert!(
+            ran.stderr().contains("another ai-dlp command"),
+            "{}",
+            ran.stderr()
+        );
+        assert!(!sandbox.path("fakes/order").exists());
+        assert!(names(&sandbox.path("state")).is_empty());
+    }
+
     /// make-ca, which runs as the proxy's user, is in a session of its own: it has no
     /// terminal to push input into.
     #[test]
