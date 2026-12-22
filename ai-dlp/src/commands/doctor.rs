@@ -77,9 +77,11 @@ pub fn doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, S
             ),
         ),
     }
-    check_settings(paths, say);
+    let team_closed = check_settings(paths, say);
     check_events(paths, routing, say);
+    // A closed team.conf has been said, and would count as no team.
     match team::status::read(paths) {
+        _ if team_closed => {}
         Ok(lines) => lines.into_iter().for_each(|(level, line)| say(level, line)),
         Err(why) => say(
             Level::Warn,
@@ -349,9 +351,11 @@ fn warn_unreadable(path: &Path, say: &mut dyn FnMut(Level, String)) -> bool {
     }
 }
 
-/// The settings files, and what the options turn on. 0.6.0 reads options.conf again for each
-/// line, and names its problems on stderr each time.
-fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
+/// The settings files, and what the options turn on (nothing when options.conf is there and
+/// cannot be read: the defaults may not be what is set). 0.6.0 reads options.conf again for
+/// each line, and names its problems on stderr each time. Gives whether team.conf is there
+/// and cannot be read.
+fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> bool {
     let (problems, unread) = all_problems(paths);
     let closed = [&paths.options, &paths.team_conf].map(|file| warn_unreadable(file, say));
     if problems.is_empty() && unread.is_empty() && closed == [false, false] {
@@ -361,6 +365,10 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
         .into_iter()
         .for_each(|(level, line)| say(level, line));
     unread.into_iter().for_each(|why| say(Level::Fail, why));
+    let [options_closed, team_closed] = closed;
+    if options_closed {
+        return team_closed;
+    }
     let (enabled, _) = pii_settings(&read_options(&paths.options));
     let names: Vec<&str> = PII_CATEGORIES
         .iter()
@@ -409,6 +417,7 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
         ),
         (Containers::Off, None) => {}
     }
+    team_closed
 }
 
 /// The scan engine's limits, as the proxy takes them from `options` and this machine.

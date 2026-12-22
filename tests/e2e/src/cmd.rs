@@ -8,8 +8,7 @@
 //! On the rust target [`Cli`] runs `$AIDLP_E2E_RUST_BIN <subcommand>` (a test harness build)
 //! with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (every path 0.6.0
 //! hard-codes resolves there, never on the host; it holds only the links of
-//! [`SYSROOT_LINKS`] into the world) and the same PATH, HOME, TZ and LC_ALL. Subcommands whose phase 4 task is not done yet are listed in
-//! [`RUST_CLI_WAITING`]; [`cli_or_skip!`](crate::cli_or_skip) skips them on rust.
+//! [`SYSROOT_LINKS`] into the world) and the same PATH, HOME, TZ and LC_ALL.
 //!
 //! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
 //! `reveal`, `workers`, `engine`, `team policy/report/sync`, ...) and `test` (a live request
@@ -31,40 +30,6 @@ pub struct CmdOut {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
-}
-
-/// The subcommands [`Cli`] cannot run on the rust target yet: none since phase 4 Task 7
-/// (docs/superpowers/plans/2026-12-21-phase4-commands.md).
-pub const RUST_CLI_WAITING: &[&str] = &[];
-
-/// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
-pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";
-
-/// Whether `subcommand` waits for its phase 4 task on the rust target.
-pub fn rust_cli_waiting(subcommand: &str) -> bool {
-    RUST_CLI_WAITING.contains(&subcommand)
-}
-
-/// A [`Cli`] for `world`, for a test that runs the subcommands named after it. On the rust
-/// target, when one of them is in [`RUST_CLI_WAITING`], it prints why and returns from the
-/// calling test instead (see `target::skip`; strict mode fails there, so a rust-ready test
-/// cannot pass on a subcommand that is not ported):
-///
-/// ```text
-/// let cli = aidlp_e2e::cli_or_skip!(&world, "stats");
-/// ```
-#[macro_export]
-macro_rules! cli_or_skip {
-    ($world:expr, $($subcommand:expr),+ $(,)?) => {{
-        let world: &$crate::world::World = $world;
-        if world.kind() == $crate::target::TargetKind::Rust
-            && [$($subcommand),+].iter().any(|s| $crate::cmd::rust_cli_waiting(s))
-        {
-            $crate::target::skip($crate::cmd::RUST_CLI_SKIP);
-            return;
-        }
-        $crate::cmd::Cli::new(world)
-    }};
 }
 
 /// What `<world>/sysroot` (the rust target's `AIDLP_TEST_ROOT`) holds: links, relative and
@@ -126,8 +91,6 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Start with [`cli_or_skip!`](crate::cli_or_skip): on the rust target, [`Cli::run`]
-    /// panics on a subcommand in [`RUST_CLI_WAITING`].
     pub fn new(world: &World) -> Cli {
         let paths = world.paths();
         let root = paths
@@ -229,11 +192,6 @@ impl Cli {
     /// On rust: `ai-dlp <args>`, `doctor` as `doctor --no-live` and `allow` as its helper,
     /// `admin allow-values` (the python targets run the tool's helper too).
     fn run_rust(&self, args: &[&str], stdin: &str) -> CmdOut {
-        let first = args.first().copied().unwrap_or_default();
-        assert!(
-            !rust_cli_waiting(first),
-            "Cli: `ai-dlp {first}` is not ported yet ({RUST_CLI_SKIP}): start with cli_or_skip!"
-        );
         let argv: Vec<String> = match args {
             ["domains"]
             | ["stats", ..]

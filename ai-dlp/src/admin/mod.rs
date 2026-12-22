@@ -200,7 +200,7 @@ fn helper(args: &[OsString]) -> i32 {
         "turn-on" => turn_on::run(&AdminPaths::get()),
         "renew-ca" => renew_ca::run(),
         name if HELPERS.contains(&name) => {
-            eprintln!("ai-dlp: admin {name} is not ported yet");
+            eprintln!("ai-dlp: admin {name} is not in this build yet; nothing was changed");
             2
         }
         _ => {
