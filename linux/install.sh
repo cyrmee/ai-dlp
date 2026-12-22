@@ -395,18 +395,19 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
+  clean_stale
   if [[ -e $PENDING ]]; then
     local code=0
-    echo "The last switch of versions was cut short."
+    start_log "$OWNER"
+    say "The last switch of versions was cut short."
     undo || code=$?
     (( code != 3 )) || exit 3
   fi
-  clean_stale
 
   mark build "the new program"
   if [[ -z $BINARY ]]; then BINARY=$(build_binary "$OWNER" "$CHECKOUT") || exit 1; fi
   refuse_harness "$BINARY" || die "$NOTHING"
-  start_log "$OWNER"
+  if [[ -z $RELAY ]]; then start_log "$OWNER"; fi
 
   mark check "this machine"
   run_checks "$BINARY" || die "The install stops at the FAIL lines above. $NOTHING"

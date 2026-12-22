@@ -389,8 +389,12 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   with a stand-in for cargo. `tests/test_install_lib.sh` covers the build and each check with fakes.
   `mod install` is the real installer with the packaged program: a new install, the switch from 0.6.0,
   and what a failure leaves. A broken program for them is a script that runs /e2e/ai-dlp for all but
-  one command. The packaged proxy trusts public CAs only, so where requests must arrive at the fake
-  service the script runs the test-harness proxy instead.
+  one command. In the traffic tests alice trusts the fake service too, so a connection that nothing
+  routes delivers her key there; the new proxy trusts public CAs only and answers 502 after its scan.
+  `mod undo` is the undo, the rollback, and signals and kills in each step of both. `container/kill-at.sh`
+  does the killing, as `BASH_ENV`, with no hook in the scripts. `KILL_POWER=1` stands for a power loss:
+  the recovery service is stopped first and the container restarted. What the disk would have lost
+  cannot be shown that way; `writes_reach_the_disk_in_order` checks the order of the flushes instead.
 - `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,

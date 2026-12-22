@@ -1958,9 +1958,12 @@ mod undo {
         container_or_skip!();
         upgradable();
         assert_eq!(killed(INSTALL, "verify", "KILL_POWER=1").code, -1);
+        root_ok("rm /var/log/ai-dlp-install.log");
         root_ok(NO_MITMDUMP);
         let out = install_rust(&[]);
         assert_eq!(out.code, 3);
+        let log = root_ok("cat /var/log/ai-dlp-install.log");
+        assert!(log.contains("ROUTING IS OFF"), "{log}");
         assert!(out
             .stdout
             .contains("ROUTING IS OFF: AI traffic now goes out UNSCANNED."));

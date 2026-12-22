@@ -55,12 +55,12 @@ main() {
   trap on_exit EXIT
   trap 'exit 1' INT TERM HUP
   start_log "$(routed_user || echo root)"
+  clean_stale
   if [[ -e $PENDING ]]; then
     say "The last switch of versions was cut short."
     undo
     [[ $? != 3 ]] || exit 3
   fi
-  clean_stale
   kind=$(installed_kind)
   if [[ $kind == python && ! -e $RUST ]]; then
     say "0.6.0 is installed already."
