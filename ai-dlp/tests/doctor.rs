@@ -50,7 +50,7 @@ const MAY_DIFFER: &[&str] = &[
     "  PASS  the Rust engine declined ",
     "  WARN  the Rust engine left requests to Python",
     "  WARN  the Rust engine stopped answering",
-    "  WARN  the last resort redacted ",
+    "  WARN  the last resort handled ",
     "  WARN  requests refused by ai-dlp in the last day: ",
 ];
 
@@ -453,7 +453,7 @@ fn ocr_tools() {
 }
 
 /// The settings' problems, on stdout and (as 0.6.0 logs them each time it reads the file) on
-/// stderr; a check that 0.6.0 stops at with a traceback is one line.
+/// stderr; a file 0.6.0 stops at with a traceback is a FAIL line.
 #[test]
 fn settings() {
     let sandbox = healthy("doctor-settings", &ca_for(1000));
@@ -493,15 +493,72 @@ fn settings() {
 
     let domains = sandbox.path("etc/domains.txt");
     std::fs::set_permissions(&domains, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (got, want) = both(&sandbox, &["--no-live"], &[]);
-    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
-    assert!(got.stdout().ends_with("  PASS  OCR tools present\n"));
-    assert_eq!((got.code, want.code), (1, 1), "{}", want.stderr());
+    let out = goes_on(&sandbox, &["--no-live"], &[], "  PASS  OCR tools present\n");
     let why = format!("[Errno 13] Permission denied: '{}'", domains.display());
-    assert_eq!(
-        got.stderr(),
-        format!("ai-dlp: cannot read the settings: {why}\n")
-    );
+    has(&out, &format!("  FAIL  cannot read the settings: {why}"));
+    // The files after it are still checked.
+    assert!(out.contains(": /no/such/folder is not a folder"), "{out}");
+    lacks(&out, "settings are valid");
+    has(&out, "  PASS  personal data redacted: none");
+}
+
+/// 0.6.0 stops with a traceback after the line `last`; ours says the same up to there, then
+/// goes on to the summary, with nothing on stderr. Returns our output.
+fn goes_on(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)], last: &str) -> String {
+    let (got, want) = both(sandbox, args, env);
+    let (ours, theirs) = (same_lines(&got.stdout()), same_lines(&want.stdout()));
+    assert!(theirs.ends_with(last), "{theirs}{}", want.stderr());
+    assert!(ours.starts_with(&theirs), "{ours}\n0.6.0's:\n{theirs}");
+    assert_eq!((got.code, want.code), (1, 1));
+    assert!(want.stderr().contains("Traceback"));
+    assert_eq!(got.stderr(), "");
+    let end = "\nProblems found (FAIL lines above).\n";
+    assert!(got.stdout().ends_with(end), "{}", got.stdout());
+    got.stdout()
+}
+
+/// A settings file or log that is there and cannot be read is said (0.6.0 says nothing).
+#[test]
+fn files_that_cannot_be_read() {
+    let sandbox = healthy("doctor-closed", &ca_for(41 * 24));
+    let mode = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    sandbox.write("etc/team.conf", "report-url = https://r.example/\n");
+    sandbox.write("log/events.jsonl", event(1, "allowed", ""));
+    sandbox.write("log/events.jsonl.1", "");
+    lacks(&quiet(&sandbox), "cannot read");
+    let run = || {
+        let got = sandbox.run(&["doctor", "--no-live"]);
+        assert_eq!((got.code, got.stderr()), (0, String::new()));
+        got.stdout()
+    };
+    for file in [
+        "etc/options.conf",
+        "etc/team.conf",
+        "log/events.jsonl",
+        "log/events.jsonl.1",
+    ] {
+        let path = sandbox.path(file);
+        mode(&path, 0o000);
+        let out = run();
+        let line = format!(
+            "  WARN  cannot read a file: [Errno 13] Permission denied: '{}'",
+            path.display()
+        );
+        assert!(out.contains(&line), "no {line:?} in:\n{out}");
+        assert_eq!(out.matches("  WARN  ").count(), 1, "{out}");
+        assert_eq!(out.contains("settings are valid"), file.starts_with("log"));
+        mode(&path, 0o644);
+    }
+    mode(&sandbox.path("log"), 0o000);
+    let out = run();
+    mode(&sandbox.path("log"), 0o755);
+    assert!(out.contains("events.jsonl'"), "{out}");
+    // check-config says what 0.6.0's does.
+    mode(&sandbox.path("etc/options.conf"), 0o000);
+    let got = sandbox.run(&["check-config"]);
+    assert_eq!(got.stdout(), "  PASS  settings are valid\n");
 }
 
 #[test]
@@ -613,12 +670,14 @@ fn last_day_of_events() {
 
     // An event 0.6.0 stops at with a traceback.
     write(&event(1, "allowed", ", \"notes\": 5"));
-    let (got, want) = both(&sandbox, &["--no-live"], &[]);
-    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
-    assert_eq!((got.code, want.code), (1, 1));
-    let start = "ai-dlp: cannot read the event log: ";
-    assert!(got.stderr().starts_with(start), "{}", got.stderr());
-    assert_eq!(got.stderr().lines().count(), 1);
+    let engine = "tin, bank-account, passport\n";
+    let out = goes_on(&sandbox, &["--no-live"], &[], engine);
+    assert!(
+        out.contains("\n  FAIL  cannot read the event log: "),
+        "{out}"
+    );
+    lacks(&out, "no AI requests");
+    assert!(out.contains("  SKIP  no team policy"), "{out}");
 }
 
 /// The requests the engine alone did not scan, and those the proxy refused.
@@ -666,7 +725,7 @@ fn engine_events() {
         // 0.6.0's own: scanned in full.
         ("failed (error); scanned by the Python engine", 5),
     ];
-    let last_resort = "  WARN  the last resort redacted 10 request(s) in the last day (failed 1, \
+    let last_resort = "  WARN  the last resort handled 10 request(s) in the last day (failed 1, \
                        busy 2, hung 3, crash guard 4): see the proxy's log";
     let refused = "  WARN  requests refused by ai-dlp in the last day: 3 (nothing was sent; repeats \
                    in 10 minutes count once; see the proxy's log)";
@@ -701,19 +760,26 @@ fn team_settings() {
     );
 }
 
+/// A gitleaks that works: it finds the four fake tokens (the built-in rules miss some of the
+/// random values), and writes its report.
+const WORKING_GITLEAKS: &str = r#"
+[[ $1 == version ]] && { echo 8.30.1; exit; }
+IFS= read -rd '' text
+while (($#)) && [[ $1 != --report-path ]]; do shift; done
+found=
+for rule in '(AK''IA[A-Z2-7]{16})' '(gh''p_[A-Za-z0-9]{36})' '(sk''-ant-api03-[A-Za-z0-9_-]+)' \
+    '(gl''pat-[A-Za-z0-9]{20})'; do
+    [[ $text =~ $rule ]] && found+="{\"RuleID\": \"fake\", \"Secret\": \"${BASH_REMATCH[1]}\"},"
+done
+echo "[${found%,}]" > "$2"
+"#;
+
 /// The live test through this build's own proxy.
 #[test]
 fn live_through_a_real_proxy() {
     let ca = ai_dlp_ca();
     let sandbox = healthy("doctor-live", &ca.cert_pem);
-    // The proxy runs AI_DLP_GITLEAKS, bin/gitleaks: a fake one there finds nothing, and none
-    // leaves the built-in rules, as in tests/selftest.rs. The doctor's is the unit's.
-    std::fs::remove_file(sandbox.path("bin/gitleaks")).unwrap();
-    let own = sandbox.fake("unit-gitleaks", "echo 8.30.1");
-    sandbox.write(
-        DROP_IN,
-        format!("Environment=AI_DLP_GITLEAKS={}\n", own.display()),
-    );
+    sandbox.fake("gitleaks", WORKING_GITLEAKS);
     // The proxy writes its log during the test: here from the start, so both runs see one.
     sandbox.write("log/events.jsonl", event(1, "allowed", ""));
     let proxy = ProxyChild::start(&sandbox, &ca);
@@ -781,12 +847,121 @@ fn live_failures() {
     // No CA to trust: 0.6.0 stops with a traceback.
     systemctl(&sandbox, &[], "success");
     std::fs::remove_file(sandbox.path("etc/ca.pem")).unwrap();
-    let (got, want) = both(&sandbox, &[], &[("https_proxy", &unused.url())]);
-    assert_eq!(same_lines(&got.stdout()), same_lines(&want.stdout()));
-    assert_eq!((got.code, want.code), (1, 1), "{}", want.stderr());
-    let start = "ai-dlp: cannot read the CA certificate: [Errno 2] ";
-    assert!(got.stderr().starts_with(start), "{}", got.stderr());
+    let env = [("https_proxy", &*unused.url())];
+    let team = "  SKIP  no team policy or reports configured (optional: ai-dlp team)\n";
+    let out = goes_on(&sandbox, &[], &env, team);
+    let why = "cannot read the CA certificate: [Errno 2] ";
+    assert!(out.contains(&format!("\n{failed}{why}")), "{out}");
     assert!(unused.hosts().is_empty());
+}
+
+const PASSED: &str = "  PASS  live test: fake secrets sent to api.anthropic.com came back redacted";
+const INCOMPLETE: &str = "  FAIL  the live test's scan was incomplete (";
+const UNCONFIRMED: &str = "  WARN  the live test's scan could not be confirmed: ";
+
+/// The doctor with its live test through a real proxy whose gitleaks answers `version` and
+/// runs `scan` for anything else; `secs` is how long the proxy waits for a scan.
+fn live_with_gitleaks(name: &str, scan: &str, secs: &str) -> String {
+    let ca = ai_dlp_ca();
+    let sandbox = healthy(name, &ca.cert_pem);
+    let script = format!("[[ $1 == version ]] && {{ echo 8.30.1; exit; }}\n{scan}");
+    sandbox.fake("gitleaks", &script);
+    let env = [("AIDLP_TEST_WORKER_TIMEOUT", secs)];
+    let proxy = ProxyChild::start_with(&sandbox, &ca, &env);
+    let front = Front::new(Route::Through(proxy.addr));
+    let mut cmd = sandbox.ai_dlp(&["doctor"]);
+    cmd.env("https_proxy", front.url());
+    let got = common::run(cmd, None);
+    let out = got.stdout();
+    assert!(out.contains("  PASS  gitleaks 8.30.1 ("), "{out}");
+    assert_eq!(got.code, 1, "{out}{}", got.stderr());
+    assert!(out.ends_with("\nProblems found (FAIL lines above).\n"));
+    out
+}
+
+/// A gitleaks that fails every scan: the built-in rules catch the fake secrets, so only the
+/// test's event tells.
+#[test]
+fn live_with_a_gitleaks_that_fails() {
+    let out = live_with_gitleaks("doctor-live-gitleaks", "exit 1", "360");
+    has(&out, PASSED);
+    let line = out.lines().find(|l| l.starts_with(INCOMPLETE)).expect(&out);
+    assert!(line.contains("gitleaks failed"), "{line}");
+    lacks(&out, UNCONFIRMED);
+}
+
+/// An engine that does not answer in time: the last resort takes over. It misses one of the
+/// fake secrets, so the live test fails as well, and the event says why.
+#[test]
+fn live_with_an_engine_that_hangs() {
+    let out = live_with_gitleaks("doctor-live-engine", "exec /usr/bin/sleep 20", "2");
+    let line = out.lines().find(|l| l.starts_with(INCOMPLETE)).expect(&out);
+    assert!(
+        line.contains("Rust scan engine did not answer in 2 s"),
+        "{line}"
+    );
+}
+
+/// Which events count: the tests' own, since the live test began, in either file. With none,
+/// the engine is not confirmed.
+#[test]
+fn live_events() {
+    let ca = ai_dlp_ca();
+    let sandbox = healthy("doctor-live-events", &ca.cert_pem);
+    let server = https(ca.server(&["api.anthropic.com"]), |_, to| {
+        let _ = to.write_all(&answer("200 OK", "", b"{\"role\": \"\"}"));
+    });
+    let front = Front::new(Route::To(server.addr));
+    let run = || {
+        let mut cmd = sandbox.ai_dlp(&["doctor"]);
+        cmd.env("https_proxy", front.url());
+        let got = common::run(cmd, None);
+        has(&got.stdout(), PASSED);
+        assert_eq!(got.code, i32::from(got.stdout().contains(INCOMPLETE)));
+        got.stdout()
+    };
+    let later = |test: bool, note: &str| {
+        let at = (now() + Duration::from_secs(600)).as_millis();
+        format!(
+            "{{\"time\": {at}, \"action\": \"redacted\", \"test\": {test}, \"notes\": [\"{note}\"]}}\n"
+        )
+    };
+    let old = |note: &str| {
+        event(
+            1,
+            "redacted",
+            &format!(", \"test\": true, \"notes\": [\"{note}\"]"),
+        )
+    };
+    let bad = "scanned with ai-dlp's built-in rules (gitleaks failed: x)";
+    let unconfirmed = |out: &str| {
+        assert!(out.contains(UNCONFIRMED), "{out}");
+        lacks(out, INCOMPLETE);
+    };
+    // No log; other people's events, and an earlier test's.
+    unconfirmed(&run());
+    let log = sandbox.write("log/events.jsonl", later(false, bad) + &old(bad));
+    unconfirmed(&run());
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    unconfirmed(&run());
+    std::fs::remove_file(&log).unwrap();
+    // This one's: in order, also when the log was rotated since.
+    for file in ["log/events.jsonl", "log/events.jsonl.1"] {
+        let path = sandbox.write(file, later(true, "a note"));
+        let out = run();
+        lacks(&out, UNCONFIRMED);
+        lacks(&out, INCOMPLETE);
+        for note in [
+            bad,
+            "scanner error (x): request content removed",
+            "Rust scan engine failed (error); redacted",
+            "Rust scan engine failed (crash on an earlier try); redacted",
+        ] {
+            sandbox.write(file, later(true, "a note") + &later(true, note));
+            has(&run(), &format!("{INCOMPLETE}{note}): see the proxy's log"));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 /// The files the proxy reads, where a variable names another (README, "Differences from

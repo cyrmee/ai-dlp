@@ -354,8 +354,11 @@ pub const RUST_ONLY_LINES: &[&str] = &[
     "  last resort  ",
     "  crash guard  ",
     "  requests refused        ",
-    "  WARN  the last resort redacted ",
+    "  WARN  the last resort handled ",
     "  WARN  requests refused by ai-dlp in the last day: ",
+    "  WARN  cannot read a file: ",
+    "  FAIL  the live test's scan was incomplete (",
+    "  WARN  the live test's scan could not be confirmed: ",
 ];
 
 /// Lines that name the platform the commands run on: the doctor's first line, which on 0.6.0

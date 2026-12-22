@@ -284,6 +284,11 @@ impl ProxyChild {
     /// Starts it with `ca` as its CA. It looks no listed name up: no test asks a name
     /// server for one.
     pub fn start(sandbox: &Sandbox, ca: &TestCa) -> ProxyChild {
+        ProxyChild::start_with(sandbox, ca, &[])
+    }
+
+    /// [`ProxyChild::start`] with the variables `env` set.
+    pub fn start_with(sandbox: &Sandbox, ca: &TestCa, env: &[(&str, &str)]) -> ProxyChild {
         const LISTENING: &str = "ai-dlp: CONNECT proxy (test harness) listening at ";
         sandbox.write("etc/domains.txt", "anthropic.com\n");
         sandbox.write("etc/ca.pem", &ca.cert_pem);
@@ -299,6 +304,7 @@ impl ProxyChild {
                 "--connect-listen=127.0.0.1:0",
                 "--no-address-lookup",
             ])
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
