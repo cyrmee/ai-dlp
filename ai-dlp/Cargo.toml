@@ -34,8 +34,22 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 # SHA-256 of the team policy and its signer's key (and, with the CA maker, SHA-1 of a key):
 # the proxy's TLS already builds it.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# The commands' own HTTPS requests (src/net.rs): the proxy's TLS and HTTP crates, same
+# versions and features, so nothing new is built for them.
+tokio = { version = "1.54", features = ["rt", "net", "io-util", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body-util = "0.1.5"
+# Reads the system's CA files for those requests, as 0.6.0's urllib and curl trust them.
+rustls-native-certs = "0.8"
+# Who issued a certificate (src/x509name.rs); already built for the proxy.
+x509-parser = "0.18"
 
 [dev-dependencies]
+# The CAs and certificates of the tests' local TLS servers; already built for the proxy.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 # Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.
 tempfile = "3"
 

@@ -302,6 +302,9 @@ const NOT_VARIABLES: &[&str] = &[
     // proxy/src/scan.rs: what a note names (TLS, the REVEAL setting).
     "TLS",
     "REVEAL",
+    // ai-dlp/src/x509name.rs: RFC 4514's short names.
+    "STREET",
+    "UID",
     // Image signatures: proxy/src/lastresort.rs, proxy/src/ocr.rs, scan/src/extract.rs.
     "RIFF",
     "WEBP",
@@ -580,9 +583,13 @@ fn drift_every_variable_is_set_by_the_sandbox() {
 #[test]
 fn test_root_is_only_in_harness_builds() {
     let bytes = std::fs::read(env!("CARGO_BIN_EXE_ai-dlp")).expect("the ai-dlp binary");
-    // The test root, and the report of the environment a helper read.
+    // The test root, the self-test's overrides, the refusal to connect elsewhere than to
+    // this machine, and the report of the environment a helper read.
     for name in [
         "AIDLP_TEST_ROOT",
+        "AIDLP_TEST_PASSTHROUGH",
+        "AIDLP_TEST_CLAUDE_TIMEOUT",
+        "a test harness build connects only to this machine",
         common::ENV_READS_VAR,
         common::ENV_READS_PREFIX,
     ] {

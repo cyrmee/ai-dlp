@@ -15,6 +15,7 @@
 //! - [`team`]: the team policy, its settings and state, for `ai-dlp team` and the sync.
 //! - [`time`]: local dates; [`isodate`]: dates as Python's `date.fromisoformat` reads them.
 //! - [`pytoml`]: TOML as Python's `tomllib` reads it.
+//! - [`net`]: the commands' own HTTPS requests; [`x509name`]: who issued a certificate.
 
 pub mod admin;
 pub mod commands;
@@ -22,6 +23,7 @@ pub mod elevate;
 pub mod env;
 pub mod events;
 pub mod isodate;
+pub mod net;
 pub mod out;
 pub mod paths;
 pub mod py;
@@ -29,6 +31,7 @@ pub mod pytoml;
 pub mod run;
 pub mod team;
 pub mod time;
+pub mod x509name;
 
 use std::ffi::OsString;
 
@@ -113,6 +116,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("pii") => commands::config::pii_set(&rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
+        Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("team") => commands::team::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {

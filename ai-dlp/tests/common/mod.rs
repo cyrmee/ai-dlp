@@ -65,6 +65,19 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("AIDLP_TEST_ENV_READS", "="),
     // The team service's state folder (systemd's StateDirectory=).
     ("STATE_DIRECTORY", "team-state"),
+    // The commands' own HTTPS requests (src/net.rs) go to a closed port of this machine
+    // until a test names its own proxy, and trust no CA but the test's. The same for
+    // Python's urllib.
+    ("https_proxy", "=http://127.0.0.1:1"),
+    ("HTTPS_PROXY", "=http://127.0.0.1:1"),
+    ("no_proxy", "="),
+    ("NO_PROXY", "="),
+    ("SSL_CERT_FILE", "etc/system-ca.pem"),
+    ("SSL_CERT_DIR", "etc/system-ca"),
+    // The unlisted site of `ai-dlp test` (test harness builds): the same closed port.
+    ("AIDLP_TEST_PASSTHROUGH", "=127.0.0.1:1"),
+    // The seconds its Claude Code check waits (test harness builds), at 0.6.0's.
+    ("AIDLP_TEST_CLAUDE_TIMEOUT", "=120"),
     ("TMPDIR", "tmp"),
     // Only the fakes: no host program is ever found on PATH.
     ("PATH", "bin"),
