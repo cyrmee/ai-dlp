@@ -32,8 +32,14 @@ for line in Type=exec User=ai-dlp Group=ai-dlp Environment=HOME=/var/lib/ai-dlp 
 done
 is "proxy unit: StartLimitIntervalSec=0 in [Unit]" "$(section Unit | grep -cx StartLimitIntervalSec=0)" 1
 is "proxy unit: no memory limit" "$(grep -cE '^(MemoryMax|MemoryHigh|MemoryDenyWriteExecute)=' "$unit")" 0
-is "firewall unit" "$(grep -E '^Exec' "$ROOT/linux/ai-dlp-firewall.service")" \
-  $'ExecStart=/usr/bin/ai-dlp admin firewall-up\nExecStop=/usr/bin/nft delete table inet ai_dlp'
+is "firewall unit: start" "$(grep '^ExecStart=' "$ROOT/linux/ai-dlp-firewall.service")" \
+  'ExecStart=/usr/bin/ai-dlp admin firewall-up'
+# Not while the machine shuts down: programs that stop late would reach AI sites unscanned.
+is "firewall unit: stop" "$(grep '^ExecStop=' "$ROOT/linux/ai-dlp-firewall.service")" \
+  "$(cat <<'STOP'
+ExecStop=/bin/sh -c '[ "$$(systemctl is-system-running)" = stopping ] || exec /usr/bin/nft delete table inet ai_dlp'
+STOP
+)"
 is "harvest unit" "$(grep -E '^Exec' "$ROOT/linux/ai-dlp-harvest.service")" 'ExecStart=/usr/bin/ai-dlp admin harvest'
 is "units name nothing of 0.6.0's" "$(grep -iE 'PYTHONUNBUFFERED|mitmdump|python|/usr/local/lib' \
   "$ROOT"/linux/ai-dlp-{proxy,firewall,harvest}.service)" ""

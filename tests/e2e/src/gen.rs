@@ -180,7 +180,7 @@ pub fn verhoeff_ok(digits: &str) -> bool {
 }
 
 /// Shannon entropy, in bits a character, as gitleaks counts it.
-fn entropy(text: &str) -> f64 {
+pub fn entropy(text: &str) -> f64 {
     let share = |c: char| text.matches(c).count() as f64 / text.len() as f64;
     let mut seen: Vec<char> = text.chars().collect();
     seen.sort_unstable();

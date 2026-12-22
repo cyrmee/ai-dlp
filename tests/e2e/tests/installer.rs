@@ -9,7 +9,7 @@
 
 use aidlp_e2e::client::Req;
 use aidlp_e2e::cmd::CmdOut;
-use aidlp_e2e::gen::Gen;
+use aidlp_e2e::gen::{entropy, Gen};
 use aidlp_e2e::system::{
     self, ai_dlp, helper, install_060, root, root_ok, spawn_send_as, unit_active, unit_property,
     wait_ready, CA_PEM, E2E_DIR, FIREWALL_UNIT, INSTALLER, LISTED, PROXY_UNIT, READY_TIMEOUT,
@@ -123,27 +123,10 @@ fn echo_redacts(user: &str) -> bool {
     }
 }
 
-/// A key nothing has seen before.
-///
-/// Never one the rule leaves alone: gitleaks, and so both versions, skips a key with an
-/// entropy under 3.0, about one random key in 5,000. `ai-dlp test` avoids them as well.
+/// A key nothing has seen before, and which the rule takes (`Gen::aws_key`).
 fn new_key() -> String {
-    loop {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let key = Gen::new(nanos.as_nanos() as u64).aws_key();
-        if entropy(&key) >= 3.3 {
-            return key;
-        }
-    }
-}
-
-/// Shannon entropy, in bits per character.
-fn entropy(text: &str) -> f64 {
-    let mut counts = BTreeMap::new();
-    text.chars()
-        .for_each(|c| *counts.entry(c).or_insert(0.0) += 1.0);
-    let n = text.len() as f64;
-    counts.values().map(|c: &f64| -c / n * (c / n).log2()).sum()
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    Gen::new(nanos.as_nanos() as u64).aws_key()
 }
 
 /// Sends `text` as `user` in a request to a listed name, trusting the ai-dlp CA only. With
@@ -790,8 +773,9 @@ mod install {
                 let at = (wall - (now - *at)).duration_since(UNIX_EPOCH).unwrap();
                 let bits = entropy(key);
                 println!(
-                    "unredacted: sent at {:.3}, entropy {bits:.2}",
-                    at.as_secs_f64()
+                    "unredacted: sent at {:.3}, entropy {bits:.2}, sha256 {}",
+                    at.as_secs_f64(),
+                    root_ok(&format!("printf %s {key} | sha256sum")).trim()
                 );
             }
             let units = "journalctl -u ai-dlp-proxy -u ai-dlp-firewall -o short-unix --no-pager";
@@ -1223,8 +1207,8 @@ mod undo {
     use super::*;
     use std::time::{Duration, Instant};
 
-    const ROLLBACK: &str = "/var/lib/ai-dlp-rollback/rollback";
-    const INSTALL: &str = "./ai-dlp/linux/install.sh --binary /e2e/ai-dlp";
+    pub const ROLLBACK: &str = "/var/lib/ai-dlp-rollback/rollback";
+    pub const INSTALL: &str = "./ai-dlp/linux/install.sh --binary /e2e/ai-dlp";
     /// The command line of the service: what `broken` breaks for a proxy that dies.
     const DEAD: &str = "proxy --confdir=/var/lib/ai-dlp";
     /// `mitmdump` fails from now on.
@@ -1286,7 +1270,7 @@ mod undo {
     }
 
     /// Runs `script` as root with kill-at.sh: `at` names the steps, each killed once.
-    fn killed(script: &str, at: &str, extra: &str) -> CmdOut {
+    pub fn killed(script: &str, at: &str, extra: &str) -> CmdOut {
         root(&format!(
             "rm -f /run/killed/*; mkdir -p /run/killed; cd /home/alice
              export KILL_AT='{at}' {extra} BASH_ENV=/src/tests/e2e/container/kill-at.sh SUDO_USER=alice
@@ -2284,6 +2268,31 @@ mod uninstall {
         assert_ne!(root("ls -d /var/lib/ai-dlp").code, 0);
     }
 
+    /// Fingerprints written by hand, as the proxy takes them: after blanks, in capitals. The
+    /// marker key stays with them, and the value still passes after the next install.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_keeps_the_key_for_any_fingerprint() {
+        container_or_skip!();
+        assert_eq!(install_rust(&[]).code, 0);
+        let marked = new_key();
+        let allow = ai_dlp(None, &["allow"], &[&marked, "\n"].concat());
+        assert_eq!(allow.code, 0, "{}{}", allow.stdout, allow.stderr);
+        let list = std::fs::read_to_string("/etc/ai-dlp/allow.txt").unwrap();
+        let by_hand = |line: &str| match line.starts_with('#') {
+            true => format!("{line}\n"),
+            false => format!(" \t{}\n", line.to_uppercase()),
+        };
+        let list: String = list.lines().map(by_hand).collect();
+        std::fs::write("/etc/ai-dlp/allow.txt", list).unwrap();
+        assert_eq!(uninstall_with("").code, 0);
+        root_ok("test -s /var/lib/ai-dlp/marker.key");
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        assert!(send(INSTALLER, &marked, true).unwrap().contains(&marked));
+        assert!(echo_redacts(INSTALLER));
+    }
+
     /// The CA stays trusted, or it cannot be told: it says so, with what to do, and exits 1.
     /// Done as it says, the CA is gone.
     #[test]
@@ -2404,6 +2413,56 @@ mod uninstall {
         assert_eq!(uninstall().code, 0);
         assert_as_before(&before);
         assert_https_works();
+    }
+
+    /// Back on 0.6.0 with the rollback command: its folder and the log go too.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_after_a_rollback_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        install::upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        root_ok(undo::ROLLBACK);
+        assert!(echo_redacts(INSTALLER));
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+        assert_https_works();
+    }
+
+    /// The switch was cut short: ai-dlp-recover.service is there for the next start, or
+    /// waits for the lock already. Neither may bring anything back afterwards.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_while_a_recovery_waits_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        for waiting in [false, true] {
+            install::upgradable();
+            assert_eq!(
+                undo::killed(undo::INSTALL, "verify", "KILL_POWER=1").code,
+                -1
+            );
+            root_ok("test -e /var/lib/ai-dlp-rollback/pending");
+            if waiting {
+                // Stopped while it waits, so that the uninstaller gets the lock first.
+                root_ok(
+                    "exec 8>>/run/ai-dlp-install.lock; flock 8; systemctl start ai-dlp-recover 8>&-
+                     sleep 1; systemctl kill -s STOP ai-dlp-recover",
+                );
+                assert!(unit_active("ai-dlp-recover"));
+            }
+            let out = uninstall();
+            assert_eq!(out.code, 0, "waiting {waiting}: {}", out.stderr);
+            assert!(!unit_active("ai-dlp-recover"), "it still waits");
+            root_ok("sleep 3; systemctl daemon-reload");
+            assert_as_before(&before);
+            assert_https_works();
+            assert_eq!(
+                root("ls -d /run/ai-dlp-install.*[!k] 2>/dev/null").stdout,
+                ""
+            );
+        }
     }
 
     /// 0.6.0 itself, and 0.6.0 put back over the Rust version by its own installer: both
@@ -3130,18 +3189,29 @@ mod lifecycle {
     const BOOT_LOG: &str = "/home/alice/traffic.log";
 
     /// alice's requests from the first moment of a boot at which there can be a network until
-    /// the last one of a shutdown: a service ordered as those that bring the network up.
+    /// the last one of a shutdown: a service ordered as those that bring the network up, and
+    /// slow to stop. The fake service is there before the first and after the last, so that
+    /// a request nothing routes arrives.
     fn traffic_from_boot() {
         root_ok(&format!(
-            "cat > /etc/systemd/system/e2e-traffic.service <<'UNIT'
+            "mkdir -p /etc/systemd/system/e2e-upstream.service.d
+             cat > /etc/systemd/system/e2e-upstream.service.d/early.conf <<'UNIT'
 [Unit]
 DefaultDependencies=no
 Conflicts=shutdown.target
 Before=shutdown.target
-After=network-pre.target e2e-net.service
+UNIT
+             cat > /etc/systemd/system/e2e-traffic.service <<'UNIT'
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=network-pre.target e2e-net.service e2e-upstream.service
+Wants=e2e-upstream.service
 [Service]
 User={INSTALLER}
 ExecStart=/e2e/e2e-helper traffic {BOOT_LOG}
+ExecStop=/usr/bin/sleep 5
 [Install]
 WantedBy=sysinit.target
 UNIT
