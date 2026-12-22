@@ -1950,6 +1950,37 @@ mod undo {
         );
     }
 
+    /// mitmdump loads ai_dlp.py again when it changes. A rollback that is undone while
+    /// mitmdump runs must not give it the Rust version's stub: it would drop the scanner and
+    /// pass everything on.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn undone_rollback_never_sends_unscanned() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        root_ok("mv /var/lib/ai-dlp/config.yaml.off /var/lib/ai-dlp/config.yaml");
+        std::fs::write(
+            "/root/slow.sh",
+            "unset BASH_ENV; systemctl() { [[ $1 != restart ]] || sleep 4; command systemctl \"$@\"; }
+             source /src/tests/e2e/container/kill-at.sh\n",
+        )
+        .unwrap();
+        never_unscanned_during(|| {
+            let out = root(&format!(
+                "rm -f /run/killed/*; mkdir -p /run/killed
+                 KILL_AT=routing KILL_SIGNAL=INT BASH_ENV=/root/slow.sh {ROLLBACK}"
+            ));
+            println!("{}", out.stdout);
+            CmdOut {
+                code: out.code - 1,
+                ..out
+            }
+        });
+        assert!(runs(RUST));
+        assert_routed_and_redacting();
+    }
+
     /// The traffic test itself: rules gone for 3 s must fail it.
     #[test]
     #[ignore = "installer: tests/e2e/container/run-arch.sh"]

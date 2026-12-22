@@ -347,6 +347,9 @@ bring_back() {
     return 1
   fi
   for path in "${PROGRAM_FILES[@]}"; do
+    # The Rust version's ai_dlp.py is a stub: a mitmdump that still runs would load it, lose
+    # its scanner and pass everything on. It goes last.
+    if [[ $path == "$ETC/ai_dlp.py" && $kind == rust ]]; then continue; fi
     if [[ -e $dir/files$path || -L $dir/files$path ]]; then
       put_back "$dir/files$path" "$path" || return 1
     fi
@@ -409,6 +412,9 @@ bring_back() {
   fi
 
   mark tidy "what the other version leaves"
+  if [[ $kind == rust && -e $dir/files$ETC/ai_dlp.py ]]; then
+    put_back "$dir/files$ETC/ai_dlp.py" "$ETC/ai_dlp.py" || return 1
+  fi
   for path in "${PROGRAM_FILES[@]}"; do
     if [[ ! -e $dir/files$path && ! -L $dir/files$path ]]; then rm -rf -- "${path:?}"; fi
   done
