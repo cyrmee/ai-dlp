@@ -22,19 +22,26 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Version};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The fake AI service's address: TEST-NET-3, not among the firewall's local exemptions.
 pub const UPSTREAM_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
+/// The fake AI service's IPv6 address (the Arch container only): documentation space.
+pub const UPSTREAM6: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)),
+    443,
+);
 /// The fake AI service: what the apps connect to (port 443, so the firewall redirects it).
 pub const UPSTREAM: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(UPSTREAM_IP), 443);
 /// A listed (inspected) name that resolves to `UPSTREAM` in the container.
 pub const LISTED: &str = "api.anthropic.com";
 /// An unlisted (passed through) name that resolves to `UPSTREAM` in the container.
 pub const UNLISTED: &str = "example.org";
+/// The unlisted site `ai-dlp test` opens; the Arch container names `UPSTREAM` for it too.
+pub const PASSTHROUGH: &str = "example.com";
 /// The account that installed the package (`SUDO_USER=alice`): AI_DLP_REQUESTS_UID.
 pub const INSTALLER: &str = "alice";
 /// Another ordinary account.
@@ -55,8 +62,12 @@ pub const FIREWALL_UNIT: &str = "ai-dlp-firewall";
 /// Where the container keeps the fake service's CA (run.sh makes it with `e2e-helper make-ca`)
 /// and the settings files as installed.
 pub const E2E_DIR: &str = "/etc/aidlp-e2e";
-/// The fake service's CA's common name.
-pub const UPSTREAM_CA_CN: &str = "ai-dlp e2e upstream CA";
+/// The fake service's CA's common name. Without "ai-dlp" in it: `ai-dlp test` takes that for
+/// the proxy's own CA.
+pub const UPSTREAM_CA_CN: &str = "e2e upstream CA";
+
+/// Where `e2e-helper serve` (the Arch container's `e2e-upstream.service`) writes each body.
+pub const UPSTREAM_LOG: &str = "/run/e2e-upstream.log";
 
 /// How long the proxy may take to be ready after a (re)start.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,7 +124,7 @@ fn require_container(what: &str) {
         in_container(),
         "refusing to {what}: not inside a container (no /run/.containerenv, no /.dockerenv, \
          no $container). The full tier changes the installed ai-dlp and runs commands as root; \
-         run it only with tests/e2e/container/run.sh"
+         run it only with tests/e2e/container/run.sh or run-arch.sh"
     );
 }
 
@@ -162,6 +173,57 @@ pub fn make_upstream_ca(dir: &Path) {
 }
 
 use std::os::unix::fs::OpenOptionsExt;
+
+/// The fake service's CA, as `make_upstream_ca` saved it in `E2E_DIR`.
+fn load_upstream_ca() -> TestCa {
+    let read = |name: &str| {
+        std::fs::read_to_string(Path::new(E2E_DIR).join(name))
+            .unwrap_or_else(|e| panic!("read {E2E_DIR}/{name} (made by e2e-helper make-ca): {e}"))
+    };
+    TestCa::load(
+        UPSTREAM_CA_CN,
+        &read("upstream-ca.pem"),
+        &read("upstream-ca.key"),
+    )
+}
+
+/// e2e-helper's `serve`: the fake AI service on `UPSTREAM` and `UPSTREAM6` until it is
+/// killed. Each body it receives, cut off or not, is a line of `UPSTREAM_LOG` before its
+/// answer goes out.
+pub fn serve() -> ! {
+    require_container("run the fake AI service");
+    let ca = load_upstream_ca();
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(UPSTREAM_LOG)
+        .unwrap_or_else(|e| panic!("{UPSTREAM_LOG}: {e}"));
+    let _running = [UPSTREAM, UPSTREAM6].map(|addr| {
+        FakeUpstream::start_logged(
+            addr,
+            &[LISTED, UNLISTED, PASSTHROUGH],
+            &ca,
+            Reply::Json(br#"{"ok":true}"#.to_vec()),
+            log.try_clone().expect("the log"),
+        )
+    });
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Installs the real 0.6.0 in the Arch container (run-arch.sh), as alice would from a
+/// checkout: its own install.sh, with its scan engine module already in place (built for
+/// this Python by build-arch.sh; the installer would compile it for minutes each time).
+/// Routing stays off. Returns what the installer printed.
+pub fn install_060() -> String {
+    let out = root_ok(&format!(
+        "install -Dm644 /e2e/aidlp_scan060.abi3.so /usr/lib/ai-dlp/aidlp_scan.abi3.so \\
+         && SUDO_USER={INSTALLER} AI_DLP_NO_PACMAN=1 /src060/linux/install.sh 2>&1"
+    ));
+    wait_ready(READY_TIMEOUT);
+    out
+}
 
 // ---- the request a test hands to e2e-helper, and the answer ----
 
@@ -328,6 +390,57 @@ pub fn parse_answer(out: &str) -> Result<Resp, String> {
 
 // ---- the world ----
 
+/// The helper program, as the tests run it for other accounts.
+pub fn helper() -> PathBuf {
+    std::env::var_os("AIDLP_E2E_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/e2e/e2e-helper"))
+}
+
+/// Starts sending `req` to `UPSTREAM` with TLS name `sni`, as `user`, trusting `roots` only.
+pub fn spawn_send_as(helper: &Path, user: &str, roots: &[String], sni: &str, req: &Req) -> Pending {
+    let job = job_json(roots, sni, UPSTREAM, req, SEND_TIMEOUT);
+    let mut child = Command::new("runuser")
+        .args(["-u", user, "--"])
+        .arg(helper)
+        .arg("send")
+        .env_clear()
+        .env("PATH", PATH)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("runuser -u {user} e2e-helper: {e}"));
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(job.as_bytes())
+        .expect("send the job to e2e-helper");
+    Pending { child }
+}
+
+/// Runs `ai-dlp <args>` as `user` (None: root); see [`SystemWorld::ai_dlp`].
+pub fn ai_dlp(user: Option<&str>, args: &[&str], stdin: &str) -> CmdOut {
+    let mut cmd = match user {
+        Some(user) => {
+            let mut c = Command::new("runuser");
+            c.args(["-u", user, "--", "env", "-i"])
+                .arg(format!("HOME=/home/{user}"))
+                .arg(format!("USER={user}"));
+            c
+        }
+        None => {
+            let mut c = Command::new("env");
+            c.args(["-i", "HOME=/root", "USER=root"]);
+            c
+        }
+    };
+    cmd.args([&format!("PATH={PATH}"), "LANG=C.UTF-8", "TZ=UTC", "ai-dlp"])
+        .args(args);
+    run(cmd, stdin)
+}
+
 /// The installed ai-dlp in this container, put back as installed for one test.
 pub struct SystemWorld {
     kind: TargetKind,
@@ -365,15 +478,7 @@ impl SystemWorld {
         );
         require_container("set up the full tier");
         let dir = Path::new(E2E_DIR);
-        let read = |name: &str| {
-            std::fs::read_to_string(dir.join(name))
-                .unwrap_or_else(|e| panic!("read {E2E_DIR}/{name} (made by run.sh): {e}"))
-        };
-        let upstream_ca = TestCa::load(
-            UPSTREAM_CA_CN,
-            &read("upstream-ca.pem"),
-            &read("upstream-ca.key"),
-        );
+        let upstream_ca = load_upstream_ca();
         // The settings as the package installed them: saved the first time, restored after.
         for file in [OPTIONS, SECRETS, ALLOW] {
             let saved = dir.join(format!("installed-{}", base(file)));
@@ -399,9 +504,7 @@ impl SystemWorld {
             kind,
             upstream_ca,
             ca_pem: std::fs::read_to_string(CA_PEM).expect("the ai-dlp CA"),
-            helper: std::env::var_os("AIDLP_E2E_HELPER")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/e2e/e2e-helper")),
+            helper: helper(),
         };
         sw.wait_ready(READY_TIMEOUT);
         sw
@@ -445,47 +548,13 @@ impl SystemWorld {
     /// Starts `send` in the background.
     pub fn spawn_send(&self, user: &str, sni: &str, req: Req) -> Pending {
         let roots = [self.ca_pem.clone(), self.upstream_ca.pem()];
-        let job = job_json(&roots, sni, UPSTREAM, &req, SEND_TIMEOUT);
-        let mut child = Command::new("runuser")
-            .args(["-u", user, "--"])
-            .arg(&self.helper)
-            .arg("send")
-            .env_clear()
-            .env("PATH", PATH)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|e| panic!("runuser -u {user} e2e-helper: {e}"));
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(job.as_bytes())
-            .expect("send the job to e2e-helper");
-        Pending { child }
+        spawn_send_as(&self.helper, user, &roots, sni, &req)
     }
 
     /// Runs `ai-dlp <args>` with `stdin` as its input, as `user` (None: root, as `podman
     /// exec` is: `ai-dlp` elevates with pkexec, which lets root through without asking).
     pub fn ai_dlp(&self, user: Option<&str>, args: &[&str], stdin: &str) -> CmdOut {
-        let mut cmd = match user {
-            Some(user) => {
-                let mut c = Command::new("runuser");
-                c.args(["-u", user, "--", "env", "-i"])
-                    .arg(format!("HOME=/home/{user}"))
-                    .arg(format!("USER={user}"));
-                c
-            }
-            None => {
-                let mut c = Command::new("env");
-                c.args(["-i", "HOME=/root", "USER=root"]);
-                c
-            }
-        };
-        cmd.args([&format!("PATH={PATH}"), "LANG=C.UTF-8", "TZ=UTC", "ai-dlp"])
-            .args(args);
-        run(cmd, stdin)
+        ai_dlp(user, args, stdin)
     }
 
     /// Whether `user` can read the file at `path`.
@@ -565,7 +634,7 @@ impl SystemWorld {
 
     /// Whether a unit is active.
     pub fn unit_active(&self, unit: &str) -> bool {
-        unit_property(unit, "ActiveState") == "active"
+        unit_active(unit)
     }
 
     /// A journal cursor: `journal_since` returns what the proxy logged after it.
@@ -593,41 +662,46 @@ impl SystemWorld {
         .stdout
     }
 
-    /// Waits until the proxy runs, listens on 127.0.0.1:18443 and has logged that it is
-    /// running, in its current run: 0.6.0's addon logs "[time] ai-dlp 0.6.0 running", and
-    /// the Rust proxy "ai-dlp 0.6.0 running" once its listeners are bound (proxy/src/lib.rs).
+    /// See [`wait_ready`].
     pub fn wait_ready(&self, within: Duration) {
-        let end = Instant::now() + within;
-        let mut last = String::new();
-        while Instant::now() < end {
-            let id = unit_property(PROXY_UNIT, "InvocationID");
-            if !self.unit_active(PROXY_UNIT) || id.is_empty() {
-                last = "the proxy is not active".into();
-            } else if !listening(18443) {
-                last = "nothing listens on 127.0.0.1:18443".into();
-            } else {
-                let log = root(&format!(
-                    "journalctl _SYSTEMD_INVOCATION_ID={id} -o cat --no-pager"
-                ))
-                .stdout;
-                if log
-                    .lines()
-                    .any(|l| l.contains("ai-dlp ") && l.ends_with(" running"))
-                {
-                    return;
-                }
-                last = "no \"ai-dlp ... running\" line in this run's log yet".into();
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!(
-            "the proxy was not ready within {within:?}: {last}\n{}",
-            root(&format!(
-                "journalctl -u {PROXY_UNIT} -n 40 -o cat --no-pager"
-            ))
-            .stdout
-        );
+        wait_ready(within)
     }
+}
+
+/// Waits until the proxy runs, listens on 127.0.0.1:18443 and has logged that it is
+/// running, in its current run: 0.6.0's addon logs "[time] ai-dlp 0.6.0 running", and
+/// the Rust proxy "ai-dlp 0.6.0 running" once its listeners are bound (proxy/src/lib.rs).
+pub fn wait_ready(within: Duration) {
+    let end = Instant::now() + within;
+    let mut last = String::new();
+    while Instant::now() < end {
+        let id = unit_property(PROXY_UNIT, "InvocationID");
+        if !unit_active(PROXY_UNIT) || id.is_empty() {
+            last = "the proxy is not active".into();
+        } else if !listening(18443) {
+            last = "nothing listens on 127.0.0.1:18443".into();
+        } else {
+            let log = root(&format!(
+                "journalctl _SYSTEMD_INVOCATION_ID={id} -o cat --no-pager"
+            ))
+            .stdout;
+            if log
+                .lines()
+                .any(|l| l.contains("ai-dlp ") && l.ends_with(" running"))
+            {
+                return;
+            }
+            last = "no \"ai-dlp ... running\" line in this run's log yet".into();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "the proxy was not ready within {within:?}: {last}\n{}",
+        root(&format!(
+            "journalctl -u {PROXY_UNIT} -n 40 -o cat --no-pager"
+        ))
+        .stdout
+    );
 }
 
 fn base(path: &str) -> &str {
@@ -675,7 +749,13 @@ fn run(mut cmd: Command, stdin: &str) -> CmdOut {
     }
 }
 
-fn unit_property(unit: &str, name: &str) -> String {
+/// Whether a unit is active.
+pub fn unit_active(unit: &str) -> bool {
+    unit_property(unit, "ActiveState") == "active"
+}
+
+/// One property of a unit, as `systemctl show` prints it.
+pub fn unit_property(unit: &str, name: &str) -> String {
     root(&format!("systemctl show -p {name} --value {unit}"))
         .stdout
         .trim()

@@ -201,6 +201,39 @@ fn py_repr(value: &Node, out: &mut Vec<u8>) {
 /// The events since `since_ms`, from `<path>.1` then `path`, test events left out. A file
 /// that cannot be read counts as empty, and a line that is not an event is skipped.
 pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
+    read(path, |event| is_event(event, since_ms, None))
+}
+
+/// The notes of the test events (`ai-dlp test`, the doctor's live test) since `since_ms`,
+/// each once, as first seen; None when there is no such event to read.
+pub fn test_notes(path: &Path, since_ms: i64) -> Option<Vec<String>> {
+    let tests = read(path, |event| {
+        truthy(get(event, "test")) && in_range(event, since_ms, None)
+    });
+    if tests.is_empty() {
+        return None;
+    }
+    let mut all = Vec::new();
+    for note in tests.iter().filter_map(|event| notes(event).ok()).flatten() {
+        if !all.contains(&note) {
+            all.push(note);
+        }
+    }
+    Some(all)
+}
+
+/// Whether `note` says that ai-dlp's own rules stood in for gitleaks or the engine.
+pub fn incomplete(note: &str) -> bool {
+    built_in_rules_only(note) || kind(note).is_some_and(|k| k != Kind::Declined)
+}
+
+/// Whether `note` says that gitleaks or the scanner failed.
+fn built_in_rules_only(note: &str) -> bool {
+    note.contains("scanner error") || note.contains("gitleaks failed")
+}
+
+/// The events of `<path>.1` and `path` that `keep` takes.
+fn read(path: &Path, keep: impl Fn(&Node) -> bool) -> Vec<Node> {
     let mut rotated = path.as_os_str().to_owned();
     rotated.push(".1");
     let mut out = Vec::new();
@@ -212,7 +245,7 @@ pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
         let text = String::from_utf8_lossy(&bytes);
         for line in proxy::pytext::py_splitlines_str(&text) {
             if let Some(event) = parse_line(line)
-                && is_event(&event, since_ms, None)
+                && keep(&event)
             {
                 out.push(event);
             }
@@ -237,10 +270,14 @@ pub fn parse_line(line: &str) -> Option<Node> {
 /// Whether `event` counts: not a test, with an int time from `since_ms` on, and before
 /// `until_ms` when there is one (the team report's day).
 pub fn is_event(event: &Node, since_ms: i64, until_ms: Option<i64>) -> bool {
-    !truthy(get(event, "test"))
-        && get(event, "time").and_then(int).is_some_and(|t| {
-            t >= i128::from(since_ms) && until_ms.is_none_or(|until| t < i128::from(until))
-        })
+    !truthy(get(event, "test")) && in_range(event, since_ms, until_ms)
+}
+
+/// Whether `event` has an int time from `since_ms` on, and before `until_ms`.
+fn in_range(event: &Node, since_ms: i64, until_ms: Option<i64>) -> bool {
+    get(event, "time").and_then(int).is_some_and(|t| {
+        t >= i128::from(since_ms) && until_ms.is_none_or(|until| t < i128::from(until))
+    })
 }
 
 /// The three actions 0.6.0 counts, per day.
@@ -345,7 +382,7 @@ pub fn summarize(events: &[Node]) -> Result<Summary, String> {
         }
         for note in &notes {
             let has = |text: &str| note.contains(text);
-            if has("scanner error") || has("gitleaks failed") {
+            if built_in_rules_only(note) {
                 s.degraded
                     .add("scanned with the built-in rules only (scanner error)", 1);
             } else if has("only its readable text") {

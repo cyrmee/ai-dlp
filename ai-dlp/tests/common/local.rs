@@ -6,8 +6,10 @@
 
 #![allow(dead_code)]
 
-use std::io::{Read, Write};
+use crate::common::{Sandbox, checkout};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -264,4 +266,72 @@ fn join(a: TcpStream, b: TcpStream) {
     let there = std::thread::spawn(move || copy(a2, b2));
     copy(b, a);
     let _ = there.join();
+}
+
+/// The CA of ai-dlp in these tests, in the shape of core/make_ca.py's.
+pub fn ai_dlp_ca() -> TestCa {
+    let cn = (rcgen::DnType::CommonName, "ai-dlp test CA".into());
+    TestCa::new(&[cn], &["anthropic.com"], true)
+}
+
+/// This build's proxy, as a child on a port the system chose; killed when dropped.
+pub struct ProxyChild {
+    child: Child,
+    pub addr: SocketAddr,
+}
+
+impl ProxyChild {
+    /// Starts it with `ca` as its CA. It looks no listed name up: no test asks a name
+    /// server for one.
+    pub fn start(sandbox: &Sandbox, ca: &TestCa) -> ProxyChild {
+        ProxyChild::start_with(sandbox, ca, &[])
+    }
+
+    /// [`ProxyChild::start`] with the variables `env` set.
+    pub fn start_with(sandbox: &Sandbox, ca: &TestCa, env: &[(&str, &str)]) -> ProxyChild {
+        const LISTENING: &str = "ai-dlp: CONNECT proxy (test harness) listening at ";
+        sandbox.write("etc/domains.txt", "anthropic.com\n");
+        sandbox.write("etc/ca.pem", &ca.cert_pem);
+        let both = format!("{}{}", ca.key_pem, ca.cert_pem);
+        sandbox.write("state/mitmproxy-ca.pem", both);
+        let rules = std::fs::read(checkout().join("core/gitleaks.toml")).unwrap();
+        sandbox.write("etc/gitleaks.toml", rules);
+        let confdir = format!("--confdir={}", sandbox.path("state").display());
+        let mut child = sandbox
+            .ai_dlp(&[
+                "proxy",
+                &confdir,
+                "--connect-listen=127.0.0.1:0",
+                "--no-address-lookup",
+            ])
+            .envs(env.iter().copied())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap());
+        let mut seen = String::new();
+        let addr = loop {
+            let mut line = String::new();
+            if log.read_line(&mut line).unwrap() == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the proxy did not start: {seen}");
+            }
+            if let Some(addr) = line.strip_prefix(LISTENING) {
+                break addr.trim().parse().unwrap();
+            }
+            seen.push_str(&line);
+        };
+        // Reads the rest, so the proxy is never blocked on a full pipe.
+        std::thread::spawn(move || std::io::copy(&mut log, &mut std::io::sink()));
+        ProxyChild { child, addr }
+    }
+}
+
+impl Drop for ProxyChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

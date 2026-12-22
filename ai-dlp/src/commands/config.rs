@@ -24,6 +24,7 @@ use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::domains::Lists;
 use proxy::inputs::{option_problems, parse_options_ordered, pii_settings};
 use proxy::pytext::{first_word, py_splitlines_str, py_strip};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A check's verdict, as 0.6.0's tool prints it.
@@ -66,13 +67,22 @@ pub fn check_config(paths: &UserPaths) -> i32 {
     out.exit_code(if problems.is_empty() { 0 } else { 1 })
 }
 
-/// 0.6.0's `config_problems(conf, harvest)`: (level, message) for every problem in the
-/// settings files (`paths.options`, `domains`, `ca`, `allow`, `gitleaks_config`), and in
-/// the harvest list (`paths.harvest_conf`, which the wrapper always passes); the level is
-/// WARN or FAIL. Err
-/// (one line) where 0.6.0 raises: domains.txt, allow.txt or the harvest list exists but
-/// cannot be read, or a harvest line's `~` names no home folder.
+/// 0.6.0's `config_problems(conf, harvest)`: [`all_problems`], or Err (one line) where 0.6.0
+/// raises.
 pub fn config_problems(paths: &UserPaths) -> Result<Vec<(Level, String)>, String> {
+    let (problems, unread) = all_problems(paths);
+    match unread.into_iter().next() {
+        Some(why) => Err(why),
+        None => Ok(problems),
+    }
+}
+
+/// (level, message) for every problem in the settings files (`paths.options`, `domains`,
+/// `ca`, `allow`, `gitleaks_config`), and in the harvest list (`paths.harvest_conf`, which
+/// the wrapper always passes); the level is WARN or FAIL. And one line for each file 0.6.0
+/// would stop at: domains.txt, allow.txt or the harvest list exists but cannot be read, or a
+/// harvest line's `~` names no home folder.
+pub fn all_problems(paths: &UserPaths) -> (Vec<(Level, String)>, Vec<String>) {
     let mut out = Vec::new();
     // options.conf: read as `Options._read` reads it, nothing when it cannot be read.
     let options = &paths.options;
@@ -85,46 +95,59 @@ pub fn config_problems(paths: &UserPaths) -> Result<Vec<(Level, String)>, String
             out.push((Level::Warn, format!("{shown}: {problem}")));
         }
     }
-    domain_problems(&paths.domains, &paths.ca, &mut out)?;
-    let allow = &paths.allow;
-    if exists(allow) {
-        let text = read_text(allow)?;
-        let shown = py::path(allow);
-        for (n, line) in py_splitlines_str(&text).into_iter().enumerate() {
-            let first = first_word(line.split('#').next().unwrap_or_default());
-            if first.is_some_and(|word| !is_fingerprint(word)) {
-                out.push((
-                    Level::Warn,
-                    format!(
-                        "{shown}:{}: not a fingerprint (add values with ai-dlp allow), ignored",
-                        n + 1
-                    ),
-                ));
-            }
-        }
-    }
+    let domains = domain_problems(&paths.domains, &paths.ca, &mut out);
+    let allow = allow_problems(&paths.allow, &mut out);
     if exists(&paths.gitleaks_config) {
         gitleaks_problems(&paths.gitleaks_config, &mut out);
     }
-    let harvest = &paths.harvest_conf;
-    if exists(harvest) {
-        let text = read_text(harvest)?;
-        let shown = py::path(harvest);
-        for line in py_splitlines_str(&text) {
-            let line = py_strip(line);
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let folder = py::expanduser(line).map_err(|e| format!("{shown}: {line}: {e}"))?;
-            if !Path::new(&folder).is_dir() {
-                out.push((
-                    Level::Warn,
-                    format!("{shown}: {line} is not a folder (skipped when harvesting)"),
-                ));
-            }
+    let harvest = harvest_problems(&paths.harvest_conf, &mut out);
+    let unread = [domains, allow, harvest];
+    (out, unread.into_iter().filter_map(Result::err).collect())
+}
+
+/// allow.txt's lines that are not fingerprints.
+fn allow_problems(allow: &Path, out: &mut Vec<(Level, String)>) -> Result<(), String> {
+    if !exists(allow) {
+        return Ok(());
+    }
+    let text = read_text(allow)?;
+    let shown = py::path(allow);
+    for (n, line) in py_splitlines_str(&text).into_iter().enumerate() {
+        let first = first_word(line.split('#').next().unwrap_or_default());
+        if first.is_some_and(|word| !is_fingerprint(word)) {
+            out.push((
+                Level::Warn,
+                format!(
+                    "{shown}:{}: not a fingerprint (add values with ai-dlp allow), ignored",
+                    n + 1
+                ),
+            ));
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The harvest list's lines that are not folders.
+fn harvest_problems(harvest: &Path, out: &mut Vec<(Level, String)>) -> Result<(), String> {
+    if !exists(harvest) {
+        return Ok(());
+    }
+    let text = read_text(harvest)?;
+    let shown = py::path(harvest);
+    for line in py_splitlines_str(&text) {
+        let line = py_strip(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let folder = py::expanduser(line).map_err(|e| format!("{shown}: {line}: {e}"))?;
+        if !Path::new(&folder).is_dir() {
+            out.push((
+                Level::Warn,
+                format!("{shown}: {line} is not a folder (skipped when harvesting)"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// domains.txt's problems: entries that are not domain names (the inspected list's, then
@@ -296,11 +319,9 @@ fn pii_what(category: &str) -> &'static str {
     }
 }
 
-/// `ai-dlp pii` (no arguments): the categories of `options` (`UserPaths::options` alone, as
-/// 0.6.0's `Options(path)` without the team policy), each `  {category:<13} {on |off}
-/// {what}`, then the email domains never redacted. Its option problems go to stderr, as
-/// 0.6.0's `Options.get` logs them (`ai-dlp: <path>: <problem>`).
-pub fn pii(options: &Path) -> i32 {
+/// 0.6.0's `Options(path)` as its first `get` reads it: the file's options (none when it
+/// cannot be read), its problems named on stderr (`ai-dlp: <path>: <problem>`).
+pub fn read_options(options: &Path) -> HashMap<String, String> {
     let values = std::fs::read(options)
         .map(|raw| parse_options_ordered(&String::from_utf8_lossy(&raw)))
         .unwrap_or_default();
@@ -308,7 +329,14 @@ pub fn pii(options: &Path) -> i32 {
     for problem in option_problems(&values) {
         eprintln!("ai-dlp: {shown}: {problem}");
     }
-    let (enabled, allow) = pii_settings(&values.into_iter().collect());
+    values.into_iter().collect()
+}
+
+/// `ai-dlp pii` (no arguments): the categories of `options` (`UserPaths::options` alone, as
+/// 0.6.0's `Options(path)` without the team policy), each `  {category:<13} {on |off}
+/// {what}`, then the email domains never redacted.
+pub fn pii(options: &Path) -> i32 {
+    let (enabled, allow) = pii_settings(&read_options(options));
     let mut out = Out::stdout();
     for (category, (rule, default)) in PII_CATEGORIES {
         let state = if enabled.iter().any(|r| r == rule) {

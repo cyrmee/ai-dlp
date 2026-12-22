@@ -117,10 +117,10 @@ stats_counts_requests_and_redactions
 # Phase 4, Task 5: `team check-policy` and `team` (status).
 team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong
 team_status_reports_the_settings
+# Phase 4, Task 7: `doctor`.
+doctor_reports_the_world_without_systemd
 
 # Still skipped on rust (every test not listed here), each with the phase that brings it:
-# - phase 4: doctor_reports_the_world_without_systemd (its subcommand is in src/cmd.rs's
-#   RUST_CLI_WAITING until its task ports it).
 # - phase 5: the full tier (tests/system.rs, ignored outside the container: system_commands,
 #   system_learning_is_per_account, system_proxy_restart_keeps_traffic_safe,
 #   system_redirect_redacts_listed_and_passes_unlisted, request_store_keeps_redacted_body,
@@ -128,4 +128,4 @@ team_status_reports_the_settings
 #   User=ai-dlp, the nft exemption, LimitNOFILE, IPv6 and LAN. The tests are wired for rust
 #   already (src/system.rs); list them here once phase 5 packages the binary (README, "The
 #   full tier on rust").
-# Phase 3 gate: every unprivileged test but the phase-4 commands is listed above.
+# Every unprivileged test but the no-addon twins is listed above.

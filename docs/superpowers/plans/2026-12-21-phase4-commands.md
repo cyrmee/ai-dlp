@@ -327,8 +327,9 @@ Everything else is byte-identical. Each item goes into tests/e2e/README.md: the 
     - `  last resort  N  the engine failed or did not answer in time: built-in rules and listed values only`;
     - `  crash guard  N  the body crashed the proxy on an earlier try: built-in rules and listed values only`.
   - stats, when not 0, after `certificates refused`: `  requests refused        N  (by ai-dlp itself, nothing was sent; repeats in 10 minutes count once)`.
-  - doctor: `  WARN  the last resort redacted N request(s) in the last day (failed F, busy B, hung H, crash guard C): see the proxy's log`.
-  - doctor: `  WARN  requests refused by ai-dlp in the last day: N (nothing was sent; see the proxy's log)`.
+  - doctor: `  WARN  the last resort handled N request(s) in the last day (failed F, busy B, hung H, crash guard C): see the proxy's log`.
+  - doctor: `  WARN  requests refused by ai-dlp in the last day: N (nothing was sent; repeats in 10 minutes count once; see the proxy's log)`.
+  - doctor (Task 7's review): `  FAIL  the live test's scan was incomplete (<notes>): see the proxy's log`, `  WARN  the live test's scan could not be confirmed: no event of it in <path>, so gitleaks and the scan engine may not work`, and `  WARN  cannot read a file: <error>` for options.conf, team.conf or the event log.
   - The kinds come from the notes in README "Differences from 0.6.0", "Never unscanned":
     - `Rust scan engine declined (` is declined;
     - `Rust scan engine failed (crash on an earlier try)` is the crash guard;
@@ -639,7 +640,7 @@ Kept as in 0.6.0: the team report keeps schema 1, with no new keys for the decli
 - Modify: `tests/e2e/src/cmd.rs`, `rust-ready.txt`.
 
 **Interfaces:**
-- Produces `doctor::checks(p: &UserPaths, harvest: Option<&Path>, live: bool) -> Vec<(Level, String)>`, in tool:802-913's order with Rust's engine lines.
+- Produces `doctor::doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, String))`, in tool:802-913's order with Rust's engine lines. Each check is given to `say` as it is made. Where 0.6.0 stops with a traceback, it gives a FAIL and goes on. The harvest list is `paths.harvest_conf`.
 - Fixed host paths through `UserPaths::fixed`: /etc/environment, the three bundles, and the unit drop-in.
 - Programs through PATH: systemctl, docker, podman, tesseract, pdftotext, pdftoppm, gitleaks, pacman.
 - The live line reuses `selftest::check_redaction` into a buffer.

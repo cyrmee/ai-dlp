@@ -3,6 +3,7 @@
 
 pub mod allow;
 pub mod config;
+pub mod doctor;
 pub mod domains;
 pub mod make_ca;
 pub mod proxy;
