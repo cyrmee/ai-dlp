@@ -24,6 +24,7 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod harvest;
 
 use crate::paths;
 use std::ffi::{OsStr, OsString};
@@ -157,6 +158,7 @@ fn helper(args: &[OsString]) -> i32 {
     };
     match name {
         "allow-values" => allow_values::run(rest),
+        "harvest" => harvest::run(rest),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
             2

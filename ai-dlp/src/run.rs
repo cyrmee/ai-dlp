@@ -90,10 +90,10 @@ struct Collected {
     truncated: bool,
 }
 
-/// Reads `pipe` to its end into `into`, keeping at most [`CAPTURE_LIMIT`] bytes; then
-/// sends `done`.
+/// Reads `pipe` to its end into `into`, keeping at most `limit` bytes; then sends `done`.
 fn collect(
     mut pipe: impl Read + Send + 'static,
+    limit: usize,
     into: Arc<Mutex<Collected>>,
     done: Sender<Event>,
     event: Event,
@@ -105,7 +105,7 @@ fn collect(
                 Ok(0) => break,
                 Ok(n) => {
                     let mut c = into.lock().unwrap_or_else(|e| e.into_inner());
-                    let room = CAPTURE_LIMIT.saturating_sub(c.bytes.len());
+                    let room = limit.saturating_sub(c.bytes.len());
                     c.bytes.extend_from_slice(&buf[..n.min(room)]);
                     c.truncated |= n > room;
                 }
@@ -181,14 +181,25 @@ fn unwaitable(errno: i32) -> io::Error {
 /// `pkexec`, which may ask for a password) runs in the foreground group instead (Task 3's
 /// `elevate`), never through `capture`.
 pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io::Result<Captured> {
-    capture_with(cmd, stdin, timeout, wait_unreaped)
+    capture_up_to(cmd, stdin, timeout, CAPTURE_LIMIT)
 }
 
-/// [`capture`], with `wait` in place of [`wait_unreaped`] (tests).
+/// [`capture`], keeping at most `limit` bytes of each stream instead of [`CAPTURE_LIMIT`].
+pub fn capture_up_to(
+    cmd: &mut Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<Captured> {
+    capture_with(cmd, stdin, timeout, limit, wait_unreaped)
+}
+
+/// [`capture_up_to`], with `wait` in place of [`wait_unreaped`] (tests).
 fn capture_with(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    limit: usize,
     wait: fn(libc::pid_t) -> io::Result<()>,
 ) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
@@ -216,11 +227,11 @@ fn capture_with(
     let stderr = Arc::new(Mutex::new(Collected::default()));
     let mut open = Vec::new();
     if let Some(pipe) = child.stdout.take() {
-        collect(pipe, stdout.clone(), tx.clone(), Event::Stdout);
+        collect(pipe, limit, stdout.clone(), tx.clone(), Event::Stdout);
         open.push(Event::Stdout);
     }
     if let Some(pipe) = child.stderr.take() {
-        collect(pipe, stderr.clone(), tx.clone(), Event::Stderr);
+        collect(pipe, limit, stderr.clone(), tx.clone(), Event::Stderr);
         open.push(Event::Stderr);
     }
     std::thread::spawn(move || {
@@ -458,6 +469,7 @@ mod tests {
             Command::new("/bin/sh").args(["-c", "exec >&- 2>&-; sleep 30"]),
             None,
             Duration::from_secs(60),
+            CAPTURE_LIMIT,
             fails,
         );
         let took = started.elapsed();

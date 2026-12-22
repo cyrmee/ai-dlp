@@ -86,7 +86,7 @@ The design's list (line 20), each with the test that runs it.
 - `add-secrets`: F `system_commands` (from a pipe, then the value is redacted).
 - `test` (`selftest`, a live request through the system proxy): no test runs it by name. F `system_commands` runs `doctor` with its live test, which sends fake secrets to api.anthropic.com through the real redirect and checks they come back redacted: the same check. Not covered as a command.
 - `log`: not run anywhere. It is `journalctl -u ai-dlp-proxy | grep` (root or the journal), a filter over the proxy's own output with nothing of ai-dlp's to pin.
-- `harvest` (`add`, `remove`, `now`, and the listing): not run anywhere. `add`/`remove` edit `~/.config/ai-dlp/harvest.conf`, `now` starts the root `ai-dlp-harvest` service, and the listing reads its journal. The unprivileged tests only pass `harvest.conf`'s path to `doctor`/`check-config`; the full tier does not start the harvest service.
+- `harvest` (`add`, `remove`, `now`, and the listing): not run by this suite; on rust ai-dlp/tests/harvest.rs runs it beside 0.6.0's wrapper, with `harvest-values` and the root helper `admin harvest` (fake runuser, pkexec and journalctl). `add`/`remove` edit `~/.config/ai-dlp/harvest.conf`, `now` starts the root `ai-dlp-harvest` service, and the listing reads its journal. The unprivileged tests only pass `harvest.conf`'s path to `doctor`/`check-config`; the full tier does not start the harvest service.
 - `containers` (`on`, `off`, and the listing): not run anywhere. It is `set-option containers`, which needs the `:18444` listener and the container-network firewall rules; the full tier does not create container networks.
 - Root helpers behind these commands: `set-option` runs under `pii`, `workers`, `engine`, `scan-memory` and `reveal`, and `allow-values` under `allow`, in `system_commands`; `ai-dlp-secrets` (the `add-secrets` helper) under `add-secrets`; `team-set` and `renew-ca` are not run anywhere (`merge-secrets` and `harvest` belong to the harvest service, which is not run).
 
@@ -530,6 +530,16 @@ Deliberate deviations of the Rust proxy, beyond the KNOWN_0_6_0_BUGS fixes above
   - The CA is `AI_DLP_CA` (default /etc/ai-dlp/ca.pem, which the wrapper hard-codes). One that is missing or holds no certificate is one line on stderr, exit 1 (0.6.0: a traceback, exit 1).
   - 30 s for the request and 15 s for the unlisted site are for the whole exchange (0.6.0: for each read).
   Pinned by ai-dlp/tests/selftest.rs, which runs both against the same local servers.
+- **`ai-dlp harvest`, `harvest-values` and `admin harvest` (phase 4).** The values found, their order, the lists written, the lines and the exit codes are 0.6.0's, except:
+  - `admin harvest` looks at nothing in the owner's home folder: whether harvest.conf is there is the answer of the child that runs as the owner. That child's environment holds `HOME` alone. Of its stderr only the `harvest: N value(s) from M file(s)` line and the note about a scan cut short pass; when it fails, one line gives its exit code and how the owner can see why.
+  - A scan that fails, takes over 15 minutes or gives more than 64 MiB leaves harvested.txt as it was, exit not 0. 0.6.0 replaced the list with whatever had come, often nothing, so the values were no longer redacted.
+  - The owner file must hold a name as useradd makes them (`^[a-z_][a-z0-9_-]{0,31}$`), and not a root account; anything else is refused, exit 1.
+  - A missing harvested.txt is made 0640 root:ai-dlp (0.6.0: root:root, which the proxy cannot read).
+  - The scan opens only regular files (0.6.0 waits for ever on a FIFO named like a settings file), passes links over without counting them towards the 20,000 files, and stops after 4,000,000 folder entries with a line saying so.
+  - Values that are not UTF-8 are passed on as their bytes. One with a surrogate that stands for no byte (a JSON `\ud800`) is left out; 0.6.0 stops at it. JSON nested deeper than 500 levels is read line by line.
+  - A harvest.conf that is not UTF-8, or a `~name` with no such account, gives `ai-dlp: cannot read the folder list: ...`, exit 1 (0.6.0: a traceback, exit 1).
+  - `harvest add` starts a new line when harvest.conf's last one has no end (0.6.0 glued the folder to it), and refuses, exit 2, a folder that harvest.conf cannot name: a `#` or a line break in its path, a space at its end, or not UTF-8 (0.6.0 said `added`, and never scanned it). `harvest remove` of the only line empties the file (0.6.0 left the line there).
+  - Pinned by ai-dlp/tests/harvest.rs.
 - **`ai-dlp doctor` (phase 4).** The checks, their order, the lines and the exit codes are 0.6.0's, except:
   - The first line names no Python, and the engine line gives the Rust engine's limits, which are the proxy's own (`scans run in the Rust engine: up to N threads, ...`). It says so when `scan-engine` is set to something that has no effect.
   - `the last resort redacted N request(s) in the last day` counts the notes under "Never unscanned", by kind; the declined ones have a line of their own (PASS), also when both are there. 0.6.0's own notes, which end in `; scanned by the Python engine`, count nowhere.

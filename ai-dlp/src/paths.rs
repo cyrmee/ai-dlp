@@ -156,6 +156,20 @@ fn test_root_from(_var: Lookup) -> Option<PathBuf> {
     None
 }
 
+/// `AIDLP_TEST_ROOT=<root>`, for a program a root helper starts with an environment of its
+/// own (`admin harvest`); None in a packaged build, and without a test root.
+pub fn test_root_assignment(root: Option<&Path>) -> Option<std::ffi::OsString> {
+    #[cfg(feature = "test-harness")]
+    if let Some(root) = root {
+        let mut assignment = std::ffi::OsString::from(TEST_ROOT_VAR);
+        assignment.push("=");
+        assignment.push(root);
+        return Some(assignment);
+    }
+    let _ = root;
+    None
+}
+
 /// `abs` under `root` (`/etc/x` under `/r` is `/r/etc/x`), or `abs` itself.
 pub fn under(root: Option<&Path>, abs: &str) -> PathBuf {
     match root {

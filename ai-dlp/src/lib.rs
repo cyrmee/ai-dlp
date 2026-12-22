@@ -11,6 +11,7 @@
 //! - [`commands`]: one module per command family.
 //! - [`admin`]: the root helpers (`ai-dlp admin <name>`), and [`elevate`], how the user
 //!   commands run them.
+//! - [`harvest`]: finding secret values in the user's folders.
 //! - [`events`]: the event log, and the counts `stats` and `doctor` take from it.
 //! - [`team`]: the team policy, its settings and state, for `ai-dlp team` and the sync.
 //! - [`time`]: local dates; [`isodate`]: dates as Python's `date.fromisoformat` reads them.
@@ -22,6 +23,7 @@ pub mod commands;
 pub mod elevate;
 pub mod env;
 pub mod events;
+pub mod harvest;
 pub mod isodate;
 pub mod net;
 pub mod out;
@@ -117,6 +119,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("doctor") => commands::doctor::run(&paths::UserPaths::from_process_env(), &rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
+        Some("harvest") => commands::harvest::harvest_command(
+            &paths::UserPaths::from_process_env().harvest_conf,
+            &rest,
+        ),
+        Some("harvest-values") => commands::harvest::harvest_values(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("team") => commands::team::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
