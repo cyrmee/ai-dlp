@@ -292,10 +292,10 @@ TEXT
     return 1
   fi
   notify "$(routed_user)" "ai-dlp: routing is OFF" "AI traffic now goes out unscanned."
-  cat >&2 <<'TEXT' || true
+  cat >&2 <<TEXT || true
 
 ROUTING IS OFF: AI traffic now goes out UNSCANNED.
-Neither proxy works (logs above). Your HTTPS works, without ai-dlp.
+Neither proxy works (logs above, and in $LOG). Your HTTPS works, without ai-dlp.
 Once the proxy is fixed (see: ai-dlp log), turn it back on with: ai-dlp on
 TEXT
 }

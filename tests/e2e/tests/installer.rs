@@ -703,13 +703,13 @@ mod install {
                && sha256sum --quiet -c SHA256SUMS \
                && cmp files/etc/ai-dlp/ai_dlp.py /src060/core/ai_dlp.py \
                && grep -l mitmdump files/etc/systemd/system/ai-dlp-proxy.service \
-               && ls files/usr && grep -x ai-dlp-firewall.service enabled \
+               && ls files/usr && cat kind routed timers \
                && ls ../build && ls -d ../*.new ../*.old 2>/dev/null; true",
         );
         assert_eq!(
             saved,
             "700 root\nfiles/etc/systemd/system/ai-dlp-proxy.service\nlib\nlocal\n\
-             ai-dlp-firewall.service\n../build\n"
+             python\n1\nai-dlp-harvest.timer\n../build\n"
         );
     }
 
@@ -1948,6 +1948,25 @@ mod undo {
                 "rm -f /var/lib/ai-dlp-rollback/pending",
             ],
         );
+    }
+
+    /// The power went in the switch, and the next install finds that neither version runs:
+    /// it says so with the same message and exit code.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn leftover_switch_with_both_broken_exits_3() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(killed(INSTALL, "verify", "KILL_POWER=1").code, -1);
+        root_ok(NO_MITMDUMP);
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 3);
+        assert!(out
+            .stdout
+            .contains("ROUTING IS OFF: AI traffic now goes out UNSCANNED."));
+        assert!(!rules_loaded() && !unit_active(FIREWALL_UNIT));
+        assert!(alice_goes_direct());
+        assert_nothing_pending();
     }
 
     /// mitmdump loads ai_dlp.py again when it changes. A rollback that is undone while

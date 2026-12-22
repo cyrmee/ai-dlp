@@ -361,9 +361,9 @@ on_exit() {
     code=$?
   else
     drop_ca_copy
-    (( code == 0 )) || code=1
+    (( code == 0 || code == 3 )) || code=1
   fi
-  if [[ -n $RELAY ]]; then say "" "All of this is in $LOG"; fi
+  if [[ -n $RELAY && $code != 3 ]]; then say "" "All of this is in $LOG"; fi
   end_log
   exit "$code"
 }
