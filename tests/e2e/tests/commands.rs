@@ -9,9 +9,10 @@
 //! on Python every line must match). The goldens mask the ai-dlp version; the doctor test
 //! checks 0.6.0 itself on python.
 
-use aidlp_e2e::cli_or_skip;
 use aidlp_e2e::client::Req;
-use aidlp_e2e::cmd::{compare_golden, normalize, ENGINE_LINES, PLATFORM_LINES, RUST_ONLY_LINES};
+use aidlp_e2e::cmd::{
+    compare_golden, normalize, Cli, ENGINE_LINES, PLATFORM_LINES, RUST_ONLY_LINES,
+};
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::target::TargetKind;
@@ -80,7 +81,7 @@ fn stats_run(kind: TargetKind) {
         "three redacted events from the addon: {events:?}"
     );
 
-    let cli = cli_or_skip!(&world, "stats");
+    let cli = Cli::new(&world);
     let out = cli.run(&["stats"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let first = |s: &str| s.lines().next().unwrap().to_string();
@@ -151,7 +152,7 @@ fn stats_counts_requests_and_redactions_fails_without_addon() {
 fn check_config_names_a_bad_option_and_passes_a_clean_config() {
     let kind = target_or_skip!();
     let clean = World::start(kind, WorldConfig::default());
-    let out = cli_or_skip!(&clean, "check-config").run(&["check-config"]);
+    let out = Cli::new(&clean).run(&["check-config"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.stdout, "  PASS  settings are valid\n");
     const ALLOWED_DIFFS: &[&str] = &[];
@@ -164,7 +165,7 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
             ..Default::default()
         },
     );
-    let cli = cli_or_skip!(&bad, "check-config");
+    let cli = Cli::new(&bad);
     let out = cli.run(&["check-config"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("scan-wrkers"), "{}", out.stdout);
@@ -199,7 +200,7 @@ fn pii_lists_the_categories_and_email_allow() {
             ..Default::default()
         },
     );
-    let cli = cli_or_skip!(&world, "pii");
+    let cli = Cli::new(&world);
     let out = cli.run(&["pii"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(
@@ -227,7 +228,7 @@ fn pii_lists_the_categories_and_email_allow() {
 fn domains_lists_the_inspected_names() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world, "domains");
+    let cli = Cli::new(&world);
     let out = cli.run(&["domains"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(
@@ -318,7 +319,7 @@ fn doctor_reports_the_world_without_systemd() {
             ..Default::default()
         },
     );
-    let cli = cli_or_skip!(&world, "doctor");
+    let cli = Cli::new(&world);
     let out = cli.run(&["doctor"]);
     assert_eq!(out.stderr, "");
     // The golden masks the version (and allows this line to differ on rust): 0.6.0 is checked here.
@@ -373,7 +374,7 @@ fn doctor_reports_the_world_without_systemd() {
 fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world, "team");
+    let cli = Cli::new(&world);
     let dir = cli.root().join("policies");
     std::fs::create_dir_all(&dir).unwrap();
     let write = |name: &str, text: &str| {
@@ -494,7 +495,7 @@ fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
 fn team_status_reports_the_settings() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world, "team");
+    let cli = Cli::new(&world);
     let status = || {
         let out = cli.run(&["team"]);
         assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
@@ -558,7 +559,7 @@ fn team_status_reports_the_settings() {
 fn allow_writes_the_fingerprints_the_proxy_uses() {
     let kind = target_or_skip!();
     let world = World::start(kind, WorldConfig::default());
-    let cli = cli_or_skip!(&world, "allow");
+    let cli = Cli::new(&world);
     let mut gen = Gen::new(90);
     let (a, b) = (gen.aws_key(), gen.github_token());
 

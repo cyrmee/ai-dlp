@@ -1051,21 +1051,24 @@ fn status_matches_0_6_0() {
     assert_eq!(same_status(&sandbox, "UTC", "a conf that is not UTF-8"), "");
 }
 
-/// The commands later tasks bring say so, and exit 2.
+/// The commands later tasks bring say so, and exit 2 (any other word: the usage, in
+/// tests/dispatch.rs).
 #[test]
 fn other_team_commands_wait() {
     let sandbox = Sandbox::new("team-later");
     for args in [
         &["team", "sync"][..],
         &["team", "policy", "off"],
-        &["team", "bogus"],
+        &["team", "report", "off"],
     ] {
         let ran = sandbox.run(args);
         assert_eq!((ran.stdout().as_str(), ran.code), ("", 2), "{args:?}");
-        assert!(
-            ran.stderr().starts_with("ai-dlp: team: "),
-            "{}",
-            ran.stderr()
+        assert_eq!(
+            ran.stderr(),
+            format!(
+                "ai-dlp: `ai-dlp team {}` is not in this build yet; nothing was changed\n",
+                args[1]
+            )
         );
     }
 }

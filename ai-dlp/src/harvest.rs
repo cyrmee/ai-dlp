@@ -127,6 +127,8 @@ impl Folders {
         self.gave < last.gave && self.listed >= last.listed
     }
 
+    /// None also when more gave values than are listed: such a number, once believed, would
+    /// make every later scan look like one that lost a folder.
     fn parse(text: &str) -> Option<Folders> {
         let (gave, listed) = text.split_once(' ')?;
         let number = |s: &str| {
@@ -134,10 +136,8 @@ impl Folders {
                 .all(|b| b.is_ascii_digit())
                 .then(|| s.parse().ok())?
         };
-        Some(Folders {
-            gave: number(gave)?,
-            listed: number(listed)?,
-        })
+        let (gave, listed) = (number(gave)?, number(listed)?);
+        (gave <= listed).then_some(Folders { gave, listed })
     }
 }
 

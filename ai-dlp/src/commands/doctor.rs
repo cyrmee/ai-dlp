@@ -77,9 +77,11 @@ pub fn doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, S
             ),
         ),
     }
-    check_settings(paths, say);
+    let team_closed = check_settings(paths, say);
     check_events(paths, routing, say);
+    // A closed team.conf has been said, and would count as no team.
     match team::status::read(paths) {
+        _ if team_closed => {}
         Ok(lines) => lines.into_iter().for_each(|(level, line)| say(level, line)),
         Err(why) => say(
             Level::Warn,
@@ -168,13 +170,21 @@ fn check_harvest(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     let status = harvest::Status::parse(&std::fs::read(&paths.harvest_status).unwrap_or_default());
     if !status.gaps.is_empty() {
         let why = harvest::gap_words(&status.gaps);
-        say(
-            Level::Warn,
-            format!(
-                "the last harvest was not complete ({why}): it took no value off its list. See \
-                 where with: ai-dlp harvest-values ~/.config/ai-dlp/harvest.conf > /dev/null"
-            ),
-        );
+        let mut line =
+            format!("the last harvest was not complete ({why}): it took no value off its list.");
+        // Only the root helper knows how many folders gave values before.
+        if status.gaps.contains(&harvest::Gap::Gave) {
+            line.push_str(
+                " Mount the folder's disk; or, if its secrets are really gone, take the folder \
+                 out of harvest.conf (ai-dlp harvest remove DIR).",
+            );
+        }
+        if status.gaps.iter().any(|gap| *gap != harvest::Gap::Gave) {
+            line.push_str(
+                " See where with: ai-dlp harvest-values ~/.config/ai-dlp/harvest.conf > /dev/null",
+            );
+        }
+        say(Level::Warn, line);
     }
     if status.full {
         say(
@@ -349,9 +359,11 @@ fn warn_unreadable(path: &Path, say: &mut dyn FnMut(Level, String)) -> bool {
     }
 }
 
-/// The settings files, and what the options turn on. 0.6.0 reads options.conf again for each
-/// line, and names its problems on stderr each time.
-fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
+/// The settings files, and what the options turn on (nothing when options.conf is there and
+/// cannot be read: the defaults may not be what is set). 0.6.0 reads options.conf again for
+/// each line, and names its problems on stderr each time. Gives whether team.conf is there
+/// and cannot be read.
+fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> bool {
     let (problems, unread) = all_problems(paths);
     let closed = [&paths.options, &paths.team_conf].map(|file| warn_unreadable(file, say));
     if problems.is_empty() && unread.is_empty() && closed == [false, false] {
@@ -361,6 +373,10 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
         .into_iter()
         .for_each(|(level, line)| say(level, line));
     unread.into_iter().for_each(|why| say(Level::Fail, why));
+    let [options_closed, team_closed] = closed;
+    if options_closed {
+        return team_closed;
+    }
     let (enabled, _) = pii_settings(&read_options(&paths.options));
     let names: Vec<&str> = PII_CATEGORIES
         .iter()
@@ -409,6 +425,7 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
         ),
         (Containers::Off, None) => {}
     }
+    team_closed
 }
 
 /// The scan engine's limits, as the proxy takes them from `options` and this machine.

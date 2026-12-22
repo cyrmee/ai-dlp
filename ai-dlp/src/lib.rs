@@ -40,8 +40,10 @@ pub mod x509name;
 use std::ffi::OsString;
 
 /// 0.6.0's usage text (linux/ai-dlp's `usage`), printed for no subcommand or an unknown
-/// one. The `workers`, `engine` and `scan-memory` entries lose their Python wording: Linux
-/// has one scan engine. The internal subcommands (`proxy`, and the ones later tasks add:
+/// one. The `workers` and `scan-memory` entries lose their Python wording. `engine` and
+/// `team` are not listed (the user, 2026-12-22: Linux only, no Python engine, the features
+/// that block secrets): there is one engine, and `engine` answers only so that old scripts
+/// and options.conf files keep working. The internal subcommands (`proxy`, and the ones later tasks add:
 /// `admin`, `make-ca`, `harvest-values`, `widget`) are not listed.
 pub const USAGE: &str = "\
 ai-dlp: redact secrets from everything sent to AI services
@@ -70,20 +72,11 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp pii email-allow DOMAIN,...   email domains that are never redacted
   ai-dlp workers [auto|N]  how many requests are scanned in parallel: up to N threads
                            (auto: one per core, at most 16)
-  ai-dlp engine [auto|rust|python]   the scan engine setting, kept for older settings
-                           files: Linux has one scan engine, the compiled one
   ai-dlp scan-memory [auto|SIZE]     memory for scans in progress, 64M to 16G
                            (auto: an eighth of the RAM, 256M to 1G)
   ai-dlp containers        whether Docker/Podman containers are inspected, and how to
                            make a container trust the CA
   ai-dlp containers on|off inspect HTTPS from container networks too (off by default)
-  ai-dlp team              team policy and anonymous reports: settings and last results
-  ai-dlp team policy URL KEY   apply the policy at URL, signed by KEY (an SSH public key,
-                           \"ssh-ed25519 AAAA...\" or a .pub file); checked every hour
-  ai-dlp team policy off
-  ai-dlp team report URL|off   send daily counts (never values) to URL
-  ai-dlp team sync         check the policy and send the report now
-  ai-dlp team check-policy FILE   (admins) check a policy file before signing it
 ";
 
 /// Runs the command line `args` (the arguments after the program's name) and returns the
