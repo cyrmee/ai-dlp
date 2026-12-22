@@ -44,7 +44,8 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
 # Who issued a certificate (src/x509name.rs), and whether one is a CA's (src/net.rs);
 # already built for the proxy.
-x509-parser = "0.18"
+# `verify-aws`: checks a signature with aws-lc, as rcgen already has it built.
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 # Makes the CA (src/ca.rs); already built for the proxy.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 

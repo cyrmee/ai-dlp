@@ -3,9 +3,13 @@
 //! - `mitmproxy-ca.pem`: the private key (PKCS#8) and the certificate, 0600;
 //! - `mitmproxy-ca-cert.pem`: the certificate, 0644.
 //!
-//! The CA may vouch only for the listed domains and their subdomains: a critical name
-//! constraint, DNS names only. [`new_ca`] checks what it made with [`verify`] before anyone
-//! gets it, so no CA without exactly that constraint ever reaches the disk.
+//! Of names, the CA may vouch only for the listed domains and their subdomains: a critical
+//! name constraint, DNS names only. It does not limit IP addresses: a certificate for an
+//! address, signed with this key, is accepted. An address constraint would make some clients
+//! refuse every certificate of the CA (and 0.6.0 refuse the CA), and the proxy signs for an
+//! AI service's address when a client sends no server name. [`new_ca`] checks what it made
+//! with [`verify`] before anyone gets it, so no CA without exactly that constraint ever
+//! reaches the disk.
 //!
 //! The private key is in no message and in no type that has `Debug`.
 
@@ -22,9 +26,11 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, X509Extension};
 use x509_parser::oid_registry::{
     OID_X509_EXT_BASIC_CONSTRAINTS as BASIC_CONSTRAINTS, OID_X509_EXT_KEY_USAGE as KEY_USAGE,
-    OID_X509_EXT_NAME_CONSTRAINTS as NAME_CONSTRAINTS, Oid,
+    OID_X509_EXT_NAME_CONSTRAINTS as NAME_CONSTRAINTS,
+    OID_X509_EXT_SUBJECT_KEY_IDENTIFIER as SUBJECT_KEY_ID, Oid,
 };
-use x509_parser::x509::X509Version;
+use x509_parser::public_key::PublicKey;
+use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo, X509Version};
 
 /// The CA's subject (and issuer): its common name.
 pub const SUBJECT: &str = "ai-dlp local inspection CA (listed AI domains only)";
@@ -34,6 +40,10 @@ pub const KEY_FILE: &str = proxy::ca::CA_FILE;
 pub const CERT_FILE: &str = "mitmproxy-ca-cert.pem";
 
 const DAY: Duration = Duration::from_secs(86_400);
+/// The longest a CA is valid: what both makers give it, from a day ago for 3,650 days.
+const VALID_DAYS: i64 = 3651;
+/// A CA with less than this left is made again.
+const RENEW_DAYS: i64 = 30;
 /// The most a CA file may be (a certificate and its key are a few KiB).
 const FILE_LIMIT: u64 = 1 << 20;
 /// The most a domain list may be.
@@ -71,8 +81,8 @@ pub fn listed_domains(file: &Path) -> Result<Vec<String>, String> {
     Ok(domains)
 }
 
-/// Keeps the CA in `state` when it is exactly right for the domains in `domains_file` and
-/// its key belongs to it; else makes a new one, and removes what mitmproxy derived from the
+/// Keeps the CA in `state` when it is exactly right for the domains in `domains_file`
+/// ([`checked`]), valid for 30 days more, and its key belongs to it; else makes a new one, and removes what mitmproxy derived from the
 /// old (`mitmproxy-*`). Then writes the certificate to `out`, when given.
 ///
 /// The new files are written whole beside the old ones and renamed over them last, so a
@@ -135,6 +145,9 @@ fn kept(key_path: &Path, cert_path: &Path, domains: &[String]) -> Result<Option<
     let Ok(cert) = checked(&cert_pem, domains) else {
         return Ok(None);
     };
+    if seconds_left(&cert).is_none_or(|left| left < RENEW_DAYS * 86_400) {
+        return Ok(None);
+    }
     // As the proxy reads it: the key loads, belongs to the certificate beside it, and that
     // is this certificate.
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -173,7 +186,24 @@ fn place(files: &[(&Path, &[u8], u32)], before: impl FnOnce() -> io::Result<()>)
             let _ = fs::remove_file(tmp);
         }
     }
+    // The renames themselves, on disk (best effort: the files are in place either way).
+    for (path, ..) in files {
+        if let Some(Ok(dir)) = path.parent().map(File::open) {
+            let _ = dir.sync_all();
+        }
+    }
     placed
+}
+
+/// How long `cert` is still valid; None when it cannot be read.
+fn seconds_left(cert: &CertificateDer) -> Option<i64> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert).ok()?;
+    Some(cert.validity().not_after.timestamp() - now())
+}
+
+/// Now, in seconds since the epoch.
+fn now() -> i64 {
+    x509_parser::time::ASN1Time::now().timestamp()
 }
 
 /// Removes the `mitmproxy-*` entries of `state` other than the CA's two files, which must
@@ -209,10 +239,7 @@ pub fn new_ca(domains: &[String]) -> Result<NewCa, String> {
     aws_lc_rs::rand::fill(&mut serial).map_err(|_| cannot(&"no random serial"))?;
     // Positive, and in its shortest form.
     serial[0] = (serial[0] & 0x7f).max(1);
-    let key_id = aws_lc_rs::digest::digest(
-        &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        rcgen::PublicKeyData::der_bytes(&key),
-    );
+    let key_id = key_id(rcgen::PublicKeyData::der_bytes(&key));
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -234,7 +261,7 @@ pub fn new_ca(domains: &[String]) -> Result<NewCa, String> {
             .collect(),
         excluded_subtrees: Vec::new(),
     });
-    params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(key_id.as_ref().to_vec());
+    params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(key_id);
     let cert_pem = params.self_signed(&key).map_err(|e| cannot(&e))?.pem();
     if let Some(problem) = verify(cert_pem.as_bytes(), domains).first() {
         return Err(cannot(problem));
@@ -256,30 +283,22 @@ pub fn verify(pem: &[u8], domains: &[String]) -> Vec<String> {
 /// whose permitted subtrees are exactly `domains`, as DNS names, with nothing excluded.
 /// Else what is wrong with it.
 ///
-/// Root runs this on what the proxy's user returned, before the system trusts it, so it is
-/// stricter than 0.6.0 wherever another program could read the certificate in another way:
-/// the constraints must be, byte for byte, the DER that says this and no more; there is no
-/// data after the certificate, no extension twice, and the version is 3 (an older one has
-/// no extensions to honour). With no `domains` nothing passes.
+/// Root runs this on what the proxy's user returned, before the system trusts it. That user
+/// may be hostile, so root takes only the exact shape both makers give a CA, where 0.6.0
+/// looked at the constraints alone:
+/// - the constraints are, byte for byte, the DER that says this and no more; there is no
+///   data after the certificate, no extension twice or beyond the four, and the version is
+///   3: no other program can read more into it;
+/// - subject and issuer are ai-dlp's, so it cannot pass for another CA in the trust store;
+/// - an RSA-3072 key, a signature by that key with SHA-256, and the key's own identifier;
+/// - it is valid now, and for no longer than a new one.
+///
+/// With no `domains` nothing passes.
 pub fn checked(pem: &[u8], domains: &[String]) -> Result<CertificateDer<'static>, Vec<String>> {
-    let one = |problem: String| Err(vec![problem]);
     if domains.is_empty() {
-        return one("the domain list is empty".into());
+        return Err(vec!["the domain list is empty".into()]);
     }
-    let mut certs = match CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>() {
-        Ok(certs) if certs.is_empty() => {
-            return one("not a PEM certificate: no certificate found".into());
-        }
-        Ok(certs) => certs,
-        Err(e) => return one(format!("not a PEM certificate: {e}")),
-    };
-    if certs.len() != 1 {
-        return one(format!(
-            "expected exactly one certificate, found {}",
-            certs.len()
-        ));
-    }
-    let der = certs.remove(0).into_owned();
+    let der = one_certificate(pem).map_err(|problem| vec![problem])?;
     let problems = match x509_parser::parse_x509_certificate(&der) {
         Ok(([], cert)) => problems(&cert, domains),
         Ok(_) => vec!["not a PEM certificate: data after the certificate".into()],
@@ -292,8 +311,67 @@ pub fn checked(pem: &[u8], domains: &[String]) -> Result<CertificateDer<'static>
     }
 }
 
+/// The one certificate in `pem`, or why there is not one.
+fn one_certificate(pem: &[u8]) -> Result<CertificateDer<'static>, String> {
+    let mut certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("not a PEM certificate: {e}"))?;
+    match certs.len() {
+        0 => Err("not a PEM certificate: no certificate found".into()),
+        1 => Ok(certs.remove(0).into_owned()),
+        n => Err(format!("expected exactly one certificate, found {n}")),
+    }
+}
+
+/// The certificate in `pem` when it is an ai-dlp CA of any version, for any domains and
+/// dates: one certificate, with ai-dlp's subject and issuer (every release's). Only such a
+/// one is ever removed from the system's trust store.
+pub fn ours(pem: &[u8]) -> Option<CertificateDer<'static>> {
+    let der = one_certificate(pem).ok()?;
+    match x509_parser::parse_x509_certificate(&der) {
+        Ok(([], cert)) if has_our_name(&cert) => Some(der),
+        _ => None,
+    }
+}
+
 /// `SEQUENCE { cA TRUE, pathLenConstraint 0 }`.
 const CA_PATHLEN_0: &[u8] = &[0x30, 6, 1, 1, 0xff, 2, 1, 0];
+
+/// `BIT STRING` of keyCertSign and cRLSign.
+const SIGN_CERTS_AND_CRLS: &[u8] = &[3, 2, 1, 6];
+/// sha256WithRSAEncryption, the OID's bytes.
+const SHA256_RSA_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 11];
+/// `SEQUENCE { rsaEncryption, NULL }`.
+const RSA: &[u8] = &[
+    0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0,
+];
+
+/// Whether subject and issuer are both exactly [`SUBJECT`], as a common name in UTF-8.
+fn has_our_name(cert: &X509Certificate) -> bool {
+    let cn = [&[6, 3, 0x55, 4, 3][..], &tlv(0x0c, SUBJECT.as_bytes())].concat();
+    let name = tlv(0x30, &tlv(0x31, &tlv(0x30, &cn)));
+    cert.subject().as_raw() == name && cert.issuer().as_raw() == name
+}
+
+/// Whether `key` is, byte for byte, an RSA key of 3,072 bits with the exponent 65537.
+fn is_rsa_3072(key: &SubjectPublicKeyInfo) -> bool {
+    let Ok(PublicKey::RSA(rsa)) = key.parsed() else {
+        return false;
+    };
+    let numbers = [&tlv(2, rsa.modulus)[..], &[2, 3, 1, 0, 1]].concat();
+    let bits = [&[0][..], &tlv(0x30, &numbers)].concat();
+    rsa.modulus.len() == 385
+        && rsa.modulus[0] == 0
+        && rsa.modulus[1] >= 0x80
+        && key.raw == tlv(0x30, &[RSA, &tlv(3, &bits)].concat())
+}
+
+/// The key identifier of a public key's bits: their SHA-1 (RFC 5280, method 1).
+fn key_id(key: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, key)
+        .as_ref()
+        .to_vec()
+}
 
 fn problems(cert: &X509Certificate, domains: &[String]) -> Vec<String> {
     if cert.version() != X509Version::V3 {
@@ -313,7 +391,11 @@ fn problems(cert: &X509Certificate, domains: &[String]) -> Vec<String> {
     }
     match (find(&KEY_USAGE), cert.key_usage()) {
         (None, _) => problems.push("no keyUsage".into()),
-        (_, Ok(Some(ku))) if ku.value.key_cert_sign() => {}
+        (Some(ext), Ok(Some(ku))) if ku.value.key_cert_sign() => {
+            if !ext.critical || ext.value != SIGN_CERTS_AND_CRLS {
+                problems.push("keyUsage must be critical, keyCertSign and cRLSign alone".into());
+            }
+        }
         _ => problems.push("keyUsage lacks keyCertSign".into()),
     }
     let Some(ext) = find(&NAME_CONSTRAINTS) else {
@@ -352,7 +434,62 @@ fn problems(cert: &X509Certificate, domains: &[String]) -> Vec<String> {
     if problems.is_empty() && ext.value != name_constraints_der(&names) {
         problems.push("name constraints hold more than the names".into());
     }
+    problems.extend(odd_shape(cert).into_iter().map(String::from));
     problems
+}
+
+/// Where `cert` differs from what both makers give every CA, apart from the three
+/// extensions 0.6.0 checks too.
+fn odd_shape(cert: &X509Certificate) -> Vec<&'static str> {
+    let known = [
+        BASIC_CONSTRAINTS,
+        KEY_USAGE,
+        NAME_CONSTRAINTS,
+        SUBJECT_KEY_ID,
+    ];
+    let extensions = cert.extensions();
+    let ski = extensions.iter().find(|ext| ext.oid == SUBJECT_KEY_ID);
+    let key = cert.public_key();
+    let want_ski = tlv(4, &key_id(&key.subject_public_key.data));
+    let is_sha256_rsa = |alg: &AlgorithmIdentifier| {
+        alg.algorithm.as_bytes() == SHA256_RSA_OID
+            && alg
+                .parameters
+                .as_ref()
+                .is_some_and(|p| p.tag() == x509_parser::asn1_rs::Tag::Null && p.data.is_empty())
+    };
+    let (from, to) = (
+        cert.validity().not_before.timestamp(),
+        cert.validity().not_after.timestamp(),
+    );
+    let is_rsa = is_rsa_3072(key);
+    let is_sha256 = is_sha256_rsa(&cert.signature_algorithm) && is_sha256_rsa(&cert.signature);
+    let checks = [
+        (has_our_name(cert), "the subject or issuer is not ai-dlp's"),
+        (is_rsa, "the key is not RSA-3072"),
+        (is_sha256, "it is not signed with RSA and SHA-256"),
+        (
+            !is_rsa || !is_sha256 || cert.verify_signature(None).is_ok(),
+            "it is not signed with its own key",
+        ),
+        (
+            extensions.iter().all(|ext| known.contains(&ext.oid))
+                && cert.issuer_uid.is_none()
+                && cert.subject_uid.is_none(),
+            "an unexpected extension",
+        ),
+        (
+            ski.is_some_and(|ext| !ext.critical && ext.value == want_ski),
+            "the subject key identifier is not the key's",
+        ),
+        ((from..=to).contains(&now()), "it is not valid now"),
+        (
+            to.saturating_sub(from) <= VALID_DAYS * 86_400,
+            "it is valid for more than 3651 days",
+        ),
+    ];
+    let bad = checks.into_iter().filter(|(good, _)| !good);
+    bad.map(|(_, problem)| problem).collect()
 }
 
 /// The DER of a NameConstraints that permits the DNS names `names` and says nothing else.

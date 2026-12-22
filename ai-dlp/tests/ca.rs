@@ -154,35 +154,54 @@ fn a_ca_whose_files_disagree_is_made_again() {
     assert_eq!(made.stdout(), format!("{DOMAINS_LINE}ca: new\n"));
 }
 
-/// Certificates that are not a proper ai-dlp CA for a.test and b.test, in the folder given.
-const BAD_CERTS: &str = r#"
+/// Python: `make(file, ...)` writes a CA for a.test and b.test with the shape of 0.6.0's,
+/// but for what its arguments change.
+const CERT_MAKER: &str = r#"
+import base64
+from cryptography.hazmat.primitives.asymmetric import rsa
 out = Path(sys.argv[1])
-key = ec.generate_private_key(ec.SECP256R1())
-name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+SUBJECT = "ai-dlp local inspection CA (listed AI domains only)"
+def cn(text):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, text)])
+def new_rsa(size=3072, e=65537):
+    return rsa.generate_private_key(public_exponent=e, key_size=size)
+key = new_rsa()
 now = dt.datetime.now(dt.timezone.utc)
 A, B = x509.DNSName("a.test"), x509.DNSName("b.test")
 NC = x509.ObjectIdentifier("2.5.29.30")
+OTHER = x509.ObjectIdentifier("1.2.3.4")
 def nc(permitted, excluded=None):
     return x509.NameConstraints(permitted_subtrees=permitted, excluded_subtrees=excluded)
-def ku(sign):
-    return x509.KeyUsage(False, False, False, False, False, sign, True, False, False)
+def ku(sign, crl=True, digital=False):
+    return x509.KeyUsage(digital, False, False, False, False, sign, crl, False, False)
+def raw(oid, hexed):
+    return (x509.UnrecognizedExtension(oid, bytes.fromhex(hexed)), True)
+def ski_of(k):
+    return (x509.SubjectKeyIdentifier.from_public_key(k.public_key()), False)
 def make(file, bc=(x509.BasicConstraints(True, 0), True), usage=(ku(True), True),
-         names=(nc([A, B]), True), extra=None, edit=None, twice=False):
-    b = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-         .serial_number(x509.random_serial_number()).not_valid_before(now)
-         .not_valid_after(now + dt.timedelta(days=9)))
-    for ext in (bc, usage, names, extra):
+         names=(nc([A, B]), True), ski=0, extra=None, edit=None, twice=False, key=key,
+         signer=None, subject=SUBJECT, issuer=SUBJECT, days=(-1, 3650), hash=hashes.SHA256(),
+         state=False):
+    b = (x509.CertificateBuilder().subject_name(cn(subject)).issuer_name(cn(issuer))
+         .public_key(key.public_key()).serial_number(x509.random_serial_number())
+         .not_valid_before(now + dt.timedelta(days=days[0]))
+         .not_valid_after(now + dt.timedelta(days=days[1])))
+    for ext in (bc, usage, names, ski_of(key) if ski == 0 else ski, extra):
         if ext:
             b = b.add_extension(ext[0], critical=ext[1])
-    der = b.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    der = b.sign(signer or key, hash).public_bytes(serialization.Encoding.DER)
     if edit:
         assert der.count(edit[0]) == 1
         der = der.replace(*edit)
-    import base64
     pem = b"-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(der) + b"-----END CERTIFICATE-----\n"
+    if state:
+        (out / "mitmproxy-ca-cert.pem").write_bytes(pem)
+        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()) + pem
     (out / file).write_bytes(pem * (2 if twice else 1))
-def raw(hexed):
-    return (x509.UnrecognizedExtension(NC, bytes.fromhex(hexed)), True)
+"#;
+
+const BAD_CERTS: &str = r#"
 make("good")
 make("good-upper", names=(nc([x509.DNSName("B.test"), A]), True))
 # Both refuse these, with the same words.
@@ -202,27 +221,51 @@ make("same-fewer", names=(nc([A]), True))
 make("same-more", names=(nc([A, B, x509.DNSName("c.test")]), True))
 make("same-dot", names=(nc([A, x509.DNSName(".b.test")]), True))
 make("same-everything", bc=None, usage=None, names=(nc([x509.DNSName("z.test")], [A]), False))
-# What only a hand-made certificate has: refused whatever 0.6.0 does with it.
-make("odd-empty", names=raw("3000"))
-make("odd-garbage", names=raw("ffff"))
+# Refused whatever 0.6.0 does with them. First, odd encodings.
+make("odd-empty", names=raw(NC, "3000"))
+make("odd-garbage", names=raw(NC, "ffff"))
 two = "a014" + "3008" + "8206" + b"a.test".hex() + "3008" + "8206" + b"b.test".hex()
-make("good-raw", names=raw("3016" + two))
-make("odd-trailing", names=raw("3016" + two + "0500"))
-make("odd-extra-field", names=raw("3018" + two + "0500"))
-make("odd-maximum", names=raw("3019" + "a017" + "300b" + "8206" + b"a.test".hex() + "820100" + two[24:]))
+make("good-raw", names=raw(NC, "3016" + two))
+make("odd-trailing", names=raw(NC, "3016" + two + "0500"))
+make("odd-extra-field", names=raw(NC, "3018" + two + "0500"))
+make("odd-maximum", names=raw(NC, "3019" + "a017" + "300b" + "8206" + b"a.test".hex() + "820100" + two[24:]))
 make("odd-twice", extra=(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.5.29.99"), b"\x30\x00"), True),
      edit=(b"\x55\x1d\x63", b"\x55\x1d\x1e"))
 make("odd-version-1", edit=(b"\xa0\x03\x02\x01\x02", b"\xa0\x03\x02\x01\x00"))
 (out / "odd-no-certificate").write_text("hello\n")
+# Then what neither version ever makes (a clone of another CA, a weak key, ...).
+make("odd-subject", subject="Some Root CA", issuer="Some Root CA")
+make("odd-issuer", issuer="Some Root CA")
+make("odd-key-2048", key=new_rsa(2048))
+make("odd-key-exponent", key=new_rsa(3072, 3))
+make("odd-key-ec", key=ec.generate_private_key(ec.SECP256R1()))
+make("odd-signature", signer=new_rsa())
+make("odd-hash", hash=hashes.SHA384())
+make("odd-expired", days=(-100, -1))
+make("odd-early", days=(1, 100))
+make("odd-long", days=(-2, 3650))
+make("odd-extension", extra=(x509.UnrecognizedExtension(OTHER, b"\x05\x00"), True))
+make("odd-extension-not-critical", extra=(x509.UnrecognizedExtension(OTHER, b"\x05\x00"), False))
+make("odd-ski", ski=ski_of(new_rsa()))
+make("odd-ski-critical", ski=(ski_of(key)[0], True))
+make("odd-ski-missing", ski=None)
+make("odd-usage", usage=(ku(True, digital=True), True))
+make("odd-usage-no-crl", usage=(ku(True, crl=False), True))
+make("odd-usage-not-critical", usage=(ku(True), False))
 "#;
+
+/// Runs [`CERT_MAKER`] and `code`, which write into `dir`.
+fn make_certs(sandbox: &Sandbox, dir: &Path, code: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    crypto(sandbox, &format!("{CERT_MAKER}\n{code}"), &[dir]);
+}
 
 #[test]
 fn verify_rejects_like_python() {
     let (sandbox, ..) = sandbox("ca-verify");
     let list = sandbox.write("list", "a.test\nrelay b.test\n");
     let certs = sandbox.path("certs");
-    std::fs::create_dir_all(&certs).unwrap();
-    crypto(&sandbox, BAD_CERTS, &[&certs]);
+    make_certs(&sandbox, &certs, BAD_CERTS);
     let mut counts = [0; 3];
     for name in names(&certs) {
         let args = [Path::new("--verify"), &certs.join(&name), &list];
@@ -238,9 +281,32 @@ fn verify_rejects_like_python() {
                 "odd-twice" => "an extension is there twice",
                 "odd-version-1" => "not an X.509 version 3 certificate",
                 "odd-no-certificate" => "not a PEM certificate: no certificate found",
-                _ => "name constraints hold more than the names",
+                "odd-trailing" | "odd-extra-field" | "odd-maximum" => {
+                    "name constraints hold more than the names"
+                }
+                "odd-subject" | "odd-issuer" => "the subject or issuer is not ai-dlp's",
+                "odd-key-2048" | "odd-key-exponent" => "the key is not RSA-3072",
+                "odd-key-ec" => "the key is not RSA-3072",
+                "odd-signature" => "it is not signed with its own key",
+                "odd-hash" => "it is not signed with RSA and SHA-256",
+                "odd-expired" | "odd-early" => "it is not valid now",
+                "odd-long" => "it is valid for more than 3651 days",
+                "odd-extension" | "odd-extension-not-critical" => "an unexpected extension",
+                "odd-ski" | "odd-ski-critical" | "odd-ski-missing" => {
+                    "the subject key identifier is not the key's"
+                }
+                "odd-usage" | "odd-usage-no-crl" | "odd-usage-not-critical" => {
+                    "keyUsage must be critical, keyCertSign and cRLSign alone"
+                }
+                name => panic!("{name}: no message listed"),
             };
-            assert_eq!(err, format!("ai-dlp CA check failed: {why}\n"), "{name}");
+            // An EC key is also signed with ECDSA: its first line.
+            let first = err.lines().next().unwrap_or_default();
+            assert_eq!(first, format!("ai-dlp CA check failed: {why}"), "{name}");
+            assert!(
+                name == "odd-key-ec" || err.lines().count() == 1,
+                "{name}: {err}"
+            );
             continue;
         }
         let want = python(&sandbox, &args);
@@ -250,7 +316,7 @@ fn verify_rejects_like_python() {
         assert_eq!(got.code, i32::from(!good), "{name}: {}", got.stderr());
         counts[usize::from(good)] += 1;
     }
-    assert_eq!(counts, [16, 3, 8]);
+    assert_eq!(counts, [16, 3, 26]);
 
     // No listed domain: nothing can be a CA for that, least of all one with an empty
     // constraint.
@@ -269,6 +335,33 @@ fn python_verify_accepts_rust_ca() {
     for run in [python, rust] {
         let ran = run(&sandbox, &args);
         assert_eq!((ran.code, ran.stderr()), (0, String::new()));
+    }
+}
+
+/// A CA that is not valid now, or not for another 30 days, is made again.
+#[test]
+fn a_ca_out_of_date_is_made_again() {
+    let (sandbox, list, state, out) = sandbox("ca-dates");
+    std::fs::write(&list, "a.test\nb.test\n").unwrap();
+    for (days, ca) in [
+        ("(-1, 3650)", "kept"),
+        ("(-3000, 31)", "kept"),
+        ("(-3000, 29)", "new"),
+        ("(-3000, -1)", "new"),
+        ("(365, 4015)", "new"),
+    ] {
+        make_certs(
+            &sandbox,
+            &state,
+            &format!("make(\"mitmproxy-ca.pem\", days={days}, state=True)"),
+        );
+        let ran = rust(&sandbox, &[&list, &state, &out]);
+        assert_eq!(ran.code, 0, "{}", ran.stderr());
+        assert_eq!(
+            ran.stdout(),
+            format!("domains: a.test b.test\nca: {ca}\n"),
+            "{days}"
+        );
     }
 }
 
@@ -398,7 +491,11 @@ fn a_failure_leaves_the_old_ca() {
     sandbox.write("state/mitmproxy-old/file", "x");
     fails("a folder in the way");
     std::fs::remove_dir_all(state.join("mitmproxy-old")).unwrap();
+    // domains.txt cannot be read.
+    std::fs::remove_file(&list).unwrap();
+    fails("no domains.txt");
     // A key that cannot be read may be a good one: an error, not a new CA. (Root reads it.)
+    std::fs::write(&list, "other.test\n").unwrap();
     let key = state.join(KEY);
     std::fs::set_permissions(&key, PermissionsExt::from_mode(0o000)).unwrap();
     let readable = std::fs::read(&key).is_ok();
@@ -409,9 +506,6 @@ fn a_failure_leaves_the_old_ca() {
         assert!(ran.stderr().contains("[Errno 13]"), "{}", ran.stderr());
         assert!((read(&key), read(&state.join(CERT))) == before);
     }
-    // domains.txt cannot be read.
-    std::fs::remove_file(&list).unwrap();
-    fails("no domains.txt");
 }
 
 #[test]
@@ -475,6 +569,24 @@ mod renew {
             .collect()
     }
 
+    const RUNUSER: &str = "shift 3; \"$@\" || exit";
+    /// `trust anchor` as p11-kit's: the store is a folder with a file per certificate; to
+    /// store one again, or remove one that is not there, is fine.
+    const TRUST: &str = "file=\"$STORE/$(cksum < \"$3\" | tr ' ' -)\"\n\
+        case $2 in --store) cp \"$3\" \"$file\";; --remove) rm -f \"$file\";; *) exit 9;; esac";
+
+    fn trust_script(sandbox: &Sandbox, then: &str) -> String {
+        let store = sandbox.path("fakes/store");
+        std::fs::create_dir_all(&store).unwrap();
+        format!("STORE='{}'\n{TRUST}\n{then}", store.display())
+    }
+
+    /// The certificates the fake p11-kit trusts.
+    fn trusted(sandbox: &Sandbox) -> Vec<Vec<u8>> {
+        let store = sandbox.path("fakes/store");
+        names(&store).iter().map(|n| read(&store.join(n))).collect()
+    }
+
     /// `p11`: with p11-kit's tools (Arch, Fedora), else update-ca-certificates (Debian).
     fn renewal(name: &str, p11: bool) -> Sandbox {
         let (sandbox, ..) = super::sandbox(name);
@@ -483,15 +595,9 @@ mod renew {
             "root:x:0:0::/:\nai-dlp:x:961:962::/:\n",
         );
         sandbox.write("sysroot/etc/group", "root:x:0:\nai-dlp:x:962:\n");
-        tool(&sandbox, "runuser", "shift 3; exec \"$@\"");
+        tool(&sandbox, "runuser", RUNUSER);
         if p11 {
-            // Keeps what each removal was given: the file is gone afterwards.
-            let removed = sandbox.path("fakes/removed");
-            let keep = format!(
-                "[[ $2 == --remove ]] && echo \"$(<\"$3\")\" >> '{}'\n[[ $2 != --remove ]]",
-                removed.display()
-            );
-            tool(&sandbox, "trust", &keep);
+            tool(&sandbox, "trust", &trust_script(&sandbox, ""));
             tool(&sandbox, "update-ca-trust", "");
         } else {
             tool(&sandbox, "update-ca-certificates", "echo noise");
@@ -522,12 +628,12 @@ mod renew {
     fn renew_ca_p11_argv() {
         let sandbox = renewal("renew-p11", true);
         let trust = [
-            "trust anchor --remove /etc/ai-dlp/ca.pem",
             "trust anchor --store /etc/ai-dlp/ca.pem",
             "update-ca-trust ",
         ];
         ok(&sandbox, "new");
         assert_eq!(trust_runs(&sandbox), trust);
+        // Kept: stored again, never removed first.
         ok(&sandbox, "kept");
         assert_eq!(trust_runs(&sandbox), [trust, trust].concat());
         let root = sandbox.path("sysroot").display().to_string();
@@ -577,7 +683,6 @@ mod renew {
         let old = read(&sandbox.path("etc/ca.pem"));
         std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
         std::fs::remove_file(sandbox.path("fakes/order")).unwrap();
-        std::fs::remove_file(sandbox.path("fakes/removed")).unwrap();
         let ran = renew(&sandbox);
         assert_eq!(ran.code, 0, "{}", ran.stderr());
         assert_eq!(ran.stdout(), "domains: other.test\nca: new\n");
@@ -586,17 +691,173 @@ mod renew {
         assert_eq!(
             trust_runs(&sandbox),
             [
-                "trust anchor --remove /etc/ai-dlp/.ca.pem.old",
-                "trust anchor --remove /etc/ai-dlp/ca.pem",
                 "trust anchor --store /etc/ai-dlp/ca.pem",
+                "update-ca-trust ",
+                "trust anchor --remove /etc/ai-dlp/.ca.pem.old",
                 "update-ca-trust ",
             ]
         );
-        assert_eq!(read(&sandbox.path("fakes/removed")), [old, new].concat());
+        assert!(trusted(&sandbox) == [new]);
         assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
     }
 
-    /// Checks that a renewal is refused: exit 1, ca.pem as it was, no trust tool run.
+    /// The helper is killed right after each program it runs, or in the middle of writing:
+    /// the next run leaves the current CA trusted, and no other.
+    #[test]
+    fn a_kill_anywhere_is_repaired_by_the_next_run() {
+        const KILL: &str = "kill -9 $PPID";
+        for at in ["runuser", "store", "update 1", "remove", "update 2"] {
+            let sandbox = renewal("renew-kill", true);
+            ok(&sandbox, "new");
+            std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
+            let trust = |then: &str| tool(&sandbox, "trust", &trust_script(&sandbox, then));
+            match at {
+                "runuser" => tool(&sandbox, "runuser", &format!("{RUNUSER}; {KILL}")),
+                "store" => trust(&format!("[[ $2 != --store ]] || {KILL}")),
+                "remove" => trust(&format!("[[ $2 != --remove ]] || {KILL}")),
+                update => {
+                    let count = sandbox.path("fakes/updates").display().to_string();
+                    let script = format!(
+                        "echo >> '{count}'; [[ $(wc -l < '{count}') != {} ]] || {KILL}",
+                        &update[7..]
+                    );
+                    tool(&sandbox, "update-ca-trust", &script);
+                }
+            }
+            let killed = common::run(sandbox.ai_dlp(&["admin", "renew-ca"]), None);
+            assert_eq!(killed.code, -1, "{at}: {}", killed.stderr());
+            tool(&sandbox, "runuser", RUNUSER);
+            trust("");
+            tool(&sandbox, "update-ca-trust", "");
+            let ran = renew(&sandbox);
+            assert_eq!(ran.code, 0, "{at}: {}", ran.stderr());
+            let current = read(&sandbox.path("etc/ca.pem"));
+            assert_eq!(current, read(&sandbox.path("state").join(CERT)), "{at}");
+            assert!(trusted(&sandbox) == [current], "{at}");
+            assert_eq!(
+                names(&sandbox.etc()),
+                ["ca.pem", "domains.txt", "policy"],
+                "{at}"
+            );
+        }
+    }
+
+    /// Killed between the writes of .ca.pem.old and of ca.pem: both are the old CA, which is
+    /// still the trusted one, so it is not removed until the new one is stored.
+    #[test]
+    fn a_leftover_that_is_still_current_is_not_untrusted() {
+        let sandbox = renewal("renew-leftover", true);
+        ok(&sandbox, "new");
+        let current = sandbox.path("etc/ca.pem");
+        let leftover = sandbox.path("etc/.ca.pem.old");
+        std::fs::copy(&current, &leftover).unwrap();
+        std::fs::remove_file(sandbox.path("fakes/order")).unwrap();
+        ok(&sandbox, "kept");
+        assert_eq!(
+            trust_runs(&sandbox),
+            [
+                "trust anchor --store /etc/ai-dlp/ca.pem",
+                "update-ca-trust "
+            ]
+        );
+        assert!(trusted(&sandbox) == [read(&current)]);
+    }
+
+    /// A leftover, or an old ca.pem, that is not an ai-dlp CA is never given to a trust tool.
+    #[test]
+    fn only_an_ai_dlp_ca_is_untrusted() {
+        let sandbox = renewal("renew-foreign", true);
+        ok(&sandbox, "new");
+        let certs = sandbox.path("certs");
+        make_certs(
+            &sandbox,
+            &certs,
+            "make(\"foreign\", subject=\"Some Root CA\", issuer=\"Some Root CA\")",
+        );
+        for (file, text) in [
+            ("etc/.ca.pem.old", read(&certs.join("foreign"))),
+            ("etc/.ca.pem.old", b"junk".to_vec()),
+            ("etc/ca.pem", read(&certs.join("foreign"))),
+        ] {
+            sandbox.write(file, &text);
+            std::fs::remove_file(sandbox.path("fakes/order")).unwrap();
+            let ran = renew(&sandbox);
+            assert_eq!(ran.code, 0, "{}", ran.stderr());
+            assert!(
+                ran.stderr().contains("not an ai-dlp CA"),
+                "{}",
+                ran.stderr()
+            );
+            assert!(!trust_runs(&sandbox).iter().any(|r| r.contains("--remove")));
+            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+        }
+    }
+
+    /// Root goes by the certificates, not by the account's word: one that returns another
+    /// proper CA each time, always as `ca: kept`, leaves only the last one trusted.
+    #[test]
+    fn renewals_never_pile_up() {
+        let sandbox = renewal("renew-pile", true);
+        ok(&sandbox, "new");
+        tool(
+            &sandbox,
+            "runuser",
+            &format!(
+                "rm -f \"${{7:?}}\"/mitmproxy-*\nout=$({RUNUSER})\necho \"${{out/ca: new/ca: kept}}\""
+            ),
+        );
+        for _ in 0..3 {
+            let before = read(&sandbox.path("etc/ca.pem"));
+            let ran = renew(&sandbox);
+            assert_eq!(ran.code, 0, "{}", ran.stderr());
+            assert_eq!(ran.stdout(), format!("{DOMAINS_LINE}ca: new\n"));
+            let now = read(&sandbox.path("etc/ca.pem"));
+            assert_ne!(now, before);
+            assert!(trusted(&sandbox) == [now]);
+        }
+    }
+
+    /// A failed removal is reported, and tried again at the next run.
+    #[test]
+    fn a_failed_removal_is_tried_again() {
+        let sandbox = renewal("renew-remove-fails", true);
+        ok(&sandbox, "new");
+        std::fs::write(sandbox.path("etc/domains.txt"), "other.test\n").unwrap();
+        let script = trust_script(&sandbox, "");
+        tool(
+            &sandbox,
+            "trust",
+            &format!("[[ $2 != --remove ]] || exit 4\n{script}"),
+        );
+        assert_eq!(renew(&sandbox).code, 4);
+        assert_eq!(trusted(&sandbox).len(), 2);
+        tool(&sandbox, "trust", &script);
+        assert_eq!(renew(&sandbox).code, 0);
+        assert!(trusted(&sandbox) == [read(&sandbox.path("etc/ca.pem"))]);
+    }
+
+    /// make-ca, which runs as the proxy's user, is in a session of its own: it has no
+    /// terminal to push input into.
+    #[test]
+    fn make_ca_runs_in_its_own_session() {
+        let sandbox = renewal("renew-session", true);
+        let seen = sandbox.path("fakes/session");
+        tool(
+            &sandbox,
+            "runuser",
+            &format!(
+                "echo $$ $(ps -o sid= -p $$) > '{}'\n{RUNUSER}",
+                seen.display()
+            ),
+        );
+        ok(&sandbox, "new");
+        let text = String::from_utf8(read(&seen)).unwrap();
+        let (pid, sid) = text.trim().split_once(' ').unwrap();
+        assert_eq!(pid, sid);
+    }
+
+    /// Checks that a renewal is refused: exit 1, ca.pem as it was, no trust tool run. (The
+    /// signing CA in the state folder may be a new one by then: make-ca runs first.)
     fn refused(sandbox: &Sandbox, what: &str) -> String {
         let ca = sandbox.path("etc/ca.pem");
         let _ = std::fs::remove_file(sandbox.path("fakes/order"));
@@ -640,9 +901,6 @@ mod renew {
         );
         answer("echo 'ca: new'");
         assert!(refused(&sandbox, "no certificate").ends_with(REFUSAL));
-        // The right certificate, but no word on whether it is new.
-        answer("GOOD");
-        refused(&sandbox, "no ca: line");
         // make-ca failed: its message, nothing else done. Control characters do not reach
         // root's terminal.
         answer("printf 'no \\033[31mluck\\n' >&2; GOOD; echo 'ca: new'; exit 1");
@@ -684,10 +942,20 @@ mod renew {
         assert!(!sandbox.path("fakes/order").exists());
     }
 
+    /// Every program is looked up before anything changes.
     #[test]
-    fn renew_ca_without_a_trust_tool() {
-        let sandbox = renewal("renew-none", false);
-        std::fs::remove_file(sandbox.path("sysroot/usr/bin/update-ca-certificates")).unwrap();
-        assert_eq!(renew(&sandbox).code, 127);
+    fn renew_ca_without_its_programs_changes_nothing() {
+        for (p11, missing) in [(false, "update-ca-certificates"), (true, "runuser")] {
+            let sandbox = renewal("renew-none", p11);
+            std::fs::remove_file(sandbox.path("sysroot/usr/bin").join(missing)).unwrap();
+            let ran = renew(&sandbox);
+            assert_eq!(ran.code, 127);
+            assert_eq!(
+                ran.stderr(),
+                format!("ai-dlp: {missing}: command not found\n")
+            );
+            assert!(names(&sandbox.path("state")).is_empty(), "{missing}");
+            assert_eq!(names(&sandbox.etc()), ["domains.txt", "policy"]);
+        }
     }
 }
