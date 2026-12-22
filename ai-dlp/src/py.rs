@@ -6,7 +6,7 @@
 //! `&str` is such a text too.
 
 use aidlp_scan::text::{decode_surrogateescape, py_chars, py_len};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Python 3.12's `repr(s)` of a `str` (`proxy::pytext::py_repr`, which the proxy's
 /// messages use too): single quotes unless the text holds `'` and no `"`; the quote and `\`
@@ -153,27 +153,33 @@ pub fn strerror(errno: i32) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// `str(Path(p))`: the path as Python's pathlib shows it, with repeated slashes and `.`
-/// parts dropped (`/etc//ai-dlp/./x/` is `/etc/ai-dlp/x`; two leading slashes stay, as
-/// POSIX allows), and `.` for an empty path. Bytes that are not UTF-8 are shown replaced.
-pub fn path(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let text = String::from_utf8_lossy(p.as_os_str().as_bytes());
-    let root = if text.starts_with("//") && !text.starts_with("///") {
-        "//"
-    } else if text.starts_with('/') {
-        "/"
+/// `Path(p)`: the path as Python's pathlib keeps it, with repeated slashes and `.` parts
+/// dropped (`/etc//ai-dlp/./x/` is `/etc/ai-dlp/x`; two leading slashes stay, as POSIX
+/// allows), and `.` for an empty path.
+pub fn pathlib(p: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let raw = p.as_os_str().as_bytes();
+    let root: &[u8] = if raw.starts_with(b"//") && !raw.starts_with(b"///") {
+        b"//"
+    } else if raw.starts_with(b"/") {
+        b"/"
     } else {
-        ""
+        b""
     };
-    let parts: Vec<&str> = text
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
+    let parts: Vec<&[u8]> = raw
+        .split(|&b| b == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
         .collect();
-    match (root, parts.is_empty()) {
-        ("", true) => ".".to_string(),
-        _ => format!("{root}{}", parts.join("/")),
+    if root.is_empty() && parts.is_empty() {
+        return PathBuf::from(".");
     }
+    let out = [root, &parts.join(&b'/')].concat();
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// `str(Path(p))` ([`pathlib`]). Bytes that are not UTF-8 are shown replaced.
+pub fn path(p: &Path) -> String {
+    pathlib(p).to_string_lossy().into_owned()
 }
 
 /// `Path(p).expanduser()` (Python 3.12's pathlib): a first part `~` becomes `$HOME` (the

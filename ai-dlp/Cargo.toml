@@ -31,6 +31,9 @@ libc = "0.2"
 # gitleaks.toml as 0.6.0's `tomllib` reads it: TOML 1.0 (toml 0.8 is the last release on
 # spec 1.0.0; 0.9 and later parse TOML 1.1, which tomllib refuses).
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+# SHA-256 of the team policy and its signer's key (and, with the CA maker, SHA-1 of a key):
+# the proxy's TLS already builds it.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 
 [dev-dependencies]
 # Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.

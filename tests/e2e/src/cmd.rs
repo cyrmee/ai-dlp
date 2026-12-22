@@ -35,7 +35,7 @@ pub struct CmdOut {
 
 /// The subcommands [`Cli`] cannot run on the rust target yet: their phase 4 task is not
 /// done. The list shrinks task by task (docs/superpowers/plans/2026-12-21-phase4-commands.md).
-pub const RUST_CLI_WAITING: &[&str] = &["doctor", "team"];
+pub const RUST_CLI_WAITING: &[&str] = &["doctor"];
 
 /// Why a test skips on the rust target: one of its subcommands is in [`RUST_CLI_WAITING`].
 pub const RUST_CLI_SKIP: &str = "phase 4: this subcommand is not ported to ai-dlp yet";
@@ -155,7 +155,11 @@ impl Cli {
         let home = root.join("home");
         let mut env: Vec<(String, String)> = world.env().to_vec();
         env.retain(|(k, _)| k != "HOME");
+        // The team service's state folder, which systemd names in STATE_DIRECTORY.
+        let team_state = root.join("team-state");
+        std::fs::create_dir_all(&team_state).expect("team-state");
         env.extend([
+            ("STATE_DIRECTORY".into(), team_state.display().to_string()),
             ("PATH".into(), bin.display().to_string()),
             ("HOME".into(), home.display().to_string()),
             ("TZ".into(), "UTC".into()),
@@ -188,6 +192,12 @@ impl Cli {
     /// The world folder (`<temp>/aidlp-e2e-...`), which the output may name.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The team service's results (`$STATE_DIRECTORY/state.json`). It does not exist until a
+    /// test writes it.
+    pub fn team_state(&self) -> PathBuf {
+        self.root.join("team-state/state.json")
     }
 
     /// The harvest list the tool is told to read (`~/.config/ai-dlp/harvest.conf` of the

@@ -487,6 +487,71 @@ fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
     );
 }
 
+// ---- team ----
+
+/// `ai-dlp team`: the settings in team.conf and the team service's last results.
+#[test]
+fn team_status_reports_the_settings() {
+    let kind = target_or_skip!();
+    let world = World::start(kind, WorldConfig::default());
+    let cli = cli_or_skip!(&world, "team");
+    let status = || {
+        let out = cli.run(&["team"]);
+        assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
+        out.stdout
+    };
+    assert_eq!(
+        status(),
+        "  SKIP  no team policy or reports configured (optional: ai-dlp team)\n"
+    );
+
+    std::fs::write(
+        world.paths().etc.join("team.conf"),
+        "policy-url = https://policy.example/ai-dlp.json\n\
+         policy-signer = ssh-ed25519 AAAA\n\
+         report-url = file:///srv/reports\n",
+    )
+    .unwrap();
+    // The signer shows as the start of its SHA-256.
+    let from = "from https://policy.example/ai-dlp.json";
+    let signer = "(signer 9de8a23119db6492)";
+    assert_eq!(
+        status(),
+        format!(
+            "  WARN  team policy serial - (not applied ) {from} {signer}, applied never, last checked never\n  \
+             PASS  anonymous reports to file:///srv/reports, last sent never\n"
+        )
+    );
+
+    std::fs::write(
+        cli.team_state(),
+        r#"{"policy_serial": 7, "policy_checked": 1790003600, "policy_sha256": "0123456789abcdef",
+            "policy_applied": 1790000000, "report_until": 1790000000123}"#,
+    )
+    .unwrap();
+    let applied = format!(
+        "  PASS  team policy serial 7 (0123456789ab) {from} {signer}, applied 2026-09-21 14:13, last checked 2026-09-21 15:13\n"
+    );
+    let sent = "anonymous reports to file:///srv/reports, last sent 2026-09-21 14:13";
+    assert_eq!(status(), format!("{applied}  PASS  {sent}\n"));
+
+    // After a failed attempt: the policy in force stays, with why the last one failed.
+    std::fs::write(
+        cli.team_state(),
+        r#"{"policy_serial": 7, "policy_checked": 1790003600, "policy_sha256": "0123456789abcdef",
+            "policy_applied": 1790000000, "report_until": 1790000000123,
+            "policy_error": "signature missing, wrong or by another key", "report_error": "no route"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        status(),
+        format!(
+            "  WARN  team policy {from}: last attempt failed: signature missing, wrong or by another key\n\
+             {applied}  WARN  {sent} (last attempt failed: no route)\n"
+        )
+    );
+}
+
 // ---- allow ----
 
 #[test]

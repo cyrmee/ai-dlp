@@ -49,6 +49,9 @@ pub struct UserPaths {
     /// `AI_DLP_GITLEAKS_CONFIG`, default `<config_dir>/gitleaks.toml`: the extra gitleaks
     /// rules.
     pub gitleaks_config: PathBuf,
+    /// `<config_dir>/team.conf`: the team policy and report settings (0.6.0 has no variable
+    /// for it).
+    pub team_conf: PathBuf,
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf` (the wrapper's
     /// `HARVEST_CONF`).
     pub harvest_conf: PathBuf,
@@ -88,6 +91,7 @@ impl UserPaths {
             options: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
             allow: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
+            team_conf: config_dir.join("team.conf"),
             config_dir,
             state_dir,
             log_dir,
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(p.options, Path::new("/etc/ai-dlp/options.conf"));
         assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
         assert_eq!(p.gitleaks_config, Path::new("/etc/ai-dlp/gitleaks.toml"));
+        assert_eq!(p.team_conf, Path::new("/etc/ai-dlp/team.conf"));
         assert_eq!(p.state_dir, Path::new("/var/lib/ai-dlp"));
         assert_eq!(p.events, Path::new("/var/log/ai-dlp/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/var/log/ai-dlp/requests"));
@@ -212,6 +217,7 @@ mod tests {
         assert_eq!(p.options, Path::new("/c/options.conf"));
         assert_eq!(p.allow, Path::new("/c/allow.txt"));
         assert_eq!(p.gitleaks_config, Path::new("/c/gitleaks.toml"));
+        assert_eq!(p.team_conf, Path::new("/c/team.conf"));
         assert_eq!(p.events, Path::new("/l/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/r"));
         assert_eq!(p.harvest_conf, Path::new("/x/ai-dlp/harvest.conf"));

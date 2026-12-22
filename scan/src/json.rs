@@ -485,6 +485,40 @@ pub fn parse(body: &[u8]) -> Result<Node, JsonError> {
     Ok(node)
 }
 
+/// Why [`parse`] refuses `body`, in words for a person: with where it stopped, as Python's
+/// `JSONDecodeError` counts it (lines and columns from 1, characters from 0), and never any
+/// of the text. None when it does not refuse it.
+pub fn explain_error(body: &[u8]) -> Option<String> {
+    let Ok(text) = decode_body(body) else {
+        return Some("not valid UTF-8, UTF-16 or UTF-32 text".to_string());
+    };
+    let mut p = Parser { s: &text, i: 0 };
+    p.ws();
+    match p.value(0) {
+        Err(JsonError::TooDeep) => {
+            return Some(format!("nested deeper than {MAX_DEPTH} levels"));
+        }
+        Err(JsonError::NotJson) => {}
+        Ok(_) => {
+            p.ws();
+            if p.i == text.len() {
+                return None;
+            }
+        }
+    }
+    let before = &text[..p.i.min(text.len())];
+    let line_start = before
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let column = py_chars(&before[line_start..]).count() + 1;
+    let at = py_chars(before).count();
+    Some(format!(
+        "not valid JSON: line {line} column {column} (char {at})"
+    ))
+}
+
 /// `_valid_json(body)`; too deep to parse is an error, as Python's RecursionError is.
 pub fn is_valid(body: &[u8]) -> Result<bool, JsonError> {
     match parse(body) {
@@ -717,9 +751,49 @@ pub fn text_indent(node: &Node, indent: usize) -> Vec<u8> {
     out
 }
 
+/// `json.dumps(obj, indent=n)`: as [`dumps`] (`ensure_ascii=True`), laid out as
+/// [`text_indent`]. For the files 0.6.0 writes this way (the team's state.json and
+/// policy.json).
+pub fn dumps_indent(node: &Node, indent: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    pretty(&mut out, node, true, indent, 0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dumps_indent_is_python_json_dumps() {
+        // json.dumps({"a": ["\u00e9", {}], "b": []}, indent=2), from CPython.
+        let node = parse("{\"a\": [\"\u{e9}\", {}], \"b\": []}".as_bytes()).unwrap();
+        assert_eq!(
+            String::from_utf8(dumps_indent(&node, 2)).unwrap(),
+            "{\n  \"a\": [\n    \"\\u00e9\",\n    {}\n  ],\n  \"b\": []\n}"
+        );
+    }
+
+    #[test]
+    fn errors_say_where() {
+        for (body, want) in [
+            (&b"{}"[..], None),
+            (b" [1, 2] ", None),
+            (b"[1 2]", Some("not valid JSON: line 1 column 4 (char 3)")),
+            (
+                b"[1,\n\n  x]",
+                Some("not valid JSON: line 3 column 3 (char 7)"),
+            ),
+            (b"\xff", Some("not valid UTF-8, UTF-16 or UTF-32 text")),
+        ] {
+            assert_eq!(explain_error(body).as_deref(), want, "{body:?}");
+            assert_eq!(parse(body).is_ok(), want.is_none());
+        }
+        assert_eq!(
+            explain_error(&depth(MAX_DEPTH + 1)).as_deref(),
+            Some("nested deeper than 500 levels")
+        );
+    }
 
     #[test]
     fn float_repr_pairs() {

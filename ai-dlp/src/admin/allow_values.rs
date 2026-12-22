@@ -90,7 +90,7 @@ pub fn run(args: &[OsString]) -> i32 {
     let existing = match std::str::from_utf8(&raw) {
         Ok(text) => py_splitlines_str(text),
         Err(e) => {
-            let why = crate::commands::config::utf8_error(&raw, &e);
+            let why = crate::pytoml::utf8_error(&raw, &e);
             eprintln!(
                 "ai-dlp: cannot read the allow list: {}: {why}",
                 crate::py::path(&paths.allow)
