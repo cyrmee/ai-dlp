@@ -497,9 +497,9 @@ mod install {
         let stub = std::fs::read_to_string("/etc/ai-dlp/ai_dlp.py").unwrap();
         assert!(stub.contains("\nVERSION = \"0.6.0\"\n"), "{stub}");
         assert_ne!(root("/usr/bin/python3 -I /etc/ai-dlp/ai_dlp.py").code, 0);
-        // The widget's call.
-        let fp = root("/usr/local/lib/ai-dlp/allow-values --fp 0123456789ab");
-        assert_eq!(fp.code, 0, "{}{}", fp.stdout, fp.stderr);
+        // The widget's call reaches the helper, which takes 64 digits only.
+        let fp = root("/usr/local/lib/ai-dlp/allow-values --fp 0123");
+        assert_eq!((fp.code, fp.stderr.as_str()), (2, "bad argument: --fp\n"));
     }
 
     fn assert_routed_and_redacting() {
@@ -515,7 +515,9 @@ mod install {
                /etc/ca-certificates /usr/bin/* -printf '%p %y %m %U:%G %s %T@ %l\\n' | sort
              nft list ruleset",
         );
-        (data(), files, pid())
+        let mut data = data();
+        data.0.retain(|path, _| !path.starts_with("/var/log/")); // the live test's own events
+        (data, files, pid())
     }
 
     fn events() -> String {
@@ -629,8 +631,18 @@ mod install {
                         /etc/ca-certificates/extracted/tls-ca-bundle.pem";
         let (before, log, known, trusted) = (data(), events(), learned(), root_ok(bundle));
 
+        let program =
+            "find etc/ai-dlp/*.py etc/ai-dlp/rules usr/local/lib/ai-dlp usr/local/bin/ai-dlp* \
+                         etc/systemd/system/ai-dlp-* -type f -exec stat -c '%a %U %n' {} + \
+                         -exec sha256sum {} + | sort";
+        let was_060 = root_ok(&format!("cd / && {program}"));
+
         assert_eq!(install_rust(&[]).code, 0);
         assert_rust_only();
+        let now = root_ok(&format!(
+            "cd /var/lib/ai-dlp-rollback/0.6.0/files && {program}"
+        ));
+        assert_eq!(now, was_060, "0.6.0's saved program");
         let (mut after, mut was) = (data(), before);
         // The proxy goes on writing these two, and stores the live test's own requests.
         for data in [&mut after, &mut was] {
@@ -673,7 +685,6 @@ mod install {
             "cd /var/lib/ai-dlp-rollback && stat -c '%a %U' . && cd 0.6.0 \
                && sha256sum --quiet -c SHA256SUMS \
                && cmp files/etc/ai-dlp/ai_dlp.py /src060/core/ai_dlp.py \
-               && cmp files/usr/local/lib/ai-dlp/firewall-up /src060/linux/firewall-up \
                && grep -l mitmdump files/etc/systemd/system/ai-dlp-proxy.service \
                && ls files/usr && grep -x ai-dlp-firewall.service enabled \
                && ls ../build && ls -d ../*.new ../*.old 2>/dev/null; true",
@@ -695,18 +706,27 @@ mod install {
         // so what it lets through arrives there.
         broken(
             "proxy --confdir=/var/lib/ai-dlp",
-            "exec /e2e/ai-dlp-harness \"$@\" --trust-upstream-ca=/etc/aidlp-e2e/upstream-ca.pem",
+            "exec /e2e/ai-dlp-harness \"$@\" --trust-upstream-ca=/etc/aidlp-e2e/upstream-ca.pem \
+               --listen=127.0.0.1:18443 --listen=0.0.0.0:18444",
         );
         let stop = AtomicBool::new(false);
         let sent = std::sync::Mutex::new(Vec::new());
+        // At most 30 at once: each is a process, and the container has a limit.
+        let open = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|threads| {
             threads.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
+                    if open.load(Ordering::Relaxed) >= 30 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    open.fetch_add(1, Ordering::Relaxed);
                     let (key, at) = (new_key(), Instant::now());
                     threads.spawn({
-                        let sent = &sent;
+                        let (sent, open) = (&sent, &open);
                         move || {
                             let got = send(INSTALLER, &format!("live {key}"), false);
+                            open.fetch_sub(1, Ordering::Relaxed);
                             sent.lock().unwrap().push((at, key, got.err()));
                         }
                     });
@@ -834,6 +854,10 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
         let after = installed();
         println!("{:?}", check::difference(&before.1, &after.1));
+        for (path, was) in &before.0 .0 {
+            let now = after.0 .0.get(path);
+            assert_eq!(now, Some(was), "{path}");
+        }
         assert!((out.stdout + &out.stderr).contains(says), "no {says:?}");
         assert_eq!(after, before);
     }
