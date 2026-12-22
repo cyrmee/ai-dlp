@@ -199,10 +199,10 @@ jobs:
 
   # The Rust proxy (proxy/, ai-dlp/): their own tests and clippy, then the outside-in suite
   # (tests/e2e) on the rust target, then the packaged-style build check. The setup is the
-  # `e2e` job's: the harness still runs mitmdump for its no-scan twins and core/make_ca.py
-  # for the world's CA (uv's CPython and mitmproxy at the packaging pins), with gitleaks,
-  # tesseract and ImageMagick. This job also stands in for a packaging check until the
-  # Linux packages ship the Rust binary: the package build is a later phase.
+  # `e2e` job's: the harness still runs mitmdump for its no-scan twins (uv's CPython and
+  # mitmproxy at the packaging pins), with gitleaks, tesseract and ImageMagick. This
+  # job also stands in for a packaging check until the Linux packages ship the Rust binary:
+  # the package build is a later phase.
   e2e-rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

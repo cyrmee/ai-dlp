@@ -123,7 +123,7 @@ impl World {
     pub fn start(kind: TargetKind, cfg: WorldConfig) -> World {
         assert!(
             !cfg.domains.is_empty() || !cfg.relay.is_empty(),
-            "WorldConfig lists no domains and no relay domains: make_ca.py cannot make a CA for nothing"
+            "WorldConfig lists no domains and no relay domains: there is no CA for nothing"
         );
         assert!(
             cfg.gitleaks.is_file(),
@@ -187,23 +187,33 @@ impl World {
         fs::write(&upstream_ca_file, upstream_ca.pem()).expect("upstream CA file");
 
         let env = proxy_env(&root, &paths, &cfg);
-        let mut make_ca = Command::new(python());
-        without_inherited_ai_dlp_env(&mut make_ca);
-        let make_ca = make_ca
+        // The target's own CA maker: ai-dlp make-ca on rust, core/make_ca.py on python.
+        let mut make_ca = if kind == TargetKind::Rust {
+            let mut cmd = Command::new(rust_bin());
+            // A test harness build runs its commands only under a test root; make-ca reads
+            // and writes only the paths it is given.
+            cmd.arg("make-ca").env("AIDLP_TEST_ROOT", &root);
+            cmd
+        } else {
+            let mut cmd = Command::new(python());
             // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
-            .args(["-I", "-B"])
-            .arg(checkout().join("core/make_ca.py"))
+            cmd.args(["-I", "-B"])
+                .arg(checkout().join("core/make_ca.py"));
+            cmd
+        };
+        without_inherited_ai_dlp_env(&mut make_ca);
+        let made = make_ca
             .arg(paths.etc.join("domains.txt"))
             .arg(&paths.state)
             .arg(&paths.ca_pem)
             .envs(env.iter().cloned())
             .output()
-            .unwrap_or_else(|e| panic!("run {} core/make_ca.py: {e}", python().display()));
+            .unwrap_or_else(|e| panic!("run {make_ca:?}: {e}"));
         assert!(
-            make_ca.status.success(),
-            "core/make_ca.py failed: {}{}",
-            String::from_utf8_lossy(&make_ca.stdout),
-            String::from_utf8_lossy(&make_ca.stderr)
+            made.status.success(),
+            "{make_ca:?} failed: {}{}",
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
         );
         let ca_pem = fs::read_to_string(&paths.ca_pem).expect("the ai-dlp CA");
 

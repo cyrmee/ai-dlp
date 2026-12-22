@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod domains;
 pub mod harvest;
 pub mod log;
+pub mod make_ca;
 pub mod options;
 pub mod proxy;
 pub mod selftest;
