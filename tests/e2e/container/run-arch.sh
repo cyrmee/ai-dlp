@@ -52,7 +52,9 @@ fi
 # build output (deleted files are left out).
 (cd "$ROOT" && git ls-files -co --exclude-standard -z \
   | while IFS= read -r -d '' f; do if [[ -e $f || -L $f ]]; then printf '%s\0' "$f"; fi; done \
-  | tar -cf "$OUT/bin/checkout.tar" --null -T -)
+  | tar -cf "$OUT/bin/.checkout.$$.tar" --null -T -)
+# Renamed into place: other runs of this script may be reading it.
+mv -f "$OUT/bin/.checkout.$$.tar" "$OUT/bin/checkout.tar"
 name="aidlp-e2e-arch-$$"
 trap 'podman rm -f -t 0 "$name" >/dev/null 2>&1 || true' EXIT
 

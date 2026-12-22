@@ -14,6 +14,8 @@ UNITS=/etc/systemd/system
 ETC=/etc/ai-dlp
 STATE=/var/lib/ai-dlp
 LOGS=/var/log/ai-dlp
+INSTALL_LOG=/var/log/ai-dlp-install.log
+RECOVER=ai-dlp-recover.service   # undoes a switch of versions that was cut short
 CORE=$(readlink -f "$(dirname "$(readlink -f "$0")")/../core")
 CA_LABEL="ai-dlp local inspection CA (listed AI domains only)"
 # The CA bundles programs read: Arch, Fedora, Debian.
@@ -46,6 +48,9 @@ routing_off() {
 
 stop_services() {
   local unit
+  # It may be waiting for the lock this script holds, to put a version back.
+  timeout -k 5 60 systemctl disable --now "$RECOVER" >/dev/null 2>&1
+  timeout -k 5 60 systemctl stop "$RECOVER" 2>/dev/null
   # One at a time: systemctl does nothing for any of them when one does not exist.
   for unit in ai-dlp-{harvest,team}.timer ai-dlp-{harvest,team,proxy}.service; do
     timeout -k 5 60 systemctl disable --now "$unit" >/dev/null 2>&1
@@ -152,7 +157,8 @@ remove_files() {
     sed -i --follow-symlinks '\|^NODE_EXTRA_CA_CERTS=/etc/ai-dlp/ca.pem$|d' /etc/environment
   fi
   # The units, their drop-ins, what enabled them, and half-written ones (".<name>.new").
-  rm -rf "$UNITS"/{,.}ai-dlp-{proxy,firewall,harvest,team}.* "$UNITS"/*.wants/ai-dlp-{proxy,firewall,harvest,team}.*
+  rm -rf "$UNITS"/{,.}ai-dlp-{proxy,firewall,harvest,team,recover}.* \
+    "$UNITS"/*.wants/ai-dlp-{proxy,firewall,harvest,team,recover}.*
   systemctl daemon-reload
   systemctl reset-failed 'ai-dlp-*' 2>/dev/null
   # The units are gone, on disk too, before the programs they name.
@@ -166,7 +172,7 @@ remove_files() {
   rm -rf /var/lib/ai-dlp-team /var/lib/ai-dlp-rollback /usr/local/lib/ai-dlp /run/ai-dlp-install.??????
   rm -f /usr/bin/.ai-dlp.new /usr/local/bin/{ai-dlp,.ai-dlp.new,ai-dlp-secrets} \
     /etc/sysusers.d/{ai-dlp.conf,.ai-dlp.conf.new} /usr/lib/ai-dlp/aidlp_scan.abi3.so \
-    /run/ai-dlp-containers-refused
+    /run/ai-dlp-containers-refused "$INSTALL_LOG"
   rmdir /usr/lib/ai-dlp 2>/dev/null
 
   for browser in /etc/opt/chrome /etc/chromium /etc/brave; do
@@ -206,7 +212,7 @@ remove_data() {
   # anything, and what was marked as not secret would be redacted again.
   if [[ -d $STATE ]]; then
     keep=()
-    if grep -qsE '^[0-9a-f]{64}' "$ETC/allow.txt"; then keep=(! -name marker.key); fi
+    if grep -qsE '^[[:space:]]*[0-9a-fA-F]{64}' "$ETC/allow.txt"; then keep=(! -name marker.key); fi
     find "$STATE" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +
     rmdir "$STATE" 2>/dev/null
   fi
@@ -219,7 +225,7 @@ check_removed() {
     yours=("$ETC"/{ca.pem,ai_dlp.py,harvested.txt,owner} "$STATE"/{mitmproxy-ca.pem,learned.json})
   fi
   for path in "$RUST" /usr/bin/.ai-dlp.new /usr/local/bin/ai-dlp{,-secrets} /usr/local/lib/ai-dlp /usr/lib/ai-dlp \
-    /var/lib/ai-dlp-{team,rollback} /etc/sysusers.d/ai-dlp.conf "${yours[@]}" \
+    /var/lib/ai-dlp-{team,rollback} /etc/sysusers.d/ai-dlp.conf "$INSTALL_LOG" "$UNITS/$RECOVER" "${yours[@]}" \
     "$UNITS"/ai-dlp-{proxy,firewall,harvest,team}.{service,timer} "$UNITS"/ai-dlp-proxy.service.d; do
     if [[ $path == "$RUST" ]] && pacman -Qqo "$RUST" >/dev/null 2>&1; then continue; fi
     if [[ -e $path || -L $path ]]; then left+=("sudo rm -rf '$path'"); fi

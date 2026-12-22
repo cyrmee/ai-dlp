@@ -3189,9 +3189,9 @@ mod lifecycle {
     const BOOT_LOG: &str = "/home/alice/traffic.log";
 
     /// alice's requests from the first moment of a boot at which there can be a network until
-    /// the last one of a shutdown: a service ordered as those that bring the network up, and
-    /// slow to stop. The fake service is there before the first and after the last, so that
-    /// a request nothing routes arrives.
+    /// the last one of a shutdown: a service ordered as those that bring the network up. The
+    /// fake service is there before the first and after the last, so that a request nothing
+    /// routes arrives.
     fn traffic_from_boot() {
         root_ok(&format!(
             "mkdir -p /etc/systemd/system/e2e-upstream.service.d
@@ -3211,7 +3211,6 @@ Wants=e2e-upstream.service
 [Service]
 User={INSTALLER}
 ExecStart=/e2e/e2e-helper traffic {BOOT_LOG}
-ExecStop=/usr/bin/sleep 5
 [Install]
 WantedBy=sysinit.target
 UNIT
@@ -3294,6 +3293,46 @@ UNIT
     fn routing_off_hard_reboot() {
         container_or_skip!();
         reboot(false, true);
+    }
+
+    /// A service of alice's that knows nothing of the network's order and is slow to stop: the
+    /// rules stay until the end of the shutdown, so nothing of it goes out unscanned.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn slow_program_at_shutdown_reboot() {
+        container_or_skip!();
+        const LOG: &str = "/home/alice/slow.log";
+        const STOPPING: &str = "/home/alice/stopping";
+        if phase() == 1 {
+            routed();
+            traffic_from_boot(); // for the fake service's order
+            root_ok(&format!(
+                "systemctl disable -q --now e2e-traffic
+                 cat > /etc/systemd/system/e2e-slow.service <<'UNIT'
+[Unit]
+After=e2e-upstream.service
+[Service]
+User={INSTALLER}
+ExecStart=/e2e/e2e-helper traffic {LOG}
+ExecStop=/bin/sh -c 'date +%%s%%3N > {STOPPING}; sleep 6'
+UNIT
+                 systemctl daemon-reload; systemctl start e2e-slow"
+            ));
+            wait_for("the first requests", SOON, || {
+                (outcomes(LOG).len() > 10).then_some(())
+            });
+            root_ok("sync");
+            return;
+        }
+        let stopping = std::fs::read_to_string(STOPPING).expect("the shutdown began");
+        let stopping: u64 = stopping.trim().parse().unwrap();
+        let all = outcomes(LOG);
+        let late = all.iter().filter(|(at, _)| *at > stopping + 1000).count();
+        note!("{late} requests more than 1 s into the shutdown");
+        assert!(late > 5, "no traffic during the shutdown");
+        assert_safe(&all);
+        wait_ready(READY_TIMEOUT);
+        assert!(echo_redacts(INSTALLER));
     }
 
     // ---- crashes and restarts ----
