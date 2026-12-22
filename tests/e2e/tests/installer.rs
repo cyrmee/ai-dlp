@@ -39,12 +39,18 @@ fn phase() -> u32 {
 }
 
 /// Runs this checkout's installer as alice would with sudo, with the packaged build.
-#[allow(dead_code)] // phase 5 Task 4's tests are the first to use it
 fn install_rust(args: &[&str]) -> CmdOut {
-    root(&format!(
-        "cd /home/{INSTALLER}/ai-dlp && SUDO_USER={INSTALLER} ./linux/install.sh --binary /e2e/ai-dlp {}",
+    install_binary("/e2e/ai-dlp", args)
+}
+
+/// The same with another program, such as one that is broken.
+fn install_binary(binary: &str, args: &[&str]) -> CmdOut {
+    let out = root(&format!(
+        "cd /home/{INSTALLER}/ai-dlp && SUDO_USER={INSTALLER} ./linux/install.sh --binary {binary} {}",
         args.join(" ")
-    ))
+    ));
+    println!("{}{}", out.stdout, out.stderr); // shown when the test fails
+    out
 }
 
 /// One file or folder of [`Data`].
@@ -97,21 +103,35 @@ fn data() -> Data {
 /// connection that reached the service directly fails before anything is sent. True when the
 /// body came back with a marker in the key's place.
 fn echo_redacts(user: &str) -> bool {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let key = Gen::new(nanos.as_nanos() as u64).aws_key();
-    let body = serde_json::json!({"messages": [{"role": "user", "content": format!("key {key}")}]});
-    let req = Req::post_json(LISTED, "/v1/messages", body.to_string().into_bytes())
-        .with_header("x-ai-dlp-echo", "1");
-    let roots = [std::fs::read_to_string(CA_PEM).expect("the ai-dlp CA")];
-    match spawn_send_as(&helper(), user, &roots, LISTED, &req).wait() {
-        Ok(resp) => {
-            let text = String::from_utf8_lossy(&resp.body);
-            resp.status == 200 && text.contains("key [REDACTED:") && !text.contains(&key)
-        }
+    let key = new_key();
+    match send(user, &format!("key {key}"), true) {
+        Ok(text) => text.contains("key [REDACTED:") && !text.contains(&key),
         Err(e) => {
             eprintln!("echo as {user}: {e}");
             false
         }
+    }
+}
+
+/// A key nothing has seen before.
+fn new_key() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    Gen::new(nanos.as_nanos() as u64).aws_key()
+}
+
+/// Sends `text` as `user` in a request to a listed name, trusting the ai-dlp CA only. With
+/// `echo` the proxy answers with the body it would send; without, the service answers.
+fn send(user: &str, text: &str, echo: bool) -> Result<String, String> {
+    let body = serde_json::json!({"messages": [{"role": "user", "content": text}]});
+    let mut req = Req::post_json(LISTED, "/v1/messages", body.to_string().into_bytes());
+    if echo {
+        req = req.with_header("x-ai-dlp-echo", "1");
+    }
+    let roots = [std::fs::read_to_string(CA_PEM).expect("the ai-dlp CA")];
+    let resp = spawn_send_as(&helper(), user, &roots, LISTED, &req).wait()?;
+    match resp.status {
+        200 => Ok(String::from_utf8_lossy(&resp.body).into_owned()),
+        other => Err(format!("status {other}")),
     }
 }
 
@@ -346,5 +366,548 @@ chmod 755 /home/alice/.cargo/bin/cargo"#;
         assert!(files.is_some_and(|l| l.contains(" 65536 ")), "{files:?}");
         root_ok("systemctl stop ai-dlp-proxy");
         assert_eq!(unit_property(PROXY_UNIT, "Result"), "success");
+    }
+}
+
+/// `install.sh`: a fresh install and the switch from 0.6.0 (phase 5 Task 4).
+mod install {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const RUST: &str = "path=/usr/bin/ai-dlp ";
+    const PYTHON: &str = "path=/usr/bin/mitmdump ";
+
+    /// A real 0.6.0 with routing on, whose mitmproxy trusts the fake service.
+    fn upgradable() {
+        install_060();
+        root_ok(
+            "printf 'ssl_verify_upstream_trusted_ca: /etc/aidlp-e2e/upstream-ca.pem\\n' \
+               | install -m 644 -o ai-dlp -g ai-dlp /dev/stdin /var/lib/ai-dlp/config.yaml
+             systemctl stop ai-dlp-harvest.timer",
+        );
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        root_ok("systemctl restart ai-dlp-proxy");
+        wait_ready(READY_TIMEOUT);
+        assert!(echo_redacts(INSTALLER));
+    }
+
+    fn runs(program: &str) -> bool {
+        unit_active(PROXY_UNIT) && unit_property(PROXY_UNIT, "ExecStart").contains(program)
+    }
+
+    fn pid() -> String {
+        unit_property(PROXY_UNIT, "MainPID")
+    }
+
+    fn rules_loaded() -> bool {
+        root("nft list table inet ai_dlp").code == 0
+    }
+
+    /// The program is the new one, running as `ai-dlp`, and nothing of 0.6.0's is left but
+    /// what the widget reads.
+    fn assert_rust_only() {
+        assert!(runs(RUST));
+        assert_eq!(
+            root_ok(&format!(
+                "readlink /proc/{0}/exe; stat -c %U /proc/{0}",
+                pid()
+            )),
+            "/usr/bin/ai-dlp\nai-dlp\n"
+        );
+        assert_eq!(
+            root_ok(
+                "cmp /usr/bin/ai-dlp /e2e/ai-dlp; stat -c '%a %U:%G' /usr/bin/ai-dlp
+                 readlink /usr/local/bin/ai-dlp; ls /usr/local/lib/ai-dlp
+                 ls /usr/local/bin/ai-dlp-secrets /usr/lib/ai-dlp /etc/ai-dlp/rules \
+                   /etc/systemd/system/ai-dlp-team.* 2>/dev/null
+                 find /etc/ai-dlp -name '*.py' -o -name '__pycache__' -o -name '.*' -mindepth 1
+                 ls -A /usr/bin | grep '^\\.'; ls -d /run/ai-dlp-install.* 2>/dev/null; true"
+            ),
+            "755 root:root\n/usr/bin/ai-dlp\nallow-values\n/etc/ai-dlp/ai_dlp.py\n"
+        );
+        let stub = std::fs::read_to_string("/etc/ai-dlp/ai_dlp.py").unwrap();
+        assert!(stub.contains("\nVERSION = \"0.6.0\"\n"), "{stub}");
+        assert_ne!(root("/usr/bin/python3 -I /etc/ai-dlp/ai_dlp.py").code, 0);
+        // The widget's call.
+        let fp = root("/usr/local/lib/ai-dlp/allow-values --fp 0123456789ab");
+        assert_eq!(fp.code, 0, "{}{}", fp.stdout, fp.stderr);
+    }
+
+    fn assert_routed_and_redacting() {
+        assert!(unit_active(FIREWALL_UNIT) && rules_loaded());
+        assert!(echo_redacts(INSTALLER), "alice's key was not redacted");
+        assert!(echo_redacts("bob"), "bob's key was not redacted");
+    }
+
+    /// Everything the installer may change, and the proxy's pid: equal when it changed nothing.
+    fn installed() -> (Data, String, String) {
+        let files = root_ok(
+            "find /etc/ai-dlp /etc/systemd/system /usr/local /usr/lib/ai-dlp /etc/environment \
+               /etc/ca-certificates /usr/bin -printf '%p %y %m %U:%G %s %T@ %l\\n' | sort
+             nft list ruleset; ls -A /var/lib/ai-dlp-rollback 2>/dev/null; true",
+        );
+        (data(), files, pid())
+    }
+
+    fn events() -> String {
+        std::fs::read_to_string("/var/log/ai-dlp/events.jsonl").unwrap()
+    }
+
+    fn learned() -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string("/var/lib/ai-dlp/learned.json").unwrap())
+            .unwrap()
+    }
+
+    /// Two passwords with no rule of their own once they stand alone.
+    fn password(seed: u64) -> String {
+        let line = Gen::new(seed).password_line();
+        line.split_once(" = ").unwrap().1.to_string()
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn fresh_install() {
+        container_or_skip!();
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        wait_ready(READY_TIMEOUT);
+        assert_rust_only();
+        assert!(
+            !unit_active(FIREWALL_UNIT) && !rules_loaded(),
+            "routing is on"
+        );
+        assert!(out.stdout.contains("ai-dlp on\n"), "no next step");
+        assert_eq!(
+            unit_property("ai-dlp-harvest.timer", "ActiveState"),
+            "active"
+        );
+        assert_eq!(unit_property(PROXY_UNIT, "UnitFileState"), "enabled");
+
+        let on = ai_dlp(Some("root"), &["on"], "");
+        assert_eq!(on.code, 0, "{}{}", on.stdout, on.stderr);
+        assert_routed_and_redacting();
+        let kept = data();
+        for (path, mode, owner) in [
+            ("/etc/ai-dlp/domains.txt", "644", "root:root"),
+            ("/etc/ai-dlp/allow.txt", "644", "root:root"),
+            ("/etc/ai-dlp/options.conf", "644", "root:root"),
+            ("/etc/ai-dlp/ca.pem", "644", "root:root"),
+            ("/etc/ai-dlp/owner", "644", "root:root"),
+            ("/etc/ai-dlp/secrets.txt", "640", "root:ai-dlp"),
+            ("/etc/ai-dlp/harvested.txt", "640", "root:ai-dlp"),
+            ("/var/lib/ai-dlp", "700", "ai-dlp:ai-dlp"),
+            ("/var/lib/ai-dlp/mitmproxy-ca.pem", "600", "ai-dlp:ai-dlp"),
+            (
+                "/var/lib/ai-dlp/mitmproxy-ca-cert.pem",
+                "644",
+                "ai-dlp:ai-dlp",
+            ),
+            ("/var/log/ai-dlp", "755", "ai-dlp:ai-dlp"),
+            ("/var/log/ai-dlp/requests", "750", "ai-dlp:ai-dlp"),
+        ] {
+            let k = kept.0.get(path).unwrap_or_else(|| panic!("no {path}"));
+            assert_eq!((k.mode.as_str(), k.owner.as_str()), (mode, owner), "{path}");
+        }
+        let acl = &kept.0["/var/log/ai-dlp/requests"].acl;
+        assert!(
+            acl.contains("user:alice:r-x") && acl.contains("default:user:alice:r--"),
+            "{acl}"
+        );
+        assert!(
+            root_ok("cat /etc/environment").contains("NODE_EXTRA_CA_CERTS=/etc/ai-dlp/ca.pem\n")
+        );
+        assert_eq!(
+            root_ok("stat -c %U /home/alice/.config/ai-dlp/harvest.conf"),
+            "alice\n"
+        );
+        assert_eq!(root("ls /var/lib/ai-dlp/.learned-0.4.2").code, 0);
+        let doctor = ai_dlp(Some(INSTALLER), &["doctor"], "");
+        assert!(!doctor.stdout.contains("FAIL"), "{}", doctor.stdout);
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_keeps_everything() {
+        container_or_skip!();
+        upgradable();
+        let (listed, allowed, learnt) = (password(1), new_key(), password(2));
+        let add = ai_dlp(None, &["add-secrets"], &format!("{listed}\n"));
+        assert_eq!(add.code, 0, "{}{}", add.stdout, add.stderr);
+        let allow = ai_dlp(None, &["allow"], &format!("{allowed}\n"));
+        assert_eq!(allow.code, 0, "{}{}", allow.stdout, allow.stderr);
+        for args in [["pii", "email", "off"], ["containers", "on", ""]] {
+            let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+            let out = ai_dlp(None, &args, "");
+            assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+        }
+        let mail = Gen::new(3).email();
+        let same = format!(
+            "list [REDACTED:password-assignment:f1b1] allow {allowed} mail {mail} key {}",
+            new_key()
+        );
+        let named = format!("run PGPASSWORD='{learnt}' psql");
+        send(INSTALLER, &named, false).expect("alice's request");
+        let answer = root_ok("sleep 1; true") + &send(INSTALLER, &same, true).unwrap();
+        assert!(
+            !answer.contains(&listed),
+            "0.6.0 let the listed value through"
+        );
+        assert!(
+            answer.contains(&allowed) && answer.contains(&mail),
+            "{answer}"
+        );
+        let bundle = "sha256sum /etc/ssl/certs/ca-certificates.crt \
+                        /etc/ca-certificates/extracted/tls-ca-bundle.pem";
+        let (before, log, known, trusted) = (data(), events(), learned(), root_ok(bundle));
+
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_rust_only();
+        let (mut after, mut was) = (data(), before);
+        // The proxy goes on writing these two, and stores the live test's own requests.
+        for data in [&mut after, &mut was] {
+            for file in [
+                "/var/log/ai-dlp/events.jsonl",
+                "/var/lib/ai-dlp/learned.json",
+            ] {
+                data.0.get_mut(file).expect(file).sha256.clear();
+            }
+        }
+        after
+            .0
+            .retain(|path, _| was.0.contains_key(path) || !path.contains("/requests/"));
+        assert_eq!(after, was);
+        assert!(events().starts_with(&log), "events were lost");
+        for (uid, values) in known.as_object().unwrap() {
+            for value in values.as_array().unwrap() {
+                let now = learned()[uid].as_array().cloned().unwrap_or_default();
+                assert!(now.contains(value), "a learned value of {uid} was lost");
+            }
+        }
+        assert_eq!(root_ok(bundle), trusted, "the trusted CAs changed");
+        assert_routed_and_redacting();
+        assert!(root_ok("nft list table inet ai_dlp").contains("prerouting_nat"));
+        assert_eq!(
+            send(INSTALLER, &same, true).unwrap(),
+            answer,
+            "another marker"
+        );
+        let bare = format!("the value is {learnt} ok");
+        assert!(!send(INSTALLER, &bare, true).unwrap().contains(&learnt));
+        assert!(send("bob", &bare, true).unwrap().contains(&learnt));
+        assert_eq!(
+            unit_property("ai-dlp-harvest.timer", "ActiveState"),
+            "active"
+        );
+
+        // What 0.6.0 was, for the way back.
+        let saved = root_ok(
+            "cd /var/lib/ai-dlp-rollback && stat -c '%a %U' . && cd 0.6.0 \
+               && sha256sum --quiet -c SHA256SUMS \
+               && cmp files/etc/ai-dlp/ai_dlp.py /src060/core/ai_dlp.py \
+               && cmp files/usr/local/lib/ai-dlp/firewall-up /src060/linux/firewall-up \
+               && grep -l mitmdump files/etc/systemd/system/ai-dlp-proxy.service \
+               && ls files/usr && grep -x ai-dlp-firewall.service enabled \
+               && ls ../build && ls -d ../*.new ../*.old 2>/dev/null; true",
+        );
+        assert_eq!(
+            saved,
+            "700 root\nfiles/etc/systemd/system/ai-dlp-proxy.service\nlib\nlocal\n\
+             ai-dlp-firewall.service\n../build\n"
+        );
+    }
+
+    /// alice sends a new key every 50 ms all through the upgrade.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_never_sends_unscanned() {
+        container_or_skip!();
+        upgradable();
+        let stop = AtomicBool::new(false);
+        let sent = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let (key, at) = (new_key(), Instant::now());
+                    threads.spawn({
+                        let sent = &sent;
+                        move || {
+                            let got = send(INSTALLER, &format!("live {key}"), false);
+                            sent.lock().unwrap().push((at, key, got.err()));
+                        }
+                    });
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            let out = install_rust(&[]);
+            std::thread::sleep(Duration::from_secs(1));
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(out.code, 0);
+        });
+        let mut sent = sent.into_inner().unwrap();
+        sent.sort_by_key(|(at, ..)| *at);
+        let log = upstream_log();
+        for (_, key, _) in &sent {
+            assert!(!log.contains(key.as_str()), "a key went out unredacted");
+        }
+        let live = log.lines().filter(|l| l.contains("live ")).count();
+        assert!(log
+            .lines()
+            .all(|l| !l.contains("live ") || l.contains("live [REDACTED:")));
+        let (mut longest, mut since) = (Duration::ZERO, None);
+        for (at, _, failed) in &sent {
+            match failed {
+                Some(_) => longest = longest.max(*at - *since.get_or_insert(*at)),
+                None => since = None,
+            }
+        }
+        let failed = sent.iter().filter(|(.., failed)| failed.is_some()).count();
+        println!(
+            "{} sent, {failed} failed, {live} arrived redacted; longest gap {longest:?}",
+            sent.len()
+        );
+        assert!(
+            live > 50 && longest < Duration::from_secs(10),
+            "{longest:?}"
+        );
+        assert!(sent.last().unwrap().2.is_none(), "the last request failed");
+        assert_routed_and_redacting();
+    }
+
+    /// A domain added after the CA was made: a new CA would be needed, which the installer
+    /// must not make by itself.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_stops_when_the_ca_would_change() {
+        container_or_skip!();
+        upgradable();
+        root_ok("echo added.example.com >> /etc/ai-dlp/domains.txt");
+        let before = installed();
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 1);
+        assert!(
+            out.stdout.contains("0.6.0's installer"),
+            "no way out is named"
+        );
+        assert!(out.stderr.contains("Nothing was changed"), "{}", out.stderr);
+        assert_eq!(installed(), before);
+        assert!(runs(PYTHON) && echo_redacts(INSTALLER));
+    }
+
+    /// A CA that ends within 30 days is replaced, as 0.6.0's installer would not do: the
+    /// user is told before and after, and a second run keeps the new one.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_renews_a_ca_near_its_end() {
+        container_or_skip!();
+        upgradable();
+        root_ok(
+            "sed 's/days=3650/days=10/' /src060/core/make_ca.py > /tmp/make_ca.py
+             rm /var/lib/ai-dlp/mitmproxy-ca*; chmod 644 /tmp/make_ca.py
+             runuser -u ai-dlp -- python3 -I /tmp/make_ca.py /etc/ai-dlp/domains.txt /var/lib/ai-dlp -
+             trust anchor --remove /etc/ai-dlp/ca.pem; /usr/local/lib/ai-dlp/renew-ca
+             systemctl restart ai-dlp-proxy",
+        );
+        wait_ready(READY_TIMEOUT);
+        let old = std::fs::read_to_string(CA_PEM).unwrap();
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        assert!(
+            out.stdout.contains("ends within 30 days"),
+            "not told before"
+        );
+        assert!(
+            out.stdout.contains("Restart your browser"),
+            "not told after"
+        );
+        let new = std::fs::read_to_string(CA_PEM).unwrap();
+        assert_ne!(new, old);
+        let anchors = root_ok("trust list --filter=ca-anchors | grep -c 'label: ai-dlp local'");
+        assert_eq!(anchors, "1\n");
+        assert_routed_and_redacting();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(std::fs::read_to_string(CA_PEM).unwrap(), new);
+    }
+
+    /// The build is alice's, also when root runs the installer; root only reads the result.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn builds_as_alice_not_root() {
+        container_or_skip!();
+        root_ok(
+            r#"install -d -o alice /home/alice/.cargo /home/alice/.cargo/bin
+cat > /home/alice/.cargo/bin/cargo <<'CARGO'
+#!/bin/bash
+echo "$1 $(id -un) $PWD" >> /tmp/cargo-ran
+while (( $# )); do [[ $1 == --target-dir ]] && target=$2; shift; done
+[[ -z $target ]] || install -D /e2e/ai-dlp "$target/release/ai-dlp"
+CARGO
+chmod 755 /home/alice/.cargo/bin/cargo"#,
+        );
+        let out = root("cd /home/alice/ai-dlp && SUDO_USER=alice ./linux/install.sh");
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(
+            root_ok("cat /tmp/cargo-ran"),
+            "fetch alice /home/alice/ai-dlp/ai-dlp\nbuild alice /home/alice/ai-dlp/ai-dlp\n"
+        );
+        assert_rust_only();
+    }
+
+    fn refused(says: &str, script: &str) {
+        let before = installed();
+        let out = root(script);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!((out.stdout + &out.stderr).contains(says), "no {says:?}");
+        assert_eq!(installed(), before);
+    }
+
+    const INSTALL: &str =
+        "cd /home/alice/ai-dlp && SUDO_USER=alice ./linux/install.sh --binary /e2e/ai-dlp";
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn refusals_change_nothing() {
+        container_or_skip!();
+        upgradable();
+        root_ok("touch /etc/ai-dlp/team.conf");
+        refused("a team policy is set up", INSTALL);
+        root_ok("rm /etc/ai-dlp/team.conf; sed -i 's/^VERSION = .*/VERSION = \"0.5.1\"/' /etc/ai-dlp/ai_dlp.py");
+        refused("only 0.6.x can be upgraded", INSTALL);
+        root_ok("sed -i 's/^VERSION = .*/VERSION = \"0.6.0\"/' /etc/ai-dlp/ai_dlp.py");
+        for variable in ["AI_DLP_PACKAGED=1", "AI_DLP_NO_PACMAN=1"] {
+            refused(
+                "installs from a checkout only",
+                &format!("export {variable}; {INSTALL}"),
+            );
+        }
+        refused(
+            "must not be installed",
+            &INSTALL.replace("/e2e/ai-dlp", "/e2e/ai-dlp-harness"),
+        );
+        refused(
+            "from your own account",
+            &INSTALL.replace("SUDO_USER=alice", "SUDO_USER=root"),
+        );
+        refused(
+            "Another install is running",
+            &format!("exec 8>/run/ai-dlp-install.lock; flock 8; {INSTALL}"),
+        );
+        // A program that cannot run the proxy is found before anything is switched.
+        broken("proxy", "exit 1");
+        refused(
+            "Nothing was changed",
+            &INSTALL.replace("/e2e/ai-dlp", "/tmp/broken"),
+        );
+        // 0.6.0's own live test fails: the switch could not be checked.
+        root_ok(
+            "sed -i '/api.anthropic.com/d' /etc/hosts 2>/dev/null \
+                 || { sed '/api.anthropic.com/d' /etc/hosts > /tmp/h; cat /tmp/h > /etc/hosts; }",
+        );
+        refused("api.anthropic.com", INSTALL);
+    }
+
+    /// /tmp/broken: the real program, but `sh` runs for `command`.
+    fn broken(command: &str, sh: &str) {
+        root_ok(&format!(
+            "cat > /tmp/broken <<'PROGRAM'\n#!/bin/bash\nif [[ $* == '{command}'* && $* != *--help ]]; then {sh}; fi\n\
+             exec /e2e/ai-dlp \"$@\"\nPROGRAM\nchmod 755 /tmp/broken"
+        ));
+    }
+
+    /// alice reaches the service itself: her HTTPS is not blocked, and not inspected.
+    fn alice_goes_direct() -> bool {
+        let ca = std::fs::read_to_string(format!("{E2E_DIR}/upstream-ca.pem")).unwrap();
+        let req = Req::post_json(LISTED, "/v1/messages", b"{}".to_vec());
+        spawn_send_as(&helper(), INSTALLER, &[ca], LISTED, &req)
+            .wait()
+            .is_ok_and(|resp| resp.status == 200)
+    }
+
+    fn assert_routing_off_loudly(out: &CmdOut) {
+        assert_eq!(out.code, 3);
+        assert!(!rules_loaded(), "HTTPS is still routed");
+        assert_ne!(unit_property(FIREWALL_UNIT, "UnitFileState"), "enabled");
+        assert!(!unit_active(FIREWALL_UNIT));
+        assert!(alice_goes_direct());
+        let tail: Vec<&str> = out.stderr.lines().rev().take(6).collect();
+        assert!(
+            tail.iter()
+                .any(|l| l.contains("ROUTING IS OFF: AI traffic now goes out UNSCANNED")),
+            "{tail:?}"
+        );
+    }
+
+    /// The new proxy passes every check before the switch and then does not run as the
+    /// service: HTTPS must not stay routed to it.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn a_dead_proxy_does_not_keep_the_routing() {
+        container_or_skip!();
+        upgradable();
+        broken("proxy --confdir=/var/lib/ai-dlp", "exit 1");
+        assert_routing_off_loudly(&install_binary("/tmp/broken", &[]));
+    }
+
+    /// The new proxy runs, but its live test fails: routing must not look on.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn a_proxy_that_does_not_redact_does_not_keep_the_routing() {
+        container_or_skip!();
+        upgradable();
+        broken("test", "echo 'Self-test FAILED.'; exit 1");
+        assert_routing_off_loudly(&install_binary("/tmp/broken", &[]));
+    }
+
+    /// 0.6.0 can leave the rules loaded with its unit off, so HTTPS is routed though routing
+    /// looks off. It is on afterwards, unit and rules both.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rules_without_their_unit_count_as_routing() {
+        container_or_skip!();
+        upgradable();
+        root_ok("systemctl disable --now ai-dlp-firewall; nft -f /etc/ai-dlp/ai-dlp.nft");
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(unit_property(FIREWALL_UNIT, "UnitFileState"), "enabled");
+        assert_routed_and_redacting();
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn upgrade_with_routing_off_leaves_it_off() {
+        container_or_skip!();
+        install_060();
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        assert_rust_only();
+        assert!(!unit_active(FIREWALL_UNIT) && !rules_loaded());
+        assert!(out.stdout.contains("Routing is off, as before"));
+    }
+
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rust_reinstall_after_a_domain_edit_renews_the_ca() {
+        container_or_skip!();
+        upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        let saved = "cd /var/lib/ai-dlp-rollback/0.6.0 && find . -type f | sort | xargs sha256sum";
+        let (old, first, copy) = (
+            std::fs::read_to_string(CA_PEM).unwrap(),
+            pid(),
+            root_ok(saved),
+        );
+        root_ok("echo added.example.com >> /etc/ai-dlp/domains.txt");
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("Restart your browser"));
+        assert_ne!(pid(), first, "the old proxy still runs");
+        assert_ne!(std::fs::read_to_string(CA_PEM).unwrap(), old);
+        std::fs::write("/tmp/old.pem", &old).unwrap();
+        let bundle = std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap();
+        assert!(!bundle.contains(old.trim()), "the old CA is still trusted");
+        assert!(bundle.contains(std::fs::read_to_string(CA_PEM).unwrap().trim()));
+        assert_routed_and_redacting();
+        assert_eq!(root_ok(saved), copy, "0.6.0's saved files changed");
+        assert_rust_only();
     }
 }
