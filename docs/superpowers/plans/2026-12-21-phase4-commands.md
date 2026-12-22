@@ -963,7 +963,7 @@ Kept as in 0.6.0: the team report keeps schema 1, with no new keys for the decli
 ## Decisions on the open questions (controller, 2026-12-21)
 
 1. **dlpwatch:** phase 5. It switches with the installer, when `/usr/bin/ai-dlp` exists. Until then dlpwatch is unchanged, and Task 14 only proves `ai-dlp widget` gives the same JSON.
-2. **`rustls-native-certs`:** accepted, for parity. 0.6.0's urllib and curl trust the system store, so an intranet policy server on a private CA must keep working. Only the commands' outgoing HTTPS uses it; the proxy stays on Mozilla's roots (R-P2c).
+2. **`rustls-native-certs`:** accepted, for parity. (Superseded in Task 6's review: the crate reads every file in the certificate folders, so ai-dlp/src/net.rs reads the system store itself, as OpenSSL does. The crate is not used; read the mentions above and below as that code.) 0.6.0's urllib and curl trust the system store, so an intranet policy server on a private CA must keep working. Only the commands' outgoing HTTPS uses it; the proxy stays on Mozilla's roots (R-P2c).
 3. **Parser messages:** accepted as proposed. Wording is left to the builder in the spec. They are listed in "Differences from 0.6.0", and OS errors keep Python's `[Errno N] ...` form.
 4. **Kept quirks:** both are fixed, not kept. This follows the rule used for every 0.6.0 bug the rewrite found: fix it in Rust, list it in "Differences from 0.6.0", and note it as a 0.6.1 candidate.
    - `status` and the widget report `reveal` as it is in effect: a team policy's `reveal` wins over options.conf, as in the proxy. A security tool must not show "on" when the proxy has it off.
