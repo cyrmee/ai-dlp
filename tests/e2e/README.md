@@ -385,6 +385,8 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
 
 - `installer`: tests/installer.rs, a new container per test. A test named `..._reboot` runs twice
   in its container, `podman restart` between, with `AIDLP_E2E_PHASE=1` and then `2`.
+  `check_changes_nothing` compares every file of the machine before and after `install.sh --check`,
+  with a stand-in for cargo. `tests/test_install_lib.sh` covers the build and each check with fakes.
 - `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,
