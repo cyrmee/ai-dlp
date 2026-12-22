@@ -24,6 +24,7 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod renew_ca;
 
 use crate::paths;
 use std::ffi::{OsStr, OsString};
@@ -36,6 +37,9 @@ use std::path::{Path, PathBuf};
 
 /// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
 pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
+
+/// The proxy's account, and its group.
+pub const ACCOUNT: &str = "ai-dlp";
 
 /// The helpers, by 0.6.0's file names.
 pub const HELPERS: &[&str] = &[
@@ -157,6 +161,7 @@ fn helper(args: &[OsString]) -> i32 {
     };
     match name {
         "allow-values" => allow_values::run(rest),
+        "renew-ca" => renew_ca::run(),
         name if HELPERS.contains(&name) => {
             eprintln!("ai-dlp: admin {name} is not ported yet");
             2
@@ -223,12 +228,6 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
             ),
         ));
     }
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}: not a file path", path.display()),
-        ));
-    };
     let (ids, mode) = match owner {
         Owner::Keep => match fs::symlink_metadata(path) {
             Ok(m) if m.file_type().is_file() => (Some((m.uid(), m.gid())), m.mode() & 0o777),
@@ -238,6 +237,35 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
         },
         Owner::Root => (Some((0, 0)), mode),
         Owner::RootGroup(group) => (Some((0, group_id(group)?)), mode),
+    };
+    let tmp = write_temp(path, data, mode, ids)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // The rename itself, on disk (best effort: the file is in place either way).
+    if let Some(Ok(dir)) = path.parent().map(File::open) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// The first half of [`write_atomic`]: the temp file for `path`, written and synced, to be
+/// renamed over it; removed again when that fails. `ids`: its owner and group, set when
+/// root. It is 0600 from the moment it exists until `mode` is set, before any data. It has
+/// none of [`write_atomic`]'s checks: the CA maker, which runs as the proxy's user, writes
+/// that user's own files with it.
+pub fn write_temp(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> io::Result<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a file path", path.display()),
+        ));
     };
     let mut tmp_name = OsString::from(".");
     tmp_name.push(name);
@@ -265,18 +293,13 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32, owner: Owner) -> io::Re
         }
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
+        file.sync_all()
     })();
-    if written.is_err() {
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        return written;
+        return Err(e);
     }
-    // The rename itself, on disk (best effort: the file is in place either way).
-    if let Ok(dir) = File::open(dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    Ok(tmp)
 }
 
 /// Whether root may write `path`: not in a folder the proxy user owns.
@@ -298,6 +321,50 @@ pub fn group_id(name: &str) -> io::Result<u32> {
     match paths::test_root() {
         Some(root) => group_id_in(&paths::under(Some(&root), "/etc/group"), name),
         None => group_id_nss(name),
+    }
+}
+
+/// The user id of `name`, from where [`group_id`] looks (under a test root,
+/// `<root>/etc/passwd`, whose third field is the id too).
+pub fn user_id(name: &str) -> io::Result<u32> {
+    match paths::test_root() {
+        Some(root) => group_id_in(&paths::under(Some(&root), "/etc/passwd"), name),
+        None => user_id_nss(name),
+    }
+}
+
+/// `getpwnam_r(name)`: the uid, or an error when there is no such user.
+fn user_id_nss(name: &str) -> io::Result<u32> {
+    let cname = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a user name with a NUL"))?;
+    let mut buf: Vec<libc::c_char> = vec![0; 1 << 10];
+    loop {
+        // SAFETY: as in group_id_nss: the entry, its strings and `result` are ours and live
+        // through the call.
+        let (rc, found, uid) = unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwnam_r(
+                cname.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            );
+            (rc, !result.is_null(), pwd.pw_uid)
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if !found {
+            let why = format!("no user {name}");
+            return Err(io::Error::new(io::ErrorKind::NotFound, why));
+        }
+        return usable_gid(uid, name);
     }
 }
 
@@ -338,12 +405,12 @@ fn group_id_nss(name: &str) -> io::Result<u32> {
     }
 }
 
-/// `gid` when chown can take it: not (gid_t)-1, which means "leave the group".
+/// `gid` (or a uid) when chown can take it: not (gid_t)-1, which means "leave it".
 fn usable_gid(gid: u32, name: &str) -> io::Result<u32> {
     if gid == u32::MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("group {name} has gid {gid}, which chown takes as no group"),
+            format!("{name} has id {gid}, which chown takes as none"),
         ));
     }
     Ok(gid)
@@ -514,6 +581,10 @@ mod tests {
         let e = group_id_nss("no-such-group-q9z").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(group_id_nss("a\0b").is_err());
+        assert_eq!(user_id_nss("root").unwrap(), 0);
+        let e = user_id_nss("no-such-user-q9z").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(user_id_nss("a\0b").is_err());
         assert!(usable_gid(u32::MAX, "x").is_err());
         assert_eq!(usable_gid(961, "x").unwrap(), 961);
     }

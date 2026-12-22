@@ -11,6 +11,7 @@
 //! - [`commands`]: one module per command family.
 //! - [`admin`]: the root helpers (`ai-dlp admin <name>`), and [`elevate`], how the user
 //!   commands run them.
+//! - [`ca`]: the CA: made, kept and checked, for `make-ca` and `admin renew-ca`.
 //! - [`events`]: the event log, and the counts `stats` and `doctor` take from it.
 //! - [`team`]: the team policy, its settings and state, for `ai-dlp team` and the sync.
 //! - [`time`]: local dates; [`isodate`]: dates as Python's `date.fromisoformat` reads them.
@@ -18,6 +19,7 @@
 //! - [`net`]: the commands' own HTTPS requests; [`x509name`]: who issued a certificate.
 
 pub mod admin;
+pub mod ca;
 pub mod commands;
 pub mod elevate;
 pub mod env;
@@ -117,6 +119,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("allow") => commands::allow::run(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
+        Some("make-ca") => commands::make_ca::run(&rest),
         Some("team") => commands::team::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {
