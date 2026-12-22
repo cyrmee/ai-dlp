@@ -32,8 +32,14 @@ for line in Type=exec User=ai-dlp Group=ai-dlp Environment=HOME=/var/lib/ai-dlp 
 done
 is "proxy unit: StartLimitIntervalSec=0 in [Unit]" "$(section Unit | grep -cx StartLimitIntervalSec=0)" 1
 is "proxy unit: no memory limit" "$(grep -cE '^(MemoryMax|MemoryHigh|MemoryDenyWriteExecute)=' "$unit")" 0
-is "firewall unit" "$(grep -E '^Exec' "$ROOT/linux/ai-dlp-firewall.service")" \
-  $'ExecStart=/usr/bin/ai-dlp admin firewall-up\nExecStop=/usr/bin/nft delete table inet ai_dlp'
+is "firewall unit: start" "$(grep '^ExecStart=' "$ROOT/linux/ai-dlp-firewall.service")" \
+  'ExecStart=/usr/bin/ai-dlp admin firewall-up'
+# Not while the machine shuts down: programs that stop late would reach AI sites unscanned.
+is "firewall unit: stop" "$(grep '^ExecStop=' "$ROOT/linux/ai-dlp-firewall.service")" \
+  "$(cat <<'STOP'
+ExecStop=/bin/sh -c '[ "$$(systemctl is-system-running)" = stopping ] || exec /usr/bin/nft delete table inet ai_dlp'
+STOP
+)"
 is "harvest unit" "$(grep -E '^Exec' "$ROOT/linux/ai-dlp-harvest.service")" 'ExecStart=/usr/bin/ai-dlp admin harvest'
 is "units name nothing of 0.6.0's" "$(grep -iE 'PYTHONUNBUFFERED|mitmdump|python|/usr/local/lib' \
   "$ROOT"/linux/ai-dlp-{proxy,firewall,harvest}.service)" ""
@@ -51,7 +57,7 @@ machine() {   # a machine with 0.6.0, routing on, where every check passes
   rm -rf "${work:?}"/*
   mkdir -p "$work"/{bin,etc,units,systemd,home/.cargo/bin,home/.cargo/registry,checkout/ai-dlp,checkout/core,checkout/packaging}
   local t
-  for t in awk bash cat cp date env getent grep head id ln mkdir openssl readlink rm sed sh sort stat tail test touch tr uname; do
+  for t in awk bash cat cp date env find getent grep head id ln mkdir openssl readlink rm sed sh sort stat tail test touch tr uname; do
     ln -s "$(type -P "$t")" "$work/bin/$t"
   done
   for t in nft setfacl trust update-ca-trust sudo tesseract pdftotext; do fake $t 'exit 0'; done
@@ -70,10 +76,10 @@ machine() {   # a machine with 0.6.0, routing on, where every check passes
   echo 'ExecStart=/usr/bin/mitmdump --x' > "$work/units/ai-dlp-proxy.service"
   echo "$me" > "$work/etc/owner"; echo api.example > "$work/etc/domains.txt"
   ca 3650
-  # Stands in for the program: make-ca --verify is right when $work/ca-wrong is missing.
+  # Stands in for the program: make-ca --verify finds what is in $work/ca-wrong.
   fake ai-dlp "case \"\$1 \$2\" in
     'proxy --help') echo usage ;;
-    'make-ca --verify') [[ \$3 == $work/etc/ca.pem && \$4 == $work/etc/domains.txt && ! -e $work/ca-wrong ]] ;;
+    'make-ca --verify') [[ \$3 == $work/etc/ca.pem && \$4 == $work/etc/domains.txt && ! -e $work/ca-wrong ]] || { cat $work/ca-wrong >&2; exit 1; } ;;
     'check-config ') if [[ -e $work/problems ]]; then cat $work/problems; exit 1; fi; echo '  PASS  settings are valid' ;;
     *) exit 2 ;;
   esac"
@@ -92,9 +98,10 @@ CARGO
 ca() {   # ca DAYS: a certificate valid for that long; -1: expired
   local new=(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=t -keyout /dev/null)
   rm -f "$work/etc/ca.pem"
-  if [[ $1 == -1 ]]; then   # -not_after from OpenSSL 3.4; before it, -days could be negative
+  if [[ $1 == -1 ]]; then   # -not_after from OpenSSL 3.4; before it, `x509 -req` takes a negative -days
     "${new[@]}" -not_before 20200101000000Z -not_after 20200201000000Z -out "$work/etc/ca.pem" 2>/dev/null \
-      || "${new[@]}" -days -1 -out "$work/etc/ca.pem" 2>/dev/null
+      || { openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=t -keyout "$work/k" -out "$work/csr" 2>/dev/null \
+           && openssl x509 -req -in "$work/csr" -signkey "$work/k" -days -1 -out "$work/etc/ca.pem" 2>/dev/null; }
   else
     "${new[@]}" -days "$1" -out "$work/etc/ca.pem" 2>/dev/null
   fi
@@ -104,11 +111,13 @@ ca() {   # ca DAYS: a certificate valid for that long; -1: expired
 lib() (   # lib COMMAND...: the libraries on that machine
   source "$ROOT/linux/lib/build.sh"
   source "$ROOT/linux/lib/check.sh"
+  source "$ROOT/linux/lib/switch.sh"
   ETC=$work/etc CHECKOUT=$work/checkout UNITS=$work/units OS_RELEASE=$work/os-release \
     SYSTEMD_RUN=$work/systemd SYSTEM_PATH=$work/bin
   eval "$(declare -f set_builder | sed '1s/set_builder/real_set_builder/')"
   set_builder() { real_set_builder "$1" && builder_home=$work/home; }
-  "$@"
+  set -euo pipefail   # as install.sh
+  if "$@"; then return 0; else return $?; fi
 )
 checks() { out=$(lib run_checks "$work/bin/ai-dlp" 2>&1); code=$?; }
 
@@ -181,10 +190,17 @@ machine; touch "$work/units/claude-dlp-proxy.service"; fails "claude-dlp" "named
 machine; printf -- '-Qqo /usr/bin/ai-dlp\nai-dlp-git\n' > "$work/packages"; fails "a package owns it" "the pacman package ai-dlp-git"
 machine; printf -- '-Qq ai-dlp\nai-dlp\n' > "$work/packages";               fails "a package has the name" "the pacman package ai-dlp "
 machine; touch "$work/etc/team.conf";             fails "team policy" "a team policy is set up"
-machine; touch "$work/ca-wrong";                  fails "CA for other domains" "not limited to exactly the domains"
-machine; ca 10;                                   fails "CA near its end" "expires within 30 days"
-machine; ca -1;                                   fails "CA expired" "has expired"
-machine; rm "$work/etc/ca.pem";                   fails "CA missing" "it is missing"
+other_domains() { echo "ai-dlp CA check failed: permitted names ['a'] differ from the domain list" > "$work/ca-wrong"; }
+not_valid_now() { echo "ai-dlp CA check failed: it is not valid now" > "$work/ca-wrong"; }
+machine; echo 'ExecStart=/usr/bin/other' > "$work/units/ai-dlp-proxy.service"; fails "a unit of someone else's" "service file is missing or changed"
+machine; rm "$work/units/ai-dlp-proxy.service";   fails "no unit" "service file is missing or changed"
+machine; echo no-such-user-x > "$work/etc/owner"; fails "unknown owner" "is not a user of this machine"
+machine; mkdir "$work/units/ai-dlp-proxy.service.d"; printf '[Service]\nExecStart=\n ExecStart = /x\n' > "$work/units/ai-dlp-proxy.service.d/own.conf"
+fails "a drop-in with a program" "own.conf makes a service run another program"
+machine; other_domains;                           fails "CA for other domains" "domains.txt was changed"
+has "CA for other domains: the way out" "$out" "0.6.0's installer"
+machine; other_domains; ca 10;                    fails "other domains and near its end" "domains.txt was changed"
+machine; not_valid_now;                           fails "CA not valid yet" "clock"
 machine; echo ai-dlp-firewall > "$work/active"; echo LISTEN > "$work/listening"; fails "ports taken" "another program uses port 18443 18444"
 for dir in /usr /var; do
   machine; echo $dir > "$work/full";              fails "$dir full" "$dir has 199 MB free"
@@ -194,8 +210,12 @@ machine; fake gitleaks 'echo 8.29.0';             warns "another gitleaks" "gitl
 machine; rm "$work/bin/tesseract";                warns "no tesseract" "tesseract is missing"
 machine; rm "$work/bin/pdftotext";                warns "no poppler" "poppler is missing"
 machine; mkdir "$work/units/ai-dlp-proxy.service.d"; touch "$work/units/ai-dlp-proxy.service.d/"{requests,runtime,mine}.conf
-warns "a drop-in" "mine.conf changes the proxy's unit"
-is "only that drop-in" "$(grep -c "changes the proxy's unit" <<< "$out")" 1
+warns "a drop-in" "mine.conf changes a service of ai-dlp"
+is "only that drop-in" "$(grep -c "changes a service" <<< "$out")" 1
+machine; ca 10;                                   warns "CA near its end" "a new certificate authority will be made: the present one ends within 30 days"
+machine; ca -1; not_valid_now;                    warns "CA expired" "the present one has expired"
+machine; rm "$work/etc/ca.pem";                   warns "CA missing" "the present one is missing"
+machine; echo 'ai-dlp CA check failed: the key is not RSA-3072' > "$work/ca-wrong"; warns "CA of another shape" "is not as ai-dlp makes them"
 machine; echo ' M linux/install.sh' > "$work/changes"; warns "uncommitted changes" "uncommitted changes"
 machine; rm "$work/bin/git";                      warns "no git" "cannot tell which commit"
 machine; echo ai-dlp-proxy > "$work/active";      warns "routing off" "routing is off"
@@ -208,8 +228,8 @@ machine; mkdir "$work/aside"; mv "$work"/{etc,units} "$work/bin/"{nft,setfacl,gi
 mkdir "$work"/{etc,units}; : > "$work/active"
 warns "a new install" "nft is missing: the install would add the package nftables"
 has "a new install says so" "$out" "this would be a new install"
-machine; echo 'ExecStart=/usr/bin/ai-dlp proxy --x' > "$work/units/ai-dlp-proxy.service"; touch "$work/ca-wrong"
-warns "Rust over Rust makes a new CA" "a new certificate authority would be made"
+machine; echo 'ExecStart=/usr/bin/ai-dlp proxy --x' > "$work/units/ai-dlp-proxy.service"; other_domains
+warns "Rust over Rust makes a new CA" "a new certificate authority will be made: domains.txt was changed"
 
 # ---- check_writes_nothing ----
 machine

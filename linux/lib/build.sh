@@ -36,7 +36,7 @@ as_builder() {
   local as=()
   if (( EUID == 0 )); then as=(runuser -u "${builder:?}" --); fi
   "${as[@]}" env -i HOME="$builder_home" USER="$builder" LANG=C.UTF-8 \
-    PATH="$builder_home/.cargo/bin:$SYSTEM_PATH" "$@"
+    PATH="$builder_home/.cargo/bin:$SYSTEM_PATH" "$@" 9>&-   # 9: install.sh's lock
 }
 
 # build_binary OWNER CHECKOUT: builds the packaged program and prints its path. The file is

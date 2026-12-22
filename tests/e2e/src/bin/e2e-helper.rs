@@ -8,6 +8,10 @@
 //!   The tests run it as alice or bob (`runuser`), so the connection is that account's.
 //! - `e2e-helper serve`: the fake AI service, until killed: run-arch.sh's
 //!   `e2e-upstream.service`. Each body it receives is a line of /run/e2e-upstream.log.
+//! - `e2e-helper probe tcp|udp ADDRESS`: opens a connection, or sends a datagram, and prints
+//!   `ok` (udp: something came back), `refused`, `reset` or `timeout`.
+//! - `e2e-helper tun-pair NAME PID`: a link to another network namespace (src/tun.rs).
+//! - `e2e-helper traffic FILE` and `e2e-helper soak SECONDS PNG...`: src/load.rs.
 //! - `e2e-helper install-060`: installs the real 0.6.0 in run-arch.sh's container.
 
 use std::io::Read;
@@ -30,9 +34,24 @@ fn main() {
             println!("{}", aidlp_e2e::system::run_job(&job));
         }
         ["serve"] => aidlp_e2e::system::serve(),
+        ["probe", protocol, address] => {
+            println!("{}", aidlp_e2e::system::run_probe(protocol, address));
+        }
+        ["traffic", file] => aidlp_e2e::load::traffic(file),
+        ["soak", seconds, images @ ..] => aidlp_e2e::load::soak(seconds, images),
+        ["tun-pair", name, pid] => {
+            if let Err(e) = aidlp_e2e::tun::run_pair(name, pid) {
+                eprintln!("tun-pair: {e}");
+                std::process::exit(1);
+            }
+        }
         ["install-060"] => print!("{}", aidlp_e2e::system::install_060()),
         _ => {
-            eprintln!("usage: e2e-helper make-ca DIR | send < job.json | serve | install-060");
+            eprintln!(
+                "usage: e2e-helper make-ca DIR | send < job.json | serve | install-060 | \
+                 probe tcp|udp ADDRESS | tun-pair NAME PID | \
+                 traffic FILE | soak SECONDS PNG..."
+            );
             std::process::exit(2);
         }
     }

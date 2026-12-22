@@ -136,6 +136,31 @@ The installer also:
 
 On Linux, if the proxy stops while routing is on, HTTPS from your apps cannot connect until it restarts (automatic) or you run `ai-dlp off`. Unlisted sites are only relayed, never decrypted.
 
+### Trying the Rust version (Arch, unreleased)
+
+On this branch `linux/install.sh` installs a version of ai-dlp written in Rust, on Arch only, with no Python and no mitmproxy. It switches an installed 0.6.x in place and keeps its settings, secrets, logs and certificate authority. Team policies are not supported yet: the installer stops when one is set up. It builds the program as you, so [Rust](https://rustup.rs) must be installed.
+
+Use a normal terminal, not one inside an AI tool: the switch restarts the proxy that the tool's own connection goes through. Save open AI work first.
+
+```sh
+./linux/install.sh --check     # can this machine take it? Changes nothing outside the checkout
+ai-dlp test                    # 0.6.0 itself must work first, with routing on
+sudo ./linux/install.sh        # switches; undoes itself if the new version does not work
+ai-dlp test --claude           # then these three
+ai-dlp doctor
+ai-dlp status
+```
+
+Reboot once on the first day and run `ai-dlp test` again. On the following days `ai-dlp doctor` should show no FAIL.
+
+If something is wrong:
+- **AI apps or websites cannot connect:** `ai-dlp off`. It works at once; AI traffic is then unscanned.
+- **`ai-dlp` itself does not run:** `sudo systemctl disable --now ai-dlp-firewall`, then `sudo nft delete table inet ai_dlp` (it says there is no such table when the first command was enough).
+- **Back to 0.6.0, with all data kept:** `sudo /var/lib/ai-dlp-rollback/rollback`. Until you are sure, keep the packages mitmproxy, python-cryptography and gitleaks: it needs them.
+- **For a report:** `sudo cat /var/lib/ai-dlp-rollback/build`, `ai-dlp doctor` and `ai-dlp log | tail -200`. Read them before you share them: they hold host names, never values.
+
+To compare the memory use of both versions, run `./linux/trial-memory.sh start` some days before the switch, and `./linux/trial-memory.sh report`, then `stop`, at the end.
+
 ### macOS (experimental)
 
 ```sh
@@ -241,11 +266,20 @@ Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PR
 
 ## Uninstall
 
-- **Linux:** `sudo ./linux/uninstall.sh`
+- **Linux:** `sudo ./linux/uninstall.sh`, or with `--purge` to delete your settings, secret list and logs too.
 - **macOS:** `sudo ./macos/uninstall.sh`
 - **Windows:** `.\windows\uninstall.ps1`, from an Administrator PowerShell.
 
 Each removes the proxy, the CA and its trust, the browser policies and all files.
+
+**On Linux your own files are kept**, for a later install, unless you use `--purge`; 0.6.0's uninstaller deleted them. They are:
+- in `/etc/ai-dlp`: `secrets.txt`, `allow.txt`, `options.conf` and `domains.txt`;
+- `~/.config/ai-dlp/harvest.conf`;
+- `/var/log/ai-dlp`: the event log, and redacted copies of the last requests;
+- `/var/lib/ai-dlp/marker.key`, when `allow.txt` has values in it: they are fingerprints made with that key, and mean nothing without it;
+- the account `ai-dlp`, which owns them, so that no other account gets its number and can read them.
+
+It turns routing off first, works from a half-finished install too, and names anything it could not remove. "Removed" means that the CA was looked for, and not found, in the system's trust store and in the bundle that programs read.
 
 ## Development
 
@@ -256,6 +290,8 @@ AI_DLP_TEST_GITLEAKS=$(command -v gitleaks) python -I tests/test_ai_dlp.py   # w
 ```
 
 The tests use a stand-in for gitleaks by default, so neither mitmproxy nor gitleaks is needed to run them. CI runs them with the stand-in on Linux, macOS and Windows, and with the real gitleaks binary (pinned, checksum verified) on Linux.
+
+**What CI does not run on this branch:** the `.deb` and `.rpm` (their jobs are off until they ship the Rust version, and CI fails on `main` until then), and the Arch installer, uninstaller, routing and full system tests. Run those by hand: `tests/e2e/container/run-arch.sh installer` and `run-arch.sh system-rust` (rootless podman).
 
 ### Detection corpus
 
