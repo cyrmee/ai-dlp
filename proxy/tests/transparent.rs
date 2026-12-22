@@ -283,7 +283,9 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
 /// The packaged proxy looks up the domains it lists as it starts (0.6.0's `running`), each
 /// with its `api.` and `www.` forms. Every other test turns the lookups off or lists no
 /// domain, so only this one fails when the loop is not started. If the preload did not work,
-/// the only names a name server could be asked for are of the reserved `.invalid`.
+/// a name server could be asked for these names, of the reserved `.invalid`, and for nothing
+/// else: the empty `LOCALDOMAIN` keeps glibc from trying them under resolv.conf's search
+/// domains.
 #[test]
 fn packaged_proxy_looks_up_the_listed_domains() {
     let dir = scratch("lookup");
@@ -302,6 +304,7 @@ fn packaged_proxy_looks_up_the_listed_domains() {
         &[
             ("LD_PRELOAD", library.to_str().unwrap()),
             ("LOOKUP_LOG", names.to_str().unwrap()),
+            ("LOCALDOMAIN", ""),
         ],
         &[],
     );

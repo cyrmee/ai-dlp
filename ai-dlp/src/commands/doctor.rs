@@ -4,7 +4,7 @@
 //! test at the end. The lines about the scan engine are this version's
 //! (tests/e2e/README.md, ALLOWED_DIFFS).
 
-use super::config::{Level, config_problems, read_options};
+use super::config::{Level, all_problems, read_options};
 use super::selftest::check_redaction;
 use crate::events::{self, Kind, Summary};
 use crate::out::Out;
@@ -17,6 +17,7 @@ use proxy::pytext::{is_space, py_splitlines_str, py_strip};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -34,21 +35,16 @@ const BUNDLES: [&str; 3] = [
     "/etc/ssl/certs/ca-certificates.crt",
 ];
 
-/// `ai-dlp doctor ARGS...`: exit 0, 1 when a check failed or could not be made. Arguments
+/// `ai-dlp doctor ARGS...`: exit 0, 1 when a check failed. Arguments
 /// other than `--no-live` are ignored, as 0.6.0's wrapper ignores them all.
 pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
     let live = !args.iter().any(|a| a == "--no-live");
     let mut out = Out::stdout();
     let mut failed = false;
-    let done = doctor_checks(paths, live, &mut |level, message| {
+    doctor_checks(paths, live, &mut |level, message| {
         out.line(format!("  {}  {message}", level.as_str()));
         failed |= level == Level::Fail;
     });
-    if let Err(why) = done {
-        // 0.6.0: a traceback, exit 1.
-        eprintln!("ai-dlp: {why}");
-        return 1;
-    }
     out.line(match failed {
         true => "Problems found (FAIL lines above).",
         false => "No problems found.",
@@ -56,13 +52,9 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
     out.exit_code(i32::from(failed))
 }
 
-/// 0.6.0's `doctor_checks`: gives `say` each check's (level, message) as it is made. Err
-/// (one line) where 0.6.0 stops with a traceback; what was said before stands.
-pub fn doctor_checks(
-    paths: &UserPaths,
-    live: bool,
-    say: &mut dyn FnMut(Level, String),
-) -> Result<(), String> {
+/// 0.6.0's `doctor_checks`: gives `say` each check's (level, message) as it is made.
+/// Where 0.6.0 stops with a traceback, a FAIL, and the other checks are still made.
+pub fn doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, String)) {
     say(
         Level::Pass,
         format!("ai-dlp {} on linux", aidlp_scan::VERSION),
@@ -83,18 +75,8 @@ pub fn doctor_checks(
             ),
         ),
     }
-    check_settings(paths, say)?;
-    let since = time::now_ms() - 86_400_000;
-    let day = events::summarize(&events::read_events(&paths.events, since))
-        .map_err(|why| format!("cannot read the event log: {why}"))?;
-    last_day(&day, say);
-    if paths.events.exists() && day.allowed + day.redacted == 0 && routing {
-        say(
-            Level::Warn,
-            "no AI requests inspected in the last day (is anything using the listed services?)"
-                .into(),
-        );
-    }
+    check_settings(paths, say);
+    check_events(paths, routing, say);
     match team::status::read(paths) {
         Ok(lines) => lines.into_iter().for_each(|(level, line)| say(level, line)),
         Err(why) => say(
@@ -108,9 +90,8 @@ pub fn doctor_checks(
             Level::Skip,
             "live redaction test (routing is off)".to_string(),
         ),
-        (true, true) => live_test(&paths.ca, say)?,
+        (true, true) => live_test(paths, say),
     }
-    Ok(())
 }
 
 /// `text[:n]`.
@@ -328,16 +309,32 @@ fn gitleaks_version(reported: &str) -> String {
     "(this build does not report its version)".to_string()
 }
 
+/// Whether the file `path` is there (or may be: its folder is closed) and cannot be read; if
+/// so, a WARN. 0.6.0 takes such a file as empty, or not there.
+fn warn_unreadable(path: &Path, say: &mut dyn FnMut(Level, String)) -> bool {
+    let read = std::fs::File::open(path).and_then(|mut file| file.read(&mut [0]));
+    match read {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let why = py::os_error(&e, path);
+            say(Level::Warn, format!("cannot read a file: {why}"));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The settings files, and what the options turn on. 0.6.0 reads options.conf again for each
 /// line, and names its problems on stderr each time.
-fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> Result<(), String> {
-    let problems = config_problems(paths)?;
-    if problems.is_empty() {
+fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
+    let (problems, unread) = all_problems(paths);
+    let closed = [&paths.options, &paths.team_conf].map(|file| warn_unreadable(file, say));
+    if problems.is_empty() && unread.is_empty() && closed == [false, false] {
         say(Level::Pass, "settings are valid".into());
     }
     problems
         .into_iter()
         .for_each(|(level, line)| say(level, line));
+    unread.into_iter().for_each(|why| say(Level::Fail, why));
     let (enabled, _) = pii_settings(&read_options(&paths.options));
     let names: Vec<&str> = PII_CATEGORIES
         .iter()
@@ -371,7 +368,6 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> Resu
         ),
         (false, None) => {}
     }
-    Ok(())
 }
 
 /// The scan engine's limits, as the proxy takes them from `options` and this machine.
@@ -392,6 +388,27 @@ fn engine_line(options: &HashMap<String, String>) -> String {
         ));
     }
     line
+}
+
+/// The last day of events.
+fn check_events(paths: &UserPaths, routing: bool, say: &mut dyn FnMut(Level, String)) {
+    let mut rotated = paths.events.clone().into_os_string();
+    rotated.push(".1");
+    let closed = [Path::new(&rotated), &paths.events].map(|file| warn_unreadable(file, say));
+    let since = time::now_ms() - 86_400_000;
+    let day = match events::summarize(&events::read_events(&paths.events, since)) {
+        Ok(day) => day,
+        Err(why) => return say(Level::Fail, format!("cannot read the event log: {why}")),
+    };
+    last_day(&day, say);
+    let idle = day.allowed + day.redacted == 0 && closed == [false, false];
+    if paths.events.exists() && idle && routing {
+        say(
+            Level::Warn,
+            "no AI requests inspected in the last day (is anything using the listed services?)"
+                .into(),
+        );
+    }
 }
 
 /// What the last day's events say went wrong.
@@ -426,7 +443,7 @@ fn last_day(day: &Summary, say: &mut dyn FnMut(Level, String)) {
         say(
             Level::Warn,
             format!(
-                "the last resort redacted {last_resort} request(s) in the last day (failed \
+                "the last resort handled {last_resort} request(s) in the last day (failed \
                  {failed}, busy {busy}, hung {hung}, crash guard {crash}): see the proxy's log"
             ),
         );
@@ -454,28 +471,59 @@ fn last_day(day: &Summary, say: &mut dyn FnMut(Level, String)) {
 }
 
 /// A request with fake secrets, answered by the proxy itself: `ai-dlp test`'s first check,
-/// in one line.
-fn live_test(ca: &Path, say: &mut dyn FnMut(Level, String)) -> Result<(), String> {
+/// in one line. The built-in rules know every fake secret, so the values come back redacted
+/// when gitleaks or the engine does not work, too: the event the proxy writes before it
+/// answers says so.
+fn live_test(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
+    let start = time::now_ms();
     let mut out = Out::new(Vec::new());
-    if check_redaction(ca, &mut out)? {
-        say(
+    let checked = check_redaction(&paths.ca, &mut out);
+    let passed = checked == Ok(true);
+    let why = match checked {
+        Ok(true) => String::new(),
+        Ok(false) => {
+            let printed = String::from_utf8_lossy(&out.into_inner()).into_owned();
+            let failed: Vec<&str> = py_splitlines_str(&printed)
+                .into_iter()
+                .filter(|line| line.contains("FAIL"))
+                .map(py_strip)
+                .collect();
+            failed.join(" / ")
+        }
+        Err(why) => why,
+    };
+    match passed {
+        true => say(
             Level::Pass,
             "live test: fake secrets sent to api.anthropic.com came back redacted".into(),
-        );
-        return Ok(());
-    }
-    let printed = String::from_utf8_lossy(&out.into_inner()).into_owned();
-    let failed: Vec<&str> = py_splitlines_str(&printed)
-        .into_iter()
-        .filter(|line| line.contains("FAIL"))
-        .map(py_strip)
-        .collect();
-    say(
-        Level::Fail,
-        format!(
-            "live test failed: {}",
-            first_chars(&failed.join(" / "), 300)
         ),
-    );
-    Ok(())
+        false => say(
+            Level::Fail,
+            format!("live test failed: {}", first_chars(&why, 300)),
+        ),
+    }
+    let Some(notes) = events::test_notes(&paths.events, start) else {
+        if passed {
+            say(
+                Level::Warn,
+                format!(
+                    "the live test's scan could not be confirmed: no event of it in {}, so \
+                     gitleaks and the scan engine may not work",
+                    py::path(&paths.events)
+                ),
+            );
+        }
+        return;
+    };
+    let bad: Vec<String> = notes
+        .into_iter()
+        .filter(|n| events::incomplete(n))
+        .collect();
+    if !bad.is_empty() {
+        let bad = first_chars(&bad.join(" / "), 300);
+        say(
+            Level::Fail,
+            format!("the live test's scan was incomplete ({bad}): see the proxy's log"),
+        );
+    }
 }
