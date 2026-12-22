@@ -37,7 +37,7 @@ pub const PRESENCE_CACHE_SIZE: usize = pp::PRESENCE_CACHE_SIZE as usize;
 /// 2.3 MB as bytes; Python's compiled patterns 2.2, 2.5 and 4.5 MB. Every cache's cap is
 /// within `cache::CACHES_MAX_BYTES` together.
 pub(crate) const MATCHER_CACHE_BYTES: usize = 40 << 20;
-const MATCHER_WEIGHT_PER_BYTE: usize = 16;
+pub(crate) const MATCHER_WEIGHT_PER_BYTE: usize = 16;
 /// Byte cap of the presence cache (Python's: "about 15 MB a process when full").
 pub(crate) const PRESENCE_CACHE_BYTES: usize = 12 << 20;
 /// At or below this many forms, `_substrings_in` checks each one as a plain substring.
@@ -50,7 +50,7 @@ const FORM_SETS_MAX: usize = 64;
 /// that also branch). pyre writes at most two PCRE2 groups per Python group, within
 /// PCRE2's PARENS_NEST_LIMIT of 1000 (scan/.cargo/config.toml). Deeper patterns are
 /// refused, and Python scans.
-const MAX_NESTING: usize = 400;
+pub(crate) const MAX_NESTING: usize = 400;
 
 /// A set of values or forms, sorted (the order only makes results reproducible).
 pub type FormSet = BTreeSet<Vec<u8>>;

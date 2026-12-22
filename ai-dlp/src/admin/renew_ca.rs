@@ -324,7 +324,7 @@ fn make_as_proxy_user(p: &AdminPaths, tools: &Tools) -> Result<Vec<u8>, Stop> {
         .arg("make-ca")
         .args([&p.domains, &p.state_dir])
         .arg("-");
-    let ran = crate::run::capture_in_new_session(&mut cmd, MAKE_TIMEOUT)
+    let ran = crate::run::capture_apart(&mut cmd, MAKE_TIMEOUT, crate::run::CAPTURE_LIMIT)
         .map_err(|e| stop(format!("ai-dlp: cannot run runuser: {e}")))?;
     // From the proxy's user: no control characters on root's terminal.
     let said: String = String::from_utf8_lossy(&ran.stderr)
@@ -335,6 +335,7 @@ fn make_as_proxy_user(p: &AdminPaths, tools: &Tools) -> Result<Vec<u8>, Stop> {
     match ran.status {
         Some(status) if status.success() => Ok(ran.stdout),
         Some(status) => Err(Stop(status_code(status))),
+        None if ran.truncated => Err(stop("ai-dlp: making the CA printed too much")),
         None => Err(stop("ai-dlp: making the CA took too long")),
     }
 }

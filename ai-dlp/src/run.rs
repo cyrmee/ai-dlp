@@ -60,9 +60,8 @@ pub const CAPTURE_LIMIT: usize = 16 << 20;
 pub const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 /// What a program printed and how it ended.
-#[derive(Debug)]
 pub struct Captured {
-    /// None when it was killed at the timeout.
+    /// None when it was killed: at the timeout, or at [`capture_apart`]'s limit.
     pub status: Option<ExitStatus>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -70,8 +69,20 @@ pub struct Captured {
     pub truncated: bool,
 }
 
+/// Lengths only: what a program printed may be secret.
+impl std::fmt::Debug for Captured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Captured")
+            .field("status", &self.status)
+            .field("stdout", &format_args!("{} bytes", self.stdout.len()))
+            .field("stderr", &format_args!("{} bytes", self.stderr.len()))
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
 impl Captured {
-    /// Whether it was killed at the timeout.
+    /// Whether it was killed (by [`capture`]: at the timeout).
     pub fn timed_out(&self) -> bool {
         self.status.is_none()
     }
@@ -90,10 +101,11 @@ struct Collected {
     truncated: bool,
 }
 
-/// Reads `pipe` to its end into `into`, keeping at most [`CAPTURE_LIMIT`] bytes; then
-/// sends `done`.
+/// Reads `pipe` to its end into `into`, keeping at most `limit` bytes; then sends `event`.
+/// Sends [`Event::Full`] when it first passes `limit`.
 fn collect(
     mut pipe: impl Read + Send + 'static,
+    limit: usize,
     into: Arc<Mutex<Collected>>,
     done: Sender<Event>,
     event: Event,
@@ -105,9 +117,12 @@ fn collect(
                 Ok(0) => break,
                 Ok(n) => {
                     let mut c = into.lock().unwrap_or_else(|e| e.into_inner());
-                    let room = CAPTURE_LIMIT.saturating_sub(c.bytes.len());
+                    let room = limit.saturating_sub(c.bytes.len());
                     c.bytes.extend_from_slice(&buf[..n.min(room)]);
-                    c.truncated |= n > room;
+                    if n > room && !c.truncated {
+                        c.truncated = true;
+                        let _ = done.send(Event::Full);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -122,6 +137,8 @@ enum Event {
     Exited,
     Stdout,
     Stderr,
+    /// A stream passed the limit.
+    Full,
     /// The program cannot be waited for (`waitid` failed with this errno, not EINTR).
     Unwaitable(i32),
 }
@@ -181,43 +198,73 @@ fn unwaitable(errno: i32) -> io::Error {
 /// `pkexec`, which may ask for a password) runs in the foreground group instead (Task 3's
 /// `elevate`), never through `capture`.
 pub fn capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io::Result<Captured> {
-    capture_with(cmd, stdin, timeout, wait_unreaped)
+    let how = How {
+        limit: CAPTURE_LIMIT,
+        apart: false,
+        wait: wait_unreaped,
+    };
+    capture_with(cmd, stdin, timeout, how)
 }
 
-/// [`capture`] of a program run as a less trusted user, with no input: in a session of its
-/// own (`setsid`; so also a group of its own, killed at the timeout), without this process's
-/// terminal, into which it could otherwise push input (TIOCSTI).
-pub fn capture_in_new_session(cmd: &mut Command, timeout: Duration) -> io::Result<Captured> {
+/// [`capture`] of a program that is not to be trusted, for a root helper: no input; at most
+/// `limit` bytes of each stream, and the program is killed once it passes them (then
+/// `truncated`, with no status); and it is set apart from this process: a session of its
+/// own, so it has no terminal, and no descriptor but its three streams.
+pub fn capture_apart(cmd: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
-    // SAFETY: the closure runs in the child between fork and exec and calls only setsid,
-    // which is async-signal-safe.
+    // SAFETY: the closure runs in the child between fork and exec, and makes only
+    // async-signal-safe calls.
     unsafe {
-        cmd.pre_exec(|| match libc::setsid() {
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
+        cmd.pre_exec(|| {
+            // A new session is also a new process group, as `capture_with` kills it.
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            close_the_rest();
+            Ok(())
         });
     }
-    collect_output(cmd, None, timeout, wait_unreaped)
+    let how = How {
+        limit,
+        apart: true,
+        wait: wait_unreaped,
+    };
+    capture_with(cmd, None, timeout, how)
 }
 
-/// [`capture`], with `wait` in place of [`wait_unreaped`] (tests).
+/// Marks every descriptor from 3 on to be closed at exec. For use between fork and exec.
+fn close_the_rest() {
+    // SAFETY: both calls only set a flag on this process's descriptors.
+    unsafe {
+        let flag = libc::CLOSE_RANGE_CLOEXEC;
+        if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, flag) == 0 {
+            return;
+        }
+        // Linux before 5.11.
+        for fd in 3..65_536 {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// How [`capture_with`] runs a program.
+struct How {
+    /// The most bytes kept of each stream.
+    limit: usize,
+    /// [`capture_apart`]: the caller has made the session, and passing `limit` ends it.
+    apart: bool,
+    /// [`wait_unreaped`] (tests: another).
+    wait: fn(libc::pid_t) -> io::Result<()>,
+}
+
+/// [`capture`] and [`capture_apart`].
 fn capture_with(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
-    wait: fn(libc::pid_t) -> io::Result<()>,
+    how: How,
 ) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
-    collect_output(cmd.process_group(0), stdin, timeout, wait)
-}
-
-/// The rest of [`capture`]: `cmd` must put itself in a process group of its own.
-fn collect_output(
-    cmd: &mut Command,
-    stdin: Option<&[u8]>,
-    timeout: Duration,
-    wait: fn(libc::pid_t) -> io::Result<()>,
-) -> io::Result<Captured> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     let deadline = Instant::now() + timeout;
     cmd.stdout(Stdio::piped())
@@ -227,6 +274,9 @@ fn collect_output(
         } else {
             Stdio::null()
         });
+    if !how.apart {
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
     let pid = child.id() as libc::pid_t;
     let (tx, rx) = channel();
@@ -241,36 +291,40 @@ fn collect_output(
     let stderr = Arc::new(Mutex::new(Collected::default()));
     let mut open = Vec::new();
     if let Some(pipe) = child.stdout.take() {
-        collect(pipe, stdout.clone(), tx.clone(), Event::Stdout);
+        collect(pipe, how.limit, stdout.clone(), tx.clone(), Event::Stdout);
         open.push(Event::Stdout);
     }
     if let Some(pipe) = child.stderr.take() {
-        collect(pipe, stderr.clone(), tx.clone(), Event::Stderr);
+        collect(pipe, how.limit, stderr.clone(), tx.clone(), Event::Stderr);
         open.push(Event::Stderr);
     }
     std::thread::spawn(move || {
-        let event = match wait(pid) {
+        let event = match (how.wait)(pid) {
             Ok(()) => Event::Exited,
             Err(e) => Event::Unwaitable(e.raw_os_error().unwrap_or(libc::ECHILD)),
         };
         let _ = tx.send(event);
     });
     let mut exited = false;
-    let mut timed_out = false;
+    let mut killed = false;
     // Until the program has ended and both pipes are closed, or the deadline.
     while !(exited && open.is_empty()) {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Exited) => exited = true,
             Ok(Event::Unwaitable(errno)) => return Err(unwaitable(errno)),
+            Ok(Event::Full) if how.apart => {
+                killed = true;
+                break;
+            }
             Ok(stream) => open.retain(|e| *e != stream),
             Err(RecvTimeoutError::Timeout) => {
-                timed_out = true;
+                killed = true;
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    if timed_out {
+    if killed {
         // SAFETY: kill(2) on the program and on its group. The program is not reaped yet
         // (only `child.wait()` below reaps it), so its id, and its group's, are still its
         // own: no other process can have them.
@@ -304,7 +358,7 @@ fn collect_output(
     let (stdout, out_cut) = take(&stdout);
     let (stderr, err_cut) = take(&stderr);
     Ok(Captured {
-        status: (!timed_out).then_some(status),
+        status: (!killed).then_some(status),
         stdout,
         stderr,
         truncated: out_cut || err_cut,
@@ -324,6 +378,7 @@ pub fn capture_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn system_tools_are_found_only_in_the_fixed_folders() {
@@ -483,7 +538,11 @@ mod tests {
             Command::new("/bin/sh").args(["-c", "exec >&- 2>&-; sleep 30"]),
             None,
             Duration::from_secs(60),
-            fails,
+            How {
+                limit: CAPTURE_LIMIT,
+                apart: false,
+                wait: fails,
+            },
         );
         let took = started.elapsed();
         // Stop and reap the program this test started.
@@ -517,5 +576,36 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// An endless printer is stopped at the limit, not at the timeout.
+    #[test]
+    fn apart_a_program_is_stopped_at_the_limit() {
+        let started = Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "while :; do echo xxxxxxxxxxxxxxxx; done"]);
+        let got = capture_apart(&mut cmd, Duration::from_secs(60), 1 << 16).unwrap();
+        assert!(got.truncated && got.status.is_none());
+        assert_eq!(got.stdout.len(), 1 << 16);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// Its own session, no terminal, and none of this process's descriptors.
+    #[test]
+    fn apart_a_program_has_only_its_streams() {
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        // SAFETY: clears close-on-exec on our own descriptor.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let script = format!(
+            "[ -e /proc/self/fd/{fd} ] && echo leaked\nread -r _ _ _ _ _ sid _ < /proc/$$/stat\n\
+             [ \"$sid\" = $$ ] && echo own\n(: < /dev/tty) 2>/dev/null && echo tty\nexit 3"
+        );
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-c", &script]);
+        let got = capture_apart(&mut cmd, Duration::from_secs(20), 1 << 16).unwrap();
+        assert_eq!(got.stdout, b"own\n");
+        assert_eq!(got.code(), Some(3));
+        assert!(format!("{got:?}").contains("stdout: 4 bytes"));
     }
 }
