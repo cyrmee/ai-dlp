@@ -109,7 +109,8 @@ lib() (   # lib COMMAND...: the libraries on that machine
     SYSTEMD_RUN=$work/systemd SYSTEM_PATH=$work/bin
   eval "$(declare -f set_builder | sed '1s/set_builder/real_set_builder/')"
   set_builder() { real_set_builder "$1" && builder_home=$work/home; }
-  "$@"
+  set -euo pipefail   # as install.sh
+  if "$@"; then return 0; else return $?; fi
 )
 checks() { out=$(lib run_checks "$work/bin/ai-dlp" 2>&1); code=$?; }
 

@@ -23,7 +23,8 @@ check_old() {
   STAGE=$(mktemp -d /run/ai-dlp-install.XXXXXX) && chmod 711 "$STAGE" && trial_folder \
     && cp -r "$OLD/files/etc/ai-dlp" "$STAGE/old" && chmod -R a+rX "$STAGE/old" \
     && as_proxy cp "$ETC/ca.pem" "$STAGE/prove/ca.pem" || die "Cannot prepare the trial of 0.6.0. $NOTHING"
-  trial_proxy "0.6.0" 40 AI_DLP_GITLEAKS_CONFIG="$STAGE/old/gitleaks.toml" /usr/bin/mitmdump --mode transparent \
+  # Unbuffered: it says that it runs on its output, which is a file here.
+  trial_proxy "0.6.0" 40 PYTHONUNBUFFERED=1 AI_DLP_GITLEAKS_CONFIG="$STAGE/old/gitleaks.toml" /usr/bin/mitmdump --mode transparent \
     --listen-host 127.0.0.1 --listen-port 0 --set confdir="$STAGE/prove" --set upstream_cert=false \
     --set flow_detail=0 -s "$STAGE/old/ai_dlp.py" \
     || die "The mitmproxy that is installed now does not run 0.6.0. $NOTHING"

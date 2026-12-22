@@ -175,8 +175,8 @@ check_settings() {
         *) warn "$file changes a service of ai-dlp, and would still apply" ;;
       esac
     fi
-  done < <({ find "$UNITS"/ai-dlp-{proxy,firewall}.service.d -name '*.conf' 2>/dev/null
-    systemctl show -P DropInPaths ai-dlp-proxy ai-dlp-firewall 2>/dev/null | tr ' ' '\n'; } | grep / | sort -u)
+  done < <({ find "$UNITS"/ai-dlp-{proxy,firewall}.service.d -name '*.conf' 2>/dev/null || true
+    systemctl show -P DropInPaths ai-dlp-proxy ai-dlp-firewall 2>/dev/null | tr ' ' '\n'; } | sort -u | grep / || true)
 }
 
 check_space() {
