@@ -24,7 +24,9 @@ const SERVICE: &str = "ai-dlp-harvest.service";
 const JOURNAL: &str = "ai-dlp-harvest";
 
 /// `ai-dlp harvest-values`'s flag for the root helper: exit [`NO_LIST`] when there is no
-/// list, rather than scan the home folder's two files alone.
+/// list, rather than scan the home folder's two files alone; 1 when it cannot be read; and
+/// end the values, in the order they were found, with the scan's result
+/// ([`harvest::result_line`]).
 pub const NEED_LIST: &str = "--need-list";
 
 /// The exit code for no list under [`NEED_LIST`] (sysexits' EX_NOINPUT; no other error's).
@@ -32,10 +34,6 @@ pub const NO_LIST: i32 = 66;
 
 /// The largest harvest.conf read.
 const LIST_LIMIT: u64 = 1 << 20;
-
-/// The line on stderr when the walk was cut short: fixed, so the root helper can pass it on.
-pub const CUT_NOTE: &str =
-    "harvest: too many files and folders: the scan stopped early (list fewer folders)";
 
 /// `ai-dlp harvest [add DIR | remove DIR | now]` with the list `conf`.
 pub fn harvest_command(conf: &Path, args: &[OsString]) -> i32 {
@@ -129,36 +127,66 @@ fn add_folder(conf: &Path, dir: &OsStr) -> i32 {
 }
 
 fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
-    // What cannot be resolved is "", as in the wrapper: the empty lines go.
-    let dir = readlink_f(Path::new(dir), 40).unwrap_or_default();
-    let dir = dir.as_os_str().as_bytes();
-    let kept = std::fs::read(conf).map(|text| {
-        let mut kept = Vec::with_capacity(text.len() + 1);
-        for line in file_lines(&text).filter(|line| *line != dir) {
-            kept.extend_from_slice(line);
-            kept.push(b'\n');
+    let text = match std::fs::read(conf) {
+        Ok(text) => text,
+        Err(e) => return failed("read", conf, &e),
+    };
+    // The folder as given, and as the wrapper resolved it (which fails when its parent has
+    // gone too).
+    let given = Path::new(dir);
+    let resolved = readlink_f(given, 40);
+    let names = |line: &[u8]| {
+        let same = |path: &Path| path == given || resolved.as_deref() == Some(path);
+        same(Path::new(OsStr::from_bytes(line)))
+            || std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| harvest::listed_folders(line).ok())
+                .is_some_and(|listed| {
+                    listed.iter().any(|path| {
+                        same(path) || std::fs::canonicalize(path).is_ok_and(|path| same(&path))
+                    })
+                })
+    };
+    let mut kept = Vec::with_capacity(text.len() + 1);
+    let mut found = false;
+    for line in file_lines(&text) {
+        if !dir.is_empty() && names(line) {
+            found = true;
+            continue;
         }
-        kept
-    });
-    let mut tmp = conf.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let written = kept.and_then(|kept| {
-        std::fs::write(&tmp, kept)?;
-        std::fs::rename(&tmp, conf)
-    });
-    if let Err(e) = written {
+        kept.extend_from_slice(line);
+        kept.push(b'\n');
+    }
+    let shown = resolved.as_deref().unwrap_or(given).as_os_str().as_bytes();
+    if !found {
+        let line = [b"not in the list: ", shown, b"\n"].concat();
+        let _ = io::stderr().write_all(&line);
+        return 1;
+    }
+    if let Err(e) = replace_list(conf, &kept) {
         return failed("write", conf, &e);
     }
     let mut out = Out::stdout();
     out.line(
         [
             b"removed ",
-            dir,
+            shown,
             b" (its values are dropped at the next scan)",
         ]
         .concat(),
     );
     out.exit_code(0)
+}
+
+/// Replaces harvest.conf, or the file it links to (a dotfiles folder), keeping its mode.
+fn replace_list(conf: &Path, text: &[u8]) -> io::Result<()> {
+    let file = std::fs::canonicalize(conf)?;
+    let mut tmp = file.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let mode = std::fs::metadata(&file)?.permissions();
+    std::fs::write(&tmp, text)?;
+    std::fs::set_permissions(&tmp, mode)?;
+    std::fs::rename(&tmp, &file)
 }
 
 /// `readlink -f`: the path with every link resolved; its last part need not exist.
@@ -217,6 +245,15 @@ fn show_folders(conf: &Path) -> i32 {
     if none {
         out.line("  (none: ai-dlp harvest add ~/source)");
     }
+    // Why the scan is not complete, with the paths the journal does not name.
+    let folders = std::str::from_utf8(&text).ok();
+    let folders = folders.and_then(|text| harvest::listed_folders(text).ok());
+    for folder in folders.unwrap_or_default() {
+        if let Err(e) = std::fs::read_dir(&folder) {
+            let why = py::os_error(&e, &folder);
+            eprintln!("ai-dlp: cannot scan a folder, so no value is taken off the list: {why}");
+        }
+    }
     out.line("Last result:");
     let (lines, code) = journal(&["-o", "short", "--no-pager", "-n", "6"], false);
     for line in &lines {
@@ -273,63 +310,84 @@ pub fn harvest_values(args: &[OsString]) -> i32 {
         return 2;
     }
     let list = Path::new(list);
-    if need && !list.is_file() {
-        return NO_LIST;
-    }
     let shown = py::path(list);
     let folders = match read_folder_list(list) {
         Ok(folders) => folders,
-        Err(why) => {
+        Err(NoFolders::NoList) if need => return NO_LIST,
+        // 0.6.0 then reads the home folder's two files alone.
+        Err(NoFolders::NoList) => Vec::new(),
+        Err(NoFolders::Unreadable(_)) if !need => Vec::new(),
+        Err(NoFolders::Unreadable(why) | NoFolders::Bad(why)) => {
             eprintln!("ai-dlp: cannot read the folder list: {shown}: {why}");
             return 1;
         }
     };
-    let found = py::expanduser("~").and_then(|home| harvest::harvest(&folders, Path::new(&home)));
-    let found = match found {
-        Ok(found) => found,
+    let home = match py::expanduser("~") {
+        Ok(home) => home,
         Err(why) => {
             eprintln!("ai-dlp: cannot scan for values: {why}");
             return 1;
         }
     };
+    let found = harvest::harvest_folders(&folders, Path::new(&home));
     let count = found.values.len();
-    let mut values: Vec<Vec<u8>> = found.values.into_iter().collect();
+    let mut values = found.values;
     values.retain(|v| !v.contains(&b'\n'));
-    py::sort(&mut values);
+    if !need {
+        py::sort(&mut values);
+    }
     let mut text = Vec::with_capacity(values.iter().map(|v| v.len() + 1).sum());
     for value in &values {
         text.extend_from_slice(value);
         text.push(b'\n');
     }
+    if need {
+        text.extend(harvest::result_line(&found.gaps));
+    }
     let mut out = Out::stdout();
     out.write(text);
-    if found.cut {
-        eprintln!("{CUT_NOTE}");
+    if !need && !found.gaps.is_empty() {
+        let why = harvest::gap_words(&found.gaps);
+        eprintln!("harvest: the scan is not complete ({why})");
     }
     eprintln!("harvest: {count} value(s) from {} file(s)", found.files);
     out.exit_code(0)
 }
 
-/// The folders the file `list` names: none when it is not a file, or cannot be opened.
-fn read_folder_list(list: &Path) -> Result<Vec<PathBuf>, String> {
-    // A link is fine here (a dotfiles folder); a FIFO is opened without waiting for it.
+/// Why [`read_folder_list`] gives no folders.
+enum NoFolders {
+    /// There is no such file (or something else is in its place).
+    NoList,
+    /// It is there and cannot be read.
+    Unreadable(String),
+    /// It was read, and is no list.
+    Bad(String),
+}
+
+/// The folders the file `list` names.
+fn read_folder_list(list: &Path) -> Result<Vec<PathBuf>, NoFolders> {
+    let unreadable = |e: io::Error| match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ENXIO) => NoFolders::NoList,
+        _ => NoFolders::Unreadable(py::strerror(e.raw_os_error().unwrap_or(libc::EIO))),
+    };
+    // A link is fine here (a dotfiles folder); a FIFO is not opened, nor waited for.
+    if !std::fs::metadata(list).map_err(unreadable)?.is_file() {
+        return Err(NoFolders::NoList);
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(list);
-    let Ok(file) = file else {
-        return Ok(Vec::new());
-    };
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Ok(Vec::new());
-    }
+        .open(list)
+        .map_err(unreadable)?;
     let mut text = Vec::new();
-    if file.take(LIST_LIMIT + 1).read_to_end(&mut text).is_err() {
-        return Ok(Vec::new());
-    }
+    file.take(LIST_LIMIT + 1)
+        .read_to_end(&mut text)
+        .map_err(unreadable)?;
     if text.len() as u64 > LIST_LIMIT {
-        return Err(format!("larger than {} MiB", LIST_LIMIT >> 20));
+        let why = format!("larger than {} MiB", LIST_LIMIT >> 20);
+        return Err(NoFolders::Bad(why));
     }
-    let text = std::str::from_utf8(&text).map_err(|e| crate::pytoml::utf8_error(&text, &e))?;
-    harvest::listed_folders(text)
+    let text = std::str::from_utf8(&text)
+        .map_err(|e| NoFolders::Bad(crate::pytoml::utf8_error(&text, &e)))?;
+    harvest::listed_folders(text).map_err(NoFolders::Bad)
 }

@@ -3,20 +3,22 @@
 //! user, and `ai-dlp admin harvest` puts what it prints in the proxy's list.
 //!
 //! - [`harvest_text`]: the values in one file's text.
-//! - [`harvest`]: the values in every matching file under some folders, `~/.pgpass` and
+//! - [`harvest_folders`]: the values in every matching file under some folders, `~/.pgpass` and
 //!   `~/.netrc`. No link is followed below a listed folder, only regular files are opened
 //!   (a FIFO or a device never is), and everything is bounded: the depth, the files, the
-//!   entries looked at ([`MAX_ENTRIES`]) and the values' size ([`MAX_BYTES`]).
+//!   entries looked at ([`MAX_ENTRIES`]) and the values ([`FILE_VALUES`], [`MAX_VALUE`],
+//!   [`MAX_BYTES`]). What was not looked at, or left out, is told as a [`Gap`].
 //! - [`lines`]: Python's `splitlines()` of a list of any size, without a table of its lines.
 //!
 //! Values are secrets: nothing here prints one or puts one in an error, and [`Harvest`] has
 //! no `Debug`.
 
+use crate::admin::merge_secrets::MIN_LEN;
 use aidlp_scan::json::{self, Node};
 use aidlp_scan::pyre::Rx;
 use aidlp_scan::text::{decode_surrogateescape, py_chars, py_len, py_utf8};
 use proxy::pytext::{py_splitlines, py_splitlines_str, py_strip};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -24,9 +26,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-
-/// The shortest value kept, in characters (0.6.0's `MIN_LEN`).
-pub const MIN_LEN: usize = 4;
 
 /// The largest file read (`HARVEST_MAX_FILE`).
 const MAX_FILE: u64 = 256 << 10;
@@ -40,12 +39,84 @@ const MAX_DEPTH: usize = 8;
 /// The most values the proxy's list holds (`HARVEST_MAX_VALUES`).
 pub const MAX_VALUES: usize = 20_000;
 
-/// The most folder entries looked at, over all folders (0.6.0 had no bound). Past it the
-/// walk stops, and [`Harvest::cut`] is set.
-pub const MAX_ENTRIES: usize = 4_000_000;
+/// The most folder entries looked at, over all folders (0.6.0 had no bound).
+const MAX_ENTRIES: usize = 4_000_000;
 
-/// The most bytes of values, a line each (0.6.0 had no bound): what the root helper takes.
-pub const MAX_BYTES: usize = 64 << 20;
+/// The most values taken from one file, the first ones in it (0.6.0 had no bound), so one
+/// file cannot fill the list.
+const FILE_VALUES: usize = 1_000;
+
+/// The longest value, in bytes (0.6.0 had no bound): the proxy looks for each one in every
+/// request.
+pub const MAX_VALUE: usize = 16 << 10;
+
+/// No more files are read once the values take this many bytes, a line each.
+const MAX_BYTES: usize = 32 << 20;
+
+/// Why a scan is not complete: something was not looked at, or was left out. Values it did
+/// not find may still be there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    Folder,
+    File,
+    Size,
+    Walk,
+    FileValues,
+    Long,
+}
+
+impl Gap {
+    /// Every gap, with its letter in the child's result line and its words.
+    const ALL: &[(Gap, u8, &str)] = &[
+        (Gap::Folder, b'd', "a folder is missing or cannot be read"),
+        (Gap::File, b'f', "a file cannot be read"),
+        (Gap::Size, b's', "a settings file is over 256 KiB"),
+        (Gap::Walk, b'w', "too many files, folders or values"),
+        (Gap::FileValues, b'n', "a file has over 1000 values"),
+        (Gap::Long, b'l', "a value is over 16 KiB"),
+    ];
+}
+
+/// The words for `gaps`: fixed text.
+pub fn gap_words(gaps: &BTreeSet<Gap>) -> String {
+    let words = Gap::ALL.iter().filter(|(gap, ..)| gaps.contains(gap));
+    words
+        .map(|(.., words)| *words)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// How the last line of a scan for the root helper starts: the scan's own word that it
+/// came to its end. Its gaps' letters follow.
+const RESULT: &[u8] = b"\0harvest done:";
+
+/// The result line of a scan with these gaps.
+pub fn result_line(gaps: &BTreeSet<Gap>) -> Vec<u8> {
+    let letters = Gap::ALL.iter().filter(|(gap, ..)| gaps.contains(gap));
+    let mut line = RESULT.to_vec();
+    line.extend(letters.map(|(_, letter, _)| letter));
+    line.push(b'\n');
+    line
+}
+
+/// The values and the gaps in what a scan for the root helper printed; None when it does
+/// not end with a whole result line.
+pub fn split_result(output: &[u8]) -> Option<(&[u8], BTreeSet<Gap>)> {
+    let body = output.strip_suffix(b"\n")?;
+    let start = body
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |at| at + 1);
+    let letters = body[start..].strip_prefix(RESULT)?;
+    let gap = |letter: &u8| {
+        Gap::ALL
+            .iter()
+            .find(|(_, l, _)| l == letter)
+            .map(|(gap, ..)| *gap)
+    };
+    let gaps = letters.iter().map(gap).collect::<Option<_>>()?;
+    Some((&output[..start], gaps))
+}
 
 /// `HARVEST_SKIP_DIRS`; folders whose name starts with a dot are skipped too.
 const SKIP_DIRS: &[&str] = &[
@@ -247,8 +318,27 @@ fn parse_json(text: &[u8]) -> Option<Node> {
     json::parse(text).ok().map(|node| node.collapse_dups())
 }
 
+/// The values of a file, once each, in the order they are found.
+#[derive(Default)]
+struct Found {
+    seen: HashSet<Vec<u8>>,
+    list: Vec<Vec<u8>>,
+}
+
+impl Found {
+    fn insert(&mut self, value: Vec<u8>) {
+        if self.seen.insert(value.clone()) {
+            self.list.push(value);
+        }
+    }
+
+    fn extend(&mut self, values: impl Iterator<Item = Vec<u8>>) {
+        values.for_each(|value| self.insert(value));
+    }
+}
+
 /// `_harvest_json`.
-fn harvest_json(node: &Node, parent: &[u8], out: &mut BTreeSet<Vec<u8>>) {
+fn harvest_json(node: &Node, parent: &[u8], out: &mut Found) {
     match node {
         Node::Object(pairs) => {
             for (key, value) in pairs {
@@ -268,7 +358,7 @@ fn harvest_json(node: &Node, parent: &[u8], out: &mut BTreeSet<Vec<u8>>) {
 }
 
 /// `_pgpass_values_text`: the password field of each `host:port:db:user:password` line.
-fn harvest_pgpass(text: &[u8], out: &mut BTreeSet<Vec<u8>>) {
+fn harvest_pgpass(text: &[u8], out: &mut Found) {
     for line in py_splitlines(text) {
         if line.is_empty() || line.starts_with(b"#") {
             continue;
@@ -295,7 +385,7 @@ fn harvest_pgpass(text: &[u8], out: &mut BTreeSet<Vec<u8>>) {
 
 /// The settings of a file, line by line: `KEY=value` and `key: value`, YAML's nesting, TOML
 /// and INI sections, and the passwords in URLs.
-fn harvest_settings(text: &[u8], out: &mut BTreeSet<Vec<u8>>) {
+fn harvest_settings(text: &[u8], out: &mut Found) {
     let p = &*PATTERNS;
     // (indent, key) of the YAML mappings a line is inside, and the [section] it is in.
     let mut parents: Vec<(usize, &[u8])> = Vec::new();
@@ -345,10 +435,11 @@ fn harvest_settings(text: &[u8], out: &mut BTreeSet<Vec<u8>>) {
 
 /// The secret values in one file's text, as raw bytes: the values of settings whose name
 /// says they are secret, passwords in URLs, and those of a .pgpass or .netrc. `name` is the
-/// file's name. Placeholders, plain words and values under four characters are left out.
-pub fn harvest_text(name: &[u8], text: &[u8]) -> BTreeSet<Vec<u8>> {
+/// file's name. Placeholders, plain words and values under four characters are left out. In
+/// the order they are found, once each.
+pub fn harvest_text(name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
     let text = &decode_surrogateescape(text);
-    let mut out = BTreeSet::new();
+    let mut out = Found::default();
     let is_json = name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(b".json");
     let parsed = if is_json { parse_json(text) } else { None };
     if let Some(node) = parsed {
@@ -361,7 +452,8 @@ pub fn harvest_text(name: &[u8], text: &[u8]) -> BTreeSet<Vec<u8>> {
         }
         harvest_settings(text, &mut out);
     }
-    out.iter()
+    out.list
+        .iter()
         .filter(|v| {
             py_len(v) >= MIN_LEN && !found(&PATTERNS.placeholder, v) && !found(&PATTERNS.plain, v)
         })
@@ -388,23 +480,22 @@ pub fn listed_folders(list: &str) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-/// What [`harvest`] found.
+/// What [`harvest_folders`] found.
 pub struct Harvest {
-    /// The values, as raw bytes.
-    pub values: BTreeSet<Vec<u8>>,
+    /// The values, as raw bytes, once each, in the order they were found.
+    pub values: Vec<Vec<u8>>,
     /// How many files were read.
     pub files: usize,
-    /// Whether the walk stopped at [`MAX_ENTRIES`].
-    pub cut: bool,
+    /// Why the scan is not complete; empty when it is.
+    pub gaps: BTreeSet<Gap>,
 }
 
-/// The values in every matching file under `folders`, and in `home`'s .pgpass and .netrc.
-/// Err when they are more than [`MAX_BYTES`].
-pub fn harvest(folders: &[PathBuf], home: &Path) -> Result<Harvest, String> {
+/// The values in `home`'s .pgpass and .netrc, and in every matching file under `folders`.
+pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
     let mut walk = Walk {
         files: Vec::new(),
         entries: MAX_ENTRIES,
-        cut: false,
+        gaps: BTreeSet::new(),
     };
     for name in [".pgpass", ".netrc"] {
         walk.files.push(home.join(name));
@@ -412,27 +503,41 @@ pub fn harvest(folders: &[PathBuf], home: &Path) -> Result<Harvest, String> {
     for top in folders {
         walk.folder(top);
     }
-    let mut out = Harvest {
-        values: BTreeSet::new(),
-        files: 0,
-        cut: walk.cut,
-    };
-    let mut bytes = 0;
+    let (mut found, mut files, mut bytes, mut gaps) = (Found::default(), 0, 0, walk.gaps);
     for path in &walk.files {
-        let Some(text) = read(path) else { continue };
-        out.files += 1;
-        let name = path.file_name().unwrap_or_default();
-        for value in harvest_text(&decode_surrogateescape(name.as_bytes()), &text) {
-            let len = value.len() + 1;
-            if out.values.insert(value) {
-                bytes += len;
-            }
-        }
         if bytes > MAX_BYTES {
-            return Err(format!("the values take more than {} MiB", MAX_BYTES >> 20));
+            gaps.insert(Gap::Walk);
+            break;
+        }
+        let text = match read(path) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(gap) => {
+                gaps.insert(gap);
+                continue;
+            }
+        };
+        files += 1;
+        let name = path.file_name().unwrap_or_default();
+        let mut values = harvest_text(&decode_surrogateescape(name.as_bytes()), &text);
+        if values.len() > FILE_VALUES {
+            gaps.insert(Gap::FileValues);
+            values.truncate(FILE_VALUES);
+        }
+        for value in values {
+            if value.len() > MAX_VALUE {
+                gaps.insert(Gap::Long);
+                continue;
+            }
+            bytes += value.len() + 1;
+            found.insert(value);
         }
     }
-    Ok(out)
+    Harvest {
+        values: found.list,
+        files,
+        gaps,
+    }
 }
 
 /// The files to read, as they are found.
@@ -440,7 +545,7 @@ struct Walk {
     files: Vec<PathBuf>,
     /// How many more entries may be looked at.
     entries: usize,
-    cut: bool,
+    gaps: BTreeSet<Gap>,
 }
 
 impl Walk {
@@ -449,19 +554,35 @@ impl Walk {
     fn folder(&mut self, top: &Path) {
         let mut todo = vec![(top.to_path_buf(), 0)];
         while let Some((dir, depth)) = todo.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    // A folder below that has just gone is no gap.
+                    if depth == 0 || !gone(&e) {
+                        self.gaps.insert(Gap::Folder);
+                    }
+                    continue;
+                }
             };
             let first = todo.len();
             for entry in entries {
-                let Ok(entry) = entry else { break };
+                let Ok(entry) = entry else {
+                    self.gaps.insert(Gap::Folder);
+                    break;
+                };
                 if self.entries == 0 {
-                    self.cut = true;
+                    self.gaps.insert(Gap::Walk);
                     return;
                 }
                 self.entries -= 1;
-                let Ok(kind) = entry.file_type() else {
-                    continue;
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        if !gone(&e) {
+                            self.gaps.insert(Gap::File);
+                        }
+                        continue;
+                    }
                 };
                 let name = entry.file_name();
                 if kind.is_dir() {
@@ -470,6 +591,7 @@ impl Walk {
                     }
                 } else if kind.is_file() && wanted_file(&name) {
                     if self.files.len() == MAX_FILES {
+                        self.gaps.insert(Gap::Walk);
                         return;
                     }
                     self.files.push(dir.join(name));
@@ -481,6 +603,14 @@ impl Walk {
     }
 }
 
+/// Whether `e` says there is nothing (of that kind) at the path.
+fn gone(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+    )
+}
+
 fn skipped_folder(name: &OsStr) -> bool {
     name.as_bytes().starts_with(b".") || SKIP_DIRS.iter().any(|skip| name == *skip)
 }
@@ -490,24 +620,37 @@ fn wanted_file(name: &OsStr) -> bool {
     found(&PATTERNS.files, &name) && !found(&PATTERNS.skip_files, &name)
 }
 
-/// The bytes of the regular file `path`, not through a link, and at most [`MAX_FILE`] of
-/// them. None for anything else, which is not opened, or never waited for.
-fn read(path: &Path) -> Option<Vec<u8>> {
-    if !std::fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
+/// The bytes of the regular file `path`, not through a link. None for anything else, which
+/// is not opened, or never waited for; Err for a file that is over [`MAX_FILE`] bytes or
+/// cannot be read.
+fn read(path: &Path) -> Result<Option<Vec<u8>>, Gap> {
+    let missing = |e: std::io::Error| if gone(&e) { Ok(None) } else { Err(Gap::File) };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) => return missing(e),
     }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
-        return None;
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => return missing(e),
+    };
+    let meta = file.metadata().map_err(|_| Gap::File)?;
+    if !meta.is_file() {
+        return Ok(None);
     }
-    let mut data = Vec::with_capacity(meta.len() as usize + 1);
-    file.take(MAX_FILE + 1).read_to_end(&mut data).ok()?;
-    (data.len() as u64 <= MAX_FILE).then_some(data)
+    let mut data = Vec::new();
+    if meta.len() <= MAX_FILE {
+        let read = file.take(MAX_FILE + 1).read_to_end(&mut data);
+        read.map_err(|_| Gap::File)?;
+    }
+    match meta.len().max(data.len() as u64) > MAX_FILE {
+        true => Err(Gap::Size),
+        false => Ok(Some(data)),
+    }
 }
 
 /// The lines of `data` as Python's `splitlines()` cuts its text, but for empty ones after a
@@ -569,14 +712,14 @@ mod tests {
             let mut walk = Walk {
                 files: vec![PathBuf::new(); files],
                 entries,
-                cut: false,
+                gaps: BTreeSet::new(),
             };
             walk.folder(dir.path());
-            (walk.files.len() - files, walk.cut)
+            (walk.files.len() - files, walk.gaps.contains(&Gap::Walk))
         };
         assert_eq!(walked(10, 0), (10, false));
         assert_eq!(walked(9, 0), (9, true));
-        assert_eq!(walked(100, MAX_FILES - 3), (3, false));
+        assert_eq!(walked(100, MAX_FILES - 3), (3, true));
     }
 
     /// Long runs of spaces, quotes and brackets take no more than a moment.
@@ -611,6 +754,24 @@ mod tests {
             br#"{"token": "ab12\ud800cd", "salt": "ab12\udcffcd"}"#,
         );
         assert_eq!(found.len(), 1);
-        assert!(found.contains(&b"ab12\xffcd"[..]));
+        assert!(found[0] == b"ab12\xffcd", "another value");
+    }
+
+    /// A scan's result line comes back as it was; output cut anywhere has none.
+    #[test]
+    fn result_lines() {
+        let all: BTreeSet<Gap> = Gap::ALL.iter().map(|(gap, ..)| *gap).collect();
+        assert_eq!(all.len(), 6);
+        for gaps in [BTreeSet::new(), BTreeSet::from([Gap::File]), all] {
+            for values in [&b""[..], b"one\n", b"one\ntwo\n"] {
+                let output = [values, &result_line(&gaps)].concat();
+                assert!(split_result(&output) == Some((values, gaps.clone())));
+                for cut in 0..output.len() {
+                    assert!(split_result(&output[..cut]).is_none(), "cut at {cut}");
+                }
+            }
+        }
+        assert!(split_result(b"\0harvest done:x\n").is_none());
+        assert!(split_result(b"a\0harvest done:\n").is_none());
     }
 }

@@ -9,17 +9,27 @@
 //! ([`NO_LIST`]).
 //!
 //! The owner can change what the child does, so its answer is only data:
-//! - its environment is made here, and it starts in `/`, with no input;
-//! - at most [`INPUT_LIMIT`] of its output is taken, within [`TIME_LIMIT`]; more, or a child
-//!   that fails, leaves the list as it was. (0.6.0 then wrote what had come, often nothing.)
+//! - its environment is made here, it starts in `/` with no input, no terminal and no other
+//!   descriptor ([`capture_apart`]);
+//! - at most [`INPUT_LIMIT`] of its output is taken, within [`TIME_LIMIT`]. More, a child
+//!   that fails, or output that does not end with the scan's own result line
+//!   ([`split_result`]) leaves the list as it was. (0.6.0 wrote whatever had come.)
 //! - its output is lines to list, never a path or a message. Of its stderr only the count
-//!   line passes, by its exact form, and the fixed note that the scan stopped early.
+//!   line passes, by its exact form.
+//!
+//! **A listed value is never dropped unseen.** Only a complete scan takes values off the
+//! list; one with a [`Gap`](crate::harvest::Gap) adds to it, and says why. The list is
+//! bounded by what the proxy's engine can match ([`HARVESTED_MAX_WEIGHT`]); values already
+//! on it have their place before new ones, and any left out is told ([`choose`]).
 
+use super::merge_secrets::MIN_LEN;
 use super::{AdminPaths, INPUT_LIMIT, Owner};
-use crate::commands::harvest::{CUT_NOTE, NEED_LIST, NO_LIST};
-use crate::harvest::{MAX_VALUES, MIN_LEN, lines};
+use crate::commands::harvest::{NEED_LIST, NO_LIST};
+use crate::harvest::{MAX_VALUE, MAX_VALUES, gap_words, lines, split_result};
 use crate::out::Out;
 use crate::paths;
+use crate::run::{Captured, capture_apart};
+use aidlp_scan::listed::{self, HARVESTED_MAX_WEIGHT};
 use aidlp_scan::text::{decode_surrogateescape, py_len, py_utf8};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -32,6 +42,18 @@ use std::time::Duration;
 
 /// How long the child may take: the time between two runs of the timer.
 const TIME_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// [`TIME_LIMIT`]; in a test harness build, the seconds in `<root>/harvest-seconds`.
+fn time_limit() -> Duration {
+    #[cfg(feature = "test-harness")]
+    if let Some(root) = paths::test_root()
+        && let Ok(text) = std::fs::read_to_string(root.join("harvest-seconds"))
+        && let Ok(seconds) = text.trim().parse()
+    {
+        return Duration::from_secs(seconds);
+    }
+    TIME_LIMIT
+}
 
 /// The helper: see the module doc.
 pub fn run(args: &[OsString]) -> i32 {
@@ -46,7 +68,9 @@ pub fn run(args: &[OsString]) -> i32 {
             out.exit_code(0)
         }
         Err((code, why)) => {
-            eprintln!("ai-dlp: harvest: {why}");
+            if !why.is_empty() {
+                eprintln!("ai-dlp: harvest: {why}");
+            }
             code
         }
     }
@@ -79,13 +103,19 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
             "{owner} is root: only a user's folders are scanned"
         )));
     }
-    if !account.home.is_absolute() {
+    if !account.home_dir.is_absolute() {
         return Err(fail(format!("{owner} has no home folder")));
     }
-    let mut conf = account.home.clone().into_os_string();
+    let mut conf = account.home_dir.clone().into_os_string();
     conf.push("/.config/ai-dlp/harvest.conf");
 
-    let scan = scan_as(owner, &account.home, &conf, admin).map_err(fail)?;
+    let scan = scan_as(owner, &account.home_dir, &conf, admin).map_err(fail)?;
+    if scan.truncated {
+        return Err(fail(format!(
+            "the scan as {owner} gave more than {} MiB; the list is unchanged",
+            INPUT_LIMIT >> 20
+        )));
+    }
     let status = scan.status.ok_or_else(|| {
         let minutes = TIME_LIMIT.as_secs() / 60;
         fail(format!(
@@ -113,41 +143,57 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
             ),
         ));
     }
-    if scan.truncated || scan.stdout.len() as u64 > INPUT_LIMIT {
-        return Err(fail(format!(
-            "the scan as {owner} gave more than {} MiB; the list is unchanged",
-            INPUT_LIMIT >> 20
-        )));
-    }
-    for line in scan.stderr.split(|&b| b == b'\n') {
-        if is_count_line(line) || line == CUT_NOTE.as_bytes() {
-            eprintln!("{}", String::from_utf8_lossy(line));
-        }
-    }
-    let (list, count) = value_list(&scan.stdout);
-    let lock = super::lock().map_err(|code| (code, "the list is unchanged".to_string()))?;
+    let (values, gaps) = split_result(&scan.stdout).ok_or_else(|| {
+        fail(format!(
+            "the scan as {owner} did not come to its end; the list is unchanged"
+        ))
+    })?;
+    // From here on only: the scan may take minutes, and must not hold the other helpers up.
+    // `lock` has said why it was not had.
+    let lock = super::lock().map_err(|code| (code, String::new()))?;
     // An existing list keeps its owner and mode; a new one is the proxy's to read.
-    let as_whose = match std::fs::symlink_metadata(&admin.harvested) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Owner::RootGroup("ai-dlp"),
-        _ => Owner::Keep,
+    let (before, as_whose) = match super::read_private(&admin.harvested, INPUT_LIMIT) {
+        Ok(list) => (list, Owner::Keep),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), Owner::RootGroup("ai-dlp")),
+        Err(e) => {
+            let why = super::error_text(&e, &admin.harvested);
+            return Err(fail(format!("cannot read the list: {why}")));
+        }
     };
-    super::write_atomic(&lock, &admin.harvested, &list, 0o640, as_whose).map_err(|e| {
+    let chosen = choose(&before, values, gaps.is_empty());
+    super::write_atomic(&lock, &admin.harvested, &chosen.list, 0o640, as_whose).map_err(|e| {
         let why = super::error_text(&e, &admin.harvested);
         fail(format!("cannot write the list: {why}"))
     })?;
+    for line in scan.stderr.split(|&b| b == b'\n') {
+        if is_count_line(line) {
+            eprintln!("{}", String::from_utf8_lossy(line));
+        }
+    }
+    if !gaps.is_empty() {
+        let why = gap_words(&gaps);
+        eprintln!("harvest: the scan is not complete ({why}): no value was taken off the list");
+    }
+    if chosen.left_out_new {
+        eprintln!("harvest: the list is full: new values were left out");
+    }
+    if chosen.left_out_old {
+        eprintln!("harvest: the list is full: values that were on it were left out");
+    }
+    let count = chosen.count;
     Ok(format!("harvested list now holds {count} value(s)"))
 }
 
 /// Runs `harvest-values` as `owner`.
 fn scan_as(
     owner: &str,
-    home: &Path,
+    home_dir: &Path,
     conf: &OsStr,
     admin: &AdminPaths,
-) -> Result<crate::run::Captured, String> {
+) -> Result<Captured, String> {
     let tool = |name: &str| super::system_tool(name).ok_or(format!("{name} is not installed"));
     let mut home_is = OsString::from("HOME=");
-    home_is.push(home);
+    home_is.push(home_dir);
     let mut cmd = Command::new(tool("runuser")?);
     cmd.env_clear().current_dir("/");
     // `env -i`: not what runuser and PAM add either.
@@ -159,7 +205,7 @@ fn scan_as(
     cmd.arg(&admin.admin_exe)
         .args(["harvest-values", NEED_LIST])
         .arg(conf);
-    crate::run::capture_up_to(&mut cmd, None, TIME_LIMIT, INPUT_LIMIT as usize)
+    capture_apart(&mut cmd, time_limit(), INPUT_LIMIT as usize)
         .map_err(|e| format!("cannot run runuser: {e}"))
 }
 
@@ -173,45 +219,118 @@ fn is_count_line(line: &[u8]) -> bool {
         .is_some_and(|(values, files)| number(values) && number(files))
 }
 
-/// harvested.txt from the values in `data`, a line each: once each, of [`MIN_LEN`]
-/// characters or more, sorted as Python sorts them, the first [`MAX_VALUES`]
-/// (`cmd_write_list`); and how many. Never holds more than those, whatever `data` is.
-fn value_list(data: &[u8]) -> (Vec<u8>, usize) {
-    // Decoded, their bytes sort in code point order: Python's.
-    let mut values = BTreeSet::new();
-    for line in lines(data) {
+/// A new harvested.txt.
+struct Chosen {
+    /// The file: a value per line, sorted as Python sorts them.
+    list: Vec<u8>,
+    count: usize,
+    /// Whether a new value, or one of the list before, had no place.
+    left_out_new: bool,
+    left_out_old: bool,
+}
+
+/// The values chosen so far, decoded: their bytes sort in code point order, Python's.
+struct Choice {
+    values: BTreeSet<Vec<u8>>,
+    weight: usize,
+}
+
+impl Choice {
+    /// Whether `line` is on the list, or no value (under [`MIN_LEN`] characters): false when
+    /// there is no place for it. Never holds more than the list may.
+    fn takes(&mut self, line: &[u8]) -> bool {
         if line.len() < MIN_LEN {
-            continue;
+            return true;
+        }
+        if line.len() > MAX_VALUE {
+            return false;
         }
         let value = decode_surrogateescape(line);
-        if py_len(&value) >= MIN_LEN && values.insert(value) && values.len() > MAX_VALUES {
-            values.pop_last();
+        if py_len(&value) < MIN_LEN || self.values.contains(&value) {
+            return true;
+        }
+        if self.values.len() == MAX_VALUES {
+            return false;
+        }
+        let weight = self.weight + listed::weight(&value);
+        if weight > HARVESTED_MAX_WEIGHT {
+            return false;
+        }
+        self.weight = weight;
+        self.values.insert(value)
+    }
+
+    /// Takes off the values that nest too deep for the engine and are not among `spared`;
+    /// whether there were any.
+    fn drop_deep(&mut self, spared: &BTreeSet<&[u8]>) -> bool {
+        let values: Vec<Vec<u8>> = std::mem::take(&mut self.values).into_iter().collect();
+        let deep = listed::too_deep(&values);
+        let before = values.len();
+        self.values = values
+            .into_iter()
+            .zip(deep)
+            .filter(|(value, deep)| !deep || spared.contains(&py_utf8(value)[..]))
+            .map(|(value, _)| value)
+            .collect();
+        self.values.len() < before
+    }
+}
+
+/// harvested.txt from the list `before` and the values a scan `found`, a line each: what was
+/// found, and, unless the scan was `complete`, all that was on the list. Values that were on
+/// the list have their place first, then the new ones in the order they were found.
+fn choose(before: &[u8], found: &[u8], complete: bool) -> Chosen {
+    let old: BTreeSet<&[u8]> = lines(before).filter(|line| !line.is_empty()).collect();
+    let mut choice = Choice {
+        values: BTreeSet::new(),
+        weight: 0,
+    };
+    let (mut left_out_new, mut left_out_old) = (false, false);
+    if complete {
+        for line in lines(found).filter(|line| old.contains(line)) {
+            left_out_old |= !choice.takes(line);
+        }
+    } else {
+        for line in &old {
+            left_out_old |= !choice.takes(line);
         }
     }
+    for line in lines(found) {
+        if !old.contains(line) {
+            left_out_new |= !choice.takes(line);
+        }
+    }
+    left_out_new |= choice.drop_deep(&old);
+    left_out_old |= choice.drop_deep(&BTreeSet::new());
     let mut list = Vec::new();
-    for value in &values {
+    for value in &choice.values {
         list.extend(py_utf8(value));
         list.push(b'\n');
     }
-    (list, values.len())
+    Chosen {
+        list,
+        count: choice.values.len(),
+        left_out_new,
+        left_out_old,
+    }
 }
 
-/// `name` when it is an account name as useradd makes them:
-/// `^[a-z_][a-z0-9_-]{0,31}$`. Never an option, a path or a number.
+/// `name` when it can be an account's: `^[A-Za-z_][A-Za-z0-9._@-]{0,254}$` (a directory
+/// service's `First.Last@example`, too). Never an option, a path or a number.
 fn account_name(name: &[u8]) -> Option<&str> {
     let (first, rest) = name.split_first()?;
-    let good = (first.is_ascii_lowercase() || *first == b'_')
-        && rest.len() <= 31
+    let good = (first.is_ascii_alphabetic() || *first == b'_')
+        && rest.len() <= 254
         && rest
             .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+            .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(b));
     std::str::from_utf8(name).ok().filter(|_| good)
 }
 
 /// An account's entry in the password database.
 struct Account {
     uid: u32,
-    home: PathBuf,
+    home_dir: PathBuf,
 }
 
 /// The account `name`: from the system's database (`getpwnam_r`), or under a test root from
@@ -240,10 +359,10 @@ fn account_nss(name: &str) -> io::Result<Option<Account>> {
                 &mut found,
             );
             let account = (rc == 0 && !found.is_null() && !entry.pw_dir.is_null()).then(|| {
-                let home = CStr::from_ptr(entry.pw_dir).to_bytes().to_vec();
+                let home_dir = CStr::from_ptr(entry.pw_dir).to_bytes().to_vec();
                 Account {
                     uid: entry.pw_uid,
-                    home: OsString::from_vec(home).into(),
+                    home_dir: OsString::from_vec(home_dir).into(),
                 }
             });
             (rc, account)
@@ -266,7 +385,7 @@ fn account_in(file: &Path, name: &str) -> io::Result<Option<Account>> {
         }
         Some(Account {
             uid: std::str::from_utf8(fields[2]).ok()?.parse().ok()?,
-            home: OsStr::from_bytes(fields[5]).into(),
+            home_dir: OsStr::from_bytes(fields[5]).into(),
         })
     }))
 }
@@ -277,20 +396,13 @@ mod tests {
 
     #[test]
     fn account_names() {
-        for good in ["a", "_x", "dev-user_1", &"a".repeat(32)] {
+        let long = "a".repeat(255);
+        for good in ["a", "_x", "dev-user_1", "First.Last@Example", &long] {
             assert_eq!(account_name(good.as_bytes()), Some(good));
         }
+        let long = "a".repeat(256);
         for bad in [
-            "",
-            "-u",
-            "1a",
-            "A",
-            "a.b",
-            "a/b",
-            "a\n",
-            "a$",
-            "\u{e9}",
-            &"a".repeat(33),
+            "", "-u", "1a", ".a", "@a", "a/b", "a b", "a:b", "a\\b", "a\n", "a$", "\u{e9}", &long,
         ] {
             assert_eq!(account_name(bad.as_bytes()), None, "{bad:?}");
         }
@@ -316,7 +428,32 @@ mod tests {
     fn accounts_from_the_system_database() {
         let root = account_nss("root").unwrap().unwrap();
         assert_eq!(root.uid, 0);
-        assert!(root.home.is_absolute());
+        assert!(root.home_dir.is_absolute());
         assert!(account_nss("no-such-account-q9z").unwrap().is_none());
+    }
+
+    /// A list from before the limits (0.6.0's) is cut to them, and that is told, also when
+    /// nothing new comes.
+    #[test]
+    fn a_list_past_the_limits_is_cut_aloud() {
+        let list = |values: &mut dyn Iterator<Item = String>| -> Vec<u8> {
+            values.flat_map(|v| (v + "\n").into_bytes()).collect()
+        };
+        let many = list(&mut (0..MAX_VALUES + 5).map(|n| format!("!{n:06}")));
+        let deep = list(&mut (4..600).map(|n| "7a".repeat(n)));
+        let heavy = list(&mut (0..200).map(|n| format!("{n:05}").repeat(3000)));
+        for (name, before) in [("many", many), ("deep", deep), ("heavy", heavy)] {
+            for (found, complete) in [(&b""[..], false), (&before[..], true)] {
+                let chosen = choose(&before, found, complete);
+                assert!(chosen.left_out_old && !chosen.left_out_new, "{name}");
+                assert!(
+                    chosen.count > 50 && chosen.list.len() < before.len(),
+                    "{name}"
+                );
+                // What is left is within the limits.
+                let again = choose(&chosen.list, b"", false);
+                assert!(!again.left_out_old && again.list == chosen.list, "{name}");
+            }
+        }
     }
 }
