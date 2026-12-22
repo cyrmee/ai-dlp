@@ -136,6 +136,31 @@ The installer also:
 
 On Linux, if the proxy stops while routing is on, HTTPS from your apps cannot connect until it restarts (automatic) or you run `ai-dlp off`. Unlisted sites are only relayed, never decrypted.
 
+### Trying the Rust version (Arch, unreleased)
+
+On this branch `linux/install.sh` installs a version of ai-dlp written in Rust, on Arch only, with no Python and no mitmproxy. It switches an installed 0.6.x in place and keeps its settings, secrets, logs and certificate authority. Team policies are not supported yet: the installer stops when one is set up. It builds the program as you, so [Rust](https://rustup.rs) must be installed.
+
+Use a normal terminal, not one inside an AI tool: the switch restarts the proxy that the tool's own connection goes through. Save open AI work first.
+
+```sh
+./linux/install.sh --check     # can this machine take it? Changes nothing outside the checkout
+ai-dlp test                    # 0.6.0 itself must work first, with routing on
+sudo ./linux/install.sh        # switches; undoes itself if the new version does not work
+ai-dlp test --claude           # then these three
+ai-dlp doctor
+ai-dlp status
+```
+
+Reboot once on the first day and run `ai-dlp test` again. On the following days `ai-dlp doctor` should show no FAIL.
+
+If something is wrong:
+- **AI apps or websites cannot connect:** `ai-dlp off`. It works at once; AI traffic is then unscanned.
+- **`ai-dlp` itself does not run:** `sudo systemctl disable --now ai-dlp-firewall`, then `sudo nft delete table inet ai_dlp` (it says there is no such table when the first command was enough).
+- **Back to 0.6.0, with all data kept:** `sudo /var/lib/ai-dlp-rollback/rollback`. Until you are sure, keep the packages mitmproxy, python-cryptography and gitleaks: it needs them.
+- **For a report:** `sudo cat /var/lib/ai-dlp-rollback/build`, `ai-dlp doctor` and `ai-dlp log | tail -200`. Read them before you share them: they hold host names, never values.
+
+To compare the memory use of both versions, run `./linux/trial-memory.sh start` some days before the switch, and `./linux/trial-memory.sh report`, then `stop`, at the end.
+
 ### macOS (experimental)
 
 ```sh
@@ -245,7 +270,7 @@ Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PR
 - **macOS:** `sudo ./macos/uninstall.sh`
 - **Windows:** `.\windows\uninstall.ps1`, from an Administrator PowerShell.
 
-Each removes the proxy, the CA and its trust, the browser policies and all files.
+Each removes the proxy, the CA and its trust, the browser policies and all files, your settings and secret list included. On Linux it turns routing off first, works from a half-finished install too, and lists what it leaves in your home folder.
 
 ## Development
 

@@ -390,7 +390,9 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   `mod install` is the real installer with the packaged program: a new install, the switch from 0.6.0,
   and what a failure leaves. A broken program for them is a script that runs /e2e/ai-dlp for all but
   one command. The packaged proxy trusts public CAs only, so where requests must arrive at the fake
-  service the script runs the test-harness proxy instead.
+  service the script runs the test-harness proxy instead. `mod uninstall` compares every file under
+  /etc, /usr and /var, the nft rules and the accounts before an install and after `linux/uninstall.sh`,
+  from a new install, an upgrade, 0.6.0 itself and broken states.
 - `system-python`: tests/system.rs against 0.6.0. `system-rust` comes with phase 5 Task 7.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,

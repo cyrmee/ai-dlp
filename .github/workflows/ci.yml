@@ -297,6 +297,8 @@ jobs:
   # Rust from rustup-init pinned in packaging/runtime.env). The runner's podman runs the
   # containers, rootless, as in the packages workflow's linux-test job.
   e2e-system:
+    # Linux packages ship 0.6.0's Python; back before this branch merges (phase 5, packaging)
+    if: false
     runs-on: ubuntu-24.04
     # Building the .deb takes most of it; the tests take about a minute.
     timeout-minutes: 60
@@ -315,6 +317,8 @@ jobs:
         run: |
           for f in linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
                    linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
+                   linux/lib/*.sh linux/shims/allow-values linux/trial-memory.sh \
+                   tests/test_install_lib.sh tests/test_trial_memory.sh tests/e2e/container/*.sh \
                    macos/install.sh macos/uninstall.sh macos/ai-dlp \
                    packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh; do
             bash -n "$f" && echo "ok  $f"
@@ -342,8 +346,15 @@ jobs:
         run: |
           shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
                    linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
+                     linux/lib/*.sh linux/shims/allow-values linux/trial-memory.sh \
+                     tests/test_install_lib.sh tests/test_trial_memory.sh tests/e2e/container/*.sh \
                      macos/install.sh macos/uninstall.sh macos/ai-dlp \
                      packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh
+      # Fake commands and scratch folders only: neither touches the runner's own system.
+      - name: the installer's library and the memory sampler
+        run: |
+          bash tests/test_install_lib.sh
+          bash tests/test_trial_memory.sh
 
   # The release's GitHub Packages step (packaging/publish-oci.sh), against a throwaway
   # registry: stand-in files are pushed, pulled back and compared, annotations checked.

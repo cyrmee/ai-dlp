@@ -445,7 +445,7 @@ mod install {
     const PYTHON: &str = "path=/usr/bin/mitmdump ";
 
     /// A real 0.6.0 with routing on, whose mitmproxy trusts the fake service.
-    fn upgradable() {
+    pub fn upgradable() {
         install_060();
         root_ok(
             "printf 'ssl_verify_upstream_trusted_ca: /etc/aidlp-e2e/upstream-ca.pem\\n' \
@@ -951,7 +951,7 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
     }
 
     /// alice reaches the service itself: her HTTPS is not blocked, and not inspected.
-    fn alice_goes_direct() -> bool {
+    pub fn alice_goes_direct() -> bool {
         let ca = std::fs::read_to_string(format!("{E2E_DIR}/upstream-ca.pem")).unwrap();
         let req = Req::post_json(LISTED, "/v1/messages", b"{}".to_vec());
         spawn_send_as(&helper(), INSTALLER, &[ca], LISTED, &req)
@@ -1141,4 +1141,227 @@ fn renew_ca_keeps_the_system_bundle_readable() {
     assert_eq!(ours(), 1);
     assert!(bundle().contains(ca().trim()));
     assert_eq!(renew().code, 0);
+}
+
+/// `linux/uninstall.sh`: nothing of ai-dlp is left, and HTTPS works, whatever it starts from.
+mod uninstall {
+    use super::*;
+
+    /// Runs this checkout's uninstaller as alice would with sudo.
+    fn uninstall() -> CmdOut {
+        let out = root(&format!(
+            "cd /home/{INSTALLER}/ai-dlp && SUDO_USER={INSTALLER} ./linux/uninstall.sh"
+        ));
+        println!("{}{}", out.stdout, out.stderr); // shown when the test fails
+        out
+    }
+
+    /// Every file under /etc, /usr and /var with its type, mode, owner, content and link,
+    /// the nft rules and the accounts. Left out: caches, the journal, /var/tmp, systemd's
+    /// own state (but not its timers' stamps), the copies the account tools keep of the last
+    /// passwd and group, and the content of the Java bundle, which has the time in it.
+    fn machine() -> String {
+        root_ok(
+            r"find /etc /usr /var \( -path /var/cache -o -path /var/log/journal -o -path /var/tmp \
+                 -o -path /var/lib/systemd/coredump -o -path /var/lib/systemd/random-seed \
+                 -o -path /var/lib/lastlog -o -path /etc/.pwd.lock -o -path '/etc/passwd-' \
+                 -o -path '/etc/shadow-' -o -path '/etc/group-' -o -path '/etc/gshadow-' \
+                 -o -path /var/log/wtmp -o -path /var/log/lastlog \) -prune \
+                 -o -printf '%p %y %m %U:%G %l\n' | sort
+               find /etc /var/lib /usr/local /usr/bin /usr/lib/ai-dlp /usr/lib/systemd -type f \
+                 -not -path '/etc/*-' -not -path '/var/lib/systemd/*' -not -path '/var/lib/lastlog/*' -not -name java-cacerts.jks \
+                 -print0 2>/dev/null | sort -z | xargs -0r sha256sum
+               nft list ruleset; getent passwd; getent group",
+        )
+    }
+
+    fn assert_as_before(before: &str) {
+        let difference = check::difference(before, &machine());
+        assert!(difference.is_empty(), "{}", difference.join("\n"));
+    }
+
+    /// alice reaches the service itself.
+    fn assert_https_works() {
+        assert!(install::alice_goes_direct(), "alice's HTTPS does not work");
+        assert_ne!(root("nft list table inet ai_dlp").code, 0);
+    }
+
+    fn trusted() -> usize {
+        let list = root_ok("trust list --filter=ca-anchors");
+        list.matches("label: ai-dlp local inspection CA").count()
+    }
+
+    /// After a new install with routing on. The second run finds nothing to do.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        assert!(echo_redacts(INSTALLER));
+        let out = uninstall();
+        assert_eq!(out.code, 0);
+        assert_as_before(&before);
+        assert_https_works();
+        // What is alice's own stays, and it says so.
+        assert_eq!(root("ls /home/alice/.config/ai-dlp/harvest.conf").code, 0);
+        assert!(out.stdout.contains("/home/alice/.config/ai-dlp"));
+
+        let again = uninstall();
+        assert_eq!((again.code, again.stderr.as_str()), (0, ""));
+        assert_as_before(&before);
+    }
+
+    /// After a switch from 0.6.0, against the machine before 0.6.0.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_after_an_upgrade_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        install::upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+        assert_https_works();
+    }
+
+    /// 0.6.0 itself, and 0.6.0 put back over the Rust version by its own installer: both
+    /// programs' files are there.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_of_0_6_0_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        install::upgradable();
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+        assert_https_works();
+
+        install::upgradable();
+        assert_eq!(install_rust(&[]).code, 0);
+        install_060();
+        assert!(echo_redacts(INSTALLER));
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+        assert_https_works();
+    }
+
+    /// States an install or a crash can leave: each ends with HTTPS working and nothing left.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_from_a_broken_state_leaves_nothing() {
+        container_or_skip!();
+        let before = machine();
+        for (what, breaks) in [
+            (
+                "the proxy is dead, and the firewall's unit failed with its rules loaded",
+                "systemctl kill -s KILL ai-dlp-firewall; printf '#!/bin/sh\nexit 1\n' > /tmp/bad
+                 systemctl stop ai-dlp-firewall; mkdir -p /etc/systemd/system/ai-dlp-firewall.service.d
+                 printf '[Service]\nExecStart=\nExecStart=/bin/sh -c \"nft -f /etc/ai-dlp/ai-dlp.nft; exit 1\"\n' \
+                   > /etc/systemd/system/ai-dlp-firewall.service.d/broken.conf
+                 systemctl daemon-reload; systemctl start ai-dlp-firewall
+                 systemctl is-failed -q ai-dlp-firewall && nft list table inet ai_dlp >/dev/null || exit 1
+                 install -m 755 /tmp/bad /usr/bin/ai-dlp; systemctl kill -s KILL ai-dlp-proxy",
+            ),
+            (
+                "the program hangs",
+                "printf '#!/bin/sh\nexec sleep 1000\n' > /tmp/bad
+                 install -m 755 /tmp/bad /usr/bin/.x && mv -f /usr/bin/.x /usr/bin/ai-dlp",
+            ),
+            (
+                "the units' files are gone, the rules and the proxy still there",
+                "rm /etc/systemd/system/ai-dlp-*.service /etc/systemd/system/ai-dlp-*.timer /usr/bin/ai-dlp",
+            ),
+            (
+                "the settings folder is gone, two CAs are trusted",
+                "/usr/bin/ai-dlp make-ca /etc/ai-dlp/domains.txt /tmp/other /tmp/other.pem >/dev/null
+                 trust anchor --store /tmp/other.pem && update-ca-trust
+                 rm -rf /etc/ai-dlp /var/lib/ai-dlp /tmp/other /tmp/other.pem",
+            ),
+            (
+                "an install was killed: its files in progress",
+                "touch /usr/bin/.ai-dlp.new /etc/systemd/system/.ai-dlp-proxy.service.new
+                 mkdir -p /run/ai-dlp-install.abcdef/prove /var/lib/ai-dlp-rollback/undo.new/files
+                 userdel -f ai-dlp; rm -f /etc/systemd/system/ai-dlp-proxy.service",
+            ),
+        ] {
+            assert_eq!(install_rust(&[]).code, 0, "{what}: install");
+            assert_eq!(ai_dlp(None, &["on"], "").code, 0, "{what}: on");
+            root_ok(breaks);
+            assert!(!install::alice_goes_direct(), "{what}: not routed before");
+            let out = uninstall();
+            assert_eq!(out.code, 0, "{what}: {}", out.stderr);
+            assert_https_works();
+            assert_eq!(trusted(), 0, "{what}: an ai-dlp CA is still trusted");
+            assert_as_before(&before);
+            assert_eq!(root("ls -d /run/ai-dlp-install.*[!k] 2>/dev/null").stdout, "", "{what}");
+        }
+    }
+
+    /// Its output pipe is closed from the start, or its terminal goes away and Ctrl-C comes
+    /// again and again: it still finishes, and leaves the installer's lock free.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_finishes_without_its_terminal() {
+        container_or_skip!();
+        let before = machine();
+        for how in [
+            "./linux/uninstall.sh 2>&1 | true",
+            "setsid ./linux/uninstall.sh > /dev/full 2>&1 & pid=$!; sleep 0.3
+             while kill -0 $pid 2>/dev/null; do
+               for s in INT TERM HUP PIPE; do kill -$s -- -$pid 2>/dev/null; done; sleep 0.05
+             done",
+        ] {
+            assert_eq!(install_rust(&[]).code, 0);
+            assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+            root(&format!(
+                "cd /home/{INSTALLER}/ai-dlp && export SUDO_USER={INSTALLER}; {how}"
+            ));
+            // `| true` does not wait for it.
+            root_ok("flock -w 60 /run/ai-dlp-install.lock true");
+            assert_as_before(&before);
+            assert_https_works();
+        }
+    }
+
+    /// The rules cannot be removed: it stops there, with the proxy still running, since
+    /// without it no HTTPS would work, and says what to do.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_stops_when_the_rules_stay() {
+        container_or_skip!();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(ai_dlp(None, &["on"], "").code, 0);
+        root_ok(
+            "cp /usr/bin/nft /tmp/nft.real
+             printf '#!/bin/sh\ncase $* in delete*ai_dlp) exit 1;; esac\nexec /tmp/nft.real \"$@\"\n' > /tmp/nft.fake
+             chmod 755 /tmp/nft.*; mv /tmp/nft.fake /usr/bin/nft",
+        );
+        let out = uninstall();
+        assert_eq!(out.code, 1);
+        assert!(out.stderr.contains("sudo nft delete table inet ai_dlp"));
+        assert!(out.stderr.contains("Nothing was removed"));
+        assert!(unit_active(PROXY_UNIT) && echo_redacts(INSTALLER));
+        root_ok("cp /tmp/nft.real /usr/bin/nft");
+        assert_eq!(uninstall().code, 0);
+        assert_https_works();
+    }
+
+    /// Settings of other programs, and of the user, that are not ai-dlp's are not touched.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn uninstall_leaves_what_is_not_ai_dlps() {
+        container_or_skip!();
+        root_ok(
+            "mkdir -p /etc/firefox/policies /etc/chromium/policies/managed
+             echo '{\"policies\": {}}' > /etc/firefox/policies/policies.json
+             echo '{}' > /etc/chromium/policies/managed/mine.json
+             echo 'NODE_EXTRA_CA_CERTS=/etc/mine.pem' >> /etc/environment",
+        );
+        let before = machine();
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(uninstall().code, 0);
+        assert_as_before(&before);
+    }
 }
