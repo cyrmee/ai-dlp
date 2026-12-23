@@ -16,7 +16,7 @@ pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
 
 /// The version of the Rust ai-dlp. linux/install.sh reads this line.
-pub const VERSION: &str = "0.7.1";
+pub const VERSION: &str = "0.7.2";
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;
@@ -59,6 +59,9 @@ pub struct EngineConfig {
     pub marker_ids: bool,
     /// The gitleaks command (`GITLEAKS_CMD`).
     pub gitleaks_cmd: Vec<String>,
+    /// Scan with gitleaks' rules built in (crate::leaks), and start the command only for a rules
+    /// file they do not know; else always start it.
+    pub builtin_rules: bool,
     /// The most engine threads (0 counts as 1); they start as the load needs them.
     pub max_threads: usize,
     /// Scans are admitted while their estimated memory fits in this many bytes.
@@ -85,6 +88,7 @@ impl Default for EngineConfig {
             marker_key: Vec::new(),
             marker_ids: true,
             gitleaks_cmd: vec!["gitleaks".to_string()],
+            builtin_rules: false,
             max_threads: std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(pool::MAX_THREADS_CAP),
@@ -212,7 +216,10 @@ impl Engine {
                     key: cfg.marker_key,
                     ids: cfg.marker_ids,
                 },
-                gitleaks: gitleaks::Runner::new(cfg.gitleaks_cmd, cfg.gitleaks_timeout),
+                gitleaks: match cfg.builtin_rules {
+                    true => gitleaks::Runner::builtin(cfg.gitleaks_cmd, cfg.gitleaks_timeout),
+                    false => gitleaks::Runner::new(cfg.gitleaks_cmd, cfg.gitleaks_timeout),
+                },
             }),
             pool,
             int_max_str_digits: cfg.int_max_str_digits,

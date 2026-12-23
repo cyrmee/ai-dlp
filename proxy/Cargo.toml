@@ -60,3 +60,10 @@ panic = "unwind"
 
 [profile.dev]
 panic = "unwind"
+
+# gitleaks' rules (scan/src/leaks) take many times as long in regexes that are not optimized.
+[profile.dev.package]
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }

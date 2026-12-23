@@ -9,6 +9,7 @@ pub mod engine;
 pub mod extract;
 pub mod gitleaks;
 pub mod json;
+pub mod leaks;
 pub mod listed;
 pub mod marker;
 pub mod mime;

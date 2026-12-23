@@ -50,8 +50,9 @@ pub struct WorldConfig {
     pub options: Vec<(String, String)>,
     /// The marker key (state/marker.key): fixes the ids in the redaction markers.
     pub marker_key: [u8; 32],
-    /// The gitleaks binary the proxy runs.
-    pub gitleaks: PathBuf,
+    /// The gitleaks program the proxy runs. None: its rules built into ai-dlp scan, as in an
+    /// installed one. The default is None, or the gitleaks on PATH under `AIDLP_E2E_GITLEAKS=1`.
+    pub gitleaks: Option<PathBuf>,
 }
 
 impl Default for WorldConfig {
@@ -66,9 +67,9 @@ impl Default for WorldConfig {
             secrets: Vec::new(),
             options: Vec::new(),
             marker_key: [7; 32],
-            gitleaks: which("gitleaks").unwrap_or_else(|| {
-                panic!("gitleaks not found on PATH: install it (GITLEAKS_VERSION in packaging/runtime.env)")
-            }),
+            gitleaks: std::env::var_os("AIDLP_E2E_GITLEAKS")
+                .is_some_and(|v| v == "1")
+                .then(|| which("gitleaks").expect("AIDLP_E2E_GITLEAKS=1: no gitleaks on PATH")),
         }
     }
 }
@@ -122,11 +123,10 @@ impl World {
             !cfg.domains.is_empty() || !cfg.relay.is_empty(),
             "WorldConfig lists no domains and no relay domains: there is no CA for nothing"
         );
-        assert!(
-            cfg.gitleaks.is_file(),
-            "gitleaks {} does not exist (WorldConfig.gitleaks)",
-            cfg.gitleaks.display()
-        );
+        if let Some(program) = &cfg.gitleaks {
+            let shown = program.display();
+            assert!(program.is_file(), "no {shown} (WorldConfig.gitleaks)");
+        }
         remove_stale_worlds();
         // AIDLP_E2E_KEEP=1 keeps the folder (config, logs, proxy.log) for a look after the test.
         let keep = std::env::var_os("AIDLP_E2E_KEEP").is_some_and(|v| v == "1");
@@ -374,7 +374,11 @@ fn proxy_env(root: &Path, paths: &WorldPaths, cfg: &WorldConfig) -> Vec<(String,
         ("AI_DLP_CA".into(), p(&paths.ca_pem)),
         ("AI_DLP_EVENTS".into(), p(&paths.log.join("events.jsonl"))),
         ("AI_DLP_REQUESTS_DIR".into(), p(&paths.log.join("requests"))),
-        ("AI_DLP_GITLEAKS".into(), p(&cfg.gitleaks)),
+        // Empty is not set; said here, so the host's never reaches the proxy.
+        (
+            "AI_DLP_GITLEAKS".into(),
+            cfg.gitleaks.as_deref().map(p).unwrap_or_default(),
+        ),
         (
             "AI_DLP_GITLEAKS_CONFIG".into(),
             p(&core.join("gitleaks.toml")),

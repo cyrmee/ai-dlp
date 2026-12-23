@@ -508,6 +508,7 @@ impl Scanner {
             marker_key: inputs.marker_key().to_vec(),
             marker_ids: config.marker_ids,
             gitleaks_cmd: vec![config.gitleaks_cmd.clone()],
+            builtin_rules: config.builtin_rules,
             max_threads: limits.0,
             memory_budget: limits.1,
             ..EngineConfig::default()
@@ -561,7 +562,10 @@ impl Scanner {
             gate: Gate::new(limits.0, limits.1),
             buffers: Buffers::new(limits.1),
             guard,
-            gitleaks: aidlp_scan::gitleaks::Runner::new(
+            gitleaks: (match config.builtin_rules {
+                true => aidlp_scan::gitleaks::Runner::builtin,
+                false => aidlp_scan::gitleaks::Runner::new,
+            })(
                 vec![config.gitleaks_cmd.clone()],
                 Duration::from_secs_f64(aidlp_scan::GITLEAKS_TIMEOUT),
             ),

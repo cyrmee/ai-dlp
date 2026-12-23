@@ -4,6 +4,8 @@
 //! next request. So, once no request has been inspected
 //!
 //! - for [`TRIM_AFTER`]: the allocator gives its free pages back to the system;
+//! - for [`RULES_AFTER`]: gitleaks' rules go too, with what they work in (they are read again
+//!   in 25 ms);
 //! - for [`FORGET_AFTER`]: the engine's caches go too, and then their pages. The next turn of
 //!   a long conversation is then scanned as its first one was.
 //!
@@ -13,7 +15,8 @@ use crate::scan::Scanner;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const TRIM_AFTER: Duration = Duration::from_secs(60);
+const TRIM_AFTER: Duration = Duration::from_secs(10);
+const RULES_AFTER: Duration = Duration::from_secs(60);
 const FORGET_AFTER: Duration = Duration::from_secs(600);
 const TICK: Duration = Duration::from_secs(10);
 
@@ -22,7 +25,9 @@ const TICK: Duration = Duration::from_secs(10);
 enum Rest {
     /// Return the free pages.
     Trim,
-    /// Empty the caches, then return the free pages.
+    /// Forget gitleaks' rules, then return the free pages.
+    Rules,
+    /// Empty the caches too, then return the free pages.
     Forget,
 }
 
@@ -53,6 +58,8 @@ impl Quiet {
         let quiet = now.duration_since(self.since);
         let due = if quiet >= FORGET_AFTER {
             Rest::Forget
+        } else if quiet >= RULES_AFTER {
+            Rest::Rules
         } else if quiet >= TRIM_AFTER {
             Rest::Trim
         } else {
@@ -67,8 +74,9 @@ impl Quiet {
 }
 
 /// Above this much memory in use, free pages go back while requests keep coming too, at most
-/// every [`TRIM_AFTER`]: a user who never stops for a minute would otherwise keep the peak.
-const LARGE: u64 = 192 << 20;
+/// every [`TRIM_EVERY`]: a user who never stops would otherwise keep the peak.
+const LARGE: u64 = 96 << 20;
+const TRIM_EVERY: Duration = Duration::from_secs(60);
 
 /// Runs for as long as the proxy does.
 pub(crate) async fn run(scanner: Arc<Scanner>) {
@@ -82,7 +90,7 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
         if rest.is_none()
             && !busy
             && quiet.done.is_none()
-            && now.duration_since(trimmed) >= TRIM_AFTER
+            && now.duration_since(trimmed) >= TRIM_EVERY
             && resident() > LARGE
         {
             rest = Some(Rest::Trim);
@@ -93,6 +101,9 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
             let _ = tokio::task::spawn_blocking(move || {
                 if rest == Rest::Forget {
                     scanner.clear_caches();
+                }
+                if rest >= Rest::Rules {
+                    aidlp_scan::gitleaks::forget_rules();
                 }
                 trim();
             })
@@ -147,8 +158,10 @@ mod tests {
             "nothing was inspected"
         );
         assert_eq!(quiet.check(at(1010), 3, false), None);
+        assert_eq!(quiet.check(at(1019), 3, false), None);
+        assert_eq!(quiet.check(at(1020), 3, false), Some(Rest::Trim));
         assert_eq!(quiet.check(at(1060), 3, false), None);
-        assert_eq!(quiet.check(at(1070), 3, false), Some(Rest::Trim));
+        assert_eq!(quiet.check(at(1070), 3, false), Some(Rest::Rules));
         assert_eq!(quiet.check(at(1080), 3, false), None);
         assert_eq!(quiet.check(at(1610), 3, false), Some(Rest::Forget));
         assert_eq!(quiet.check(at(9000), 3, false), None);
@@ -156,8 +169,8 @@ mod tests {
         assert_eq!(quiet.check(at(9010), 3, true), None);
         assert_eq!(quiet.check(at(9900), 3, true), None);
         assert_eq!(quiet.check(at(9910), 4, false), None);
-        assert_eq!(quiet.check(at(9970), 4, false), Some(Rest::Trim));
-        // A tick that came late: both at once.
+        assert_eq!(quiet.check(at(9920), 4, false), Some(Rest::Trim));
+        // A tick that came late: all at once.
         let mut quiet = Quiet::new(start);
         quiet.check(at(0), 1, false);
         assert_eq!(quiet.check(at(700), 1, false), Some(Rest::Forget));

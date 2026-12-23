@@ -286,11 +286,16 @@ pub(super) fn in_bundles(pem: &[u8], bundles: &[PathBuf]) -> bool {
         })
 }
 
-/// The gitleaks the proxy runs, and its version.
+/// Whose rules scan: gitleaks' own, built in, unless the proxy unit names a program or the
+/// built-in ones cannot read gitleaks.toml. Then the gitleaks the proxy runs, and its version.
 fn check_gitleaks(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     let own = std::fs::read(paths.fixed(DROP_IN))
         .ok()
         .and_then(|text| gitleaks_setting(&String::from_utf8_lossy(&text)));
+    if own.is_none() && builtin_rules_scan(&paths.gitleaks_config) {
+        let version = aidlp_scan::leaks::VERSION;
+        return say(Level::Pass, format!("gitleaks {version} (built in)"));
+    }
     let on_path = || which_on_path("gitleaks").map(|p| p.to_string_lossy().into_owned());
     let Some(program) = own.or_else(on_path) else {
         return say(
@@ -302,6 +307,14 @@ fn check_gitleaks(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     let level = if ok { Level::Pass } else { Level::Fail };
     let version = gitleaks_version(&reported);
     say(level, format!("gitleaks {version} ({program})"));
+}
+
+/// Whether the built-in rules can read the file `config` (or there is none).
+fn builtin_rules_scan(config: &Path) -> bool {
+    match std::fs::read_to_string(config) {
+        Ok(text) => aidlp_scan::leaks::Rules::read(Some(&text)).is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// `re.search(r"AI_DLP_GITLEAKS=(\S+)", text)`.

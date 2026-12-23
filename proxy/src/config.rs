@@ -55,6 +55,9 @@ pub struct Config {
     /// The gitleaks command (GITLEAKS_CMD): `AI_DLP_GITLEAKS` when set and not empty, else
     /// `gitleaks` found on PATH, else `gitleaks`.
     pub gitleaks_cmd: String,
+    /// `AI_DLP_GITLEAKS` is not set: gitleaks' rules run inside the proxy, and the program is
+    /// started only for a gitleaks.toml they do not know. Set, that program always scans.
+    pub builtin_rules: bool,
     /// `AI_DLP_MARKER_IDS` (MARKER_IDS): ids in the markers unless it is `0`.
     pub marker_ids: bool,
     /// `WORKER_TIMEOUT` (360 s): a scan running longer gets the last resort, and the
@@ -227,6 +230,7 @@ impl Config {
             secrets_file,
             harvested_file,
             gitleaks_cmd,
+            builtin_rules: var("AI_DLP_GITLEAKS").is_none_or(|v| v.is_empty()),
             config_dir,
             domains_file,
             #[cfg(feature = "test-harness")]
@@ -413,6 +417,7 @@ mod tests {
         let default =
             which("gitleaks", None).map_or("gitleaks".into(), |p| p.display().to_string());
         assert_eq!(c.gitleaks_cmd, default);
+        assert!(c.builtin_rules);
         let c = Config::from_vars(
             confdir(),
             vars(&[
@@ -426,7 +431,10 @@ mod tests {
         assert_eq!(c.harvested_file, PathBuf::from("/s/harvested.txt"));
         assert_eq!(c.state_dir, PathBuf::from("/st"));
         assert!(!c.marker_ids);
-        assert_eq!(c.gitleaks_cmd, "/opt/gl");
+        assert_eq!(
+            (c.gitleaks_cmd.as_str(), c.builtin_rules),
+            ("/opt/gl", false)
+        );
     }
 
     #[test]

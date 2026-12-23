@@ -19,6 +19,10 @@ name = "api"
 path = "tests/api.rs"
 
 [[test]]
+name = "leaks"
+path = "tests/leaks.rs"
+
+[[test]]
 name = "corpus"
 path = "tests/corpus.rs"
 
@@ -36,11 +40,15 @@ pcre2 = "0.2.11"
 quick_cache = "0.8.0"
 tempfile = "3.27.0"
 memchr = "2"
+# gitleaks' rules (src/leaks): linear-time expressions as Go's, its keywords, its rules files.
+regex = "1"
+aho-corasick = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
+regex-syntax = "0.8"
 libc = "0.2"
 serde_json = "1"
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [build-dependencies]
 # build.rs reads core/rules/*.json.
@@ -52,3 +60,10 @@ lto = "thin"
 
 [profile.dev]
 panic = "unwind"
+
+# gitleaks' rules (scan/src/leaks) take many times as long in regexes that are not optimized.
+[profile.dev.package]
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }

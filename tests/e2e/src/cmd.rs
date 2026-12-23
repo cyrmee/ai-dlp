@@ -86,23 +86,18 @@ impl Cli {
             .expect("world folder")
             .canonicalize()
             .expect("world folder");
-        // A PATH with nothing on it but gitleaks: the tool finds no systemctl, docker, podman or
-        // OCR program, so those lines do not depend on this machine's programs and units (the
-        // unprivileged tier has no units). Not host-independent: the tool still reads
-        // /etc/environment, the system CA bundles and (for gitleaks) the host's systemd
-        // drop-in, which win over this PATH and the world's AI_DLP_GITLEAKS. The doctor test
-        // leaves those lines out of its golden.
+        // A PATH with nothing on it (but the world's gitleaks, if it has one): the tool finds no
+        // systemctl, docker, podman or OCR program, so those lines do not depend on this
+        // machine's programs and units (the unprivileged tier has no units). Not
+        // host-independent: the tool still reads /etc/environment and the system CA bundles.
+        // The doctor test leaves those lines out of its golden.
         let bin = root.join("cli-bin");
         std::fs::create_dir_all(&bin).expect("cli-bin");
-        let gitleaks = world
-            .env()
-            .iter()
-            .find(|(k, _)| k == "AI_DLP_GITLEAKS")
-            .map(|(_, v)| PathBuf::from(v))
-            .expect("AI_DLP_GITLEAKS");
+        let mut set = world.env().iter();
+        let gitleaks = set.find(|(k, v)| k == "AI_DLP_GITLEAKS" && !v.is_empty());
         let link = bin.join("gitleaks");
-        if !link.exists() {
-            std::os::unix::fs::symlink(&gitleaks, &link).expect("gitleaks link");
+        if let Some((_, program)) = gitleaks.filter(|_| !link.exists()) {
+            std::os::unix::fs::symlink(program, &link).expect("gitleaks link");
         }
         let home = root.join("home");
         let mut env: Vec<(String, String)> = world.env().to_vec();

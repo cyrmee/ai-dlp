@@ -7,6 +7,7 @@
 
 use crate::cache::Lru;
 use crate::json::{self, Node};
+use crate::leaks::Rules;
 use crate::pool::PASS_LIMIT;
 use crate::pypatterns as pp;
 use crate::pyre::Rx;
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -323,6 +324,9 @@ struct Entry {
 
 pub struct Runner {
     cmd: Vec<String>,
+    /// Scan with the built-in rules (crate::leaks); the program only for a rules file they do
+    /// not know.
+    builtin: bool,
     timeout: Duration,
     limit: Limit,
     cache: Lru<[u8; 32], Arc<Entry>>,
@@ -337,6 +341,7 @@ impl Runner {
     pub fn new(cmd: Vec<String>, timeout: Duration) -> Runner {
         Runner {
             cmd,
+            builtin: false,
             timeout,
             limit: Limit::new(PARALLEL),
             cache: Lru::new(CACHE_SIZE, CACHE_BYTES, |_, e: &Arc<Entry>| {
@@ -348,6 +353,15 @@ impl Runner {
                     + 64
             }),
             stamp: Mutex::new(None),
+        }
+    }
+
+    /// A runner that scans with the built-in rules, and starts `cmd` only when they cannot read
+    /// the rules file.
+    pub fn builtin(cmd: Vec<String>, timeout: Duration) -> Runner {
+        Runner {
+            builtin: true,
+            ..Runner::new(cmd, timeout)
         }
     }
 
@@ -396,7 +410,8 @@ impl Runner {
         let mut lost = BTreeSet::new();
         if !pending.is_empty() {
             let ptexts: Vec<&[u8]> = pending.iter().map(|&i| keyed[i].1.as_slice()).collect();
-            let found = self.run_chunked(&ptexts, config, urgent)?;
+            let rules = self.builtin.then(|| builtin_rules(config, stamp)).flatten();
+            let found = self.run_chunked(&ptexts, config, rules.as_deref(), urgent)?;
             let mut per_text: Vec<Vec<(String, Vec<u8>)>> = vec![Vec::new(); pending.len()];
             for f in found {
                 let mut place = |candidate: &[u8]| {
@@ -453,12 +468,14 @@ impl Runner {
         })
     }
 
-    /// `_run_chunked`: chunks of about `GITLEAKS_CHUNK` characters, several processes at once
-    /// (at most `GITLEAKS_PARALLEL` across this runner).
+    /// `_run_chunked`: chunks of about `GITLEAKS_CHUNK` characters, several at once (at most
+    /// `GITLEAKS_PARALLEL` across this runner: processes, or working memories of the built-in
+    /// rules).
     fn run_chunked(
         &self,
         texts: &[&[u8]],
         config: Option<&Path>,
+        rules: Option<&Rules>,
         urgent: bool,
     ) -> Result<Vec<Finding>, GitleaksError> {
         let mut chunks: Vec<Vec<&[u8]>> = Vec::new();
@@ -489,7 +506,7 @@ impl Runner {
                     return;
                 }
                 let r = {
-                    // The chunk is built only once a process may start: waiting workers hold none.
+                    // The chunk is built only once it may be scanned: waiting workers hold none.
                     permit = Some(match permit.take() {
                         Some(p) => self.limit.again(p, &turn),
                         None => self.limit.acquire(&turn),
@@ -517,7 +534,10 @@ impl Runner {
                         None => {
                             let data = Arc::new(py_utf8(&joined));
                             drop(joined);
-                            self.run(data, config)
+                            match rules {
+                                Some(rules) => Ok(find(rules, &data)),
+                                None => self.run(data, config),
+                            }
                         }
                     }
                 };
@@ -644,6 +664,67 @@ impl Runner {
     }
 }
 
+type RulesRead = (Option<PathBuf>, String, Option<Arc<Rules>>);
+static LAST: Mutex<Option<RulesRead>> = Mutex::new(None);
+
+/// Frees the built-in rules and what they work in (some megabytes for each scan that ran at
+/// once); the next scan reads them again, which takes about 25 ms.
+pub fn forget_rules() {
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The built-in rules with those of the file `config` (gitleaks' own alone when there is none),
+/// read again when `stamp` changes. None when they do not know something in the file: gitleaks
+/// itself must scan (said once).
+fn builtin_rules(config: Option<&Path>, stamp: &str) -> Option<Arc<Rules>> {
+    let config = config.filter(|c| c.exists());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((of, at, rules)) = &*last {
+        if of.as_deref() == config && at == stamp {
+            return rules.clone();
+        }
+    }
+    let rules = match config {
+        None => Rules::read(None),
+        Some(file) => std::fs::read_to_string(file)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Rules::read(Some(&text))),
+    };
+    if let (Err(why), Some(file)) = (&rules, config) {
+        let why: String = why.chars().take(200).collect();
+        let file = file.display();
+        eprintln!("ai-dlp: the built-in rules cannot read {file} ({why}): gitleaks itself scans");
+    }
+    let rules = rules.ok().map(Arc::new);
+    *last = Some((
+        config.map(Path::to_path_buf),
+        stamp.to_string(),
+        rules.clone(),
+    ));
+    rules
+}
+
+/// What the built-in rules find in `data`.
+fn find(rules: &Rules, data: &[u8]) -> Vec<Finding> {
+    let text = String::from_utf8_lossy(data);
+    let found = rules.detect(&text).into_iter();
+    found
+        .map(|f| {
+            let secret = f.secret.into_bytes();
+            let encoded = f
+                .encoded
+                .filter(|_| !contains(data, &secret))
+                .and_then(|(a, b)| encoded_stretch(data, a, b, &secret));
+            Finding {
+                rule: f.rule,
+                secret,
+                matched: f.matched.into_bytes(),
+                encoded,
+            }
+        })
+        .collect()
+}
+
 /// `proc.returncode`: the exit code, or minus the signal number.
 fn exit_code(status: &std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
@@ -711,7 +792,12 @@ fn parse_report(raw: &[u8], data: &[u8]) -> Result<Vec<Finding>, GitleaksError> 
                 |line: &str, column: &str| line_start(data, number(line)?).zip(number(column));
             place("StartLine", "StartColumn")
                 .zip(place("EndLine", "EndColumn"))
-                .and_then(|(start, end)| encoded_stretch(data, start, end, &secret))
+                .and_then(|(start, end)| {
+                    // Its columns count from 1 on the first line of what it reads at once, from
+                    // 2 on others.
+                    let a = start.0 + start.1.saturating_sub(2);
+                    encoded_stretch(data, a, end.0 + end.1 + 1, &secret)
+                })
         } else {
             None
         };
@@ -737,20 +823,14 @@ fn line_start(data: &[u8], line: usize) -> Option<usize> {
 /// How many times gitleaks decodes what it decoded (its `--max-decode-depth`).
 const DECODE_DEPTH: usize = 5;
 
-/// The stretch of `data` that the decoded `value` was decoded from. `start` and `end` are a
-/// line's start and gitleaks' column: a place that holds the stretch, and often far more (it
-/// reaches from the first encoded piece near the finding to the last). So the place is
-/// decoded here again, with where each byte came from. None when the value is not in it.
-fn encoded_stretch(
-    data: &[u8],
-    start: (usize, usize),
-    end: (usize, usize),
-    value: &[u8],
-) -> Option<Vec<u8>> {
-    // Its columns count from 1 on the first line of what it reads at once, from 2 on others.
-    let a = (start.0 + start.1.saturating_sub(2)).min(data.len());
-    let b = (end.0 + end.1 + 1).min(data.len());
-    let place = data.get(a..b).filter(|_| !value.is_empty())?;
+/// The stretch of `data` that the decoded `value` was decoded from. `a` to `b` is where gitleaks
+/// says it is: a place that holds the stretch, and often far more (it reaches from the first
+/// encoded piece near the finding to the last). So the place is decoded here again, with where
+/// each byte came from. None when the value is not in it.
+fn encoded_stretch(data: &[u8], a: usize, b: usize, value: &[u8]) -> Option<Vec<u8>> {
+    let place = data
+        .get(a.min(data.len())..b.min(data.len()))
+        .filter(|_| !value.is_empty())?;
     let mut text = place.to_vec();
     let mut from: Vec<(usize, usize)> = (0..place.len()).map(|i| (i, i + 1)).collect();
     for _ in 0..DECODE_DEPTH {
@@ -1107,7 +1187,8 @@ mod tests {
         let token: String = ["gh", "p_", "x7Kq2Vn9Rt4", "Lw8Zp3Hs6Yb1", "Mc5Dg0Fj7Ua2e"].concat();
         assert_eq!(token.len(), 40);
         let every = |f: fn(u8) -> String| token.bytes().map(f).collect::<String>();
-        let runner = Runner::new(vec![cmd], Duration::from_secs(20));
+        let runners = [Runner::new, Runner::builtin]
+            .map(|new| new(vec![cmd.clone()], Duration::from_secs(20)));
         let encoded = [
             every(|b| format!("%{b:02X}")),
             every(|b| format!("\\u{b:04x}")),
@@ -1125,16 +1206,18 @@ mod tests {
             .enumerate()
             {
                 let text = format!("{before}{code}{after}").into_bytes();
-                let found = runner
-                    .scan(std::slice::from_ref(&text), None, "s", true)
-                    .unwrap();
-                assert!(found.lost.is_empty(), "{n}, {m}: {found:?}");
-                let hit = found
-                    .hits
-                    .iter()
-                    .find(|(_, v)| contains(v, code.as_bytes()))
-                    .unwrap_or_else(|| panic!("{n}, {m}: {found:?}"));
-                assert_eq!(hit.1, code.as_bytes(), "{n}, {m}");
+                for runner in &runners {
+                    let found = runner
+                        .scan(std::slice::from_ref(&text), None, "s", true)
+                        .unwrap();
+                    assert!(found.lost.is_empty(), "{n}, {m}: {found:?}");
+                    let hit = found
+                        .hits
+                        .iter()
+                        .find(|(_, v)| contains(v, code.as_bytes()))
+                        .unwrap_or_else(|| panic!("{n}, {m}: {found:?}"));
+                    assert_eq!(hit.1, code.as_bytes(), "{n}, {m}");
+                }
             }
         }
     }
@@ -1144,8 +1227,7 @@ mod tests {
     #[test]
     fn encoded_stretches() {
         let get = |data: &str, value: &str| {
-            let end = (0, data.len());
-            encoded_stretch(data.as_bytes(), (0, 1), end, value.as_bytes())
+            encoded_stretch(data.as_bytes(), 0, data.len(), value.as_bytes())
                 .map(|v| String::from_utf8(v).unwrap())
         };
         // The place of a form's finding reaches over the whole form.
@@ -1171,8 +1253,8 @@ mod tests {
             assert_eq!(get(data, value), None, "{data}");
         }
         let plain = b"a\nb%41";
-        assert_eq!(encoded_stretch(plain, (0, 90), (0, 95), b"A"), None);
-        assert_eq!(encoded_stretch(plain, (0, 5), (0, 0), b"A"), None);
+        assert_eq!(encoded_stretch(plain, 90, 95, b"A"), None);
+        assert_eq!(encoded_stretch(plain, 5, 0, b"A"), None);
         assert_eq!(
             (
                 line_start(plain, 0),

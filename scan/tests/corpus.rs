@@ -1,7 +1,8 @@
 //! The labelled detection corpus, tests/corpus/cases.toml: every `secret` case must lose the
-//! values it names, every `clean` case must come back unchanged. With the real gitleaks and
-//! ai-dlp's own rules for it (core/gitleaks.toml): `AI_DLP_GITLEAKS`, else `gitleaks` on PATH;
-//! without one, nothing is checked (an error under `AIDLP_E2E_STRICT=1`, as in CI).
+//! values it names, every `clean` case must come back unchanged. With ai-dlp's own rules for
+//! gitleaks (core/gitleaks.toml), and gitleaks' rules built in (src/leaks), then by the program:
+//! `AI_DLP_GITLEAKS`, else `gitleaks` on PATH; without one that half is skipped (an error under
+//! `AIDLP_E2E_STRICT=1`, as in CI).
 //!
 //! The values are made here, from each case's id: the same in every run, and never real.
 
@@ -245,7 +246,18 @@ fn gitleaks() -> Option<String> {
 
 #[test]
 fn every_case_of_the_corpus() {
-    let Some(gitleaks) = gitleaks() else { return };
+    // The program is never started: there is none of that name.
+    every_case("no-such-gitleaks".into(), true);
+}
+
+#[test]
+fn every_case_of_the_corpus_with_the_program() {
+    if let Some(gitleaks) = gitleaks() {
+        every_case(gitleaks, false);
+    }
+}
+
+fn every_case(gitleaks: String, builtin_rules: bool) {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let read = |file: &str| std::fs::read_to_string(checkout.join(file)).unwrap();
     let cases: toml::Table = read("tests/corpus/cases.toml").parse().unwrap();
@@ -254,6 +266,7 @@ fn every_case_of_the_corpus() {
     let engine = Engine::new(EngineConfig {
         marker_key: vec![7; 32],
         gitleaks_cmd: vec![gitleaks],
+        builtin_rules,
         ..EngineConfig::default()
     })
     .unwrap();

@@ -47,7 +47,7 @@ fn same_lines(text: &str) -> String {
 }
 
 /// `ai-dlp doctor <args>` and 0.6.0's, as linux/ai-dlp runs it (with `args` too), with the
-/// variables `env` set: (ours, 0.6.0's).
+/// variables `env` set: (ours, 0.6.0's, its gitleaks line as [`BUILT_IN`] when ours is).
 fn both(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Ran, Ran) {
     let mut ours = sandbox.ai_dlp(&[&["doctor"], args].concat());
     let (etc, events) = (sandbox.etc(), sandbox.path("log/events.jsonl"));
@@ -56,9 +56,22 @@ fn both(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Ran, Ran) {
     theirs.arg("--harvest").arg(harvest).args(args);
     ours.envs(env.iter().copied());
     theirs.envs(env.iter().copied());
-    let theirs = common::run(theirs, None);
-    (common::run(ours, None), theirs)
+    let mut theirs = common::run(theirs, None);
+    let ours = common::run(ours, None);
+    if ours.stdout().lines().any(|line| line == BUILT_IN) {
+        let text = theirs.stdout();
+        let lines = text.lines().map(|line| match line {
+            line if line.starts_with("  PASS  gitleaks ") => BUILT_IN,
+            line => line,
+        });
+        let text: String = lines.map(|line| format!("{line}\n")).collect();
+        theirs.stdout = text.into_bytes();
+    }
+    (ours, theirs)
 }
+
+/// The line that stands for 0.6.0's about the gitleaks program, which it always runs.
+const BUILT_IN: &str = "  PASS  gitleaks 8.30.1 (built in)";
 
 /// Both say the same, but for [`MAY_DIFFER`], and end the same; returns our output.
 fn same_as_0_6_0(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> String {
@@ -160,7 +173,7 @@ fn doctor_finds_nothing_wrong() {
     let sandbox = healthy("doctor-ok", &ca_for(100 * 24 + 1));
     sandbox.write("log/events.jsonl", event(1, "allowed", ""));
     let out = quiet(&sandbox);
-    let (etc, bin) = (sandbox.etc(), sandbox.path("bin"));
+    let etc = sandbox.etc();
     let version = aidlp_scan::VERSION;
     let want = format!(
         "  PASS  ai-dlp {version} on linux
@@ -170,15 +183,14 @@ fn doctor_finds_nothing_wrong() {
   PASS  CA {etc}/ca.pem valid for 100 more day(s)
   PASS  CA trusted system-wide
   PASS  NODE_EXTRA_CA_CERTS set in /etc/environment
-  PASS  gitleaks 8.30.1 ({bin}/gitleaks)
+  PASS  gitleaks 8.30.1 (built in)
   PASS  OCR tools present
   PASS  settings are valid
   PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
   PASS  scans run in the Rust engine: up to 3 threads, 300 MB for scans in progress \
          (scan-workers = 3, scan-memory = 300m)
 No problems found.\n",
-        etc = etc.display(),
-        bin = bin.display()
+        etc = etc.display()
     );
     assert_eq!(out, want);
     for tool in OCR {
@@ -357,6 +369,13 @@ fn node_extra_ca_certs() {
 #[test]
 fn gitleaks() {
     let sandbox = healthy("doctor-gitleaks", &ca_for(1000));
+    // Built in: the program need not be there.
+    let program = sandbox.path("bin/gitleaks");
+    std::fs::rename(&program, sandbox.path("bin/not-now")).unwrap();
+    has(&sandbox.run(&["doctor", "--no-live"]).stdout(), BUILT_IN);
+    std::fs::rename(sandbox.path("bin/not-now"), &program).unwrap();
+    // A file the built-in rules do not know all of: the program scans.
+    sandbox.write("etc/gitleaks.toml", "[extend]\npath = \"other.toml\"\n");
     let shown = sandbox.path("bin/gitleaks").display().to_string();
     let none = "(this build does not report its version)";
     // Arch's build: pacman knows.
