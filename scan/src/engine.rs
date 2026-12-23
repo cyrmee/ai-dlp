@@ -1,5 +1,4 @@
-//! The engine as a plain Rust library: what the proxy calls, and what the Python module
-//! (python.rs, feature `python`) wraps.
+//! The engine: what the proxy calls.
 //!
 //! `Engine::redact` is `_redact` in core/ai_dlp.py for one request (redact.rs), run on the
 //! engine's own threads (pool.rs) and admitted by its estimated memory. Texts are in
@@ -16,8 +15,7 @@ use crate::{
 pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
 
-/// The version of the Rust ai-dlp. linux/install.sh reads this line. (The Python module has
-/// 0.6.0's own, `pypatterns::VERSION`.)
+/// The version of the Rust ai-dlp. linux/install.sh reads this line.
 pub const VERSION: &str = "0.7.1";
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.

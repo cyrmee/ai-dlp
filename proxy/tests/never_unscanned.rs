@@ -10,7 +10,7 @@
 //! run time; nothing secret-shaped is written here.
 //!
 //! `declined_redacts_at_least_what_python_did` compares with 0.6.0's Python engine, recorded
-//! once by scan/tests/declined_cases.py into tests/fixtures/declined-python.json (see
+//! once into tests/fixtures/declined-python.json (see
 //! [`declined`] for the inputs and how they are made).
 
 // Without the test harness the fault header means nothing: a build without the feature

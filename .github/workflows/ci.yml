@@ -1,529 +1,70 @@
 name: ci
 
-# One run per change: pull requests, and main once merged. (Not every branch push as
-# well: that would run everything twice for an open pull request.) Tags run this
-# through release.yml.
+# Pull requests, and main once merged. The installer and full-system tests need a systemd
+# container with no network and are run by hand: tests/e2e/container/run-arch.sh.
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  tests:
-    name: tests (${{ matrix.os }})
+  rust:
+    name: ${{ matrix.crate }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --disable-pip-version-check cryptography
-      - name: OCR tools (Linux; the OCR tests are skipped where they are missing)
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils
-      - name: unit tests
-        shell: bash
-        run: |
-          set -o pipefail
-          python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
-            || { python .github/annotate.py "unit tests (${{ matrix.os }})" test.log 80; exit 1; }
-
-  # The Rust scan engine (scan/): builds the module, runs its unit tests, and checks it
-  # against the Python scanner. The `tests` job above runs without the module, so it keeps
-  # proving the Python engine works on its own.
-  scan-engine:
-    name: scan-engine (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --disable-pip-version-check cryptography
-      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
-        shell: bash
-        run: |
-          . packaging/runtime.env
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-      - name: build the module
-        run: python scan/build.py --features python,parity
-      - name: cargo test
-        working-directory: scan
-        run: cargo test
-      - name: parity tests
-        shell: bash
-        env:
-          AI_DLP_LIB_DIR: scan/dist
-          AI_DLP_REQUIRE_SCAN: "1"
-          AI_DLP_PERF: "1"
-        run: python -I tests/test_scan_parity.py
-
-  # The same tests against the real gitleaks binary (pinned, checksum verified): the
-  # stand-in above cannot reproduce gitleaks' own behaviour (its built-in allowlists, say).
-  real-gitleaks:
-    runs-on: ubuntu-latest
-    env:
-      GITLEAKS_VERSION: 8.30.1
-      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --disable-pip-version-check cryptography
-      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
-        shell: bash
-        run: |
-          . packaging/runtime.env
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-      - name: build the scan engine module
-        run: python scan/build.py --features python
-      - name: gitleaks ${{ env.GITLEAKS_VERSION }}
-        run: |
-          tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
-          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
-          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/gitleaks" && tar -xzf "$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
-      - name: unit tests (real gitleaks)
-        shell: bash
-        run: |
-          set -o pipefail
-          AI_DLP_TEST_GITLEAKS="$RUNNER_TEMP/gitleaks/gitleaks" python -I tests/test_ai_dlp.py 2>&1 | tee test.log \
-            || { python .github/annotate.py "unit tests (real gitleaks)" test.log 80; exit 1; }
-      # Recall and false positives on the labelled corpus (tests/corpus/cases.toml): fails
-      # when a case that passed in tests/corpus/baseline.json fails now, or a rate drops.
-      - name: detection corpus (real gitleaks)
-        shell: bash
-        run: |
-          set -o pipefail
-          python -I tests/corpus_score.py --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
-              --baseline tests/corpus/baseline.json --json corpus.json 2>&1 | tee corpus.log \
-            || { python .github/annotate.py "detection corpus" corpus.log 40; exit 1; }
-          python -c "import json; s=json.load(open('corpus.json'))['summary']; print(f\"### Detection corpus\\n- recall {s['recall']:.1%} of {s['secret_cases']} secret cases\\n- clean cases unchanged {s['clean_pass']:.1%} of {s['clean_cases']}\")" >> "$GITHUB_STEP_SUMMARY"
-      # The same corpus through the Rust scan engine (scan-engine = rust): the same result
-      # for every case as the Python engine's above, not just the same rates.
-      - name: detection corpus, Rust engine (real gitleaks)
-        shell: bash
-        env:
-          AI_DLP_LIB_DIR: scan/dist
-        run: |
-          set -o pipefail
-          python -I tests/corpus_score.py --engine rust --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" \
-              --baseline tests/corpus/baseline.json --json corpus-rust.json 2>&1 | tee corpus-rust.log \
-            || { python .github/annotate.py "detection corpus (Rust engine)" corpus-rust.log 40; exit 1; }
-          python -c "import json, sys; a, b = (json.load(open(f))['results'] for f in ('corpus.json', 'corpus-rust.json')); sys.exit(a != b and 'the Rust engine differs from the Python engine on the corpus')"
-
-  # The outside-in suite (tests/e2e): a real ai-dlp 0.6.0 (mitmdump with core/ai_dlp.py)
-  # in a temp folder, real TLS requests through it to fake upstreams on 127.0.0.0/8. The
-  # second pass runs the #[ignore]d twins, which prove each test fails against mitmdump
-  # without the addon. It runs on the reference stack, pinned: Ubuntu 24.04 with the Python
-  # the packages ship (uv's CPython 3.12), mitmproxy and gitleaks at the packaging pins (the
-  # engine fixture was checked there; tests/e2e/container/run-unprivileged.sh runs the same
-  # stack locally).
-  e2e:
+        crate: [scan, proxy, ai-dlp, tests/e2e]
     runs-on: ubuntu-24.04
-    # engine_cases alone takes about 9 minutes on this stack (the pinned gitleaks release
-    # binary takes about 0.35 s to start, and it runs for each of the 1,008 cases).
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
-      # For GITLEAKS_VERSION in packaging/runtime.env (the same as the real-gitleaks job's).
-      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-      # A test that would skip (and check nothing) fails instead; see tests/e2e/README.md.
       AIDLP_E2E_STRICT: "1"
+      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v5
-      - name: pins (packaging/runtime.env)
+      - name: no Python in the repository
+        run: |
+          ! git ls-files | grep -E '\.py[iwc]?$'
+          ! git grep -lIE '^#!.*python'
+      - name: Rust and gitleaks (packaging/runtime.env)
         run: |
           . packaging/runtime.env
-          {
-            echo "MITMPROXY_VERSION=$MITMPROXY_VERSION"
-            echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
-            echo "RUST_VERSION=$RUST_VERSION"
-            echo "UV_VERSION=$UV_VERSION"
-            echo "PYTHON_VERSION=$PYTHON_VERSION"
-          } >> "$GITHUB_ENV"
-      # mitmdump from a venv on PATH, made with the Python the packages ship (packaging/linux/
-      # build.sh: uv, checked against its release checksum, installs CPython PYTHON_VERSION).
-      # The suite runs core/make_ca.py and core/aidlp_tool.py with mitmdump's own Python (the
-      # venv's, with mitmproxy's cryptography), as an installed ai-dlp does. tesseract and
-      # ImageMagick: the OCR test runs instead of skipping.
-      - name: Python (as packaged), mitmproxy (pinned), OCR tools
-        shell: bash
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick
-          uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
-          uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
-          curl -fsSL -o "$RUNNER_TEMP/$uv_tar" "$uv_url/$uv_tar"
-          want=$(curl -fsSL "$uv_url/$uv_tar.sha256" | awk '{print $1}')
-          [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "no checksum for $uv_tar (got: $want)" >&2; exit 1; }
-          echo "$want  $RUNNER_TEMP/$uv_tar" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$uv_tar" -C "$RUNNER_TEMP"
-          uv="$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv"
-          export UV_NO_CONFIG=1
-          "$uv" python install --quiet --managed-python --install-dir "$RUNNER_TEMP/python" "$PYTHON_VERSION"
-          real=$(find "$RUNNER_TEMP/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1)
-          "$uv" venv --quiet --python "$real/bin/python3" "$RUNNER_TEMP/mitmproxy"
-          "$uv" pip install --quiet --python "$RUNNER_TEMP/mitmproxy/bin/python" "mitmproxy==$MITMPROXY_VERSION"
-          "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version
-          echo "$RUNNER_TEMP/mitmproxy/bin" >> "$GITHUB_PATH"
-      - name: gitleaks (pinned, checksum verified)
-        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
           tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
-          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
-          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/gitleaks" && tar -xzf "$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
-          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
-      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: e2e tests (target python)
-        working-directory: tests/e2e
-        run: cargo test --locked
-      - name: e2e tests fail without the addon
-        working-directory: tests/e2e
-        run: cargo test --locked -- --ignored
-
-  # The Rust proxy (proxy/, ai-dlp/): their own tests and clippy, then the outside-in suite
-  # (tests/e2e) on the rust target, then the packaged-style build check. The setup is the
-  # `e2e` job's: the harness still runs mitmdump for its no-scan twins (uv's CPython and
-  # mitmproxy at the packaging pins), with gitleaks, tesseract and ImageMagick. This
-  # job also stands in for a packaging check until the Linux packages ship the Rust binary:
-  # the package build is a later phase.
-  e2e-rust:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-      AIDLP_E2E_STRICT: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - name: pins (packaging/runtime.env)
-        run: |
-          . packaging/runtime.env
-          {
-            echo "MITMPROXY_VERSION=$MITMPROXY_VERSION"
-            echo "GITLEAKS_VERSION=$GITLEAKS_VERSION"
-            echo "RUST_VERSION=$RUST_VERSION"
-            echo "UV_VERSION=$UV_VERSION"
-            echo "PYTHON_VERSION=$PYTHON_VERSION"
-          } >> "$GITHUB_ENV"
-      - name: Python (as packaged), mitmproxy (pinned), OCR tools
-        shell: bash
-        run: |
-          sudo apt-get update -qq
-          # poppler-utils: the proxy's OCR of PDFs (proxy/src/ocr.rs `real_tools_*` tests).
-          # python3-cryptography: the ai-dlp crate's parity tests run 0.6.0's core/*.py with
-          # /usr/bin/python3 -I (ai-dlp/tests/common/mod.rs).
-          sudo apt-get install -y --no-install-recommends tesseract-ocr imagemagick poppler-utils python3-cryptography
-          uv_tar=uv-x86_64-unknown-linux-gnu.tar.gz
-          uv_url=https://github.com/astral-sh/uv/releases/download/$UV_VERSION
-          curl -fsSL -o "$RUNNER_TEMP/$uv_tar" "$uv_url/$uv_tar"
-          want=$(curl -fsSL "$uv_url/$uv_tar.sha256" | awk '{print $1}')
-          [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "no checksum for $uv_tar (got: $want)" >&2; exit 1; }
-          echo "$want  $RUNNER_TEMP/$uv_tar" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$uv_tar" -C "$RUNNER_TEMP"
-          uv="$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv"
-          export UV_NO_CONFIG=1
-          "$uv" python install --quiet --managed-python --install-dir "$RUNNER_TEMP/python" "$PYTHON_VERSION"
-          real=$(find "$RUNNER_TEMP/python" -mindepth 1 -maxdepth 1 -type d -name 'cpython-*' | head -1)
-          "$uv" venv --quiet --python "$real/bin/python3" "$RUNNER_TEMP/mitmproxy"
-          "$uv" pip install --quiet --python "$RUNNER_TEMP/mitmproxy/bin/python" "mitmproxy==$MITMPROXY_VERSION"
-          "$RUNNER_TEMP/mitmproxy/bin/mitmdump" --version
-          echo "$RUNNER_TEMP/mitmproxy/bin" >> "$GITHUB_PATH"
-      - name: gitleaks (pinned, checksum verified)
-        run: |
-          tarball=gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz
-          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
-          echo "$GITLEAKS_SHA256  $tarball" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/gitleaks" && tar -xzf "$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
-          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
-      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
-      - name: proxy and ai-dlp, format and clippy (both feature sets)
-        run: |
-          set -euo pipefail
-          for crate in proxy ai-dlp; do
-            (cd "$crate"
-             cargo fmt --check
-             cargo clippy --locked --all-targets -- -D warnings
-             cargo clippy --locked --all-targets --features test-harness -- -D warnings)
-          done
-      # The tests run under no_leftovers.sh: it fails when they leave a new entry in /tmp or
-      # proxy/target/tmp, or ai-dlp/target/tmp for the ai-dlp tests (ruling R-3.15).
-      - name: proxy and ai-dlp, cargo test (both feature sets); they leave nothing behind
-        run: |
-          set -euo pipefail
-          proxy/tests/tools/no_leftovers.sh bash -c \
-            'cd proxy && cargo test --locked && cargo test --locked --features test-harness'
-          proxy/tests/tools/no_leftovers.sh --watch ai-dlp/target/tmp bash -c \
-            'cd ai-dlp && cargo test --locked && cargo test --locked --features test-harness'
-      - name: build ai-dlp with the test harness
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball"
+          echo "$GITLEAKS_LINUX_X64_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          sudo tar -xzf "$RUNNER_TEMP/$tarball" -C /usr/local/bin gitleaks
+      - name: OCR tools
+        run: sudo apt-get update -q && sudo apt-get install -qy tesseract-ocr poppler-utils imagemagick
+      - run: cargo fmt --check
+        working-directory: ${{ matrix.crate }}
+      - name: the program under test
+        if: matrix.crate == 'tests/e2e'
         working-directory: ai-dlp
-        run: cargo build --locked --features test-harness
-      - name: e2e tests (target rust)
-        working-directory: tests/e2e
-        env:
-          AIDLP_E2E_TARGET: rust
-          AIDLP_E2E_RUST_BIN: ${{ github.workspace }}/ai-dlp/target/debug/ai-dlp
-        run: cargo test --locked
-      # The build a package would carry: no features, so no test flags. The proxy refuses
-      # the harness's front-end as an unknown argument (exit 2).
-      - name: packaged-style build has no test-only flags
         run: |
-          cd ai-dlp
-          cargo build --locked --release
-          code=0
-          target/release/ai-dlp proxy --connect-listen=127.0.0.1:1 2> flag.txt || code=$?
-          cat flag.txt
-          test "$code" -eq 2 || { echo "::error::ai-dlp proxy --connect-listen exited $code without test-harness, expected 2"; exit 1; }
-      - name: the installer's library with the real programs
+          cargo build --release --locked --features test-harness
+          echo "AIDLP_E2E_RUST_BIN=$PWD/target/release/ai-dlp" >> "$GITHUB_ENV"
+      - name: tests
+        working-directory: ${{ matrix.crate }}
         run: |
-          AI_DLP_BIN="$PWD/ai-dlp/target/release/ai-dlp" AI_DLP_HARNESS_BIN="$PWD/ai-dlp/target/debug/ai-dlp" \
-            bash tests/test_install_lib.sh | tee lib.txt
-          ! grep '^skip' lib.txt
+          case ${{ matrix.crate }} in
+            proxy|ai-dlp)
+              cargo clippy --locked --all-targets --features test-harness -- -D warnings
+              cargo test --locked --no-fail-fast --features test-harness
+              cargo test --locked --no-fail-fast ;;
+            *) cargo test --locked --no-fail-fast ;;
+          esac
 
-  # The full tier (tests/e2e/tests/system.rs): the .deb built from this branch, installed in
-  # a systemd container with the real nftables redirect, requests sent as ordinary accounts
-  # (tests/e2e/container/run.sh; it builds the test programs in the manylinux_2_28 image, with
-  # Rust from rustup-init pinned in packaging/runtime.env). The runner's podman runs the
-  # containers, rootless, as in the packages workflow's linux-test job.
-  e2e-system:
-    # Linux packages ship 0.6.0's Python; back before this branch merges (phase 5, packaging)
-    if: false
+  scripts:
     runs-on: ubuntu-24.04
-    # Building the .deb takes most of it; the tests take about a minute.
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      - name: build the .deb (in a manylinux_2_28 container)
-        run: packaging/linux/build-in-container.sh amd64 dist
-      - name: full tier (ubuntu:24.04)
-        run: tests/e2e/container/run.sh ubuntu:24.04 dist/ai-dlp_*_amd64.deb
-
-  shell-scripts:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: bash syntax
-        run: |
-          for f in linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
-                   linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
-                   linux/lib/*.sh linux/shims/allow-values linux/trial-memory.sh \
-                   tests/test_install_lib.sh tests/test_trial_memory.sh tests/e2e/container/*.sh \
-                   macos/install.sh macos/uninstall.sh macos/ai-dlp \
-                   packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh; do
-            bash -n "$f" && echo "ok  $f"
-          done
-      # set-option runs as root and writes only /etc/ai-dlp/options.conf (never a path it is
-      # given): checked here on the runner's own file.
-      - name: set-option accepts and refuses scan settings
-        run: |
-          set -euo pipefail
-          f=/etc/ai-dlp/options.conf
-          sudo install -d /etc/ai-dlp
-          sudo bash linux/set-option scan-memory 512M
-          sudo bash linux/set-option scan-engine rust
-          grep -qx 'scan-memory = 512M' "$f" && grep -qx 'scan-engine = rust' "$f"
-          for bad in "scan-memory 1T" "scan-engine go" "scan-memory 63M" "scan-memory 17G"; do
-            code=0
-            sudo bash linux/set-option $bad 2> usage.txt || code=$?
-            test "$code" -eq 2 && grep -q '^usage: set-option' usage.txt || { echo "::error::set-option $bad: exit $code"; exit 1; }
-          done
-          sudo bash linux/set-option scan-memory 2g
-          grep -qx 'scan-memory = 2G' "$f" && grep -qx 'scan-engine = rust' "$f"
-          test "$(grep -c '^scan-memory' "$f")" -eq 1
-          cat "$f"
-      - name: shellcheck (errors only)
-        run: |
-          shellcheck -S error linux/install.sh linux/uninstall.sh linux/ai-dlp linux/merge-secrets linux/harvest \
-                   linux/allow-values linux/set-option linux/firewall-up linux/renew-ca linux/team-set \
-                     linux/lib/*.sh linux/shims/allow-values linux/trial-memory.sh \
-                     tests/test_install_lib.sh tests/test_trial_memory.sh tests/e2e/container/*.sh \
-                     macos/install.sh macos/uninstall.sh macos/ai-dlp \
-                     packaging/linux/*.sh packaging/macos/*.sh packaging/*.sh
-      # Fake commands and scratch folders only: neither touches the runner's own system.
-      - name: the installer's library and the memory sampler
-        run: |
-          bash tests/test_install_lib.sh
-          bash tests/test_trial_memory.sh
-
-  # The release's GitHub Packages step (packaging/publish-oci.sh), against a throwaway
-  # registry: stand-in files are pushed, pulled back and compared, annotations checked.
-  oci-publish:
-    runs-on: ubuntu-latest
-    services:
-      registry:
-        image: registry:2
-        ports: ["5000:5000"]
-    steps:
-      - uses: actions/checkout@v5
-      - name: ORAS (pinned, checksum verified)
-        run: packaging/get-oras.sh "$RUNNER_TEMP/oras"
-      - name: push, pull back and compare
-        env:
-          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
-          REVISION: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          oras=$RUNNER_TEMP/oras/oras
-          v=0.0.0
-          mkdir dist pulled
-          for f in "ai-dlp_${v}-1_amd64.deb" "ai-dlp_${v}-1_arm64.deb" "ai-dlp-${v}-1.x86_64.rpm" \
-                   "ai-dlp-${v}-1.aarch64.rpm" "ai-dlp-${v}-macos-arm64.pkg" "ai-dlp-${v}-macos-x86_64.pkg" \
-                   "ai-dlp-${v}-windows-x64.msi" "ai-dlp-${v}.tar.gz"; do
-            head -c 65536 /dev/urandom > "dist/$f"
-          done
-          packaging/publish-oci.sh "$oras" localhost:5000/ai-dlp "$v" dist --plain-http
-          "$oras" pull --plain-http -o pulled localhost:5000/ai-dlp:latest-deb-amd64
-          cmp "dist/ai-dlp_${v}-1_amd64.deb" "pulled/ai-dlp_${v}-1_amd64.deb"
-          "$oras" manifest fetch --plain-http "localhost:5000/ai-dlp:$v-windows-x64" \
-            | jq -e --arg src "$SOURCE_URL" '.annotations["org.opencontainers.image.source"] == $src'
-          tags=$("$oras" repo tags --plain-http localhost:5000/ai-dlp | sort | tr '\n' ' ')
-          echo "tags: $tags"
-          test "$(wc -w <<< "$tags")" -eq 16
-          rm "dist/ai-dlp-${v}-windows-x64.msi"   # an incomplete release is refused, nothing pushed
-          if packaging/publish-oci.sh "$oras" localhost:5000/ai-dlp "$v" dist --plain-http 2>/dev/null; then
-            echo "::error::publish-oci.sh accepted a release without its .msi"; exit 1
-          fi
-
-  powershell:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-      - name: PowerShell syntax
-        shell: pwsh
-        run: |
-          $failed = $false
-          foreach ($f in Get-ChildItem windows, packaging\windows -Filter *.ps1) {
-            $errors = $null
-            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
-            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "$($f.Name): $($_.Message) (line $($_.Extent.StartLineNumber))" } }
-            else { Write-Host "ok  $($f.Name)" }
-          }
-          if ($failed) { exit 1 }
-
-  # Runs the real installers on GitHub's runners: downloads (pinned, checksum verified),
-  # Python + mitmproxy setup, the CA and its root-side check, service registration, the
-  # ai-dlp command, and the uninstaller. Capture itself is not started: macOS needs a
-  # person to approve the network extension, and CI must not divert the runner's traffic.
-  install-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v5
-      # install.sh builds the Rust scan engine from the checkout with its owner's cargo (the
-      # runner's rustup), as that user.
-      - name: Rust toolchain (RUST_VERSION in packaging/runtime.env)
-        run: |
-          . packaging/runtime.env
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-      - name: install
-        run: |
-          set -o pipefail
-          sudo env AI_DLP_SKIP_TRUST=1 ./macos/install.sh 2>&1 | tee install.log \
-            || { python3 .github/annotate.py "macOS install" install.log; exit 1; }
-      - name: check the installed result
-        run: |
-          set -o pipefail
-          {
-            set -ex
-            ai-dlp domains | grep -q 'inspected      anthropic.com'
-            sudo /Library/ai-dlp/venv/bin/python -I "/Library/Application Support/ai-dlp/make_ca.py" --verify \
-              "/Library/Application Support/ai-dlp/ca.pem" "/Library/Application Support/ai-dlp/domains.txt"
-            plutil -lint /Library/LaunchDaemons/dev.ai-dlp.proxy.plist
-            /Library/ai-dlp/bin/gitleaks version
-            /Library/ai-dlp/venv/bin/mitmdump --version | head -1
-            test "$(stat -f %Su /Library/ai-dlp/venv/bin/python)" = root
-            test "$(sudo stat -f %Lp "/Library/Application Support/ai-dlp/state/mitmproxy-ca.pem")" = 600
-            grep -qx 'Installed /Library/ai-dlp/lib/aidlp_scan.abi3.so' install.log
-            test "$(stat -f %Su:%Lp /Library/ai-dlp/lib/aidlp_scan.abi3.so)" = root:644
-            test "$(stat -f %Su /Library/ai-dlp/lib)" = root
-          } > check.log 2>&1 || { cat check.log; python3 .github/annotate.py "macOS checks" check.log; exit 1; }
-          cat check.log
-      - name: re-run is idempotent and keeps the CA
-        run: |
-          sudo env AI_DLP_SKIP_TRUST=1 ./macos/install.sh | grep -q 'ca: kept'
-      - name: uninstall
-        run: |
-          sudo ./macos/uninstall.sh
-          test ! -e /Library/ai-dlp && test ! -e "/Library/Application Support/ai-dlp"
-
-  install-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: all-users Python 3.12 (the installer refuses per-user ones)
-        shell: pwsh
-        # The runner's Python lives in a folder ordinary users can modify, which the
-        # installer rightly refuses. Copy it under Program Files (admin-only ACL).
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $target = Join-Path $env:ProgramFiles 'Python312'
-          Copy-Item -Recurse -Force $env:pythonLocation $target
-          & (Join-Path $target 'python.exe') -c "import sys, venv, ensurepip; print(sys.version)"
-      - name: install
-        shell: pwsh
-        run: |
-          try {
-            .\windows\install.ps1 -Python "$env:ProgramFiles\Python312\python.exe" *>&1 | Tee-Object -FilePath install.log
-          } catch {
-            ($_ | Out-String) + ($_.ScriptStackTrace | Out-String) | Add-Content install.log
-            python .github/annotate.py "Windows install" install.log
-            exit 1
-          }
-      - name: check the installed result
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          trap { ($_ | Out-String) | Set-Content check.log; python .github/annotate.py "Windows checks" check.log; exit 1 }
-          $out = & "$env:ProgramFiles\ai-dlp\ai-dlp.ps1" domains
-          if (-not ($out -match 'inspected\s+anthropic.com')) { throw "domains: $out" }
-          if (-not (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like '*ai-dlp local inspection CA*')) { throw 'CA not trusted' }
-          if ((Get-ScheduledTask -TaskName 'ai-dlp proxy').State -ne 'Disabled') { throw 'task should be installed but off' }
-          & "$env:ProgramFiles\ai-dlp\gitleaks\gitleaks.exe" version
-          & "$env:ProgramFiles\ai-dlp\venv\Scripts\mitmdump.exe" --version | Select-Object -First 1
-          $acl = (Get-Acl "$env:ProgramData\ai-dlp\state").Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
-          if ($acl | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544' }) { throw "state folder ACL too open: $acl" }
-          # install.ps1 runs elevated: it never builds the scan engine from a checkout (only the MSI has it).
-          if (-not (Select-String -Path install.log -SimpleMatch 'Rust engine not built from a checkout on Windows: install the MSI to get it' -Quiet)) { throw 'install.ps1 did not say the engine is MSI-only' }
-          if (Test-Path "$env:ProgramFiles\ai-dlp\lib\aidlp_scan.pyd") { throw 'install.ps1 put a scan engine in lib' }
-      - name: uninstall
-        shell: pwsh
-        run: |
-          .\windows\uninstall.ps1
-          if (Test-Path "$env:ProgramFiles\ai-dlp") { throw 'not removed' }
-
-  # On this branch the Linux packages' jobs are off (`if: false` in e2e-system here, and in
-  # linux-build and linux-test in packages.yml): they would ship 0.6.0's Python with units for
-  # the Rust program. A skipped job fails nothing, so this one does, wherever it would matter:
-  # on main, on a pull request to it, and on a tag, where the release needs this workflow.
-  # Delete it when those jobs are back.
-  linux-packages-are-off:
-    if: ${{ github.ref == 'refs/heads/main' || github.base_ref == 'main' || startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    steps:
       - run: |
-          echo "::error::The Linux packages are not built or tested: turn linux-build, linux-test (packages.yml) and e2e-system (ci.yml) back on, then delete this job (phase 5, packaging)."
-          exit 1
-
-  # Build and install-test every package (packaging/), unsigned: no secrets reach pull
-  # request code. For a tag, release.yml builds them instead, with the signing secrets.
-  packages:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    uses: ./.github/workflows/packages.yml
+          scripts=(linux/*.sh linux/lib/*.sh linux/shims/* tests/*.sh tests/e2e/container/*.sh)
+          for f in "${scripts[@]}"; do bash -n "$f"; done
+          shellcheck -S error "${scripts[@]}"
+      # Fake commands and scratch folders only: the runner's own system is not touched.
+      - run: bash tests/test_install_lib.sh

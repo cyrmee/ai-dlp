@@ -448,7 +448,7 @@ mod tests {
     }
 
     /// One test per alert, with its literal expectations (not read from [`ALERTS`]): the text
-    /// OpenSSL 3.5 gives for it (tests/tools/alert_check.py checks them against OpenSSL and
+    /// OpenSSL 3.5 gives for it (checked on 2026-12-21 against OpenSSL and
     /// mitmproxy), the wording mitmproxy's rewrite gives it, and the kind 0.6.0 reads in it.
     macro_rules! alert_row {
         ($name:ident, $alert:expr, $text:expr, $wording:expr) => {

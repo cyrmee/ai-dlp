@@ -1,5 +1,5 @@
 //! The full tier (tests/system.rs): ai-dlp installed from its package in a systemd container,
-//! with the real nftables redirect (tests/e2e/container/run.sh sets it up).
+//! with the real nftables redirect (tests/e2e/container/run-arch.sh sets it up).
 //!
 //! The tests run as root inside the container. Requests go out as the ordinary accounts
 //! `alice` (who installed the package, so the proxy keeps request details and reveals for her
@@ -16,7 +16,6 @@
 use crate::ca::{certs_from_pem, subject_cn, TestCa};
 use crate::client::{Client, Req, Resp};
 use crate::cmd::CmdOut;
-use crate::target::TargetKind;
 use crate::upstream::{FakeUpstream, Reply};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{HeaderMap, Version};
@@ -77,7 +76,7 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The PATH every command runs with (the container's own programs).
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// Whether the full tier runs here (`AIDLP_E2E_SYSTEM=1`, set by run.sh in its container).
+/// Whether the full tier runs here (`AIDLP_E2E_SYSTEM=1`, set by run-arch.sh in its container).
 pub fn enabled() -> bool {
     std::env::var("AIDLP_E2E_SYSTEM").is_ok_and(|v| v == "1")
 }
@@ -87,9 +86,8 @@ pub fn no_scan() -> bool {
     std::env::var("AIDLP_E2E_NO_SCAN").is_ok_and(|v| v == "1")
 }
 
-/// Starts a full-tier test: on a target that cannot run yet, or outside the container
-/// (`AIDLP_E2E_SYSTEM` unset), prints why and returns from the calling test. Otherwise
-/// evaluates to a fresh [`SystemWorld`]:
+/// Starts a full-tier test: outside its container (`AIDLP_E2E_SYSTEM` unset), prints why and
+/// returns from the calling test. Otherwise evaluates to a fresh [`SystemWorld`]:
 ///
 /// ```text
 /// let sw = aidlp_e2e::system_or_skip!();
@@ -97,20 +95,13 @@ pub fn no_scan() -> bool {
 #[macro_export]
 macro_rules! system_or_skip {
     () => {{
-        let kind = $crate::target_or_skip!();
-        match $crate::system::skip_reason(kind) {
-            // Outside its container the full tier is expected to skip (it has its own CI
-            // job); a no-addon run of it is not.
-            Some(why) if !$crate::system::enabled() => {
-                $crate::target::skip_expected(why);
-                return;
-            }
-            Some(why) => {
-                $crate::target::skip(why);
-                return;
-            }
-            None => $crate::system::SystemWorld::start(kind),
+        if !$crate::system::enabled() {
+            $crate::target::skip_expected(
+                "the full tier runs in its container: tests/e2e/container/run-arch.sh",
+            );
+            return;
         }
+        $crate::system::SystemWorld::start()
     }};
 }
 
@@ -129,38 +120,8 @@ fn require_container(what: &str) {
         in_container(),
         "refusing to {what}: not inside a container (no /run/.containerenv, no /.dockerenv, \
          no $container). The full tier changes the installed ai-dlp and runs commands as root; \
-         run it only with tests/e2e/container/run.sh or run-arch.sh"
+         run it only with tests/e2e/container/run-arch.sh"
     );
-}
-
-/// Why a full-tier test does not run here, if it does not.
-///
-/// The rust target runs the same tests on the Rust version (run-arch.sh system-rust): the
-/// unit's `ExecStart` is then `ai-dlp proxy`, and the proxy writes the same readiness line
-/// ("ai-dlp <version> running", [`SystemWorld::wait_ready`]). A rust run on a machine whose
-/// unit still runs mitmproxy is a setup error, and says so.
-pub fn skip_reason(kind: TargetKind) -> Option<&'static str> {
-    if !enabled() {
-        return Some(
-            "the full tier runs in its container: tests/e2e/container/run.sh or run-arch.sh",
-        );
-    }
-    if kind == TargetKind::PythonNoAddon {
-        return Some("the full tier runs the installed package: there is no no-addon variant");
-    }
-    if kind == TargetKind::Rust && installed_proxy_runs_mitmproxy() {
-        return Some(
-            "rust target: the installed proxy unit runs mitmproxy (0.6.0): use run-arch.sh \
-             system-rust",
-        );
-    }
-    None
-}
-
-/// Whether the installed proxy unit runs mitmproxy (0.6.0's package) rather than the Rust
-/// `ai-dlp proxy`.
-fn installed_proxy_runs_mitmproxy() -> bool {
-    unit_property(PROXY_UNIT, "ExecStart").contains("mitmdump")
 }
 
 /// Makes the fake service's CA and saves it in `dir` (upstream-ca.pem, upstream-ca.key).
@@ -484,7 +445,6 @@ pub fn ai_dlp(user: Option<&str>, args: &[&str], stdin: &str) -> CmdOut {
 
 /// The installed ai-dlp in this container, put back as installed for one test.
 pub struct SystemWorld {
-    kind: TargetKind,
     upstream_ca: TestCa,
     ca_pem: String,
     helper: PathBuf,
@@ -512,7 +472,7 @@ impl SystemWorld {
     /// Puts the settings back as installed (options, secrets, allow list), empties the event
     /// log, the request store and the learned values, restarts the proxy with routing on, and
     /// waits until it is ready.
-    pub fn start(kind: TargetKind) -> SystemWorld {
+    pub fn start() -> SystemWorld {
         assert!(
             enabled(),
             "SystemWorld runs only in the full tier's container"
@@ -542,22 +502,16 @@ impl SystemWorld {
             "systemctl reset-failed {PROXY_UNIT}; systemctl start {PROXY_UNIT} && systemctl start {FIREWALL_UNIT}"
         ));
         let sw = SystemWorld {
-            kind,
             upstream_ca,
             ca_pem: std::fs::read_to_string(CA_PEM).expect("the ai-dlp CA"),
             helper: helper(),
         };
         sw.wait_ready(READY_TIMEOUT);
-        // The proof that the tests can fail: nothing is scanned any more. (The python target's
-        // is run.sh's, which patches the addon.)
-        if no_scan() && kind == TargetKind::Rust {
+        // The proof that the tests can fail: nothing is scanned any more.
+        if no_scan() {
             root_ok(&format!("systemctl stop {FIREWALL_UNIT}"));
         }
         sw
-    }
-
-    pub fn kind(&self) -> TargetKind {
-        self.kind
     }
 
     /// The fake service's CA.

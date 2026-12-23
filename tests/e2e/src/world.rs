@@ -4,14 +4,13 @@
 use crate::ca::{certs_from_pem, subject_cn, TestCa};
 use crate::checkout;
 use crate::client::{Client, Req};
-use crate::target::{python, which, TargetKind};
+use crate::target::which;
 use crate::upstream::{FakeUpstream, Reply};
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -19,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
-/// How long the proxy may take to start (mitmdump plus the addon import is slow).
+/// How long the proxy may take to start (a loaded machine is slow).
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The unlisted name the readiness probe asks for: passed through, never inspected.
@@ -107,7 +106,7 @@ pub struct World {
     // Dropped in this order: the proxy first, the folder last.
     proxy: ProxyProcess,
     _probe: FakeUpstream,
-    kind: TargetKind,
+
     paths: WorldPaths,
     ca_pem: String,
     upstream_ca: TestCa,
@@ -118,9 +117,7 @@ pub struct World {
 impl World {
     /// Sets up the folders, creates the CA, starts the proxy and waits until it is ready.
     /// Panics if it is not ready within `START_TIMEOUT` (with the proxy's output).
-    /// Tests get `kind` from `target_or_skip!()`, which hands over `Rust` only to the tests
-    /// rust-ready.txt lists.
-    pub fn start(kind: TargetKind, cfg: WorldConfig) -> World {
+    pub fn start(cfg: WorldConfig) -> World {
         assert!(
             !cfg.domains.is_empty() || !cfg.relay.is_empty(),
             "WorldConfig lists no domains and no relay domains: there is no CA for nothing"
@@ -153,13 +150,7 @@ impl World {
             log: root.join("log"),
             ca_pem: root.join("etc/ca.pem"),
         };
-        for d in [
-            &paths.etc,
-            &paths.state,
-            &paths.log,
-            &root.join("lib"),
-            &root.join("home"),
-        ] {
+        for d in [&paths.etc, &paths.state, &paths.log, &root.join("home")] {
             fs::create_dir_all(d).expect("world folder");
         }
         fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))
@@ -187,20 +178,10 @@ impl World {
         fs::write(&upstream_ca_file, upstream_ca.pem()).expect("upstream CA file");
 
         let env = proxy_env(&root, &paths, &cfg);
-        // The target's own CA maker: ai-dlp make-ca on rust, core/make_ca.py on python.
-        let mut make_ca = if kind == TargetKind::Rust {
-            let mut cmd = Command::new(rust_bin());
-            // A test harness build runs its commands only under a test root; make-ca reads
-            // and writes only the paths it is given.
-            cmd.arg("make-ca").env("AIDLP_TEST_ROOT", &root);
-            cmd
-        } else {
-            let mut cmd = Command::new(python());
-            // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
-            cmd.args(["-I", "-B"])
-                .arg(checkout().join("core/make_ca.py"));
-            cmd
-        };
+        let mut make_ca = Command::new(rust_bin());
+        // A test harness build runs its commands only under a test root; make-ca reads
+        // and writes only the paths it is given.
+        make_ca.arg("make-ca").env("AIDLP_TEST_ROOT", &root);
         without_inherited_ai_dlp_env(&mut make_ca);
         let made = make_ca
             .arg(paths.etc.join("domains.txt"))
@@ -217,17 +198,9 @@ impl World {
         );
         let ca_pem = fs::read_to_string(&paths.ca_pem).expect("the ai-dlp CA");
 
-        // The probe upstream also answers for the first listed name: without the addon,
-        // mitmdump intercepts everything, and only a listed name passes the CA's constraints.
-        let listed = cfg
-            .domains
-            .first()
-            .or(cfg.relay.first())
-            .cloned()
-            .expect("a listed name (checked above)");
         let probe = FakeUpstream::start(
             Ipv4Addr::LOCALHOST,
-            &[PROBE_NAME, listed.as_str()],
+            &[PROBE_NAME],
             &upstream_ca,
             Reply::Status(204),
         );
@@ -235,10 +208,10 @@ impl World {
         let mut tries = 0;
         let proxy = loop {
             tries += 1;
-            let mut proxy = ProxyProcess::spawn(kind, &root, &paths, &upstream_ca_file, &env);
+            let mut proxy = ProxyProcess::spawn(&root, &paths, &upstream_ca_file, &env);
             fs::write(root.join(PROXY_PID), proxy.child.id().to_string()).expect("proxy.pid");
             let client = Client::new(proxy.addr, vec![ca_pem.clone()]);
-            // Passed through untouched: the proxy decides by SNI (on python: the addon is loaded).
+            // Passed through untouched: the proxy decides by SNI.
             let passed_through = || {
                 let req = Req::get(PROBE_NAME, "/ready");
                 let resp = client.try_send_trusting_within(
@@ -256,36 +229,14 @@ impl World {
                 }
                 Ok(())
             };
-            // Intercepted with the world's CA and answered: mitmdump without the addon
-            // intercepts every name, and decides nothing by SNI.
-            let intercepted = || {
-                let req = Req::get(&listed, "/ready");
-                let world_ca = [ca_pem.clone()];
-                client
-                    .try_send_trusting_within(
-                        PROBE_TIMEOUT,
-                        &world_ca,
-                        Some(&listed),
-                        probe.addr(),
-                        req,
-                    )
-                    .map(|_| ())
-            };
-            let ready = || match kind {
-                TargetKind::Python => passed_through(),
-                // The Rust proxy decides by SNI as 0.6.0 does.
-                TargetKind::Rust => passed_through(),
-                TargetKind::PythonNoAddon => intercepted(),
-            };
-            match proxy.wait_ready(ready) {
+            match proxy.wait_ready(passed_through) {
                 Ok(()) => break proxy,
                 Err(StartError::Exited(why)) if tries < 3 => {
                     eprintln!("the proxy exited while starting ({why}); trying another port")
                 }
                 Err(StartError::Exited(why) | StartError::NotReady(why)) => {
                     panic!(
-                        "{} did not get ready: {why}\n--- proxy.log ---\n{}",
-                        kind_name(kind),
+                        "the proxy did not get ready: {why}\n--- proxy.log ---\n{}",
                         proxy.log_tail()
                     )
                 }
@@ -294,52 +245,12 @@ impl World {
         World {
             proxy,
             _probe: probe,
-            kind,
             paths,
             ca_pem,
             upstream_ca,
             env,
             _dir: dir,
         }
-    }
-
-    /// Runs `body` against mitmdump without the addon and checks that it fails, on a
-    /// panic message containing `expected`. This proves the test can catch a proxy that
-    /// does not scan. Use it in an `#[ignore]`d twin of each test, named
-    /// `<test>_fails_without_addon`, which CI runs with `cargo test -- --ignored`:
-    ///
-    /// ```text
-    /// #[test]
-    /// #[ignore = "no-addon proof: run with --ignored"]
-    /// fn my_test_fails_without_addon() {
-    ///     World::expect_fails_without_addon("the upstream got the key", my_test_body);
-    /// }
-    /// ```
-    ///
-    /// The same check by hand: `AIDLP_E2E_TARGET=python-no-addon cargo test --test <file>`
-    /// must fail on that assertion.
-    pub fn expect_fails_without_addon(expected: &str, body: impl FnOnce(TargetKind)) {
-        // The twins prove something about the python targets only.
-        if TargetKind::from_env() == TargetKind::Rust {
-            crate::target::skip_expected("no-addon twins run on the python targets only");
-            return;
-        }
-        let outcome =
-            std::panic::catch_unwind(AssertUnwindSafe(|| body(TargetKind::PythonNoAddon)));
-        let payload = match outcome {
-            Ok(()) => panic!("the test passed against mitmdump without the ai-dlp addon: it cannot catch a proxy that does not scan"),
-            Err(payload) => payload,
-        };
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        assert!(
-            message.contains(expected),
-            "without the addon the test failed, but not on the expected check {expected:?}: {message}"
-        );
-        eprintln!("as expected, without the addon the test failed: {message}");
     }
 
     /// The proxy's process id.
@@ -386,10 +297,6 @@ impl World {
         subject_cn(&cert).expect("the CA's common name")
     }
 
-    pub fn kind(&self) -> TargetKind {
-        self.kind
-    }
-
     /// The lines of log/events.jsonl (none if it does not exist yet).
     pub fn events(&self) -> Vec<serde_json::Value> {
         let text = match fs::read_to_string(self.paths.log.join("events.jsonl")) {
@@ -429,14 +336,6 @@ impl World {
     }
 }
 
-fn kind_name(kind: TargetKind) -> &'static str {
-    match kind {
-        TargetKind::Python => "mitmdump with core/ai_dlp.py",
-        TargetKind::PythonNoAddon => "mitmdump without the addon",
-        TargetKind::Rust => "the Rust proxy",
-    }
-}
-
 fn write_lines(path: &Path, lines: &[String]) {
     let mut text = lines.join("\n");
     if !text.is_empty() {
@@ -473,7 +372,6 @@ fn proxy_env(root: &Path, paths: &WorldPaths, cfg: &WorldConfig) -> Vec<(String,
         ("AI_DLP_OPTIONS".into(), p(&paths.etc.join("options.conf"))),
         ("AI_DLP_DOMAINS".into(), p(&paths.etc.join("domains.txt"))),
         ("AI_DLP_CA".into(), p(&paths.ca_pem)),
-        ("AI_DLP_POLICY_DIR".into(), p(&paths.etc.join("policy"))),
         ("AI_DLP_EVENTS".into(), p(&paths.log.join("events.jsonl"))),
         ("AI_DLP_REQUESTS_DIR".into(), p(&paths.log.join("requests"))),
         ("AI_DLP_GITLEAKS".into(), p(&cfg.gitleaks)),
@@ -484,33 +382,9 @@ fn proxy_env(root: &Path, paths: &WorldPaths, cfg: &WorldConfig) -> Vec<(String,
         ("AI_DLP_KEEP_REQUESTS".into(), "50".into()),
         ("AI_DLP_REQUESTS_UID".into(), own_uid().to_string()),
         ("AI_DLP_SCAN_WORKERS".into(), "2".into()),
-        // An empty folder: the host's compiled scan engine (/usr/lib/ai-dlp) is never loaded.
-        // AIDLP_E2E_LIB_DIR names another folder instead: one holding a scan engine module
-        // built for the Python that runs the proxy (run-unprivileged.sh's AIDLP_E2E_BUILD_SCAN=1).
-        ("AI_DLP_LIB_DIR".into(), lib_dir(root)),
-        // Nothing read from or written to the real home (mitmproxy's ~/.mitmproxy).
+        // Nothing read from or written to the real home.
         ("HOME".into(), p(&root.join("home"))),
-        ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
-        // proxy.log is written as it happens (readiness reads it; failures show it).
-        ("PYTHONUNBUFFERED".into(), "1".into()),
     ]
-}
-
-/// The proxy's AI_DLP_LIB_DIR: AIDLP_E2E_LIB_DIR when it is set and not empty, else the
-/// world's own empty `lib` folder.
-fn lib_dir(root: &Path) -> String {
-    match std::env::var_os("AIDLP_E2E_LIB_DIR") {
-        Some(dir) if !dir.is_empty() => {
-            let dir = PathBuf::from(dir);
-            assert!(
-                dir.is_dir(),
-                "AIDLP_E2E_LIB_DIR={}: not a folder",
-                dir.display()
-            );
-            dir.display().to_string()
-        }
-        _ => root.join("lib").display().to_string(),
-    }
 }
 
 fn own_uid() -> u32 {
@@ -590,8 +464,8 @@ pub fn remove_stale_worlds() {
     }
 }
 
-/// Whether a /proc/PID/cmdline names `state` as the proxy's confdir: mitmdump's
-/// `--set confdir=<state>` or ai-dlp's `--confdir=<state>`. Used to find a world's proxy
+/// Whether a /proc/PID/cmdline names `state` as the proxy's confdir: ai-dlp's
+/// `--confdir=<state>`. Used to find a world's proxy
 /// (stale-world cleanup, tests/interrupt.rs).
 pub fn cmdline_names_confdir(cmdline: &[u8], state: &Path) -> bool {
     let confdir = format!("confdir={}", state.display());
@@ -609,7 +483,7 @@ pub(crate) fn rust_bin() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             panic!(
-                "AIDLP_E2E_TARGET=rust needs AIDLP_E2E_RUST_BIN: the absolute path of an ai-dlp \
+                "needs AIDLP_E2E_RUST_BIN: the absolute path of an ai-dlp \
                  built with `cargo build --features test-harness` in ai-dlp/"
             )
         });
@@ -704,7 +578,6 @@ struct ProxyProcess {
 
 impl ProxyProcess {
     fn spawn(
-        kind: TargetKind,
         root: &Path,
         paths: &WorldPaths,
         upstream_ca: &Path,
@@ -719,43 +592,14 @@ impl ProxyProcess {
             .open(&log)
             .expect("proxy.log");
         let log_from = out.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut cmd = match kind {
-            TargetKind::Rust => {
-                let mut cmd = Command::new(rust_bin());
-                // `--confdir=` in one argument: `cmdline_names_confdir` finds it.
-                cmd.arg("proxy")
-                    .arg(format!("--confdir={}", paths.state.display()))
-                    .arg(format!("--connect-listen={addr}"))
-                    .arg(format!("--trust-upstream-ca={}", upstream_ca.display()))
-                    // The worlds list real names: none is looked up.
-                    .arg("--no-address-lookup");
-                cmd
-            }
-            TargetKind::Python | TargetKind::PythonNoAddon => {
-                let mitmdump =
-                    which("mitmdump").expect("mitmdump not found on PATH (install mitmproxy 12)");
-                let mut cmd = Command::new(mitmdump);
-                cmd.args([
-                    "--mode",
-                    "regular",
-                    "--listen-host",
-                    "127.0.0.1",
-                    "--listen-port",
-                    &port.to_string(),
-                ])
-                .args(["--set", &format!("confdir={}", paths.state.display())])
-                .args(["--set", "upstream_cert=false"])
-                .args([
-                    "--set",
-                    &format!("ssl_verify_upstream_trusted_ca={}", upstream_ca.display()),
-                ])
-                .args(["--set", "flow_detail=0"]);
-                if kind == TargetKind::Python {
-                    cmd.arg("-s").arg(checkout().join("core/ai_dlp.py"));
-                }
-                cmd
-            }
-        };
+        let mut cmd = Command::new(rust_bin());
+        // `--confdir=` in one argument: `cmdline_names_confdir` finds it.
+        cmd.arg("proxy")
+            .arg(format!("--confdir={}", paths.state.display()))
+            .arg(format!("--connect-listen={addr}"))
+            .arg(format!("--trust-upstream-ca={}", upstream_ca.display()))
+            // The worlds list real names: none is looked up.
+            .arg("--no-address-lookup");
         without_inherited_ai_dlp_env(&mut cmd);
         let parent = std::process::id() as libc::pid_t;
         // SAFETY: the closure runs between fork and exec and only makes async-signal-safe
@@ -779,8 +623,8 @@ impl ProxyProcess {
             .stdout(out.try_clone().expect("proxy.log"))
             .stderr(out)
             .process_group(0);
-        let child = spawn_from_keeper_thread(cmd)
-            .unwrap_or_else(|e| panic!("start {}: {e}", kind_name(kind)));
+        let child =
+            spawn_from_keeper_thread(cmd).unwrap_or_else(|e| panic!("start the proxy: {e}"));
         ProxyProcess {
             child,
             addr,
@@ -813,8 +657,7 @@ impl ProxyProcess {
         )))
     }
 
-    /// mitmdump prints "HTTP(S) proxy listening at 127.0.0.1:PORT." once it has bound the
-    /// port; the Rust proxy prints a line with "listening at 127.0.0.1:PORT" (on stderr).
+    /// The proxy prints a line with "listening at 127.0.0.1:PORT" once it has bound the port.
     fn says_listening(&self) -> bool {
         let Ok(bytes) = fs::read(&self.log) else {
             return false;

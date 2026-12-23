@@ -3,7 +3,6 @@
 
 use aidlp_e2e::client::Req;
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{World, WorldConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -23,8 +22,7 @@ fn rss_mib(pid: u32) -> u64 {
 #[test]
 #[ignore = "two minutes of load"]
 fn memory_comes_back_after_load() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let pid = world.proxy_pid();
     let nowhere = "127.0.0.1:9".parse().unwrap();
     println!("start: {} MiB", rss_mib(pid));

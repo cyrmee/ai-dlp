@@ -7,13 +7,8 @@ use common::{Sandbox, checkout};
 
 // ---- dispatch ----
 
-/// linux/ai-dlp's usage text (0.6.0), from its `cat <<'USAGE'` block.
-fn wrapper_usage() -> String {
-    let script = std::fs::read_to_string(checkout().join("linux/ai-dlp")).expect("linux/ai-dlp");
-    let start = script.find("cat <<'USAGE'\n").expect("usage block") + "cat <<'USAGE'\n".len();
-    let len = script[start..].find("\nUSAGE\n").expect("usage end") + 1;
-    script[start..start + len].to_string()
-}
+/// 0.6.0's usage text.
+const OLD_USAGE: &str = include_str!("reference/usage-0.6.0.txt");
 
 /// The usage without the `workers`, `engine` and `scan-memory` entries, which lose their
 /// Python wording in Rust (`engine` is not listed at all), and without the `team` entries.
@@ -43,7 +38,7 @@ fn without_engine_entries(usage: &str) -> (String, String) {
 #[test]
 fn unknown_command_prints_usage_and_exits_0() {
     let sandbox = Sandbox::new("dispatch-usage");
-    let (want, old_engine) = without_engine_entries(&wrapper_usage());
+    let (want, old_engine) = without_engine_entries(OLD_USAGE);
     assert!(old_engine.contains("Python"), "{old_engine}");
     for args in [
         &[][..],
@@ -313,11 +308,6 @@ const NOT_VARIABLES: &[&str] = &[
     "REDACTED",
     // scan/src/lib.rs: `env!("OUT_DIR")`, read when the crate is built, not at run time.
     "OUT_DIR",
-    // scan/src/python.rs: the Python module's attribute names.
-    "VERSION",
-    "PY_VERSION",
-    "UNIDATA_VERSION",
-    "SOURCE_DIGEST",
 ];
 
 /// `source` without its tests module.

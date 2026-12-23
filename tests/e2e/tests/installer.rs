@@ -1129,12 +1129,6 @@ fn renew_ca_keeps_the_system_bundle_readable() {
     assert_eq!(first.code, 0, "{}", first.stderr);
     assert!(loads());
 
-    std::fs::write(
-        "/tmp/unreadable.py",
-        "exec(open('/src/ai-dlp/tests/certs.py').read())\nmake_unreadable()\n",
-    )
-    .unwrap();
-    root_ok("mkdir /tmp/certs && python3 -I /tmp/unreadable.py /tmp/certs");
     // The proxy's account answers with whatever is in /tmp/answer.
     std::fs::write(
         "/tmp/runuser.fake",
@@ -1144,7 +1138,7 @@ fn renew_ca_keeps_the_system_bundle_readable() {
     root_ok("cp /usr/bin/runuser /tmp/runuser.real; cp /tmp/runuser.fake /usr/bin/runuser");
     let before = (ca(), bundle());
     for name in ["empty-serial", "padded-serial", "no-seconds"] {
-        let file = format!("/tmp/certs/odd-der-{name}");
+        let file = format!("/src/tests/e2e/fixtures/unreadable-certs/odd-der-{name}");
         // By hand: p11-kit takes it, and OpenSSL reads nothing any more.
         root_ok(&format!("trust anchor --store {file} && update-ca-trust"));
         assert!(!loads(), "{name}: OpenSSL reads the bundle");
@@ -3496,19 +3490,7 @@ PROGRAM
     }
 
     /// A white PNG of 64 x 64 pixels, in base64.
-    fn white_png() -> String {
-        root_ok(
-            "python3 -I - <<'PYTHON'
-import base64, struct, zlib
-def chunk(kind, data):
-    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
-rows = (b'\\0' + b'\\xff' * 64) * 64
-png = (b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 0, 0, 0, 0))
-       + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
-print(base64.b64encode(png).decode(), end='')
-PYTHON",
-        )
-    }
+    const WHITE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAAAKUlEQVR4nO3MQREAAAwCIPuX1hD77SAA6VEEAoFAIBAIBAKBQCAQfA8Gpwvw4pr3blgAAAAASUVORK5CYII=";
 
     /// An out-of-memory kill of a program the proxy runs does not stop the proxy, and the
     /// request it was run for is still redacted. gitleaks and tesseract are a program here
@@ -3520,11 +3502,9 @@ PYTHON",
         routed();
         root_ok(
             "mkdir -p /opt/hog; cat > /opt/hog/gitleaks <<'HOG'
-#!/usr/bin/python3 -I
-import sys
-if 'version' in ' '.join(sys.argv): sys.exit(print('8.30.1'))
-b = []
-while True: b.append(b'x' * 10_000_000)
+#!/bin/bash
+[[ $* != *version* ]] || { echo 8.30.1; exit; }
+exec tail /dev/zero
 HOG
              chmod 755 /opt/hog/gitleaks; cp /opt/hog/gitleaks /opt/hog/tesseract",
         );
@@ -3536,7 +3516,7 @@ HOG
         assert_eq!(oom_kills(), 1, "gitleaks was not killed");
         assert!(last_notes().contains("gitleaks failed"), "{}", last_notes());
 
-        let (key, png) = (new_key(), white_png());
+        let (key, png) = (new_key(), WHITE_PNG);
         let body = serde_json::json!({"messages": [{"role": "user", "content": [
             {"type": "text", "text": format!("key {key}")},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}},
@@ -3549,7 +3529,7 @@ HOG
         let got = String::from_utf8_lossy(&resp.body).into_owned();
         assert!(resp.status == 200 && !got.contains(&key));
         let notes = last_notes();
-        note!("the image was sent: {}; {notes}", got.contains(&png));
+        note!("the image was sent: {}; {notes}", got.contains(png));
         assert_eq!(oom_kills(), 3, "tesseract was not killed");
         assert!(notes.contains("tesseract"), "{notes}");
         assert_eq!(
@@ -3699,12 +3679,12 @@ HOG
 
     // ---- the bar widget ----
 
-    /// `dlpwatch` of this checkout, as alice's bar runs it.
-    fn dlpwatch(args: &[&str]) -> serde_json::Value {
+    /// `ai-dlp widget`, as alice's bar runs it.
+    fn widget(args: &[&str]) -> serde_json::Value {
         let args: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
         let out = root(&format!(
             "runuser -u {INSTALLER} -- env -i HOME=/home/{INSTALLER} PATH=/usr/bin TZ=UTC \\
-               AI_DLP_CHECK_UPDATES=0 /src/omarchy/ai-dlp.widget/dlpwatch {}",
+               AI_DLP_CHECK_UPDATES=0 /usr/bin/ai-dlp widget {}",
             args.join(" ")
         ));
         assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{args:?}");
@@ -3728,8 +3708,11 @@ HOG
         container_or_skip!();
         install::upgradable();
         send(INSTALLER, &format!("from 0.6.0 {}", new_key()), true).unwrap();
-        let old = dlpwatch(&["status"]);
+        let log = std::fs::read_to_string(EVENTS).unwrap();
+        let from_060: serde_json::Value =
+            serde_json::from_str(log.lines().last().unwrap()).unwrap();
         assert_eq!(install_rust(&[]).code, 0);
+        let old = widget(&["status"]);
         // pkexec asks nobody here: alice may.
         root_ok(
             "cat > /etc/polkit-1/rules.d/10-e2e.rules <<'RULE'
@@ -3744,7 +3727,7 @@ RULE
         let key = new_key();
         let _ = send(INSTALLER, &format!("please use {key} now"), false);
         let now = wait_for("the event", SOON, || {
-            let now = dlpwatch(&["status"]);
+            let now = widget(&["status"]);
             (now["recent"][0]["test"] == false).then_some(now)
         });
         let fields = |v: &serde_json::Value| -> Vec<String> {
@@ -3773,10 +3756,10 @@ RULE
         assert_ne!(event["port"], 0);
         let id = |event: &serde_json::Value| event["id"].as_str().unwrap().to_string();
         // 0.6.0's stored requests still open.
-        let earlier = dlpwatch(&["detail", &id(&old["recent"][0])]);
+        let earlier = widget(&["detail", &id(&from_060)]);
         assert_eq!(earlier["total"], 1, "{earlier}");
 
-        let detail = dlpwatch(&["detail", &id(event)]);
+        let detail = widget(&["detail", &id(event)]);
         assert_eq!(detail["stored"], true, "{detail}");
         let change = &detail["changes"][0];
         assert_eq!(change["rule"], "aws-access-token");
@@ -3785,32 +3768,32 @@ RULE
         assert_eq!(change["allowable"], true);
         assert!(!detail.to_string().contains(&key));
 
-        let history = dlpwatch(&["history"]);
+        let history = widget(&["history"]);
         assert_eq!(history["days"].as_array().unwrap().len(), 7);
         assert!(
             history["days"][6]["redacted"].as_u64() > Some(0),
             "{history}"
         );
         assert!(history["hosts"].to_string().contains(LISTED));
-        assert!(dlpwatch(&["sync-logs"])["copied"].is_number());
+        assert!(widget(&["sync-logs"])["copied"].is_number());
 
         // "Not a secret": the value passes from the next request on.
         let again = || send(INSTALLER, &format!("again {key}"), true).unwrap();
         assert!(!again().contains(&key));
         let marker = change["marker"].as_str().unwrap();
-        let allowed = dlpwatch(&["allowfp", &id(event), marker]);
+        let allowed = widget(&["allowfp", &id(event), marker]);
         assert_eq!(allowed["ok"], true, "{allowed}");
         assert_eq!(allowed["message"], "Marked 1 value(s) as not secret.");
         assert!(again().contains(&key));
 
         for (setting, shown) in [("on", true), ("off", false)] {
             assert_eq!(ai_dlp(None, &["reveal", setting], "").code, 0);
-            assert_eq!(dlpwatch(&["status"])["reveal"], shown);
+            assert_eq!(widget(&["status"])["reveal"], shown);
         }
         for (to, state) in [("off", "inactive"), ("on", "active")] {
             let out = switch(to);
             assert_eq!(out.code, 0, "{to}: {}{}", out.stdout, out.stderr);
-            assert_eq!(dlpwatch(&["status"])["firewall"], state);
+            assert_eq!(widget(&["status"])["firewall"], state);
         }
         assert!(echo_redacts(INSTALLER));
 
@@ -3827,7 +3810,8 @@ RULE
             ])
             .args([
                 "AI_DLP_CHECK_UPDATES=0",
-                "/src/omarchy/ai-dlp.widget/dlpwatch",
+                "/usr/bin/ai-dlp",
+                "widget",
                 "watch",
             ])
             .stdout(std::fs::File::create("/tmp/watch").unwrap())
@@ -3854,7 +3838,7 @@ RULE
         ));
         let mut seen = std::collections::BTreeMap::new();
         for _ in 0..30 {
-            let state = dlpwatch(&["status"])["proxy"].to_string();
+            let state = widget(&["status"])["proxy"].to_string();
             *seen.entry(state).or_insert(0) += 1;
             std::thread::sleep(Duration::from_millis(100));
         }

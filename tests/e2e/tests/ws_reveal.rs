@@ -14,8 +14,6 @@
 use aidlp_e2e::client::{Req, WsMsg};
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::sse;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::net::Ipv4Addr;
@@ -24,7 +22,7 @@ use std::time::Duration;
 const HOST: &str = "api.anthropic.com";
 const WAIT: Duration = Duration::from_secs(10);
 
-fn setup(kind: TargetKind, options: &[(&str, &str)], reply: Reply) -> (World, FakeUpstream) {
+fn setup(options: &[(&str, &str)], reply: Reply) -> (World, FakeUpstream) {
     let cfg = WorldConfig {
         options: options
             .iter()
@@ -32,7 +30,7 @@ fn setup(kind: TargetKind, options: &[(&str, &str)], reply: Reply) -> (World, Fa
             .collect(),
         ..Default::default()
     };
-    let world = World::start(kind, cfg);
+    let world = World::start(cfg);
     let up = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
         &[HOST],
@@ -46,8 +44,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn ws_client_text_frame_is_redacted_run(kind: TargetKind) {
-    let (world, up) = setup(kind, &[], Reply::WsEcho);
+fn ws_client_text_frame_is_redacted_run() {
+    let (world, up) = setup(&[], Reply::WsEcho);
     let key = Gen::new(50).aws_key();
     let mut ws = world.client().websocket(HOST, up.addr(), "/v1/realtime");
     let frame = format!("{{\"text\":\"key {key} here\"}}");
@@ -76,24 +74,15 @@ fn ws_client_text_frame_is_redacted_run(kind: TargetKind) {
 
 #[test]
 fn ws_client_text_frame_is_redacted() {
-    ws_client_text_frame_is_redacted_run(target_or_skip!());
+    ws_client_text_frame_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn ws_client_text_frame_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        ws_client_text_frame_is_redacted_run,
-    );
-}
-
 /// 0.6.0: a binary frame is scanned as audio (`audio/x-websocket-binary`), which is flagged
 /// but not blocked. Observed: a plain binary frame comes back unchanged and leaves no WS
 /// event: `websocket_message` records an event only when something was redacted, and passes
 /// no attachments. (The brief expected an attachment entry; there is none.) No no-addon twin:
 /// "unchanged and no event" also holds without the addon.
-fn ws_binary_frame_is_passed_and_flagged_run(kind: TargetKind) {
-    let (world, up) = setup(kind, &[], Reply::WsEcho);
+fn ws_binary_frame_is_passed_and_flagged_run() {
+    let (world, up) = setup(&[], Reply::WsEcho);
     let mut ws = world.client().websocket(HOST, up.addr(), "/v1/realtime");
     let data: Vec<u8> = (0..=255u8).cycle().take(2048).collect();
 
@@ -110,7 +99,7 @@ fn ws_binary_frame_is_passed_and_flagged_run(kind: TargetKind) {
 
 #[test]
 fn ws_binary_frame_is_passed_and_flagged() {
-    ws_binary_frame_is_passed_and_flagged_run(target_or_skip!());
+    ws_binary_frame_is_passed_and_flagged_run();
 }
 
 /// Sends a request holding a password line through the proxy and returns the marker the
@@ -151,20 +140,17 @@ fn assert_markers_untouched(world: &World, up: &FakeUpstream, marker: &str) {
     );
 }
 
-fn reveal_run(kind: TargetKind, options: &[(&str, &str)]) {
+fn reveal_run(options: &[(&str, &str)]) {
     // The first request (to learn the marker) gets JSON; the stream needs the marker, so
     // the upstream is started twice: one for each.
     let world = {
-        World::start(
-            kind,
-            WorldConfig {
-                options: options
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-                ..Default::default()
-            },
-        )
+        World::start(WorldConfig {
+            options: options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        })
     };
     let first = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
@@ -187,7 +173,7 @@ fn reveal_run(kind: TargetKind, options: &[(&str, &str)]) {
 
 #[test]
 fn reveal_off_leaves_markers() {
-    reveal_run(target_or_skip!(), &[]);
+    reveal_run(&[]);
 }
 
 /// Tier-limited: reveal is on, but the proxy cannot name the requesting account in this
@@ -196,13 +182,13 @@ fn reveal_off_leaves_markers() {
 /// full tier (Task 10, tests/system.rs).
 #[test]
 fn reveal_on_without_known_account_leaves_markers() {
-    reveal_run(target_or_skip!(), &[("reveal", "on")]);
+    reveal_run(&[("reveal", "on")]);
 }
 
 /// Observed: a binary frame holding a key is redacted like a text frame (and recorded as a
 /// WS event); only its being binary is not noted anywhere.
-fn ws_binary_frame_with_key_is_redacted_run(kind: TargetKind) {
-    let (world, up) = setup(kind, &[], Reply::WsEcho);
+fn ws_binary_frame_with_key_is_redacted_run() {
+    let (world, up) = setup(&[], Reply::WsEcho);
     let key = Gen::new(52).aws_key();
     let mut ws = world.client().websocket(HOST, up.addr(), "/v1/realtime");
 
@@ -221,17 +207,8 @@ fn ws_binary_frame_with_key_is_redacted_run(kind: TargetKind) {
 
 #[test]
 fn ws_binary_frame_with_key_is_redacted() {
-    ws_binary_frame_with_key_is_redacted_run(target_or_skip!());
+    ws_binary_frame_with_key_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn ws_binary_frame_with_key_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        ws_binary_frame_with_key_is_redacted_run,
-    );
-}
-
 /// Server frames are never scanned: the upstream pushes a frame holding a key of its own
 /// and the client gets it byte for byte, with no WS event. No no-addon twin: this holds
 /// without the addon too.
@@ -239,7 +216,7 @@ fn ws_binary_frame_with_key_is_redacted_fails_without_addon() {
 fn ws_server_frame_is_not_scanned() {
     let key = Gen::new(53).aws_key();
     let pushed = format!("{{\"server\":\"key {key} here\"}}");
-    let (world, up) = setup(target_or_skip!(), &[], Reply::WsPush(pushed.clone()));
+    let (world, up) = setup(&[], Reply::WsPush(pushed.clone()));
     let mut ws = world.client().websocket(HOST, up.addr(), "/v1/realtime");
 
     let got = ws.recv(WAIT).expect("the upstream pushes a frame");

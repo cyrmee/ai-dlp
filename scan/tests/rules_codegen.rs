@@ -1,6 +1,5 @@
 //! The Rust rules build.rs writes (OUT_DIR/rules.rs, from core/rules) against the committed
-//! snapshot tests/rules.snapshot.rs, and the source digest's definition, which
-//! core/ai_dlp.py's _read_source_digest() shares.
+//! snapshot tests/rules.snapshot.rs.
 //!
 //! The snapshot is the output of the generator that first wrote these rules (checked, in
 //! Task 2, line by line against the former scan/gen_patterns.py's output on Python 3.12).
@@ -10,10 +9,6 @@
 //!
 //! (from scan/; it rewrites tests/rules.snapshot.rs from what build.rs wrote).
 
-use std::path::Path;
-
-#[path = "../codegen/digest.rs"]
-mod digest;
 #[allow(dead_code)]
 #[path = "../codegen/emit.rs"]
 mod emit;
@@ -28,15 +23,12 @@ const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rules.snapsho
 
 /// The lines that are compared and kept in the snapshot: every line but
 /// - comments (`//`, `///`);
-/// - the SOURCE_DIGEST line, which changes whenever core/ai_dlp.py or a rules file does (its
-///   definition is tested below);
 /// - the former generator's two inner attributes, which `include!` does not allow (lib.rs puts
 ///   `#[allow(dead_code, clippy::all)]` on `rules_data`); only its own expected text has them.
 fn compared(text: &str) -> Vec<(usize, &str)> {
     text.lines()
         .enumerate()
         .filter(|(_, l)| !l.trim_start().starts_with("//"))
-        .filter(|(_, l)| !l.starts_with("pub const SOURCE_DIGEST: &str = "))
         .filter(|(_, l)| !matches!(*l, "#![allow(dead_code)]" | "#![allow(clippy::all)]"))
         .map(|(i, l)| (i + 1, l))
         .collect()
@@ -105,64 +97,6 @@ fn generated_rules_equal_the_snapshot() {
          AIDLP_BLESS_SNAPSHOT=1 cargo test --test rules_codegen"
     );
     assert!(want.len() > 100, "only {} lines compared", want.len());
-    // The digest is there, in its place, and is lowercase hex.
-    let digest = GENERATED
-        .lines()
-        .find_map(|l| l.strip_prefix("pub const SOURCE_DIGEST: &str = \""))
-        .and_then(|l| l.strip_suffix("\";"))
-        .expect("a SOURCE_DIGEST line");
-    assert!(
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    );
-}
-
-/// A small tree: ai_dlp.py, and rules/ with two .json files (given out of order), a file
-/// that is not .json and a directory named like one (both left out).
-fn fake_tree(root: &Path) {
-    std::fs::write(root.join("ai_dlp.py"), b"VERSION = \"9.9.9\"\n").unwrap();
-    let rules = root.join("rules");
-    std::fs::create_dir(&rules).unwrap();
-    std::fs::write(
-        rules.join("b.json"),
-        b"{\"format\": 1, \"items\": [\"\xc3\xa9\"]}\n",
-    )
-    .unwrap();
-    std::fs::write(rules.join("a.json"), b"{}").unwrap();
-    std::fs::write(rules.join("notes.txt"), b"not hashed").unwrap();
-    std::fs::create_dir(rules.join("dir.json")).unwrap();
-}
-
-/// The same tree and the same hex as ScanGateTests.test_digest_of_a_fixed_tree in
-/// tests/test_ai_dlp.py: sha256(ai_dlp.py || "a.json" 0x00 a.json || "b.json" 0x00 b.json).
-#[test]
-fn digest_of_a_fixed_tree() {
-    let dir = tempfile::tempdir().unwrap();
-    fake_tree(dir.path());
-    let (hex, files) =
-        digest::source_digest(&dir.path().join("ai_dlp.py"), &dir.path().join("rules")).unwrap();
-    assert_eq!(
-        hex,
-        "42f90ca86c6c18beb89ea9fdb482975ee9a70616710e6ad37e97f346e76c13a2"
-    );
-    let names: Vec<_> = files
-        .iter()
-        .map(|p| p.file_name().unwrap().to_owned())
-        .collect();
-    assert_eq!(names, ["a.json", "b.json"]);
-}
-
-#[test]
-fn digest_changes_with_one_byte_of_a_rules_file() {
-    let dir = tempfile::tempdir().unwrap();
-    fake_tree(dir.path());
-    let (py, rules) = (dir.path().join("ai_dlp.py"), dir.path().join("rules"));
-    let before = digest::source_digest(&py, &rules).unwrap().0;
-    std::fs::write(rules.join("a.json"), b"{ ").unwrap();
-    assert_ne!(digest::source_digest(&py, &rules).unwrap().0, before);
-    assert!(digest::source_digest(&py, &dir.path().join("missing")).is_err());
 }
 
 /// the former gen_patterns.py's own output (generate()) for a fake module holding `synthetic_rules()`,
@@ -204,11 +138,6 @@ pub const _DEEP5: &[&[&[&[&[Pat]]]]] = &[&[&[&[&[Pat { pattern: "d5", flags: 32,
 pub const _TUPLE_PATS: (Pat, i64) = (Pat { pattern: "t", flags: 34, bytes: false }, 5);
 // skipped _DICT_OF_LISTS: empty container
 // skipped GITLEAKS_CMD: a setting read at run time
-pub const VERSION: &str = "1.2.3";
-
-/// sha256 (hex) of the bytes of the core/ai_dlp.py these were read from; the module exports it
-/// and the proxy refuses a module whose digest differs from its own ai_dlp.py's.
-pub const SOURCE_DIGEST: &str = "d13e881e48bd9e1ad183fc305e313139bb4609c1a44f6fe654010d5363b22a30";
 
 /// Every pattern, under its Python expression (see iter_patterns in gen_patterns.py).
 pub const ALL_PATTERNS: &[(&str, Pat)] = &[
@@ -571,7 +500,7 @@ const FLOAT_REPRS: &[(f64, &str)] = &[
 /// depth limit of iter_patterns, RUNTIME names, escapes of text and bytes.
 #[test]
 fn synthetic_rules_equal_the_python_generator() {
-    let got = emit::generate(&synthetic_rules(), "1.2.3", &"0".repeat(64)).unwrap();
+    let got = emit::generate(&synthetic_rules()).unwrap();
     let (want, got) = (compared(SYNTHETIC_EXPECTED), compared(&got));
     for (w, g) in want.iter().zip(&got) {
         assert_eq!(w.1, g.1, "expected line {} and generated line {}", w.0, g.0);
@@ -584,7 +513,7 @@ fn synthetic_rules_equal_the_python_generator() {
             .map(String::from)
             .collect()
     };
-    let got = emit::generate(&synthetic_rules(), "1.2.3", &"0".repeat(64)).unwrap();
+    let got = emit::generate(&synthetic_rules()).unwrap();
     assert_eq!(skipped(SYNTHETIC_EXPECTED), skipped(&got));
 }
 
@@ -596,43 +525,10 @@ fn float_repr_is_pythons() {
 }
 
 #[test]
-fn version_is_the_one_version_line() {
-    let v = |s: &str| emit::version_of(s.as_bytes());
-    assert_eq!(v("x = 1\nVERSION = \"0.6.0\"\ny = 2\n").unwrap(), "0.6.0");
-    assert_eq!(v("VERSION = \"1.2.3-rc1\"").unwrap(), "1.2.3-rc1"); // no newline at the end
-
-    // CRLF (a Windows checkout with autocrlf): one \r before the \n is the line ending, as
-    // for build-msi.ps1's Select-String.
-    assert_eq!(
-        v("x = 1\r\nVERSION = \"1.2.3\"\r\ny = 2\r\n").unwrap(),
-        "1.2.3"
-    );
-    assert_eq!(v("VERSION = \"1.2.3\"\r").unwrap(), "1.2.3");
-    for bad in [
-        "",                                             // none
-        "VERSION = '0.6.0'\n",                          // not the line the scripts read
-        " VERSION = \"0.6.0\"\n",                       // not at the start of the line
-        "VERSION = \"0.6.0\"\r\r\n",                    // only one \r is a line ending
-        "VERSION = \"0.6.0\" \r\n",                     // text after the literal
-        "VERSION = \"0.6.0\"\nVERSION = \"0.7.0\"\r\n", // two
-        "VERSION = \"\"\n",                             // empty
-        "VERSION = \"a\" + \"b\"\n",                    // not one literal
-        "VERSION = \"0.6\\x2e0\"\n",                    // an escape: Python's value would differ
-    ] {
-        assert!(v(bad).is_err(), "{bad:?}");
-    }
-    assert!(emit::version_of(b"VERSION = \"\xff\"\n").is_err());
-}
-
-#[test]
-fn a_rule_named_version_fails() {
-    let rules = vec![("VERSION".to_string(), Val::Str("9".into()))];
-    assert!(emit::generate(&rules, "1.2.3", "").is_err());
+fn a_set_that_cannot_be_sorted_fails() {
     let rules = vec![(
         "_S".to_string(),
         Val::Seq(Kind::Set, vec![Val::Int(1), Val::Str("a".into())]),
     )];
-    assert!(emit::generate(&rules, "1.2.3", "")
-        .unwrap_err()
-        .contains("_S"));
+    assert!(emit::generate(&rules).unwrap_err().contains("_S"));
 }

@@ -15,8 +15,6 @@ use aidlp_e2e::cmd::{
 };
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::net::Ipv4Addr;
@@ -48,8 +46,8 @@ fn json_body(text: &str) -> Vec<u8> {
 // ---- stats ----
 
 /// Five requests to one host, three with a key in them.
-fn stats_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn stats_run() {
+    let world = World::start(WorldConfig::default());
     let up = FakeUpstream::start(
         Ipv4Addr::LOCALHOST,
         &[HOST],
@@ -127,44 +125,29 @@ fn stats_run(kind: TargetKind) {
     assert_eq!(bad.stderr.trim(), "--days needs a number");
 
     let allowed_diffs = [ENGINE_LINES, RUST_ONLY_LINES].concat();
-    compare_golden(
-        kind,
-        "stats",
-        &normalize(&out.stdout, cli.root()),
-        &allowed_diffs,
-    );
+    compare_golden("stats", &normalize(&out.stdout, cli.root()), &allowed_diffs);
 }
 
 #[test]
 fn stats_counts_requests_and_redactions() {
-    stats_run(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn stats_counts_requests_and_redactions_fails_without_addon() {
-    World::expect_fails_without_addon("timed out waiting for 5 events", stats_run);
+    stats_run();
 }
 
 // ---- check-config ----
 
 #[test]
 fn check_config_names_a_bad_option_and_passes_a_clean_config() {
-    let kind = target_or_skip!();
-    let clean = World::start(kind, WorldConfig::default());
+    let clean = World::start(WorldConfig::default());
     let out = Cli::new(&clean).run(&["check-config"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.stdout, "  PASS  settings are valid\n");
     const ALLOWED_DIFFS: &[&str] = &[];
-    compare_golden(kind, "check-config-clean", &out.stdout, ALLOWED_DIFFS);
+    compare_golden("check-config-clean", &out.stdout, ALLOWED_DIFFS);
 
-    let bad = World::start(
-        kind,
-        WorldConfig {
-            options: vec![("scan-wrkers".into(), "2".into())],
-            ..Default::default()
-        },
-    );
+    let bad = World::start(WorldConfig {
+        options: vec![("scan-wrkers".into(), "2".into())],
+        ..Default::default()
+    });
     let cli = Cli::new(&bad);
     let out = cli.run(&["check-config"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
@@ -173,7 +156,6 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
         out.stdout.starts_with("  WARN  <WORLD>/etc/options.conf:") || out.stdout.contains("WARN")
     );
     compare_golden(
-        kind,
         "check-config-bad-option",
         &normalize(&out.stdout, cli.root()),
         ALLOWED_DIFFS,
@@ -188,18 +170,14 @@ fn check_config_names_a_bad_option_and_passes_a_clean_config() {
 /// `Options.get` warns about on stderr.
 #[test]
 fn pii_lists_the_categories_and_email_allow() {
-    let kind = target_or_skip!();
-    let world = World::start(
-        kind,
-        WorldConfig {
-            options: vec![
-                ("pii-names".into(), "on".into()),
-                ("pii-card".into(), "off".into()),
-                ("email-allow".into(), "Corp.Example, @x.org".into()),
-            ],
-            ..Default::default()
-        },
-    );
+    let world = World::start(WorldConfig {
+        options: vec![
+            ("pii-names".into(), "on".into()),
+            ("pii-card".into(), "off".into()),
+            ("email-allow".into(), "Corp.Example, @x.org".into()),
+        ],
+        ..Default::default()
+    });
     let cli = Cli::new(&world);
     let out = cli.run(&["pii"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -226,8 +204,7 @@ fn pii_lists_the_categories_and_email_allow() {
 
 #[test]
 fn domains_lists_the_inspected_names() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let cli = Cli::new(&world);
     let out = cli.run(&["domains"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -241,7 +218,6 @@ fn domains_lists_the_inspected_names() {
     assert!(!out.stdout.contains("NOT inspected"), "{}", out.stdout);
     const ALLOWED_DIFFS: &[&str] = &[];
     compare_golden(
-        kind,
         "domains",
         &normalize(&out.stdout, cli.root()),
         ALLOWED_DIFFS,
@@ -310,23 +286,16 @@ fn without_host_lines(text: &str) -> String {
 /// no units and no OCR program.
 #[test]
 fn doctor_reports_the_world_without_systemd() {
-    let kind = target_or_skip!();
     // scan-workers fixed: under auto the engine line counts this machine's CPUs and memory.
-    let world = World::start(
-        kind,
-        WorldConfig {
-            options: vec![("scan-workers".into(), "2".into())],
-            ..Default::default()
-        },
-    );
+    let world = World::start(WorldConfig {
+        options: vec![("scan-workers".into(), "2".into())],
+        ..Default::default()
+    });
     let cli = Cli::new(&world);
     let out = cli.run(&["doctor"]);
     assert_eq!(out.stderr, "");
     // The golden masks the version (and allows this line to differ on rust): 0.6.0 is checked here.
-    let version_line = match kind {
-        TargetKind::Rust => "  PASS  ai-dlp ",
-        TargetKind::Python | TargetKind::PythonNoAddon => "  PASS  ai-dlp 0.6.0 on linux, Python ",
-    };
+    let version_line = "  PASS  ai-dlp ";
     assert!(out.stdout.starts_with(version_line), "{}", out.stdout);
     assert!(
         out.stdout
@@ -361,7 +330,6 @@ fn doctor_reports_the_world_without_systemd() {
     }));
     let allowed_diffs = [ENGINE_LINES, PLATFORM_LINES, TEAM_LINES].concat();
     compare_golden(
-        kind,
         "doctor",
         &without_host_lines(&normalize(&out.stdout, cli.root())),
         &allowed_diffs,
@@ -372,8 +340,7 @@ fn doctor_reports_the_world_without_systemd() {
 
 #[test]
 fn allow_writes_the_fingerprints_the_proxy_uses() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let cli = Cli::new(&world);
     let mut gen = Gen::new(90);
     let (a, b) = (gen.aws_key(), gen.github_token());

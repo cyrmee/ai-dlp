@@ -71,7 +71,7 @@ machine() {   # a machine with 0.6.0, routing on, where every check passes
   fake git "[[ \$* == '--no-optional-locks -C $work/checkout status --porcelain' ]] && cat $work/changes"; touch "$work/changes"
   fake df "[[ \$* == *' '\$(cat $work/full) ]] && printf 'Avail\n  199M\n' || printf 'Avail\n  200M\n'"; echo none > "$work/full"
   echo 'ID_LIKE=arch' > "$work/os-release"
-  echo 'VERSION = "0.6.0"' | tee "$work/etc/ai_dlp.py" > "$work/checkout/core/ai_dlp.py"
+  echo 'VERSION = "0.6.0"' > "$work/etc/ai_dlp.py"
   mkdir -p "$work/checkout/scan/src"
   echo 'pub const VERSION: &str = "0.7.0";' > "$work/checkout/scan/src/engine.rs"
   echo 'GITLEAKS_VERSION=8.30.1' > "$work/checkout/packaging/runtime.env"

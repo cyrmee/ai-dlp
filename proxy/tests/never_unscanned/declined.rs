@@ -25,9 +25,9 @@
 //!
 //! # Recording and checking
 //!
-//! scan/tests/declined_cases.sh runs `write_inputs` (below) to write the inputs to a folder,
-//! then scan/tests/declined_cases.py in the parity image (Python 3.12, 0.6.0's
-//! core/ai_dlp.py), which runs each through 0.6.0's request path: `redact()` with gitleaks,
+//! The answers were recorded once, before 0.6.0's code left this repository: `write_inputs`
+//! (then a test here) wrote each input to a folder, and 0.6.0's request path ran on it (Python
+//! 3.12): `redact()` with gitleaks,
 //! and `_fallback_redact` if that raises. For each value Python found and that is no
 //! longer in its output, the fixture holds its rule, its fingerprint under the marker key,
 //! and where it is in the body (or -1 when it is not there as it is, a value inside base64
@@ -40,7 +40,6 @@
 //! saw.
 
 use super::harness::*;
-use std::path::Path;
 
 /// A deterministic generator (splitmix64), as tests/e2e/src/gen.rs.
 pub struct Gen {
@@ -407,24 +406,6 @@ fn input_digest(case: &Case) -> String {
     aidlp_scan::marker::fingerprint(&marker_key(), &all)
 }
 
-/// Writes the inputs for scan/tests/declined_cases.py into $AIDLP_DECLINED_OUT: per case
-/// `<name>.body`, `<name>.ctype`, `<name>.known`, and `marker.key`.
-#[test]
-#[ignore = "run by scan/tests/declined_cases.sh"]
-fn write_inputs() {
-    let Some(out) = std::env::var_os("AIDLP_DECLINED_OUT") else {
-        return;
-    };
-    let out = Path::new(&out);
-    std::fs::create_dir_all(out).unwrap();
-    std::fs::write(out.join("marker.key"), marker_key()).unwrap();
-    for case in cases() {
-        std::fs::write(out.join(format!("{}.body", case.name)), &case.body).unwrap();
-        std::fs::write(out.join(format!("{}.ctype", case.name)), &case.content_type).unwrap();
-        std::fs::write(out.join(format!("{}.known", case.name)), known_file(&case)).unwrap();
-    }
-}
-
 /// The ways `value` could still be read in `output`: as it is or in one of its encodings
 /// (JSON-escaped, percent-encoded), in the percent-decoded output, or in readable base64.
 fn still_there(output: &[u8], value: &[u8]) -> bool {
@@ -478,7 +459,7 @@ async fn declined_redacts_at_least_what_python_did() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/declined-python.json"
     ))
-    .expect("tests/fixtures/declined-python.json (scan/tests/declined_cases.sh)");
+    .expect("tests/fixtures/declined-python.json");
     let fixture = aidlp_scan::json::parse(&fixture).unwrap();
     let Node::Array(recorded) = field(&fixture, "cases") else {
         panic!("cases")

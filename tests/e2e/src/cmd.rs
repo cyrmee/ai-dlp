@@ -1,24 +1,16 @@
 //! The `ai-dlp` command-line subcommands that need no root, run against a world.
 //!
-//! `linux/ai-dlp` (0.6.0) maps each subcommand to `python3 -I <tool> ...` with fixed /etc and
-//! /var paths. On the python targets [`Cli`] runs the same tool invocations from this
-//! checkout, with the world's paths and the same environment the world gives the proxy, so
-//! nothing is read from the host's own ai-dlp. It never runs the installed command.
-//!
-//! On the rust target [`Cli`] runs `$AIDLP_E2E_RUST_BIN <subcommand>` (a test harness build)
-//! with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (every path 0.6.0
-//! hard-codes resolves there, never on the host; it holds only the links of
-//! [`SYSROOT_LINKS`] into the world) and the same PATH, HOME, TZ and LC_ALL.
+//! [`Cli`] runs `$AIDLP_E2E_RUST_BIN <subcommand>` (a test harness build) with the world's
+//! environment, `AIDLP_TEST_ROOT=<world>/sysroot` (every path 0.6.0 hard-codes resolves there,
+//! never on the host; it holds only the links of [`SYSROOT_LINKS`] into the world), a PATH of
+//! its own, HOME, TZ and LC_ALL.
 //!
 //! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
 //! `reveal`, `workers`, `engine`, ...) and `test` (a live request
 //! through the system proxy) are not here; the full tier covers them.
 //!
-//! Goldens (see [`compare_golden`]) live in `tests/e2e/golden/<name>.txt`. To rewrite one after
-//! a deliberate change, run the test with `AIDLP_E2E_BLESS=1`.
+//! Goldens (see [`compare_golden`]) live in `tests/e2e/golden/<name>.txt`: what 0.6.0 printed.
 
-use crate::checkout;
-use crate::target::{python, TargetKind};
 use crate::world::World;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,10 +24,10 @@ pub struct CmdOut {
     pub stderr: String,
 }
 
-/// What `<world>/sysroot` (the rust target's `AIDLP_TEST_ROOT`) holds: links, relative and
+/// What `<world>/sysroot` (`AIDLP_TEST_ROOT`) holds: links, relative and
 /// inside the world, from the root helpers' fixed folders (ai-dlp's `admin::AdminPaths`) to
 /// the world's own, so `admin allow-values` writes the world's allow.txt with its
-/// marker.key, as the python targets' helper does.
+/// marker.key.
 pub const SYSROOT_LINKS: &[(&str, &str)] = &[
     ("etc/ai-dlp", "../../etc"),
     ("var/lib/ai-dlp", "../../../state"),
@@ -79,13 +71,8 @@ fn sysroot(root: &Path) -> PathBuf {
 
 /// Runs the `ai-dlp` subcommands against one world.
 pub struct Cli {
-    kind: TargetKind,
     tool: PathBuf,
     root: PathBuf,
-    etc: PathBuf,
-    events: PathBuf,
-    ca: PathBuf,
-    key: PathBuf,
     harvest: PathBuf,
     env: Vec<(String, String)>,
 }
@@ -120,34 +107,21 @@ impl Cli {
         let home = root.join("home");
         let mut env: Vec<(String, String)> = world.env().to_vec();
         env.retain(|(k, _)| k != "HOME");
-        // 0.6.0's doctor looks for its team service's results: a folder that is not there,
-        // never the host's.
-        let team_state = root.join("no-team-state");
         env.extend([
-            ("STATE_DIRECTORY".into(), team_state.display().to_string()),
             ("PATH".into(), bin.display().to_string()),
             ("HOME".into(), home.display().to_string()),
             ("TZ".into(), "UTC".into()),
             ("LC_ALL".into(), "C.UTF-8".into()),
         ]);
-        let tool = if world.kind() == TargetKind::Rust {
-            // Every path 0.6.0 hard-codes resolves in this folder, which holds only the
-            // links of SYSROOT_LINKS into the world.
-            let sysroot = sysroot(&root);
-            env.push(("AIDLP_TEST_ROOT".into(), sysroot.display().to_string()));
-            // Panics unless it is a test harness build: a packaged one ignores
-            // AIDLP_TEST_ROOT and would read the host's paths.
-            crate::world::rust_bin()
-        } else {
-            checkout().join("core/aidlp_tool.py")
-        };
+        // Every path 0.6.0 hard-codes resolves in this folder, which holds only the links of
+        // SYSROOT_LINKS into the world.
+        let sysroot = sysroot(&root);
+        env.push(("AIDLP_TEST_ROOT".into(), sysroot.display().to_string()));
+        // Panics unless it is a test harness build: a packaged one ignores AIDLP_TEST_ROOT and
+        // would read the host's paths.
+        let tool = crate::world::rust_bin();
         Cli {
-            kind: world.kind(),
             tool,
-            etc: paths.etc.clone(),
-            events: paths.log.join("events.jsonl"),
-            ca: paths.ca_pem.clone(),
-            key: paths.state.join("marker.key"),
             harvest: home.join(".config/ai-dlp/harvest.conf"),
             root,
             env,
@@ -177,15 +151,6 @@ impl Cli {
     /// (values on stdin, `--fp HEX` arguments), written to the world's allow.txt.
     /// `doctor` is run with `--no-live`: the live test needs the system proxy and routing.
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> CmdOut {
-        match self.kind {
-            TargetKind::Rust => self.run_rust(args, stdin),
-            TargetKind::Python | TargetKind::PythonNoAddon => self.run_tool(args, stdin),
-        }
-    }
-
-    /// On rust: `ai-dlp <args>`, `doctor` as `doctor --no-live` and `allow` as its helper,
-    /// `admin allow-values` (the python targets run the tool's helper too).
-    fn run_rust(&self, args: &[&str], stdin: &str) -> CmdOut {
         let argv: Vec<String> = match args {
             ["domains"] | ["stats", ..] | ["check-config"] | ["pii"] => {
                 args.iter().map(|a| a.to_string()).collect()
@@ -208,45 +173,6 @@ impl Cli {
         let mut cmd = Command::new(&self.tool);
         cmd.args(&argv);
         self.spawn(cmd, stdin, "ai-dlp")
-    }
-
-    /// On the python targets: core/aidlp_tool.py with the world's paths, as linux/ai-dlp runs it.
-    fn run_tool(&self, args: &[&str], stdin: &str) -> CmdOut {
-        let s = |p: &Path| p.display().to_string();
-        let mut tool: Vec<String> = Vec::new();
-        match args {
-            ["domains"] => tool.extend([
-                "domains".into(),
-                s(&self.etc.join("domains.txt")),
-                s(&self.ca),
-            ]),
-            ["doctor", rest @ ..] => {
-                tool.extend(["doctor".into(), s(&self.etc), s(&self.events)]);
-                tool.extend(["--harvest".into(), s(&self.harvest), "--no-live".into()]);
-                tool.extend(rest.iter().map(|a| a.to_string()));
-            }
-            ["stats", rest @ ..] => {
-                tool.extend(["stats".into(), s(&self.events)]);
-                tool.extend(rest.iter().map(|a| a.to_string()));
-            }
-            ["check-config"] => {
-                tool.extend(["check-config".into(), s(&self.etc)]);
-                tool.extend(["--harvest".into(), s(&self.harvest)]);
-            }
-            ["pii"] => tool.extend(["pii".into(), s(&self.etc.join("options.conf"))]),
-            ["allow", rest @ ..] => {
-                tool.extend(["allow".into(), s(&self.etc.join("allow.txt")), s(&self.key)]);
-                tool.extend(rest.iter().map(|a| a.to_string()));
-            }
-            _ => panic!(
-                "Cli: `ai-dlp {}` is not an unprivileged command",
-                args.join(" ")
-            ),
-        }
-        // -B: no __pycache__ written into the checkout (-I ignores PYTHONDONTWRITEBYTECODE).
-        let mut cmd = Command::new(python());
-        cmd.args(["-I", "-B"]).arg(&self.tool).args(&tool);
-        self.spawn(cmd, stdin, "core/aidlp_tool.py")
     }
 
     /// Runs `cmd` with the world's environment (and nothing else) in the world folder.
@@ -462,43 +388,28 @@ fn mask_duration(line: &str) -> String {
 
 /// Compares `got` (already normalised) with `tests/e2e/golden/<name>.txt`.
 ///
-/// On the Python target every line must match exactly. On the Rust target a golden line that
-/// starts with one of `allowed_diffs` may differ or be missing (and a got line that starts with
-/// one may be extra); all other lines must match. With `AIDLP_E2E_BLESS=1` the golden is
-/// rewritten from `got` (only on the Python target: the golden pins 0.6.0).
-pub fn compare_golden(kind: TargetKind, name: &str, got: &str, allowed_diffs: &[&str]) {
+/// A golden line that starts with one of `allowed_diffs` may differ or be missing, and a line
+/// of `got` that starts with one may be extra; all others must match.
+pub fn compare_golden(name: &str, got: &str, allowed_diffs: &[&str]) {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("golden")
         .join(format!("{name}.txt"));
-    if std::env::var_os("AIDLP_E2E_BLESS").is_some_and(|v| v == "1") && kind == TargetKind::Python {
-        std::fs::create_dir_all(file.parent().unwrap()).expect("golden folder");
-        std::fs::write(&file, got).unwrap_or_else(|e| panic!("write {}: {e}", file.display()));
-        eprintln!("blessed {}", file.display());
-        return;
-    }
-    let want = std::fs::read_to_string(&file)
-        .unwrap_or_else(|e| panic!("read {}: {e} (AIDLP_E2E_BLESS=1 writes it)", file.display()));
-    if let Err(why) = diff_lines(kind, &want, got, allowed_diffs) {
-        panic!("golden {name} differs ({why})\n--- golden\n{want}--- got\n{got}");
-    }
+    let want =
+        std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+    assert!(
+        same_lines(&want, got, allowed_diffs),
+        "golden {name} differs\n--- golden\n{want}--- got\n{got}"
+    );
 }
 
-fn diff_lines(kind: TargetKind, want: &str, got: &str, allowed: &[&str]) -> Result<(), String> {
-    if kind != TargetKind::Rust {
-        return if want == got {
-            Ok(())
-        } else {
-            Err("every line must match exactly on this target".into())
-        };
-    }
-    let is_allowed = |l: &str| allowed.iter().any(|p| l.starts_with(p));
-    let want: Vec<&str> = want.lines().filter(|l| !is_allowed(l)).collect();
-    let got: Vec<&str> = got.lines().filter(|l| !is_allowed(l)).collect();
-    if want == got {
-        Ok(())
-    } else {
-        Err("the lines that are not allowed to differ do not match".into())
-    }
+fn same_lines(want: &str, got: &str, may_differ: &[&str]) -> bool {
+    let kept = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| !may_differ.iter().any(|p| l.starts_with(p)))
+            .map(str::to_string)
+            .collect()
+    };
+    kept(want) == kept(got)
 }
 
 #[cfg(test)]
@@ -562,11 +473,10 @@ mod tests {
     }
 
     #[test]
-    fn allowed_diffs_apply_only_on_rust() {
-        let want = "a\nscans run in 2 workers\nb\n";
-        let got = "a\nb\n";
-        assert!(diff_lines(TargetKind::Python, want, got, &["scans run"]).is_err());
-        assert!(diff_lines(TargetKind::Rust, want, got, &["scans run"]).is_ok());
-        assert!(diff_lines(TargetKind::Rust, want, "a\nc\n", &["scans run"]).is_err());
+    fn only_allowed_lines_may_differ() {
+        let want = "a\nscans run one\nb\n";
+        assert!(same_lines(want, "a\nb\nscans run two\n", &["scans run"]));
+        assert!(!same_lines(want, "a\nc\n", &["scans run"]));
+        assert!(!same_lines(want, "a\nb\n", &[]));
     }
 }

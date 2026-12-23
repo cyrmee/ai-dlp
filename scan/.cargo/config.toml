@@ -1,6 +1,6 @@
 [env]
 # Build PCRE2 from the sources pcre2-sys ships and link it statically, never the system
-# library: the module must run where no libpcre2 is installed (Debian 12, macOS, Windows),
+# library: the module must run where no libpcre2 is installed,
 # and the translation in src/pyre.rs relies on PCRE2's build defaults (LF newlines).
 PCRE2_SYS_STATIC = "1"
 # The value matcher (src/present.rs) compiles Python's own prefix-tree pattern of

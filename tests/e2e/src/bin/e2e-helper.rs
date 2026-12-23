@@ -1,4 +1,4 @@
-//! The full tier's helper, run inside the containers (tests/e2e/container/run.sh and
+//! The full tier's helper, run inside the containers (tests/e2e/container/run-arch.sh and
 //! run-arch.sh):
 //!
 //! - `e2e-helper make-ca DIR`: makes the fake AI service's CA (DIR/upstream-ca.pem and

@@ -4,8 +4,6 @@
 
 use aidlp_e2e::client::{Req, Resp};
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::fs;
@@ -68,8 +66,8 @@ fn proxy_log(world: &World) -> String {
 /// time has name constraints that do not cover it, and 0.6.0 skips such entries ("never
 /// broken") with a warning in proxy.log instead of presenting a certificate the client
 /// would refuse. The warning line is also the proof that the file was re-read.
-fn added_domain_outside_the_ca_is_skipped_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn added_domain_outside_the_ca_is_skipped_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, "newai.test");
     let key = Gen::new(21).aws_key();
     let body = json_body(&format!("key {key} here"));
@@ -123,15 +121,15 @@ fn added_domain_outside_the_ca_is_skipped_run(kind: TargetKind) {
 
 #[test]
 fn domains_edit_adding_an_uncovered_domain_is_skipped() {
-    added_domain_outside_the_ca_is_skipped_run(target_or_skip!());
+    added_domain_outside_the_ca_is_skipped_run();
 }
 
 // Asserts only that the key is NOT redacted, so mitmdump without the addon passes it too:
 // no twin (it would prove nothing).
 
 /// Removing a covered domain from domains.txt stops its inspection, live.
-fn removed_domain_is_no_longer_inspected_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn removed_domain_is_no_longer_inspected_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     let key = Gen::new(22).aws_key();
     let body = json_body(&format!("key {key} here"));
@@ -184,13 +182,13 @@ fn removed_domain_is_no_longer_inspected_run(kind: TargetKind) {
 
 #[test]
 fn domains_edit_removing_a_domain_stops_inspection() {
-    removed_domain_is_no_longer_inspected_run(target_or_skip!());
+    removed_domain_is_no_longer_inspected_run();
 }
 
 // ---- options.conf ----
 
-fn options_edit_takes_effect_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn options_edit_takes_effect_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     let email = Gen::new(23).email();
     let body = json_body(&format!("write to {email} please"));
@@ -240,18 +238,12 @@ fn options_edit_takes_effect_run(kind: TargetKind) {
 
 #[test]
 fn options_edit_takes_effect_without_restart() {
-    options_edit_takes_effect_run(target_or_skip!());
+    options_edit_takes_effect_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn options_edit_takes_effect_without_restart_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the email", options_edit_takes_effect_run);
-}
-
 // ---- secrets.txt ----
 
-fn secrets_edit_takes_effect_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn secrets_edit_takes_effect_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     // Not shaped like any known secret: only the list can catch it.
     let mut g = Gen::new(24);
@@ -291,16 +283,8 @@ fn secrets_edit_takes_effect_run(kind: TargetKind) {
 
 #[test]
 fn secrets_file_edit_takes_effect() {
-    secrets_edit_takes_effect_run(target_or_skip!());
+    secrets_edit_takes_effect_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn secrets_file_edit_takes_effect_fails_without_addon() {
-    // Without the addon the value is never redacted, so the wait for the redaction
-    // times out.
-    World::expect_fails_without_addon("never picked up", secrets_edit_takes_effect_run);
-}
-
 // ---- OCR ----
 
 fn base64(data: &[u8]) -> String {
@@ -368,9 +352,9 @@ fn ocr_tools() -> Result<String, &'static str> {
     Ok(magick)
 }
 
-fn image_with_secret_is_removed_run(kind: TargetKind) {
+fn image_with_secret_is_removed_run() {
     let magick = ocr_tools().expect("checked by the caller");
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     let line = Gen::new(25).password_line();
     let dir = world.paths().log.parent().unwrap().to_path_buf();
@@ -410,40 +394,19 @@ fn image_with_secret_is_removed_run(kind: TargetKind) {
 
 #[test]
 fn image_with_secret_is_removed_when_tesseract_present() {
-    let kind = target_or_skip!();
     if let Err(why) = ocr_tools() {
         aidlp_e2e::target::skip(why);
         return;
     }
-    image_with_secret_is_removed_run(kind);
+    image_with_secret_is_removed_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn image_with_secret_is_removed_when_tesseract_present_fails_without_addon() {
-    if let Err(why) = ocr_tools() {
-        aidlp_e2e::target::skip(why);
-        return;
-    }
-    World::expect_fails_without_addon(
-        "the upstream got the image",
-        image_with_secret_is_removed_run,
-    );
-}
-
 // ---- 0.6.0 bug: options change does not reach a body already scanned ----
 
 /// An options change must apply to every body, a repeated one included. 0.6.0 keeps its
 /// earlier result for a text it already scanned, so the same body stays redacted.
 #[test]
 fn options_change_applies_to_a_repeated_body() {
-    let kind = target_or_skip!();
-    if kind != TargetKind::Rust {
-        aidlp_e2e::target::skip_expected(
-            "0.6.0 bug: options change does not reach a body already scanned (result cache)",
-        );
-        return;
-    }
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     let email = Gen::new(23).email();
     let body = json_body(&format!("write to {email} please"));
@@ -480,14 +443,7 @@ fn options_change_applies_to_a_repeated_body() {
 /// unscanned. Here the tick is pinned: both writes get the same mtime.
 #[test]
 fn domains_rewrite_in_one_mtime_tick_is_read() {
-    let kind = target_or_skip!();
-    if kind != TargetKind::Rust {
-        aidlp_e2e::target::skip_expected(
-            "0.6.0 bug: a domains.txt rewrite within one mtime tick is not read again",
-        );
-        return;
-    }
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, HOST);
     let file = world.paths().etc.join("domains.txt");
     let listed = fs::read_to_string(&file).unwrap();

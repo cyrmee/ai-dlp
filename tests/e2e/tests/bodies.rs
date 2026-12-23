@@ -6,8 +6,6 @@
 
 use aidlp_e2e::client::{Req, Resp};
 use aidlp_e2e::gen::{verhoeff_ok, Gen};
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Recorded, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::io::{Read, Write};
@@ -16,8 +14,8 @@ use std::net::Ipv4Addr;
 const HOST: &str = "api.anthropic.com";
 
 /// A world, and an upstream for the listed host that answers 200.
-fn setup(kind: TargetKind) -> (World, FakeUpstream) {
-    let world = World::start(kind, WorldConfig::default());
+fn setup() -> (World, FakeUpstream) {
+    let world = World::start(WorldConfig::default());
     let up = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
         &[HOST],
@@ -108,13 +106,8 @@ fn zstd_dec(data: &[u8]) -> Vec<u8> {
 
 /// Sends `encode(json with a key)` as `content-encoding: <enc>`; the upstream must get a
 /// body that decodes to JSON without the key, still labelled `<enc>`.
-fn encoded_body_is_redacted(
-    kind: TargetKind,
-    enc: &str,
-    encode: fn(&[u8]) -> Vec<u8>,
-    decode: fn(&[u8]) -> Vec<u8>,
-) {
-    let (world, up) = setup(kind);
+fn encoded_body_is_redacted(enc: &str, encode: fn(&[u8]) -> Vec<u8>, decode: fn(&[u8]) -> Vec<u8>) {
+    let (world, up) = setup();
     let key = Gen::new(11).aws_key();
     let plain = json_with(&format!("key {key} here"));
     let req =
@@ -143,57 +136,25 @@ fn encoded_body_is_redacted(
 
 #[test]
 fn gzip_body_is_decoded_and_redacted() {
-    encoded_body_is_redacted(target_or_skip!(), "gzip", gzip, gunzip);
+    encoded_body_is_redacted("gzip", gzip, gunzip);
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn gzip_body_is_decoded_and_redacted_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", |k| {
-        encoded_body_is_redacted(k, "gzip", gzip, gunzip)
-    });
-}
-
 #[test]
 fn deflate_body_is_decoded_and_redacted() {
-    encoded_body_is_redacted(target_or_skip!(), "deflate", deflate, inflate);
+    encoded_body_is_redacted("deflate", deflate, inflate);
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn deflate_body_is_decoded_and_redacted_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", |k| {
-        encoded_body_is_redacted(k, "deflate", deflate, inflate)
-    });
-}
-
 #[test]
 fn br_body_is_decoded_and_redacted() {
-    encoded_body_is_redacted(target_or_skip!(), "br", brotli_enc, brotli_dec);
+    encoded_body_is_redacted("br", brotli_enc, brotli_dec);
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn br_body_is_decoded_and_redacted_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", |k| {
-        encoded_body_is_redacted(k, "br", brotli_enc, brotli_dec)
-    });
-}
-
 #[test]
 fn zstd_body_is_decoded_and_redacted() {
-    encoded_body_is_redacted(target_or_skip!(), "zstd", zstd_enc, zstd_dec);
+    encoded_body_is_redacted("zstd", zstd_enc, zstd_dec);
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn zstd_body_is_decoded_and_redacted_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", |k| {
-        encoded_body_is_redacted(k, "zstd", zstd_enc, zstd_dec)
-    });
-}
-
 /// mitmproxy cannot decode `x-unknown`, so the whole body is replaced by a note when its
 /// readable bytes hold a secret, and `content-encoding` is dropped.
-fn unknown_content_encoding_with_secret_is_replaced_by_note_run(kind: TargetKind) {
+fn unknown_content_encoding_with_secret_is_replaced_by_note_run() {
     const NOTE: &[u8] = b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(12).aws_key();
     // 0.6.0 sets the replacement body without updating content-length: the upstream gets
     // the note cut to, or waiting for, the original length. The request is therefore made
@@ -217,19 +178,10 @@ fn unknown_content_encoding_with_secret_is_replaced_by_note_run(kind: TargetKind
 
 #[test]
 fn unknown_content_encoding_with_secret_is_replaced_by_note() {
-    unknown_content_encoding_with_secret_is_replaced_by_note_run(target_or_skip!());
+    unknown_content_encoding_with_secret_is_replaced_by_note_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn unknown_content_encoding_with_secret_is_replaced_by_note_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        unknown_content_encoding_with_secret_is_replaced_by_note_run,
-    );
-}
-
-fn form_body_is_redacted_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn form_body_is_redacted_run() {
+    let (world, up) = setup();
     let key = Gen::new(13).aws_key();
     let body = format!("note=hello&token={key}&keep=plain").into_bytes();
     let mut req = Req::post_json(HOST, "/v1/form", body);
@@ -252,16 +204,10 @@ fn form_body_is_redacted_run(kind: TargetKind) {
 
 #[test]
 fn form_body_is_redacted() {
-    form_body_is_redacted_run(target_or_skip!());
+    form_body_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn form_body_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", form_body_is_redacted_run);
-}
-
-fn multipart_part_with_secret_is_redacted_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn multipart_part_with_secret_is_redacted_run() {
+    let (world, up) = setup();
     let key = Gen::new(14).aws_key();
     let boundary = "e2eboundary7";
     let body = format!(
@@ -298,19 +244,10 @@ fn multipart_part_with_secret_is_redacted_run(kind: TargetKind) {
 
 #[test]
 fn multipart_part_with_secret_is_redacted() {
-    multipart_part_with_secret_is_redacted_run(target_or_skip!());
+    multipart_part_with_secret_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn multipart_part_with_secret_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        multipart_part_with_secret_is_redacted_run,
-    );
-}
-
-fn listed_secret_value_is_redacted_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn listed_secret_value_is_redacted_run() {
+    let (world, up) = setup();
     // Not shaped like any known secret: only the list can catch it.
     let mut g = Gen::new(15);
     let value = format!(
@@ -333,21 +270,12 @@ fn listed_secret_value_is_redacted_run(kind: TargetKind) {
 
 #[test]
 fn listed_secret_value_is_redacted() {
-    listed_secret_value_is_redacted_run(target_or_skip!());
+    listed_secret_value_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn listed_secret_value_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        listed_secret_value_is_redacted_run,
-    );
-}
-
 /// With the echo header the proxy answers itself with the redacted body; nothing is
 /// forwarded. The upstream is asked nothing.
-fn echo_header_is_answered_locally_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn echo_header_is_answered_locally_run() {
+    let (world, up) = setup();
     let key = Gen::new(16).aws_key();
     let req = Req::post_json(HOST, "/v1/messages", json_with(&format!("key {key} here")))
         .with_header("x-ai-dlp-echo", "1");
@@ -391,21 +319,12 @@ fn echo_header_is_answered_locally_run(kind: TargetKind) {
 
 #[test]
 fn echo_header_is_answered_locally() {
-    echo_header_is_answered_locally_run(target_or_skip!());
+    echo_header_is_answered_locally_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn echo_header_is_answered_locally_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the echo request must not be forwarded",
-        echo_header_is_answered_locally_run,
-    );
-}
-
 /// A FIN (12 digits, valid check digit) is redacted; a 12-digit order number with a wrong
 /// check digit is not.
-fn fayda_number_is_redacted_and_order_number_is_not_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn fayda_number_is_redacted_and_order_number_is_not_run() {
+    let (world, up) = setup();
     let mut g = Gen::new(17);
     let fin = g.fayda_fin();
     // Same digits but the last one changed, so the check digit is wrong.
@@ -430,29 +349,15 @@ fn fayda_number_is_redacted_and_order_number_is_not_run(kind: TargetKind) {
 
 #[test]
 fn fayda_number_is_redacted_and_order_number_is_not() {
-    fayda_number_is_redacted_and_order_number_is_not_run(target_or_skip!());
+    fayda_number_is_redacted_and_order_number_is_not_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn fayda_number_is_redacted_and_order_number_is_not_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        fayda_number_is_redacted_and_order_number_is_not_run,
-    );
-}
-
 /// The note must arrive whole whatever the original body size. 0.6.0 keeps the old
 /// content-length (core/ai_dlp.py, the undecodable-encoding branch), so this runs on the
 /// rust target only. Listed in README.md under KNOWN_0_6_0_BUGS.
 #[test]
 fn unknown_content_encoding_note_has_correct_framing() {
     const NOTE: &[u8] = b"[REDACTED: request content removed by ai-dlp, it contained a secret]";
-    let kind = target_or_skip!();
-    if kind != TargetKind::Rust {
-        aidlp_e2e::target::skip_expected("0.6.0 bug: note path keeps the old content-length");
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(18).aws_key();
     let mut body = format!("key {key} ").into_bytes();
     body.resize(4096, b'x');
@@ -479,15 +384,6 @@ fn unknown_content_encoding_note_has_correct_framing() {
     }
 }
 
-/// Runs a Rust-only test: on the python targets it skips, naming the 0.6.0 bug.
-fn rust_only(kind: TargetKind, bug: &str) -> bool {
-    if kind != TargetKind::Rust {
-        aidlp_e2e::target::skip_expected(&format!("0.6.0 bug: {bug}"));
-        return false;
-    }
-    true
-}
-
 /// Sends `body` labelled `content-encoding: <enc>` and returns the response, or the error.
 fn send_encoded(world: &World, up: &FakeUpstream, enc: &str, body: Vec<u8>) -> Resp {
     let req = Req::post_json(HOST, "/v1/messages", body).with_header("content-encoding", enc);
@@ -506,14 +402,8 @@ fn send_encoded(world: &World, up: &FakeUpstream, enc: &str, body: Vec<u8>) -> R
 /// A compressed body with plain text after the end of its stream: the decoder stops at the
 /// end, so 0.6.0 never sees the text, and forwards it. The Rust proxy refuses the request
 /// (400) and the upstream gets nothing. KNOWN_0_6_0_BUGS.
-fn trailing_data_is_refused(kind: TargetKind, enc: &str, encode: fn(&[u8]) -> Vec<u8>) {
-    if !rust_only(
-        kind,
-        "data after the end of a compressed body is forwarded unscanned",
-    ) {
-        return;
-    }
-    let (world, up) = setup(kind);
+fn trailing_data_is_refused(enc: &str, encode: fn(&[u8]) -> Vec<u8>) {
+    let (world, up) = setup();
     let key = Gen::new(19).aws_key();
     let mut body = encode(&json_with("hello"));
     body.extend_from_slice(format!(" key {key} here").as_bytes());
@@ -530,17 +420,17 @@ fn trailing_data_is_refused(kind: TargetKind, enc: &str, encode: fn(&[u8]) -> Ve
 
 #[test]
 fn gzip_trailing_data_is_refused() {
-    trailing_data_is_refused(target_or_skip!(), "gzip", gzip);
+    trailing_data_is_refused("gzip", gzip);
 }
 
 #[test]
 fn deflate_trailing_data_is_refused() {
-    trailing_data_is_refused(target_or_skip!(), "deflate", deflate);
+    trailing_data_is_refused("deflate", deflate);
 }
 
 #[test]
 fn br_trailing_data_is_refused() {
-    trailing_data_is_refused(target_or_skip!(), "br", brotli_enc);
+    trailing_data_is_refused("br", brotli_enc);
 }
 
 /// A zstd skippable frame (magic 0x184D2A50) carrying a key, then the real frame: the
@@ -548,11 +438,7 @@ fn br_trailing_data_is_refused() {
 /// request. KNOWN_0_6_0_BUGS.
 #[test]
 fn zstd_skippable_frame_is_refused() {
-    let kind = target_or_skip!();
-    if !rust_only(kind, "a zstd skippable frame is forwarded unscanned") {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(20).aws_key();
     let hidden = format!("key {key} here");
     let mut body = vec![0x50, 0x2a, 0x4d, 0x18];
@@ -575,11 +461,7 @@ fn zstd_skippable_frame_is_refused() {
 /// key, and sends the result as one member. KNOWN_0_6_0_BUGS.
 #[test]
 fn second_gzip_member_is_scanned() {
-    let kind = target_or_skip!();
-    if !rust_only(kind, "only the first gzip member is scanned") {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(21).aws_key();
     let plain = json_with(&format!("key {key} here"));
     let at = plain.windows(4).position(|w| w == b"key ").unwrap() + 4 + 8;
@@ -603,8 +485,8 @@ fn second_gzip_member_is_scanned() {
 /// Base64 as a content-encoding: mitmproxy decodes it through Python's codecs, so 0.6.0
 /// scans and redacts it. The Rust proxy scans it too, and replaces a body with a finding
 /// by the removal note. Either way the key never reaches the upstream.
-fn base64_content_encoding_is_scanned_run(kind: TargetKind) {
-    let (world, up) = setup(kind);
+fn base64_content_encoding_is_scanned_run() {
+    let (world, up) = setup();
     let key = Gen::new(22).aws_key();
     let body = b64_encode(&json_with(&format!("key {key} here")));
 
@@ -622,17 +504,8 @@ fn base64_content_encoding_is_scanned_run(kind: TargetKind) {
 
 #[test]
 fn base64_content_encoding_is_scanned() {
-    base64_content_encoding_is_scanned_run(target_or_skip!());
+    base64_content_encoding_is_scanned_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn base64_content_encoding_is_scanned_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        base64_content_encoding_is_scanned_run,
-    );
-}
-
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding, one line (as `base64.b64encode`).
@@ -688,11 +561,7 @@ fn key_never_arrives(world: &World, up: &FakeUpstream, enc: &str, body: Vec<u8>,
 /// The Rust proxy forwards only what it decoded and scanned. KNOWN_0_6_0_BUGS.
 #[test]
 fn gzip_header_fields_never_reach_the_upstream() {
-    let kind = target_or_skip!();
-    if !rust_only(kind, "gzip header fields are forwarded unscanned") {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(23).aws_key();
     let plain = json_with("hello");
     let finish = |b: flate2::GzBuilder| {
@@ -776,11 +645,7 @@ fn brotli_with_metadata(metadata: &[u8], content: &[u8]) -> Vec<u8> {
 /// the body as it came when the content needs no redaction, with it. KNOWN_0_6_0_BUGS.
 #[test]
 fn brotli_metadata_never_reaches_the_upstream() {
-    let kind = target_or_skip!();
-    if !rust_only(kind, "brotli metadata is forwarded unscanned") {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(24).aws_key();
     let plain = json_with("hello");
     let body = brotli_with_metadata(format!("key {key} here").as_bytes(), &plain);
@@ -798,14 +663,7 @@ fn brotli_metadata_never_reaches_the_upstream() {
 /// every one (400). KNOWN_0_6_0_BUGS.
 #[test]
 fn broken_compressed_bodies_are_refused() {
-    let kind = target_or_skip!();
-    if !rust_only(
-        kind,
-        "a body that decodes in part is forwarded with what was not decoded",
-    ) {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(25).aws_key();
     let plain = json_with(&format!("key {key} here"));
     let gz = gzip(&plain);
@@ -853,11 +711,7 @@ fn broken_compressed_bodies_are_refused() {
 /// it (400). KNOWN_0_6_0_BUGS.
 #[test]
 fn base64_after_padding_is_refused() {
-    let kind = target_or_skip!();
-    if !rust_only(kind, "base64 after the first pad is forwarded unscanned") {
-        return;
-    }
-    let (world, up) = setup(kind);
+    let (world, up) = setup();
     let key = Gen::new(26).aws_key();
     let mut body = b64_encode(b"hi");
     body.extend(b64_encode(&json_with(&format!("key {key} here"))));

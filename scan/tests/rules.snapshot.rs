@@ -171,8 +171,6 @@ pub const VAULT_MAX: i64 = 2000;
 pub const REJECTED_EVERY: i64 = 600;
 pub const HANGUPS_TO_REPORT: i64 = 3;
 pub const HANGUP_WINDOW: i64 = 120;
-pub const VERSION: &str = "0.6.0";
-
 
 pub const ALL_PATTERNS: &[(&str, Pat)] = &[
     ("_DOMAIN_RX", Pat { pattern: "^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$", flags: 32, bytes: false }),

@@ -1,5 +1,5 @@
-//! The Rust text of the rules: what build.rs writes to OUT_DIR/rules.rs from core/rules and
-//! core/ai_dlp.py's VERSION line, with no Python. It is the output of the former
+//! The Rust text of the rules: what build.rs writes to OUT_DIR/rules.rs from core/rules.
+//! It is the output of the former
 //! scan/gen_patterns.py, item for item and byte for byte (tests/rules_codegen.rs compares it
 //! with that output, kept as tests/rules.snapshot.rs), without the comments'
 //! wording and the inner `#![allow]` lines (lib.rs puts them on `rules_data`):
@@ -16,11 +16,9 @@
 //!   pattern text can end a literal early.
 //! - skipped, as a `// skipped NAME: why` line: an empty container (no element type), items
 //!   of mixed types, None alone, an int outside i64, a float that is not finite;
-//! - VERSION, from the literal line `VERSION = "x.y.z"` of ai_dlp.py, after the rules;
-//! - SOURCE_DIGEST (see digest.rs);
 //! - ALL_PATTERNS: every pattern, also those inside containers, under its Python expression
 //!   (`_DOMAIN_RX`, `_FALLBACK_RULES[3]`, `_PII_RX['iban']`), as the former
-//!   gen_patterns.py's iter_patterns() listed them, for the parity tests.
+//!   gen_patterns.py's iter_patterns() listed them.
 //!
 //! Used by build.rs and by tests/rules_codegen.rs (no serde_json here: rules.rs decodes the
 //! files into `Val`s).
@@ -524,37 +522,11 @@ fn walk<'a>(
     Ok(())
 }
 
-/// The VERSION of ai_dlp.py's text: its one line `VERSION = "x.y.z"` (the line the release
-/// scripts read with sed -n 's/^VERSION = "\(.*\)"$/\1/p'). One `\r` before a line's `\n` is
-/// part of its line ending: a Windows checkout with autocrlf has CRLF lines (.gitattributes
-/// keeps core/ LF, but a checkout made before it, or with other settings, may not).
-pub fn version_of(source: &[u8]) -> Result<String, String> {
-    let found: Vec<&[u8]> = source
-        .split(|&b| b == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter_map(|line| line.strip_prefix(b"VERSION = \"")?.strip_suffix(b"\""))
-        .collect();
-    let [version] = found[..] else {
-        return Err(format!(
-            "{} lines `VERSION = \"x.y.z\"`, there must be exactly one",
-            found.len()
-        ));
-    };
-    let version =
-        std::str::from_utf8(version).map_err(|_| "a VERSION line that is not UTF-8".to_string())?;
-    if version.is_empty() || version.contains(['"', '\\']) {
-        return Err(format!(
-            "VERSION = {version:?} is not a plain version string"
-        ));
-    }
-    Ok(version.to_string())
-}
-
-/// The whole of rules.rs: the rules (name, value) in load order, VERSION and the digest.
-pub fn generate(rules: &[(String, Val)], version: &str, digest: &str) -> Result<String, String> {
+/// The whole of rules.rs: the rules (name, value) in load order.
+pub fn generate(rules: &[(String, Val)]) -> Result<String, String> {
     let mut lines: Vec<String> = [
-        "// Written by scan/build.rs from core/rules/*.json and core/ai_dlp.py's VERSION line. Do not edit.",
-        "// Each item has its Python name; see scan/codegen/emit.rs for the types and what is skipped.",
+        "// Written by scan/build.rs from core/rules/*.json. Do not edit.",
+        "// Each item has the name it had in 0.6.0; see scan/codegen/emit.rs for the types and what is skipped.",
         "use crate::pyre::Pat;",
         "",
     ]
@@ -562,11 +534,6 @@ pub fn generate(rules: &[(String, Val)], version: &str, digest: &str) -> Result<
     .into();
     let mut patterns = Vec::new();
     for (name, v) in rules {
-        if name == "VERSION" {
-            return Err(
-                "VERSION is not a rule: it is the literal VERSION line of ai_dlp.py".into(),
-            );
-        }
         if RUNTIME.contains(&name.as_str()) {
             lines.push(format!("// skipped {name}: a setting read at run time"));
             continue;
@@ -578,14 +545,10 @@ pub fn generate(rules: &[(String, Val)], version: &str, digest: &str) -> Result<
         }
         walk(name.clone(), v, 0, &mut patterns).map_err(|e| format!("{name}: {e:?}"))?;
     }
-    lines.push(format!("pub const VERSION: &str = {};", str_lit(version)));
     lines.push(String::new());
-    lines.push("/// sha256 (hex) of core/ai_dlp.py's bytes, then each core/rules/*.json file's name, a 0 byte".into());
-    lines.push("/// and its bytes (scan/codegen/digest.rs): the module exports it, and the proxy refuses a".into());
-    lines.push("/// module whose digest differs from that of its own ai_dlp.py and rules.".into());
-    lines.push(format!("pub const SOURCE_DIGEST: &str = \"{digest}\";"));
-    lines.push(String::new());
-    lines.push("/// Every pattern, under its Python expression (`_DOMAIN_RX`, `_PII_RX['iban']`), for the parity tests.".into());
+    lines.push(
+        "/// Every pattern, under its Python expression (`_DOMAIN_RX`, `_PII_RX['iban']`).".into(),
+    );
     lines.push("pub const ALL_PATTERNS: &[(&str, Pat)] = &[".into());
     for (expr, text, flags) in patterns {
         let pat = pat_lit(text, flags).map_err(|e| format!("{expr}: {e:?}"))?;

@@ -250,7 +250,7 @@ cleanup() {
   flush   # what replaces these files is on disk first
   version=$(new_version)
   put 644 root:root - "$ETC/ai_dlp.py" <<TEXT || ok=0
-# ai-dlp is now /usr/bin/ai-dlp. The bar widget reads the version from this file.
+# ai-dlp is now /usr/bin/ai-dlp. A bar widget from before 0.7.1 reads the version here.
 VERSION = "$version"
 raise ImportError("ai-dlp is now /usr/bin/ai-dlp; this file only names the version")
 TEXT

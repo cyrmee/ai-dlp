@@ -2,14 +2,12 @@
 
 use aidlp_e2e::client::{Req, Version};
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::net::Ipv4Addr;
 
-fn listed_request_secret_is_redacted(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn listed_request_secret_is_redacted() {
+    let world = World::start(WorldConfig::default());
     let upstream = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
         &["api.anthropic.com"],
@@ -60,16 +58,7 @@ fn listed_request_secret_is_redacted(kind: TargetKind) {
 
 #[test]
 fn listed_request_secret_is_redacted_at_upstream() {
-    listed_request_secret_is_redacted(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn listed_request_secret_is_redacted_at_upstream_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        listed_request_secret_is_redacted,
-    );
+    listed_request_secret_is_redacted();
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {

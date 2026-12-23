@@ -1,267 +1,30 @@
 # ai-dlp end-to-end tests
 
-Outside-in tests that drive a real ai-dlp through real TLS. See the crate docs in `src/lib.rs`.
-
-## Prerequisites
-
-- Rust 1.100.0 (tests/e2e/rust-toolchain.toml).
-- mitmdump 12.x on PATH. The reference is MITMPROXY_VERSION in packaging/runtime.env (12.2.3).
-- The Python that mitmdump runs with, with `cryptography` 42 or later. The suite runs core/make_ca.py and core/aidlp_tool.py with that Python (`-I`), as an installed ai-dlp does (src/target.rs, `python`). It is read from mitmdump's `#!` line, and is /usr/bin/python3 when that line names no Python. A venv's mitmdump brings its own Python. Ubuntu 24.04's /usr/bin/python3 has apt's `cryptography` 41, with which `ai-dlp doctor` cannot read the CA.
-- gitleaks on PATH at GITLEAKS_VERSION (packaging/runtime.env, 8.30.1).
-- Optional: ImageMagick (`magick` or `convert`) and `tesseract`, in /usr/bin, /usr/local/bin or /bin. Without them the OCR test skips (see "Tests that can check nothing").
-- For the full tier and the reference-stack script: podman (rootless is enough) or docker.
+Outside-in tests that drive the real ai-dlp program through real TLS. See the crate docs in `src/lib.rs`.
 
 ## Running
 
-Two tiers, and three targets for the unprivileged one (`AIDLP_E2E_TARGET`).
+You need Rust 1.100.0 (rust-toolchain.toml) and gitleaks 8.30.1 on PATH. For the OCR test, also ImageMagick and `tesseract`: without them it prints `skipped: checks nothing: ...`. For the containers, rootless podman.
 
-- Unprivileged tier, from tests/e2e: `cargo test --locked`. It starts a real mitmdump with this checkout's `core/ai_dlp.py` in a temp folder, as an explicit proxy on 127.0.0.1, with fake HTTPS upstreams on 127.0.0.0/8. Nothing from the host's ai-dlp is read. `tests/engine_cases.rs` alone takes about 3 minutes on a machine whose gitleaks starts fast, and about 9 minutes with the pinned release binary (it takes about 0.35 s to start, once per case).
-- Reference stack: `container/run-unprivileged.sh [CARGO-ARGS...]` runs the unprivileged tier in an ubuntu:24.04 container on the stack that CI's `e2e` job installs. That stack is ubuntu:24.04 with the Python the packages ship (packaging/linux/build.sh: CPython 3.12 installed by uv at UV_VERSION, checksum checked), mitmproxy 12.2.3 in a venv made with it, gitleaks 8.30.1 (the release binary, checksum checked against ci.yml), tesseract and ImageMagick.
-  - The arguments go to cargo; the default is `test --locked`. For example, `AIDLP_E2E_TARGET=python-no-addon container/run-unprivileged.sh test --locked -- --ignored`.
-  - `--exec COMMAND...` runs a command instead.
-  - It runs as your uid, with the checkout read-only and the build in target/reference.
-  - `AIDLP_E2E_BLESS=1` makes golden/ and fixtures/ writable.
-  - `AIDLP_E2E_BUILD_SCAN=1` first builds the scan engine module (`scan/build.py --features python`) with the stack's Python into target/reference/scan-lib, and sets `AIDLP_E2E_LIB_DIR` to it. With `AIDLP_E2E_SCAN_ENGINE=rust`, `engine_cases` then replays every case through the Rust engine: `AIDLP_E2E_BUILD_SCAN=1 AIDLP_E2E_SCAN_ENGINE=rust container/run-unprivileged.sh test --locked --test engine_cases -- --nocapture`.
-  - The first run builds the image `localhost/aidlp-e2e-reference-ubuntu-24.04:<hash>` (apt and pip downloads). Later runs reuse it.
-  - The fixture and the goldens hold on this stack. If it and your machine's stack disagree, the reference stack wins.
-- Full tier (tests/system.rs, `#[ignore]`d outside a container): `container/run.sh IMAGE PACKAGE`, below.
-- Installer tests (tests/installer.rs) and the full tier on Arch: `container/run-arch.sh SUITE`, below.
-- Targets:
-  - `python` (default): today's 0.6.0, mitmdump plus `core/ai_dlp.py`.
-  - `rust`: the Rust proxy, `$AIDLP_E2E_RUST_BIN proxy`. `AIDLP_E2E_RUST_BIN` is the absolute path of an ai-dlp built with `cargo build --features test-harness` in ai-dlp/ (only that build has the CONNECT front-end the harness needs). Only the tests listed in `rust-ready.txt` run; every other test prints "skipped: rust target: not ready yet" (see "The rust target" below). For example: `AIDLP_E2E_TARGET=rust AIDLP_E2E_RUST_BIN=$PWD/../../ai-dlp/target/debug/ai-dlp AIDLP_E2E_STRICT=1 cargo test --locked`.
-  - `python-no-addon`: mitmdump with no addon. Run it as `AIDLP_E2E_TARGET=python-no-addon cargo test --locked -- --ignored`: each `*_fails_without_addon` twin must pass, and it passes by failing inside (it proves the test would notice a proxy that scans nothing). The full tier's equivalent is `AIDLP_E2E_NO_SCAN=1`.
-- `AIDLP_E2E_KEEP=1` keeps a test's folder (config, logs, proxy.log) for a look. `AIDLP_E2E_BLESS=1` rewrites the goldens.
-- `AIDLP_E2E_LIB_DIR=DIR`: the proxy's `AI_DLP_LIB_DIR` (where it looks for the scan engine module). Default: an empty folder in the world, so no module is loaded.
-- `AIDLP_E2E_SCAN_ENGINE=rust|python|auto` (tests/engine_cases.rs only): `scan-engine` in that world's options.conf. With `rust` the test also fails unless proxy.log shows the Rust engine started and no request was left to Python (no "Rust scan engine declined/failed/too busy" note in events.jsonl). The module must load: set `AIDLP_E2E_LIB_DIR`, or use `AIDLP_E2E_BUILD_SCAN=1` on the reference stack.
-- `AIDLP_E2E_STRICT=1`: a test that would skip fails instead. CI's `e2e` and `e2e-rust` jobs set it. Every skip prints a line that starts with `skipped:` (src/target.rs, `skip`). Three kinds are exempt, because they are the expected outcome (`skip_expected`):
-  - the Rust-only "0.6.0 bug:" tests on the python targets;
-  - the full tier outside its container. It runs in container/run.sh, CI's `e2e-system` job;
-  - on the rust target, the tests `rust-ready.txt` does not list yet ("rust target: not ready yet").
+```sh
+(cd ai-dlp && cargo build --release --locked --features test-harness)
+cd tests/e2e
+AIDLP_E2E_RUST_BIN=$PWD/../../ai-dlp/target/release/ai-dlp cargo test --locked
+container/run-arch.sh installer        # the installer, the uninstaller, routing, reboots, crashes
+container/run-arch.sh system-rust      # accounts, the commands that need root, reveal
+```
 
-## Coverage map
+- `AIDLP_E2E_RUST_BIN` is an ai-dlp built with `--features test-harness`. Only that build has the CONNECT listener and the extra upstream CA the tests use, and runs its commands under a test root, never on the host's own ai-dlp.
+- `AIDLP_E2E_STRICT=1` (as in CI): a test that would skip fails instead, except the full tier outside its container.
+- `AIDLP_E2E_KEEP=1` keeps each world's folder (settings, logs).
+- `cargo test --test memory -- --ignored --nocapture` measures the memory under load and at rest (2 minutes).
+- With a private /tmp made by `unshare`, map back to an ordinary user inside it: as (mapped) root, the tests that expect a write to be refused fail.
 
-Every behaviour in the design's "What it covers" (docs/superpowers/specs/2026-12-18-rust-only-linux-design.md), with the test that pins it. "U" is the unprivileged tier, "F" the full tier (tests/system.rs). Test names are the `#[test]` functions; many have a `_fails_without_addon` twin.
+## The two tiers
 
-- Passthrough of unlisted sites
-  - U tests/decisions.rs: `unlisted_sni_is_passed_through_untouched` (own certificate, body as sent), `lookalike_domain_is_not_inspected`, `no_sni_to_unknown_address_is_passed_through`.
-  - F: `system_redirect_redacts_listed_and_passes_unlisted` (through the real redirect; root's own traffic is exempt).
-- Inspection of listed names
-  - U tests/decisions.rs: `subdomain_of_listed_domain_is_inspected`; tests/redaction.rs: `listed_request_secret_is_redacted_at_upstream`.
-- Relay domains: U tests/decisions.rs `relay_domain_is_intercepted_but_not_scanned`.
-- Forced inspection: U tests/decisions.rs `no_sni_to_known_ai_address_is_inspected`. ECH is not covered, see "Not covered".
-- HTTP/1.1 and h2: U tests/http.rs `h1_and_h2_both_redact`, `h2_body_split_across_frames_is_redacted`, `concurrent_requests_each_get_their_own_redacted_body`, `h2_streams_on_one_connection_each_get_their_own_redacted_body` (16 streams multiplexed on one h2 connection), `large_body_is_forwarded_redacted`, `response_body_is_not_modified`, `upstream_down_fails_fast_and_proxy_survives`.
-- Chunked bodies: U tests/http.rs `chunked_h1_body_split_is_redacted`.
-- Compressed bodies: U tests/bodies.rs `gzip_body_is_decoded_and_redacted`, `deflate_...`, `br_...`, `zstd_...`, `unknown_content_encoding_with_secret_is_replaced_by_note`, `base64_content_encoding_is_scanned`, and the Rust-only `unknown_content_encoding_note_has_correct_framing`, `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned`.
-- Other body types and rules: U tests/bodies.rs `form_body_is_redacted`, `multipart_part_with_secret_is_redacted`, `listed_secret_value_is_redacted`, `echo_header_is_answered_locally`, `fayda_number_is_redacted_and_order_number_is_not`; tests/config.rs `image_with_secret_is_removed_when_tesseract_present` (OCR, see "Tests that can check nothing").
-- Detection corpus and seeded fuzz: U tests/engine_cases.rs `engine_cases_match_saved_results` (see "Saved engine results").
-- WebSockets: U tests/ws_reveal.rs `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned`.
-- Streamed responses: U tests/http.rs `sse_response_is_streamed`.
-- Reveal
-  - U tests/ws_reveal.rs: `reveal_off_leaves_markers`, `reveal_on_without_known_account_leaves_markers` (unidentified account: never fills).
-  - F: `reveal_fills_marker_in_streamed_tool_call`, `reveal_never_fills_text_blocks`, and `reveal on/off` inside `system_commands`.
-- Certificate refusals: U tests/records.rs `refused_certificate_is_recorded_and_nothing_sent`, `three_hangups_in_two_minutes_count_as_refusal`.
-- Events and stored requests
-  - U tests/records.rs: `event_line_never_contains_secret_values`, `request_store_skips_unidentified_account`.
-  - F: `request_store_keeps_redacted_body`, and the event `port` in `system_redirect_redacts_listed_and_passes_unlisted`.
-- Per-account learning and allow list
-  - U tests/records.rs: `learned_value_is_redacted_later_without_a_rule` (uid None), `allow_listed_value_is_not_redacted`.
-  - F: `system_learning_is_per_account`.
-- Live configuration: U tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped`, `domains_edit_removing_a_domain_stops_inspection`, `options_edit_takes_effect_without_restart`, `secrets_file_edit_takes_effect`, and the Rust-only `options_change_applies_to_a_repeated_body`.
-- A proxy killed mid-request: F `system_proxy_restart_keeps_traffic_safe` (restart within 5 s, nothing unredacted reaches the upstream). Also U tests/interrupt.rs `interrupted_run_leaves_no_proxy_and_no_keys` (the suite's own cleanup).
+**Unprivileged** (`cargo test`): each test starts a `World` (src/world.rs): a temporary folder with settings, a CA and logs, a proxy on a free port of 127.0.0.1, and a fake AI service. The app connects through the proxy's CONNECT listener, so the proxy cannot tell which account sent a request: reveal never fills, nothing is stored, and events have no `port`.
 
-### Every `ai-dlp` subcommand
-
-The design's list (line 20), each with the test that runs it.
-
-- `on`, `off`: F `system_commands` (needs root and systemd); on rust also ai-dlp/tests/services.rs, with fake units: what each says and its exit code when something fails.
-- `status`: F `system_commands` (alice; "routing:  active", "reveal:   on/off"); on rust also ai-dlp/tests/services.rs `status_lines`, against 0.6.0's wrapper.
-- `version`: on rust ai-dlp/tests/services.rs `version_lines` (0.6.0's wrapper on the same journal, and a local server in GitHub's place); not run on python.
-- `domains`: U tests/commands.rs `domains_lists_the_inspected_names` (golden `domains.txt`); on rust also ai-dlp/tests/domains.rs `domains_matches_0_6_0` (the output and exit code of 0.6.0's tool on the same files: no domains.txt, relay lines, a CA that leaves two names uncovered, a CA that cannot be read).
-- `allow`: U tests/commands.rs `allow_writes_the_fingerprints_the_proxy_uses` (also `--fp`); on rust also ai-dlp/tests/admin_allow.rs (`allow_values_matches_0_6_0`: the output, exit code and allow.txt of 0.6.0's helper on the same files and stdin; the planted links, FIFO and hard link; the root check; `ai-dlp allow` elevating `admin allow-values` through a recording pkexec). F `system_commands` (pipe, then the key passes).
-- `reveal`: F `system_commands`, and the reveal tests above; on rust also ai-dlp/tests/options.rs (`setters_elevate_the_right_argv`: what each setter elevates or refuses, against 0.6.0's wrapper).
-- `doctor`: U tests/commands.rs `doctor_reports_the_world_without_systemd` (`--no-live`, host lines by shape); F `system_commands` (live test and every verdict; golden `system-doctor.txt`). On rust also ai-dlp/tests/doctor.rs: every check with fake programs and host files, and the live test through a real proxy. The lines 0.6.0 has too are compared with its tool; the first line, the engine lines and the Rust-only ones are checked against fixed text.
-- `stats`: U tests/commands.rs `stats_counts_requests_and_redactions` (golden `stats.txt`, and `--days`); on rust also ai-dlp/tests/stats.rs (0.6.0's output on odd event logs, in three time zones; `--days`; the Rust-only counts).
-- `check-config`: U tests/commands.rs `check_config_names_a_bad_option_and_passes_a_clean_config`; on rust also ai-dlp/tests/config.rs (the output and exit code of 0.6.0's tool on the same files: every `option_problems` branch, domains.txt's invalid entries and CA coverage, allow.txt, gitleaks.toml, the harvest list, and the files 0.6.0 cannot read).
-- `pii`: U tests/commands.rs `pii_lists_the_categories_and_email_allow` (the listing, and the bad-option warning on stderr); on rust also ai-dlp/tests/config.rs `pii_matches_0_6_0`, and ai-dlp/tests/options.rs for `pii CATEGORY on|off` and `pii email-allow`. F `system_commands` (`pii`, `pii email off`, `pii email on`, each with its effect on the next request).
-- `workers`, `engine`, `scan-memory`: F `system_commands` (options.conf value, next request still redacted; the proxy's log wording is checked on python only); on rust also ai-dlp/tests/options.rs (the setters, `the_value_set_is_the_value_in_effect`, `readers_match_the_wrapper` and `readers_show_the_value_in_effect`).
-- `add-secrets`: F `system_commands` (from a pipe, then the value is redacted); on rust also ai-dlp/tests/secrets.rs (`add_secrets_matches_0_6_0`: every source, what is printed, and the bytes the root helper gets, against 0.6.0's script; `values_never_printed`).
-- `test` (`selftest`, a live request through the system proxy): on rust ai-dlp/tests/selftest.rs, against 0.6.0's tool with the same local servers, and `--claude` with a fake `claude`. F `system_commands` runs the same check as `doctor`'s live test, through the real redirect. No test runs `ai-dlp test` itself through the real redirect.
-- `log`: on rust ai-dlp/tests/services.rs `log_filters_and_exit_codes`, against 0.6.0's wrapper with a fake journalctl; not run on python, nor in the full tier. It is `journalctl -u ai-dlp-proxy | grep` (root or the journal), a filter over the proxy's own output with nothing of ai-dlp's to pin.
-- `harvest` (`add`, `remove`, `now`, and the listing): on rust ai-dlp/tests/harvest.rs, against 0.6.0's wrapper, with `harvest-values` and the root helper `admin harvest` against its tool and script (fake runuser, pkexec and journalctl); not run on python, nor in the full tier. `add`/`remove` edit `~/.config/ai-dlp/harvest.conf`, `now` starts the root `ai-dlp-harvest` service, and the listing reads its journal. The unprivileged tests only pass `harvest.conf`'s path to `doctor`/`check-config`; the full tier does not start the harvest service.
-- `containers` (`on`, `off`, and the listing): on rust ai-dlp/tests/options.rs, with fake elevation and systemctl; not run on python, nor in the full tier. It is `set-option containers`, which needs the `:18444` listener and the container-network firewall rules; the full tier does not create container networks.
-- The usage text: ai-dlp/tests/dispatch.rs `every_command_of_the_usage_is_there` runs every line of it, and `unknown_command_prints_usage_and_exits_0` compares it with 0.6.0's.
-- Root helpers behind these commands. On python, `system_commands` runs `set-option` (under `pii`, `workers`, `engine`, `scan-memory` and `reveal`), `allow-values` (`allow`) and `merge-secrets` (`add-secrets`), and the firewall unit runs `firewall-up`; `renew-ca` and `harvest` are not run there. On rust each is `ai-dlp admin <helper>`, tested as an ordinary user under a test root, with fakes for runuser, systemctl, nft and the trust-store tools:
-  - `allow-values`: ai-dlp/tests/admin_allow.rs;
-  - `set-option`, `firewall-up`: ai-dlp/tests/options.rs (`set_option_matches_0_6_0_on_odd_files`, `firewall_up_matches_0_6_0`);
-  - `merge-secrets`: ai-dlp/tests/secrets.rs (`merge_secrets_matches_0_6_0`);
-  - `harvest`: ai-dlp/tests/harvest.rs;
-  - `turn-on`, `firewall-down` (new, behind `on` and `off`): ai-dlp/tests/services.rs;
-  - `renew-ca`, and `make-ca` behind it: ai-dlp/tests/ca.rs; every world on rust starts with `make-ca`. With the real runuser, p11-kit and mitmproxy, as root: tests/installer.rs `renew_ca_with_the_real_trust_store` and `renew_ca_keeps_the_system_bundle_readable`;
-  - the lock they share: ai-dlp/tests/admin_lock.rs;
-
-## Tier limits
-
-In the explicit-proxy tier the proxy cannot identify the requesting account: the app's socket points at the proxy, not at the AI address, so `client_uid` is None. That affects reveal filling, the request store, per-account learning and the event `port`. Those are pinned in the full tier (tests/system.rs), where the redirect makes the account known (alice, bob). The unprivileged tier pins the "unidentified account" behaviour instead: reveal never fills, nothing is stored, learning works for uid None, and the event has no `port`.
-
-## Log contracts the Rust proxy must honour
-
-Some tests wait on text that 0.6.0 writes to `proxy.log` (or the journal). The Rust proxy must write the same text, or those tests time out.
-
-- `listening at <addr>` in proxy.log: the world's readiness check (src/world.rs, `wait_ready`), every unprivileged test.
-- `ai-dlp ... running` (a line containing "ai-dlp " and ending " running") in the unit's journal: the full tier's readiness check (src/system.rs, `wait_ready`). The Rust proxy writes `ai-dlp <version> running` once every listener is bound and logged (proxy/src/lib.rs), as 0.6.0's `running()` hook does once mitmproxy serves.
-- `The client disconnected during the handshake`: tests/records.rs `three_hangups_in_two_minutes_count_as_refusal`; one line per hang-up, counted before checking that two hang-ups record nothing. 0.6.0 logs nothing for a hang-up it does not count as the third.
-- `known secret(s) from secrets.txt` (the line `loaded N known secret(s) from secrets.txt`): src/fixtures.rs, used by tests/engine_cases.rs for each of the 1,008 cases (exactly one such line per case, logged when the case's own secrets.txt is read at its request). Also tests/config.rs `secrets_file_edit_takes_effect` waits on the reload, by the result.
-- `NOT inspecting <domain>`: tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped` (the new domain is not covered by the CA, so it is logged and passed on).
-- The proxy's own tests (proxy/tests, not this suite) wait on these too:
-  - `ai-dlp: CONNECT proxy (test harness) listening at <addr>` and `ai-dlp: transparent proxy listening at <addr>`: a proxy test starts its child proxy on port 0 and takes the address from its own log (tests/never_unscanned.rs `Child::spawn`, tests/transparent.rs `spawn_daemon`), so no other test's proxy can answer in its place (ruling R-3.16). In-process proxy tests bind port 0 themselves and hand the listener over (`proxy::run_bound_blocking`, test harness only).
-  - `ai-dlp: test harness: <host> <path>: hangs on the engine's thread` (a hang fault, as it begins on the engine's thread) and `ai-dlp: test harness: <host> <path>: handed to the engine (first pass)` or `(scan)` (the `report` fault): test harness builds only, and only for a request with an `x-ai-dlp-test-fault` header. tests/never_unscanned.rs `watchdog_exits_when_no_scan_finishes` waits on them instead of sleeping.
-  - The fault header's values (proxy/src/scan.rs `Fault`, test harness builds only): `decline`, `fail`, `panic`, `sleep`, `abort`, `fail-last-resort`, `abort-last-resort`; `hang`, `hang-last-resort` and `hang-abort-last-resort` hang at the scan's engine call, so the scan's deadline path is the one reached (`hang_hits_deadline`, `deadline_while_others_finish_is_busy`, the last-resort tests); `hang-first-pass` hangs at the body's first engine call, the OCR first pass when tesseract is installed (else the scan), and only the watchdog test uses it, so that test also covers the first pass's deadline path; `report` acts nothing out and logs the hand-offs above.
-- Python-only journal lines in `system_commands` (checked only when the target is python, and not a contract for Rust): `ai-dlp: scanning with N worker process(es)`, `ai-dlp: scanning with the Rust engine (up to N threads, `, `ai-dlp: Rust engine limits: up to N threads, N MB for scans in progress`.
-
-## ALLOWED_DIFFS
-
-Command output is compared with the goldens in `golden/` (`cmd::compare_golden`). Each test passes a list `ALLOWED_DIFFS` of line prefixes that may differ, or be missing, only on the Rust target. On python every line must match exactly. The design drops the engine and worker lines and the "left to Python" lines, so these are the only permitted differences. The lists live in:
-
-- `ENGINE_LINES` in src/cmd.rs: the scan engine and workers lines of `doctor` and `stats` (`  PASS  scans run in`, `  WARN  scans run in`, `  PASS  the Rust engine declined `, and the like). Used by `stats_counts_requests_and_redactions` and `doctor_reports_the_world_without_systemd` in tests/commands.rs and by the `system-doctor` golden in tests/system.rs.
-- `RUST_ONLY_LINES` in src/cmd.rs: lines 0.6.0 never prints. In `stats`: the section `Not scanned by the engine alone (see the proxy's log):` with its `declined`, `last resort` and `crash guard` lines, and `  requests refused        N`; each appears only when there is something to count. In `doctor`: `  WARN  the last resort handled `, `  WARN  requests refused by ai-dlp in the last day: `, `  WARN  cannot read a file: `, `  FAIL  the live test's scan was incomplete (`, `  WARN  the live test's scan could not be confirmed: `, `  WARN  the last harvest was not complete (`, `  WARN  the harvested list is full: ` and `  FAIL  container networks NOT inspected: `. "Commands (phase 4)" below says when each is printed.
-- `PLATFORM_LINES` in src/cmd.rs: `  PASS  ai-dlp `, the doctor's first line. On 0.6.0 it reads `ai-dlp <AIDLP-VERSION> on linux, Python <VER>`, and the Rust version has no Python to name. It is used with `ENGINE_LINES` by both doctor goldens.
-- `ALLOWED_DIFFS` in tests/commands.rs:
-  - `&[]` (no difference allowed) for `check-config` and `domains`;
-  - `ENGINE_LINES` plus `RUST_ONLY_LINES` for `stats`;
-  - `ENGINE_LINES` plus `PLATFORM_LINES` for `doctor`.
-- `ALLOWED_DIFFS` in tests/system.rs `system_commands`: `scan-workers = `, `scan-engine = `, `scan-memory = ` (how `set-option` and `workers` print them), and `Routing is off: ` (the last line of `off`, new in Rust).
-
-The normaliser (`cmd::normalize`) masks the ai-dlp version as `<AIDLP-VERSION>`, in the doctor's `ai-dlp 0.6.0` and in `status`'s `version:  0.6.0`, so the goldens hold on Rust too. On the python target the tests check 0.6.0 themselves:
-- `doctor_reports_the_world_without_systemd` in tests/commands.rs checks the doctor's first line;
-- `system_commands` in tests/system.rs checks `status` and `doctor`.
-
-## Listeners and the connection cap
-
-The packaged `ai-dlp proxy` listens where the 0.6.0 service's mitmdump does (linux/ai-dlp-proxy.service): `127.0.0.1:18443` (the host's nftables redirect, linux/ai-dlp.nft) and `0.0.0.0:18444` (container networks). 0.6.0 sets them in the unit's arguments, so the Rust daemon does too: `--listen=HOST:PORT`, repeatable, replaces both defaults. The e2e harness never uses it (it passes only `--connect-listen`, and a test-harness build given only CONNECT listeners keeps only those, so the suite cannot bind the host's own ports); proxy/tests/transparent.rs uses free loopback ports.
-
-- **Original destination.** Read from conntrack: `SO_ORIGINAL_DST` (IPv4), `IP6T_SO_ORIGINAL_DST` (IPv6; an IPv6 socket is asked for both). An IPv4-mapped answer is folded to IPv4 before any address decision.
-- **Loop guard.** A connection whose destination is one of the proxy's own listeners is closed, with `refusing a connection from <peer> to <dest>: it is the proxy's own listener`. "Own": the listener's address and port; any loopback or interface address of the host at a listener's port when the listener is bound to 0.0.0.0 (a connection to the host's LAN IP at 18444 is own); a mapped IPv4 form of these. A connection nothing redirected has no original destination (or, with conntrack loaded, its own destination): the destination is the socket's local address, which is the same case. Passthrough applies the same rule to resolved names (its own check, for the CONNECT front-end).
-- **Cap (R-2.5).** `AI_DLP_MAX_CONNECTIONS` (default 4096, whole number from 1 on, an error otherwise; new, 0.6.0 has no cap) bounds the open client connections over all listeners. At the cap the accept loops stop accepting; clients wait in the kernel's backlog and are taken as connections end. The proxy puts no timeout on that wait: a client waits for as long as its own connect timeout allows (the kernel completes the handshake into the backlog, so a client may see a connected socket that is not read yet, until it is accepted). No accept-and-close churn, no log flood. An `accept` error (EMFILE, ...) backs off 50 ms doubling to 1 s, logged at most once a minute.
-- **Open files (R-2.23, proxy/src/limits.rs).** At start the soft `RLIMIT_NOFILE` is raised to the hard limit, and the cap lowered (one log line) when the limit cannot hold 3 descriptors per connection (the client's socket, the upstream socket its requests use, one more for an upstream connection opened while another is busy), the idle upstream pool's maximum (256 routes, 32 idle connections each: 8192), and 64 for the rest. Not covered: an h2 client connection whose streams go, many at once, to an upstream that speaks only HTTP/1 opens one upstream connection per stream in flight (at most 100). Past the limit a new upstream connection fails with 502 (logged); nothing is forwarded unscanned.
-
-## Non-TLS input
-
-tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshake, through the world's CONNECT tunnel to a plain TCP upstream. The decision is mitmproxy's, taken from the first bytes before the addon's `tls_clienthello` runs (the same code serves `--mode regular` and `--mode transparent`):
-- Not TLS and not an HTTP request line: raw TCP, passed through whatever the destination (no addon hook sees it). Pinned by `non_tls_bytes_to_unlisted_destination_are_passed_through`.
-- An HTTP request line (a space, then a newline, in the first chunk): mitmproxy's HTTP layer, and the addon inspects it by Host. Pinned by `plain_http_in_the_tunnel_is_inspected_by_host` and `plain_http_to_unlisted_host_arrives`.
-- TLS magic but a ClientHello its parser rejects: closed with "Cannot parse ClientHello" before the addon is asked. Pinned by `malformed_client_hello_never_reaches_the_upstream`.
-
-0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy does the same (both plain-HTTP tests are in rust-ready.txt): a stream that looks like HTTP, on any listener, is served as plain HTTP/1.1 by the same HTTP code as intercepted TLS, without TLS. Each request is inspected when the destination's name or any host it names (Host, an absolute-form URI) is listed, under the same strict host grammar and per-request gate as on TLS; an unlisted one is forwarded as plain HTTP to the destination. One deliberate difference remains: a non-TLS stream that is not HTTP and whose CONNECT destination is a listed or relay name is closed, where 0.6.0 passes it raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
-
-Learned AI addresses (ruling R-2.5; proxy/src/addresses.rs). 0.6.0 learns the resolved addresses of listed domains (and `api.` and `www.` of each, every 600 s) and the destination of every connection whose ClientHello names a listed domain; the set only grows (cap 20,000). Rust matches that. Plain HTTP to a learned address is inspected whatever its Host (0.6.0's `_inspected`: no SNI and a known address), and raw non-HTTP bytes to one are closed, where 0.6.0 passes them raw (nothing to a learned address may go unscanned). Pinned by proxy/tests/clienthello.rs `nothing_reaches_a_learned_ai_address_unscanned`.
-
-The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when any of these holds, and HTTP otherwise:
-- it has fewer than 3 bytes;
-- it has no space, or the first space comes after the first newline (a missing newline counts as -1, so a chunk without one is raw);
-- its first 3 bytes are not all alphabetic;
-- it starts with `SSH`.
-
-Differences on the rust side, all in the direction of inspecting:
-- mitmproxy classifies the first chunk that arrives. Rust waits for the first line, 1 KiB or 1 s (whichever comes first) before applying the rule, so a request line cut by TCP is still seen as HTTP and inspected.
-- Under 3 first bytes: mitmproxy calls that non-TLS at once, whereas the TLS check on rust waits for the third byte before deciding.
-
-## Rust-only tests
-
-Skipped on the python targets because 0.6.0 has the bug; each matches a bullet in KNOWN_0_6_0_BUGS below. They print "skipped: 0.6.0 bug: ..." and pass on python.
-
-- `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs).
-- `options_change_applies_to_a_repeated_body` (tests/config.rs).
-- `domains_rewrite_in_one_mtime_tick_is_read` (tests/config.rs).
-- `gzip_trailing_data_is_refused`, `deflate_trailing_data_is_refused`, `br_trailing_data_is_refused`, `zstd_skippable_frame_is_refused` and `second_gzip_member_is_scanned` (tests/bodies.rs).
-- `gzip_header_fields_never_reach_the_upstream`, `brotli_metadata_never_reaches_the_upstream`, `broken_compressed_bodies_are_refused` and `base64_after_padding_is_refused` (tests/bodies.rs).
-
-## The rust target: what runs today, and what phase 5 adds
-
-Phases 2 to 4 are done: on rust every unprivileged test runs against the Rust proxy and the Rust commands, and `engine_cases` replays 1,008 of 1,008 cases. The full-tier tests run on rust on Arch (phase 5 Task 7), not in CI. CI's `e2e-rust` job (.github/workflows/ci.yml) builds ai-dlp with `--features test-harness` and runs `AIDLP_E2E_TARGET=rust AIDLP_E2E_STRICT=1 cargo test --locked`; the no-addon twins run on the python targets only. What the harness does for rust:
-
-- **The rust-ready list.** `target_or_skip!` (src/target.rs) names the test it is expanded in, and on rust runs it only if that name is a line of `rust-ready.txt` (one `#[test]` function name per line, `#` comments; the file's tail says which phase each unlisted test waits for). Otherwise the test prints "skipped: rust target: not ready yet" and returns, an expected skip that strict mode lets through. A unit test (`target::tests::rust_ready_names_real_tests`) fails on a name that is no test, or one defined in more than one file. Start every test with `target_or_skip!()` in the test function itself. The no-addon twins (`World::expect_fails_without_addon`) are never listed; on rust they print "skipped: no-addon twins run on the python targets only", also an expected skip.
-- **The launch.** On rust, `ProxyProcess::spawn` (src/world.rs) runs `$AIDLP_E2E_RUST_BIN proxy --confdir=<state> --connect-listen=127.0.0.1:<port> --trust-upstream-ca=<upstream CA PEM> --no-address-lookup` with the same `proxy_env`, including `AI_DLP_LIB_DIR` and `AI_DLP_SCAN_WORKERS`. Its stderr goes to proxy.log, where it writes `listening at <addr>` (see "Log contracts"). `--no-address-lookup` turns off the lookup of the listed domains' addresses (every proxy a test starts has it off, or lists no domain, so no test asks a name server for a real name; proxy/tests/transparent.rs `packaged_proxy_looks_up_the_listed_domains` checks that a packaged proxy does look them up, with a preloaded `getaddrinfo`, for which it needs a C compiler). The three flags exist only in an ai-dlp built with `--features test-harness`; without it they are unknown arguments (exit 2). proxy/tests/flags.rs checks that, and CI's `e2e-rust` job runs the packaged-style build (no features) with `proxy --connect-listen=127.0.0.1:1` and expects exit 2.
-- **Finding the proxy by its command line.** Stale-world cleanup and `proxies_for` (tests/interrupt.rs) match an argument naming the world's state folder, mitmdump's `confdir=<state>` or ai-dlp's `--confdir=<state>` (`world::cmdline_names_confdir`).
-- **The readiness probe.** Python and Rust use the pass-through probe: an unlisted name must come back with the upstream's own certificate. python-no-addon uses the intercepted probe.
-- **Buffered bodies.** `system_proxy_restart_keeps_traffic_safe` assumes the proxy buffers an inspected request body before it forwards anything. The Rust proxy does.
-- **The world's CA** comes from the target's own maker, so on rust no Python makes it: on rust `$AIDLP_E2E_RUST_BIN make-ca <domains.txt> <state> <ca.pem>`, on python core/make_ca.py, run with `target::python()`. Each version keeps the other's CA (ai-dlp/tests/ca.rs).
-- **The commands.** On rust, `Cli` (src/cmd.rs) runs `$AIDLP_E2E_RUST_BIN <subcommand>` with the world's environment, `AIDLP_TEST_ROOT=<world>/sysroot` (a test harness build resolves every path 0.6.0 hard-codes under it, so nothing of the host's ai-dlp is read; it holds only relative links from etc/ai-dlp, var/lib/ai-dlp and var/log/ai-dlp to the world's own folders, so the root helpers' fixed paths are the world's files, and `Cli` checks that every link there resolves inside the world) and the same PATH, HOME, TZ and LC_ALL as on python. `doctor` runs as `doctor --no-live` and `allow` as its helper, `admin allow-values`. `AIDLP_E2E_RUST_BIN` must be a test harness build (`world::rust_bin` checks that its `proxy --help` lists `--connect-listen`): a packaged build ignores `AIDLP_TEST_ROOT`. A harness build in turn refuses every command but `proxy` (exit 2) unless `AIDLP_TEST_ROOT` names an existing folder by absolute path. A test harness build's commands connect only to this machine's loopback addresses, and `ai-dlp test` takes the unlisted site's address from `AIDLP_TEST_PASSTHROUGH` (`127.0.0.1:PORT`) and the Claude Code check's seconds from `AIDLP_TEST_CLAUDE_TIMEOUT`. A packaged build has none of these names, nor any other the tests steer ai-dlp with: ai-dlp/tests/dispatch.rs `only_the_harness_build_has_its_names` looks for them in the binary, and fails on a new `AIDLP_TEST_*` variable or harness flag that is not on its list.
-
-### Rust-ready tests
-
-All 70 unprivileged tests run on rust (the 71st listed name is the interrupt helper). By file:
-
-- tests/decisions.rs: passthrough and forced inspection, relay domains, subdomains.
-- tests/commands.rs: `domains`, `check-config`, `pii`, `stats`, `allow` (as `admin allow-values`), and `doctor --no-live`.
-- tests/nontls.rs: non-TLS bytes and malformed ClientHellos.
-- tests/http.rs and tests/bodies.rs: h1, h2, chunked, SSE, concurrency, every content-encoding, the Rust-only refusal tests, form, multipart, listed values, the Fayda number, `echo_header_is_answered_locally`.
-- tests/config.rs: live domains, options and secrets edits (a domains.txt rewrite within one mtime tick too), the allow list, `image_with_secret_is_removed_when_tesseract_present` (phase 3 Task 7: OCR).
-- tests/records.rs: `refused_certificate_is_recorded_and_nothing_sent` and `three_hangups_in_two_minutes_count_as_refusal` (phase 3 Task 6: certificate refusals).
-- tests/redaction.rs and tests/records.rs: request secrets at the upstream, events never holding values, the request store skipping an unidentified account, `learned_value_is_redacted_later_without_a_rule` (phase 3: learned values per account, uid None too).
-- tests/engine_cases.rs: `engine_cases_match_saved_results`, all 1,008 cases (phase 3: the learned values carried from case to case).
-- tests/interrupt.rs: `interrupted_run_leaves_no_proxy_and_no_keys` and its helper.
-- tests/ws_reveal.rs: `reveal_off_leaves_markers` and `reveal_on_without_known_account_leaves_markers` (since phase 3 Task 4 the proxy fills markers for the installer's account only; these pin that an unidentified account, and reveal off, get none filled), and the four WebSocket tests `ws_client_text_frame_is_redacted`, `ws_binary_frame_is_passed_and_flagged`, `ws_binary_frame_with_key_is_redacted`, `ws_server_frame_is_not_scanned` (phase 3 Task 5).
-
-### Waiting tests, and the phase each waits for
-
-No test waits. Reveal, the request store and per-account learning are pinned by the full tier and, without a container, by proxy/tests/never_unscanned.rs (`account::*`, through a synthetic socket table).
-
-- Phase 5 (the full tier): nothing. Its seven tests run on rust with `container/run-arch.sh system-rust` since phase 5 Task 7. The no-addon twins always run mitmdump without the addon, so mitmproxy stays a prerequisite on every target.
-
-## Not covered
-
-- `target_or_skip!` skips (tests not yet in `rust-ready.txt` on the rust target, and the Rust-only tests on python) return early, so plain `cargo test` reports them as `ok`, not `ignored`. Read the "skipped:" lines (`-- --nocapture`) to tell them apart, or set `AIDLP_E2E_STRICT=1` (as CI does): then a skip fails, except the expected ones.
-- ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
-- Subcommands run neither on python nor in the full tier: `version`, `log`, `containers` and `harvest` (on rust, ai-dlp's own tests run them against 0.6.0's). Reasons are in the subcommand list above.
-- The contents of QUIC/HTTP3: it is refused, not inspected. The firewall rules (the refusal of QUIC and IPv6 HTTPS, the local network, the proxy's account, containers) are tested on Arch by tests/installer.rs `mod routes`; Docker's and Podman's own networks are not: tun devices with their names stand in for the bridges.
-- macOS and Windows: not in scope for Linux phase 0.
-
-## Last run
-
-2026-12-22, the phase 4 gate, on this machine (Arch Linux: Python 3.14, mitmproxy 12.3.1, gitleaks 8.30.1, tesseract, poppler and ImageMagick present). CI has not run on this branch.
-
-- **e2e, strict:** rust target 90 passed, python target 90 passed, 0 failed. All unprivileged tests run on rust, and `engine_cases` replays its 1,008 cases on both.
-- **scan:** 141 passed (`--no-default-features`).
-- **proxy**, under `no_leftovers.sh`: 303 passed, and 390 with `test-harness`.
-- **ai-dlp**, under `no_leftovers.sh`: 147 passed, and 300 with `test-harness`.
-- fmt and clippy `-D warnings` are clean in every crate (scan: fmt only), in both feature sets.
-
-With a private /tmp made by `unshare`, map back to an ordinary user inside it: as (mapped) root, the tests that expect a write to be refused fail.
-
-## Full tier (tests/system.rs)
-
-`container/run.sh IMAGE PACKAGE` installs a package in a systemd container with the real nftables
-redirect, and runs `tests/system.rs` there as root, sending requests as the ordinary accounts alice
-(who installed the package) and bob. It covers what the explicit-proxy tier cannot: requests
-attributed to an account (event `port`, the request store, reveal, learning per account), the
-commands that need root or systemd, and a proxy killed mid-request. From the checkout:
-
-- `tests/e2e/container/run.sh ubuntu:24.04 scan/target/pkg-060/ai-dlp_0.6.0-1_amd64.deb`
-  (also `debian:12` with the .deb, `fedora:43` with the .rpm). It first runs `container/build.sh`,
-  which builds the test programs in the pinned manylinux_2_28 image so they run on all three.
-- Container engine: podman when it is installed (rootless is enough), else docker;
-  `AIDLP_E2E_ENGINE=docker` (or `podman`) chooses. CI (job `e2e-system`) runs on GitHub's
-  ubuntu-24.04 image, which has podman, so it runs rootless podman, as packaging's `linux-test`
-  job does with packaging/linux/test-package.sh; that is the engine this tier is run with locally
-  too, so CI does not force docker.
-- The fake AI service listens on 203.0.113.10:443, on a dummy interface when the host has the
-  dummy module loaded, else on lo: creating a dummy link from a container would make the host
-  kernel load the module. The tests cannot tell the two apart.
-- `AIDLP_E2E_NO_BUILD=1` skips build.sh and uses the programs already in `target/system/bin`.
-- `AIDLP_E2E_DEBIAN_MIRROR=URL` (e.g. `http://ftp.de.debian.org/debian`) replaces deb.debian.org
-  in a Debian image, for machines that cannot reach it; run.sh refuses it for other images.
-- `AIDLP_E2E_BLESS=1` rewrites the goldens `golden/system-*.txt`; `AIDLP_E2E_NO_SCAN=1` patches
-  the installed addon to scan nothing, and then every test must fail (the full tier's no-addon
-  proof).
-- The tests refuse to run outside a container (`/run/.containerenv`, `/.dockerenv` or
-  `$container`). Elsewhere they are `#[ignore]`d, and skip when run with `--ignored`
-  (`AIDLP_E2E_SYSTEM` is unset).
-
-### On Arch, with no network (container/run-arch.sh)
-
-`container/run-arch.sh SUITE [TEST-FILTER...]` runs in a systemd container of a dated Arch image
-(container/arch.Containerfile) with `--network none`, where ai-dlp 0.6.0 is the real one: the
-v0.6.0 tag, installed by its own `linux/install.sh` as alice.
+**Full** (`container/run-arch.sh SUITE [TEST-FILTER...]`): a systemd container of a dated Arch image (container/arch.Containerfile) with `--network none` and the real nftables redirect. Requests are sent as the ordinary accounts alice (who installed ai-dlp) and bob. The upgrade and rollback tests start from the real ai-dlp 0.6.0, the tag `v0.6.0` installed by its own `linux/install.sh`; nothing of it is in this checkout.
 
 - `installer`: tests/installer.rs, a new container per test. A test named `..._reboot` runs twice
   in its container, `podman restart` between (`podman kill` and `start` for `..._hard_reboot`), with
@@ -284,8 +47,10 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   as Docker's and Podman's are, one for each pattern in ai-dlp-containers.nft (a pattern no test
   covers fails the test). It is a tun device whose packets `e2e-helper tun-pair` copies: a veth pair
   or a bridge would make the host load a module. It needs /dev/net/tun, which run-arch.sh passes in when the host has it.
-- `system-python`: tests/system.rs against 0.6.0.
-- `system-rust`: the same tests against the Rust version, see "The full tier on rust".
+- `system-rust`: tests/system.rs. The packaged build is installed with `linux/install.sh`, as alice, and
+  routing turned on. A drop-in then makes the unit run the test-harness build with the unit's own
+  listeners, `--trust-upstream-ca` for the fake service's CA (the packaged proxy trusts Mozilla's roots
+  only) and `--no-address-lookup`. The commands stay the packaged build's.
 - `soak [SECONDS]`: a long run by hand (20 minutes by default), no test. The test-harness proxy gets
   small requests, bodies of 1 to 20 MB, WebSockets, images and an unlisted site at once
   (src/load.rs), and every 10 s its memory, open files and threads are printed. It fails when a key
@@ -293,7 +58,7 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
 - `mod lifecycle` in tests/installer.rs: a reboot and a hard stop (`podman kill`, which loses /run and
   every process, but not what was only in the page cache: no power loss), crashes, out-of-memory
   kills, a restart in mid-request, the harvest timer with the real runuser, and the bar widget's
-  `dlpwatch`, unchanged. A service sends requests as alice from `network-pre.target` on.
+  `ai-dlp widget`. A service sends requests as alice from `network-pre.target` on.
 - It first runs `container/build-arch.sh`, which builds the packaged and the test-harness `ai-dlp`,
   the tests and 0.6.0's scan engine module into `target/arch/bin`, inside the image and offline,
   with this machine's Rust 1.100.0 and crate cache. `AIDLP_E2E_JOBS` is cargo's `-j` (6);
@@ -307,31 +72,59 @@ v0.6.0 tag, installed by its own `linux/install.sh` as alice.
   /dev/net/tun, and only read-only host folders.
 - It is not part of CI.
 
-### The full tier on rust
+`AIDLP_E2E_NO_SCAN=1` proves that these tests can fail: with `system-rust` the firewall's unit is stopped once a test is set up, and all must fail. With `installer routes::` the routing table is deleted after the setup and after each `ai-dlp containers`; every test but `port_18444_refuses_direct_connections`, whose guard is another table, must fail.
 
-`container/run-arch.sh system-rust [TEST-FILTER...]` installs the packaged build with
-`linux/install.sh`, as alice, and turns routing on. A drop-in then makes the proxy's unit run the
-test-harness build with the unit's own listeners, `--trust-upstream-ca` for the fake service's CA
-(the packaged proxy trusts Mozilla's roots only, ruling R-P2c) and `--no-address-lookup`. The
-commands stay the packaged build's.
+## Goldens
 
-The tests are target-neutral: they drive the unit through systemd, the firewall and the accounts, and
-check 0.6.0-only output (the doctor's Python line, the engine and worker journal lines) on python
-only. Every request trusts both the ai-dlp CA and the fake service's, so one that goes past the proxy
-arrives at the service and is seen there; it does not look like a refused one.
+`golden/` holds what 0.6.0's commands printed. `cmd::compare_golden` compares every line but those that start with a prefix the test lists: `ENGINE_LINES`, `RUST_ONLY_LINES`, `PLATFORM_LINES` and `TEAM_LINES` in src/cmd.rs, and `ALLOWED_DIFFS` in the tests. `cmd::normalize` masks versions, dates, ports and paths first.
 
-`AIDLP_E2E_NO_SCAN=1` proves that they can fail: each test then runs with the firewall's unit stopped
-once it is set up, and all seven must fail. With `installer routes::` the routing table is deleted
-after the setup and after each `ai-dlp containers`; every test but
-`port_18444_refuses_direct_connections`, whose guard is another table, must fail.
+## Log contracts
 
-A rust run on a machine whose unit still runs mitmdump is refused as a setup error
-(src/system.rs `skip_reason`). `container/run.sh` (the .deb and .rpm) is python-only until the
-packages ship the Rust program.
+Some tests wait on text the proxy writes to `proxy.log` (or the journal). Without it they time out.
+
+- `listening at <addr>` in proxy.log: the world's readiness check (src/world.rs, `wait_ready`), every unprivileged test.
+- `ai-dlp ... running` (a line containing "ai-dlp " and ending " running") in the unit's journal: the full tier's readiness check (src/system.rs, `wait_ready`). The Rust proxy writes `ai-dlp <version> running` once every listener is bound and logged (proxy/src/lib.rs), as 0.6.0's `running()` hook does once mitmproxy serves.
+- `The client disconnected during the handshake`: tests/records.rs `three_hangups_in_two_minutes_count_as_refusal`; one line per hang-up, counted before checking that two hang-ups record nothing. 0.6.0 logs nothing for a hang-up it does not count as the third.
+- `known secret(s) from secrets.txt` (the line `loaded N known secret(s) from secrets.txt`): src/fixtures.rs, used by tests/engine_cases.rs for each of the 1,008 cases (exactly one such line per case, logged when the case's own secrets.txt is read at its request). Also tests/config.rs `secrets_file_edit_takes_effect` waits on the reload, by the result.
+- `NOT inspecting <domain>`: tests/config.rs `domains_edit_adding_an_uncovered_domain_is_skipped` (the new domain is not covered by the CA, so it is logged and passed on).
+- The proxy's own tests (proxy/tests, not this suite) wait on these too:
+  - `ai-dlp: CONNECT proxy (test harness) listening at <addr>` and `ai-dlp: transparent proxy listening at <addr>`: a proxy test starts its child proxy on port 0 and takes the address from its own log (tests/never_unscanned.rs `Child::spawn`, tests/transparent.rs `spawn_daemon`), so no other test's proxy can answer in its place (ruling R-3.16). In-process proxy tests bind port 0 themselves and hand the listener over (`proxy::run_bound_blocking`, test harness only).
+  - `ai-dlp: test harness: <host> <path>: hangs on the engine's thread` (a hang fault, as it begins on the engine's thread) and `ai-dlp: test harness: <host> <path>: handed to the engine (first pass)` or `(scan)` (the `report` fault): test harness builds only, and only for a request with an `x-ai-dlp-test-fault` header. tests/never_unscanned.rs `watchdog_exits_when_no_scan_finishes` waits on them instead of sleeping.
+  - The fault header's values (proxy/src/scan.rs `Fault`, test harness builds only): `decline`, `fail`, `panic`, `sleep`, `abort`, `fail-last-resort`, `abort-last-resort`; `hang`, `hang-last-resort` and `hang-abort-last-resort` hang at the scan's engine call, so the scan's deadline path is the one reached (`hang_hits_deadline`, `deadline_while_others_finish_is_busy`, the last-resort tests); `hang-first-pass` hangs at the body's first engine call, the OCR first pass when tesseract is installed (else the scan), and only the watchdog test uses it, so that test also covers the first pass's deadline path; `report` acts nothing out and logs the hand-offs above.
+
+## Listeners and the connection cap
+
+The packaged `ai-dlp proxy` listens where the 0.6.0 service's mitmdump does (linux/ai-dlp-proxy.service): `127.0.0.1:18443` (the host's nftables redirect, linux/ai-dlp.nft) and `0.0.0.0:18444` (container networks). 0.6.0 sets them in the unit's arguments, so the Rust daemon does too: `--listen=HOST:PORT`, repeatable, replaces both defaults. The e2e harness never uses it (it passes only `--connect-listen`, and a test-harness build given only CONNECT listeners keeps only those, so the suite cannot bind the host's own ports); proxy/tests/transparent.rs uses free loopback ports.
+
+- **Original destination.** Read from conntrack: `SO_ORIGINAL_DST` (IPv4), `IP6T_SO_ORIGINAL_DST` (IPv6; an IPv6 socket is asked for both). An IPv4-mapped answer is folded to IPv4 before any address decision.
+- **Loop guard.** A connection whose destination is one of the proxy's own listeners is closed, with `refusing a connection from <peer> to <dest>: it is the proxy's own listener`. "Own": the listener's address and port; any loopback or interface address of the host at a listener's port when the listener is bound to 0.0.0.0 (a connection to the host's LAN IP at 18444 is own); a mapped IPv4 form of these. A connection nothing redirected has no original destination (or, with conntrack loaded, its own destination): the destination is the socket's local address, which is the same case. Passthrough applies the same rule to resolved names (its own check, for the CONNECT front-end).
+- **Cap (R-2.5).** `AI_DLP_MAX_CONNECTIONS` (default 4096, whole number from 1 on, an error otherwise; new, 0.6.0 has no cap) bounds the open client connections over all listeners. At the cap the accept loops stop accepting; clients wait in the kernel's backlog and are taken as connections end. The proxy puts no timeout on that wait: a client waits for as long as its own connect timeout allows (the kernel completes the handshake into the backlog, so a client may see a connected socket that is not read yet, until it is accepted). No accept-and-close churn, no log flood. An `accept` error (EMFILE, ...) backs off 50 ms doubling to 1 s, logged at most once a minute.
+- **Open files (R-2.23, proxy/src/limits.rs).** At start the soft `RLIMIT_NOFILE` is raised to the hard limit, and the cap lowered (one log line) when the limit cannot hold 3 descriptors per connection (the client's socket, the upstream socket its requests use, one more for an upstream connection opened while another is busy), the idle upstream pool's maximum (256 routes, 32 idle connections each: 8192), and 64 for the rest. Not covered: an h2 client connection whose streams go, many at once, to an upstream that speaks only HTTP/1 opens one upstream connection per stream in flight (at most 100). Past the limit a new upstream connection fails with 502 (logged); nothing is forwarded unscanned.
+
+## Non-TLS input
+
+tests/nontls.rs pins what 0.6.0 does with bytes that do not start a TLS handshake, through the world's CONNECT tunnel to a plain TCP upstream. The decision is mitmproxy's, taken from the first bytes before the addon's `tls_clienthello` runs (the same code serves `--mode regular` and `--mode transparent`):
+- Not TLS and not an HTTP request line: raw TCP, passed through whatever the destination (no addon hook sees it). Pinned by `non_tls_bytes_to_unlisted_destination_are_passed_through`.
+- An HTTP request line (a space, then a newline, in the first chunk): mitmproxy's HTTP layer, and the addon inspects it by Host. Pinned by `plain_http_in_the_tunnel_is_inspected_by_host` and `plain_http_to_unlisted_host_arrives`.
+- TLS magic but a ClientHello its parser rejects: closed with "Cannot parse ClientHello" before the addon is asked. Pinned by `malformed_client_hello_never_reaches_the_upstream`.
+
+0.6.0 never passes plain HTTP to a listed Host uninspected, so there is no KNOWN_0_6_0_BUGS entry. The Rust proxy does the same: a stream that looks like HTTP, on any listener, is served as plain HTTP/1.1 by the same HTTP code as intercepted TLS, without TLS. Each request is inspected when the destination's name or any host it names (Host, an absolute-form URI) is listed, under the same strict host grammar and per-request gate as on TLS; an unlisted one is forwarded as plain HTTP to the destination. One deliberate difference remains: a non-TLS stream that is not HTTP and whose CONNECT destination is a listed or relay name is closed, where 0.6.0 passes it raw. Raw non-HTTP bytes to an unlisted destination are passed through, as in 0.6.0.
+
+Learned AI addresses (ruling R-2.5; proxy/src/addresses.rs). 0.6.0 learns the resolved addresses of listed domains (and `api.` and `www.` of each, every 600 s) and the destination of every connection whose ClientHello names a listed domain; the set only grows (cap 20,000). Rust matches that. Plain HTTP to a learned address is inspected whatever its Host (0.6.0's `_inspected`: no SNI and a known address), and raw non-HTTP bytes to one are closed, where 0.6.0 passes them raw (nothing to a learned address may go unscanned). Pinned by proxy/tests/clienthello.rs `nothing_reaches_a_learned_ai_address_unscanned`.
+
+The HTTP-vs-raw rule is mitmproxy's `probably_no_http`. A stream is raw TCP when any of these holds, and HTTP otherwise:
+- it has fewer than 3 bytes;
+- it has no space, or the first space comes after the first newline (a missing newline counts as -1, so a chunk without one is raw);
+- its first 3 bytes are not all alphabetic;
+- it starts with `SSH`.
+
+Differences on the rust side, all in the direction of inspecting:
+- mitmproxy classifies the first chunk that arrives. Rust waits for the first line, 1 KiB or 1 s (whichever comes first) before applying the rule, so a request line cut by TCP is still seen as HTTP and inspected.
+- Under 3 first bytes: mitmproxy calls that non-TLS at once, whereas the TLS check on rust waits for the third byte before deciding.
 
 ## KNOWN_0_6_0_BUGS
 
-Behaviour of 0.6.0 that the suite does not pin because the Rust proxy will fix it. Each has a test that is skipped on the python targets and runs on rust.
+Behaviour of 0.6.0 that is wrong and that this version does not have. Each has a test.
 
 - `unknown_content_encoding_note_has_correct_framing` (tests/bodies.rs): the unknown-content-encoding path replaces the body with a note but keeps the old content-length, so a larger original makes the upstream wait and a smaller one truncates the note.
 - `options_change_applies_to_a_repeated_body` (tests/config.rs): 0.6.0 keeps its earlier result for a text it already scanned, so after `pii-email = off` the same body is still redacted (only a new text sees the change). An options change must apply to every body.
@@ -542,27 +335,13 @@ What `ai-dlp` prints, its exit codes and the files it writes are 0.6.0's, except
 - **check-config on a path it cannot look at.** A harvest line whose folder cannot be checked for a reason other than its absence (a name part over 255 bytes, `[Errno 36] File name too long`; a parent folder that cannot be searched, EACCES) is reported as `... is not a folder (skipped when harvesting)`, and a settings file in such a place counts as missing. That is what 0.6.0 does on Python 3.13 and later, where `Path.is_dir()` and `exists()` answer False for any OS error. On Python 3.12 they raise for every errno but ENOENT, ENOTDIR, EBADF and ELOOP, so 0.6.0 stopped with a traceback there and printed nothing (exit 1 in both).
 - **`check-config`: `not valid TOML`.** It has the Rust parser's message. Rust refuses some files tomllib reads: an integer beyond 64 bits; a float that overflows (`1e999`, infinity to Python); values nested deeper than 100 levels in all, or than the parser's own limits (79 parts in a key or table header, 79 arrays and inline tables inside each other); and a table with the key `$__toml_private_datetime`, which the parser uses for itself. Pinned by ai-dlp/tests/toml.rs and ai-dlp/tests/config.rs.
 
-## Tests that can check nothing
-
-The OCR tests (`image_with_secret_is_removed_when_tesseract_present` and its twin) pass without checking anything when ImageMagick (`magick` or `convert`) or `tesseract` is missing. They print a `skipped: checks nothing: ...` line, and fail under `AIDLP_E2E_STRICT=1`. CI's `e2e` job installs both tools, so the test runs there.
-
 ## Saved engine results
 
-`tests/engine_cases.rs` replays `fixtures/engine-cases.bin` (1,008 scan cases with 0.6.0's answers; format in `src/fixtures.rs`) through one world in file order. It takes 3 to 9 minutes, depending on how fast gitleaks starts.
+`tests/engine_cases.rs` replays `fixtures/engine-cases.bin` through one world in file order: 1,008 scan cases with 0.6.0's answers, recorded on 2026-12-18 with Python 3.14.10, mitmproxy 12.3.1 and gitleaks 8.30.1. The format is in `src/fixtures.rs`; the fake keys in it are XORed with a keystream so that secret scanners do not match them. `fixtures/rust-own-cases.txt` lists the cases answered otherwise on purpose, each with the sha256 of its answer. To compare two builds byte by byte, run each with its own `AIDLP_E2E_ANSWERS_DIR`.
 
-Recording environment (src/fixtures.rs, `RECORDED_ON` and `REPLAYED_ON_REFERENCE_STACK`):
-- The answers were recorded on Python 3.14.10, mitmproxy 12.3.1 and gitleaks 8.30.1 (Arch Linux packages).
-- On 2026-12-18 they were replayed with `container/run-unprivileged.sh` on the reference stack: Python 3.12.3, mitmproxy 12.2.3 and gitleaks 8.30.1 (the release binary) on ubuntu:24.04. All 1,008 cases gave the recorded answers, so the fixture was not recorded again. On 2026-12-19 the reference stack moved to the Python the packages ship (uv 0.13.0's CPython 3.12.15, mitmproxy 12.2.3 in a venv made with it), and the replay passed again on it.
+`fixtures/unreadable-certs/` holds CA certificates that OpenSSL cannot read (public parts only; the keys were never kept), for tests/installer.rs.
 
-The answers depend on the Python the addon runs on (`unicodedata` through `str.isalnum`, `re`, `email`, `binascii`), on mitmproxy and on gitleaks. Record again on the reference stack, and update both constants. The fixture's fake keys are XORed with a keystream so that secret scanners do not match them. To repeat the checks on the committed file (from tests/e2e):
+## Not covered
 
-- Obfuscation: `gitleaks stdin --no-banner < fixtures/engine-cases.bin` must report no leaks. (`gitleaks dir fixtures` skips the binary file and scans nothing; a plain `grep -c '[REDACTED:'` is an invalid pattern.)
-- Inputs: `/usr/bin/python3 -I tools/export_cases.py /tmp/export.bin` (any Python with `cryptography`), then `cargo run --locked --bin record_engine_cases -- --check fixtures/engine-cases.bin --against /tmp/export.bin`. It prints counts and case ids only. The `[REDACTED:` count in the inputs is not 0: the fuzzer's fake markers and the suite's marker tests hold marker-shaped text on purpose. What must hold is the last line, "ok: every input is exactly what the generators make": then no marker in them came from output this machine's ai-dlp redacted. Without `--against` (once the exporter is gone, phase 9) it only counts.
-  - The "suite" cases (the `redact()` calls of tests/test_ai_dlp.py) do not come out the same from one recording of that suite to the next: its tests make some values at random. The exporter records them once and keeps them in `scan/target/suite_cases.pickle`. So `--against` holds only with an export that reuses the cache the fixture was exported with, the one on the machine that recorded it.
-  - On 2026-12-18, two fresh recordings on the reference stack differed from each other in 220 suite cases, and from the fixture in 224. Each gave 379 suite cases, against the fixture's 383. The corpus, fuzz, multipart and media cases were identical on Python 3.12 and 3.14.
-
-To record again, on the reference stack, run these from the checkout with `AIDLP_E2E_BLESS=1`, which makes fixtures/ writable. The suite cases are then recorded afresh, into the container's own cache, target/reference/scan-target:
-1. `tests/e2e/container/run-unprivileged.sh --exec /opt/mitmproxy/bin/python -I tools/export_cases.py fixtures/engine-cases.bin`
-2. `tests/e2e/container/run-unprivileged.sh run --locked --bin record_engine_cases -- fixtures/engine-cases.bin`
-
-Then run the `--check ... --against` step above.
+- ECH. Forced inspection is tested with a no-SNI ClientHello to a known AI address; no ClientHello with an encrypted-client-hello extension is sent.
+- The contents of QUIC/HTTP3: it is refused, not inspected. The firewall rules are tested by tests/installer.rs `mod routes`; Docker's and Podman's own networks are not: tun devices with their names stand in for the bridges.

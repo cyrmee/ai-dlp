@@ -61,7 +61,7 @@ for t in system installer; do
   test -n "$exe" || { echo "no $t test binary in the cargo output" >&2; exit 1; }
   put "$exe" $t
 done
-# 0.6.0 never changes, so its module is built once per image.
+# 0.6.0 (the tag, not this checkout) never changes, so its module is built once per image.
 if [[ $(cat /out/scan060-for 2>/dev/null) != "$IMG" ]]; then
   cp -r /out/src060/scan /out/src060/core /tmp/   # build.py writes into scan/src
   CARGO_TARGET_DIR=/out/target060 python3 -I /tmp/scan/build.py --out /tmp/so

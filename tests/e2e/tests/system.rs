@@ -1,7 +1,7 @@
 //! The full tier: the installed package in a systemd container, with the real nftables
 //! redirect, and requests sent as the ordinary accounts alice (who installed it) and bob.
 //!
-//! Run with tests/e2e/container/run.sh IMAGE PACKAGE (it builds the programs, sets up the
+//! Run with tests/e2e/container/run-arch.sh system-rust (it builds the programs, sets up the
 //! container and runs these with `--ignored --test-threads=1`). Elsewhere they are ignored,
 //! and skip when run with `--ignored` outside the container. See `aidlp_e2e::system`.
 //!
@@ -18,7 +18,6 @@ use aidlp_e2e::system::{
     REQUESTS_DIR, UNLISTED, UPSTREAM, UPSTREAM_CA_CN,
 };
 use aidlp_e2e::system_or_skip;
-use aidlp_e2e::target::TargetKind;
 use aidlp_e2e::upstream::{FakeUpstream, Recorded, Reply};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -81,7 +80,7 @@ fn wait_events(sw: &SystemWorld, n: usize) -> Vec<serde_json::Value> {
 /// name passes through untouched (its own certificate, the body as sent). Root is exempt
 /// (system updates keep working when the proxy is down), so root's request is not inspected.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn system_redirect_redacts_listed_and_passes_unlisted() {
     let sw = system_or_skip!();
     let up = sw.upstream(ok_json());
@@ -164,7 +163,7 @@ fn system_redirect_redacts_listed_and_passes_unlisted() {
 /// appears, by learning; in bob's requests it is not (learning is per account), until a rule
 /// finds it in a request of bob's own.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn system_learning_is_per_account() {
     let sw = system_or_skip!();
     let up = sw.upstream(ok_json());
@@ -288,17 +287,14 @@ fn ai_dlp(
 }
 
 /// Runs a scan setting command (`command`, which sets `key` to `value`) and checks it took:
-/// options.conf holds the value and the next request is redacted; on python, the proxy
-/// also logged `logged` for that request.
+/// options.conf holds the value and the next request is redacted.
 fn apply_setting(
     sw: &SystemWorld,
     t: &mut Transcript,
     gen: &mut Gen,
     up: &FakeUpstream,
-    python: bool,
-    &(command, key, value, logged): &(&str, &str, &str, &str),
+    &(command, key, value): &(&str, &str, &str),
 ) {
-    let cursor = sw.journal_cursor();
     ai_dlp(sw, t, None, command, "");
     assert_eq!(
         option_value(key).as_deref(),
@@ -317,13 +313,6 @@ fn apply_setting(
         !contains(&got.body, secret_key.as_bytes()),
         "{command}: the upstream got the key"
     );
-    if python {
-        let log = sw.journal_since(&cursor);
-        assert!(
-            log.lines().any(|l| l.contains(logged)),
-            "{command}: no {logged:?} in what the proxy logged:\n{log}"
-        );
-    }
 }
 
 /// The last value options.conf gives `key`, if any.
@@ -342,10 +331,9 @@ fn option_value(key: &str) -> Option<String> {
 /// and `reveal` run as root, as `podman exec` is: `ai-dlp` elevates with pkexec (no terminal),
 /// which lets root through without asking. `status`, `pii` and `doctor` run as alice.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn system_commands() {
     let sw = system_or_skip!();
-    let kind = sw.kind();
     let mut t = Transcript::default();
     let mut gen = Gen::new(1201);
     let pid = sw.proxy_pid();
@@ -358,15 +346,6 @@ fn system_commands() {
         "{}",
         status.stdout
     );
-    // The goldens mask the ai-dlp version: the python target must be 0.6.0.
-    if kind == TargetKind::Python {
-        assert!(
-            status.stdout.contains("\nversion:  0.6.0\n"),
-            "{}",
-            status.stdout
-        );
-    }
-
     // off: routing stops; the next request goes out unscanned, with the service's own certificate.
     ai_dlp(&sw, &mut t, None, "off", "");
     assert!(!sw.unit_active(FIREWALL_UNIT));
@@ -418,50 +397,21 @@ fn system_commands() {
     // workers, engine, scan-memory: on every target each command succeeds, options.conf holds
     // the new value and the next request is still redacted. The design keeps all three
     // subcommands (one engine in the Rust version, which `ai-dlp engine` reports; scan-workers
-    // is the most scan threads). What the proxy logs at the next request is 0.6.0's own
-    // wording (its worker processes and its Rust engine), so it is checked on python only.
-    let python = kind == TargetKind::Python;
+    // is the most scan threads).
     let settings = [
         // workers 1 first, so that workers 2 is a change the proxy acts on.
-        (
-            "workers 1",
-            "scan-workers",
-            "1",
-            "ai-dlp: scanning with 1 worker process(es)",
-        ),
-        (
-            "workers 2",
-            "scan-workers",
-            "2",
-            "ai-dlp: scanning with 2 worker process(es)",
-        ),
-        // 2 threads: workers 2.
-        (
-            "engine rust",
-            "scan-engine",
-            "rust",
-            "ai-dlp: scanning with the Rust engine (up to 2 threads, ",
-        ),
-        (
-            "scan-memory 512M",
-            "scan-memory",
-            "512M",
-            "ai-dlp: Rust engine limits: up to 2 threads, 512 MB for scans in progress",
-        ),
-        // The Python engine again, with its 2 worker processes.
-        (
-            "engine auto",
-            "scan-engine",
-            "auto",
-            "ai-dlp: scanning with 2 worker process(es)",
-        ),
+        ("workers 1", "scan-workers", "1"),
+        ("workers 2", "scan-workers", "2"),
+        ("engine rust", "scan-engine", "rust"),
+        ("scan-memory 512M", "scan-memory", "512M"),
+        ("engine auto", "scan-engine", "auto"),
     ];
     for setting in &settings[..2] {
-        apply_setting(&sw, &mut t, &mut gen, &up, python, setting);
+        apply_setting(&sw, &mut t, &mut gen, &up, setting);
     }
     ai_dlp(&sw, &mut t, Some(INSTALLER), "workers", "");
     for setting in &settings[2..] {
-        apply_setting(&sw, &mut t, &mut gen, &up, python, setting);
+        apply_setting(&sw, &mut t, &mut gen, &up, setting);
     }
 
     // add-secrets from a pipe: a value no rule finds is redacted from the next request on.
@@ -563,18 +513,8 @@ fn system_commands() {
         doctor.stdout
     );
     assert_eq!(doctor.code, 0, "{}", doctor.stdout);
-    if kind == TargetKind::Python {
-        assert!(
-            doctor
-                .stdout
-                .starts_with("  PASS  ai-dlp 0.6.0 on linux, Python "),
-            "{}",
-            doctor.stdout
-        );
-    }
     let no_world = Path::new("/nonexistent-world");
     compare_golden(
-        kind,
         "system-doctor",
         &normalize(&doctor.stdout, no_world),
         &[ENGINE_LINES, PLATFORM_LINES, TEAM_LINES].concat(),
@@ -597,12 +537,7 @@ fn system_commands() {
         "scan-memory = ",
         "Routing is off: ",
     ];
-    compare_golden(
-        kind,
-        "system-commands",
-        &normalize(&t.0, no_world),
-        ALLOWED_DIFFS,
-    );
+    compare_golden("system-commands", &normalize(&t.0, no_world), ALLOWED_DIFFS);
 }
 
 // ---- a proxy that dies ----
@@ -611,7 +546,7 @@ fn system_commands() {
 /// upstream unredacted, systemd starts the proxy again within 5 s, and the next request is
 /// redacted. While it is down, connections are refused (the redirect has nowhere to go).
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn system_proxy_restart_keeps_traffic_safe() {
     let sw = system_or_skip!();
     let up = sw.upstream(ok_json());
@@ -735,7 +670,7 @@ fn streamed(sw: &SystemWorld, user: &str, marker: &str) -> (String, String) {
 /// with alice's value, and an event records it. Bob's markers are never filled: reveal works
 /// for the installer's account only.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn reveal_fills_marker_in_streamed_tool_call() {
     let sw = system_or_skip!();
     let set = sw.ai_dlp(None, &["reveal", "on"], "");
@@ -784,7 +719,7 @@ fn reveal_fills_marker_in_streamed_tool_call() {
 /// Reveal on: the same marker in a text block of the stream stays a marker, byte for byte,
 /// while the tool call in the same stream is filled.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn reveal_never_fills_text_blocks() {
     let sw = system_or_skip!();
     let set = sw.ai_dlp(None, &["reveal", "on"], "");
@@ -812,7 +747,7 @@ fn reveal_never_fills_text_blocks() {
 /// redacted), every other header `[hidden]`. Only alice's requests are stored, readable by her
 /// and not by bob.
 #[test]
-#[ignore = "full tier: tests/e2e/container/run.sh"]
+#[ignore = "full tier: tests/e2e/container/run-arch.sh"]
 fn request_store_keeps_redacted_body() {
     let sw = system_or_skip!();
     let up = sw.upstream(ok_json());

@@ -1,6 +1,6 @@
 //! The saved engine results: `fixtures/engine-cases.bin`.
 //!
-//! More than 1,000 scan cases (tests/scan_cases.py: the detection corpus, the seeded
+//! More than 1,000 scan cases (0.6.0's: the detection corpus, the seeded
 //! fuzzer, multipart and media bodies, every redact() call of the unit-test suite), each
 //! with what ai-dlp 0.6.0 answered when they were sent through it in file order, in one
 //! world: the sha256 of the echoed (redacted) body and the action of its event. The Rust
@@ -11,13 +11,10 @@
 //! events_action}}`. The whole file is XORed with a keystream: block `n` (32 bytes) is
 //! SHA-256 of `"ai-dlp e2e fixture"` followed by `n` as a `u64` little-endian. That
 //! keeps secret scanners from matching the fake keys inside; it is not secrecy.
-//! tests/e2e/tools/export_cases.py writes the same format (with `expect` empty).
 //!
 //! [`Replay`] sends cases through a world the way the recorder and the test both do.
 //!
-//! Recording environment: see [`RECORDED_ON`] and [`REPLAYED_ON_REFERENCE_STACK`]. The
-//! answers depend on the Python the addon runs on (`unicodedata` through `str.isalnum`, `re`,
-//! `email`, `binascii`), on mitmproxy and on gitleaks, so a re-recording names its stack there.
+//! Recorded on 2026-12-18 with Python 3.14.10, mitmproxy 12.3.1 and gitleaks 8.30.1.
 
 use crate::client::{Req, Version};
 use crate::upstream::{FakeUpstream, Reply};
@@ -29,23 +26,10 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The stack the expected answers were recorded on (2026-12-18, `record_engine_cases`, the
-/// inputs exported by Python 3.14.10): this development machine's Arch Linux packages.
-pub const RECORDED_ON: &str = "Python 3.14.10, mitmproxy 12.3.1, gitleaks 8.30.1 (Arch Linux)";
-
-/// The reference stack (CI's `e2e` job; packaging/runtime.env's PYTHON_VERSION,
-/// MITMPROXY_VERSION and GITLEAKS_VERSION), where the fixture was replayed unchanged
-/// (container/run-unprivileged.sh, 2026-12-18 with Ubuntu's Python 3.12.3, 2026-12-19 with the
-/// packaged Python, uv's 3.12.15): every one of the 1,008 cases gave the recorded answer, so
-/// it was not recorded again.
-pub const REPLAYED_ON_REFERENCE_STACK: &str =
-    "Python 3.12.15 (uv 0.13.0), mitmproxy 12.2.3, gitleaks 8.30.1 (release binary), ubuntu:24.04";
-
 /// What a case's keystream blocks are made from (followed by the block number).
 pub const KEYSTREAM_LABEL: &[u8] = b"ai-dlp e2e fixture";
 
-/// Cases of tests/scan_cases.py that are not in the fixture, and why (the exporter's
-/// NEEDS_OCR). Every other case answered the same in every replay, with and without the
+/// Cases of 0.6.0's that are not in the fixture, and why. Every other case answered the same in every replay, with and without the
 /// OCR tools on PATH; none was left out for answering differently from run to run.
 pub const LEFT_OUT: &[(&str, &str)] = &[
     (

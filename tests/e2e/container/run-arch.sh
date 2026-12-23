@@ -2,7 +2,6 @@
 # The installer's tests, and the full tier, on Arch: a systemd container with no network
 # and a real ai-dlp 0.6.0 (the v0.6.0 tag, installed by its own linux/install.sh as alice):
 #   tests/e2e/container/run-arch.sh installer [FILTER...]      tests/installer.rs
-#   tests/e2e/container/run-arch.sh system-python [FILTER...]  tests/system.rs on 0.6.0
 #   tests/e2e/container/run-arch.sh system-rust [FILTER...]    tests/system.rs on the Rust version
 #   tests/e2e/container/run-arch.sh soak [SECONDS]            mixed traffic, by hand (README)
 # AIDLP_E2E_NO_SCAN=1 (system-rust, and installer routes::) takes the routing away after the
@@ -24,11 +23,11 @@
 # whatever happens.
 set -euo pipefail
 
-usage() { echo "usage: run-arch.sh installer|system-python|system-rust [TEST-FILTER...] | soak [SECONDS]" >&2; exit 2; }
+usage() { echo "usage: run-arch.sh installer|system-rust [TEST-FILTER...] | soak [SECONDS]" >&2; exit 2; }
 suite=${1:-}; [[ -n $suite ]] || usage
 shift
 case $suite in
-  installer|system-python|system-rust|soak) ;;
+  installer|system-rust|soak) ;;
   *) usage ;;
 esac
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -127,7 +126,7 @@ journalctl -u e2e-upstream --no-pager; exit 1'
 }
 # run_tests PROGRAM ARGS...: as root in the container.
 run_tests() {
-  podman exec -e AIDLP_E2E_SYSTEM=1 -e AIDLP_E2E_TARGET="${target:-}" -e AIDLP_E2E_PHASE="${phase:-}" \
+  podman exec -e AIDLP_E2E_SYSTEM=1 -e AIDLP_E2E_PHASE="${phase:-}" \
     -e AIDLP_E2E_NO_SCAN="${AIDLP_E2E_NO_SCAN:-0}" \
     -e RUST_BACKTRACE=1 -w /src/tests/e2e "$name" "/e2e/$1" --ignored --test-threads=1 "${@:2}"
 }
@@ -135,20 +134,6 @@ proxy_log() {
   step "the proxy's log (last 80 lines)"
   run_in 'journalctl -u ai-dlp-proxy -o short-iso --no-pager -n 80' || true
 }
-
-if [[ $suite == system-python ]]; then
-  step "0.6.0 installed by alice; routing on; the fake service's CA trusted by mitmproxy"
-  machine
-  run_in 'set -e
-/e2e/e2e-helper install-060 > /tmp/install.log
-printf "ssl_verify_upstream_trusted_ca: /etc/aidlp-e2e/upstream-ca.pem\n" \
-  | install -m 644 -o ai-dlp -g ai-dlp /dev/stdin /var/lib/ai-dlp/config.yaml
-systemctl enable -q --now ai-dlp-firewall'
-  step "tests/system.rs on 0.6.0"
-  target=python
-  run_tests system "$@" || { proxy_log; exit 1; }
-  exit 0
-fi
 
 if [[ $suite == system-rust || $suite == soak ]]; then
   step "the Rust version installed by alice; its proxy is the test-harness build, which trusts the fake service's CA"
@@ -179,7 +164,6 @@ systemctl daemon-reload; systemctl restart ai-dlp-proxy'
     exit 0
   fi
   step "tests/system.rs on the Rust version"
-  target=rust
   run_tests system "$@" || { proxy_log; exit 1; }
   exit 0
 fi

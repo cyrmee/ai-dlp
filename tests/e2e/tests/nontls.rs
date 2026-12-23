@@ -9,8 +9,6 @@
 //! regular-mode world here pins them both.
 
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{World, WorldConfig};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -99,8 +97,8 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn non_tls_bytes_to_unlisted_destination_are_passed_through_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn non_tls_bytes_to_unlisted_destination_are_passed_through_run() {
+    let world = World::start(WorldConfig::default());
     let up = PlainUpstream::start(5, b"\x00\x01pong\r\n");
     // Not TLS, and not an HTTP request line (no space in the first line): raw TCP.
     let bytes = b"\x00\x01binary-greeting\xff\xfe\r\nmore".to_vec();
@@ -114,14 +112,14 @@ fn non_tls_bytes_to_unlisted_destination_are_passed_through_run(kind: TargetKind
 
 #[test]
 fn non_tls_bytes_to_unlisted_destination_are_passed_through() {
-    non_tls_bytes_to_unlisted_destination_are_passed_through_run(target_or_skip!());
+    non_tls_bytes_to_unlisted_destination_are_passed_through_run();
 }
 
 /// What 0.6.0 does with plain HTTP in the tunnel: its HTTP layer parses the request, and
 /// the addon inspects it by Host. A listed Host gets its secret redacted before the
 /// upstream sees it; an unlisted one is forwarded as it is. (Not raw bytes either way.)
-fn plain_http_in_the_tunnel_is_inspected_by_host_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn plain_http_in_the_tunnel_is_inspected_by_host_run() {
+    let world = World::start(WorldConfig::default());
     let up = PlainUpstream::start(6, b"");
     let key = Gen::new(11).aws_key();
     let body =
@@ -148,11 +146,11 @@ fn plain_http_in_the_tunnel_is_inspected_by_host_run(kind: TargetKind) {
 
 #[test]
 fn plain_http_in_the_tunnel_is_inspected_by_host() {
-    plain_http_in_the_tunnel_is_inspected_by_host_run(target_or_skip!());
+    plain_http_in_the_tunnel_is_inspected_by_host_run();
 }
 
-fn plain_http_to_unlisted_host_arrives_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn plain_http_to_unlisted_host_arrives_run() {
+    let world = World::start(WorldConfig::default());
     let up = PlainUpstream::start(7, b"");
     let key = Gen::new(12).aws_key();
     let body = format!("key {key}");
@@ -172,14 +170,14 @@ fn plain_http_to_unlisted_host_arrives_run(kind: TargetKind) {
 
 #[test]
 fn plain_http_to_unlisted_host_arrives() {
-    plain_http_to_unlisted_host_arrives_run(target_or_skip!());
+    plain_http_to_unlisted_host_arrives_run();
 }
 
 /// A TLS handshake record whose ClientHello mitmproxy's parser rejects (it ends inside the
 /// random). mitmproxy's TLS layer closes the connection with "Cannot parse ClientHello"
 /// before `tls_clienthello` runs, so the upstream gets nothing, whatever the destination.
-fn malformed_client_hello_never_reaches_the_upstream_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn malformed_client_hello_never_reaches_the_upstream_run() {
+    let world = World::start(WorldConfig::default());
     let up = PlainUpstream::start(8, b"must-not-be-sent");
     let mut record = vec![0x16, 0x03, 0x01, 0x00, 0x0e, 0x01, 0x00, 0x00, 0x0a];
     record.extend_from_slice(&[0x03, 0x03, 1, 2, 3, 4, 5, 6, 7, 8]);
@@ -196,5 +194,5 @@ fn malformed_client_hello_never_reaches_the_upstream_run(kind: TargetKind) {
 
 #[test]
 fn malformed_client_hello_never_reaches_the_upstream() {
-    malformed_client_hello_never_reaches_the_upstream_run(target_or_skip!());
+    malformed_client_hello_never_reaches_the_upstream_run();
 }

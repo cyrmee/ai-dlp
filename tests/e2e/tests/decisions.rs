@@ -3,8 +3,6 @@
 
 use aidlp_e2e::client::Req;
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::net::Ipv4Addr;
@@ -44,8 +42,8 @@ fn assert_redacted(got: &[u8], key: &str) {
     );
 }
 
-fn unlisted_sni_is_passed_through_untouched_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn unlisted_sni_is_passed_through_untouched_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, 3, "example.org");
     let (body, _key) = body_with_key(2);
     let req = Req::post_json("example.org", "/v1/messages", body.clone());
@@ -71,11 +69,11 @@ fn unlisted_sni_is_passed_through_untouched_run(kind: TargetKind) {
 
 #[test]
 fn unlisted_sni_is_passed_through_untouched() {
-    unlisted_sni_is_passed_through_untouched_run(target_or_skip!());
+    unlisted_sni_is_passed_through_untouched_run();
 }
 
-fn subdomain_of_listed_domain_is_inspected_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn subdomain_of_listed_domain_is_inspected_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, 2, "foo.api.anthropic.com");
     let (body, key) = body_with_key(3);
     let req = Req::post_json("foo.api.anthropic.com", "/v1/messages", body);
@@ -93,20 +91,11 @@ fn subdomain_of_listed_domain_is_inspected_run(kind: TargetKind) {
 
 #[test]
 fn subdomain_of_listed_domain_is_inspected() {
-    subdomain_of_listed_domain_is_inspected_run(target_or_skip!());
+    subdomain_of_listed_domain_is_inspected_run();
 }
 
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn subdomain_of_listed_domain_is_inspected_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        subdomain_of_listed_domain_is_inspected_run,
-    );
-}
-
-fn lookalike_domain_is_not_inspected_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn lookalike_domain_is_not_inspected_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, 3, "evilanthropic.com");
     let (body, _key) = body_with_key(4);
     let req = Req::post_json("evilanthropic.com", "/v1/messages", body.clone());
@@ -128,15 +117,15 @@ fn lookalike_domain_is_not_inspected_run(kind: TargetKind) {
 
 #[test]
 fn lookalike_domain_is_not_inspected() {
-    lookalike_domain_is_not_inspected_run(target_or_skip!());
+    lookalike_domain_is_not_inspected_run();
 }
 
-fn relay_domain_is_intercepted_but_not_scanned_run(kind: TargetKind) {
+fn relay_domain_is_intercepted_but_not_scanned_run() {
     let cfg = WorldConfig {
         relay: vec!["relay.test".to_string()],
         ..WorldConfig::default()
     };
-    let world = World::start(kind, cfg);
+    let world = World::start(cfg);
     let up = upstream(&world, 3, "relay.test");
     let (body, _key) = body_with_key(5);
     let req = Req::post_json("relay.test", "/v1/messages", body.clone());
@@ -157,11 +146,11 @@ fn relay_domain_is_intercepted_but_not_scanned_run(kind: TargetKind) {
 
 #[test]
 fn relay_domain_is_intercepted_but_not_scanned() {
-    relay_domain_is_intercepted_but_not_scanned_run(target_or_skip!());
+    relay_domain_is_intercepted_but_not_scanned_run();
 }
 
-fn no_sni_to_known_ai_address_is_inspected_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn no_sni_to_known_ai_address_is_inspected_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, 4, "api.anthropic.com");
     let client = world.client();
 
@@ -190,20 +179,11 @@ fn no_sni_to_known_ai_address_is_inspected_run(kind: TargetKind) {
 
 #[test]
 fn no_sni_to_known_ai_address_is_inspected() {
-    no_sni_to_known_ai_address_is_inspected_run(target_or_skip!());
+    no_sni_to_known_ai_address_is_inspected_run();
 }
 
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn no_sni_to_known_ai_address_is_inspected_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        no_sni_to_known_ai_address_is_inspected_run,
-    );
-}
-
-fn no_sni_to_unknown_address_is_passed_through_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn no_sni_to_unknown_address_is_passed_through_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world, 5, "api.anthropic.com");
     let (body, _key) = body_with_key(8);
     let req = Req::post_json("api.anthropic.com", "/v1/messages", body.clone());
@@ -225,5 +205,5 @@ fn no_sni_to_unknown_address_is_passed_through_run(kind: TargetKind) {
 
 #[test]
 fn no_sni_to_unknown_address_is_passed_through() {
-    no_sni_to_unknown_address_is_passed_through_run(target_or_skip!());
+    no_sni_to_unknown_address_is_passed_through_run();
 }

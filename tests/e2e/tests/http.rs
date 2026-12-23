@@ -7,8 +7,6 @@
 
 use aidlp_e2e::client::{Req, Resp, Version};
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Recorded, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -17,8 +15,8 @@ use std::time::{Duration, Instant};
 const HOST: &str = "api.anthropic.com";
 
 /// A world, and an upstream for the listed host with this reply.
-fn setup(kind: TargetKind, reply: Reply) -> (World, FakeUpstream) {
-    let world = World::start(kind, WorldConfig::default());
+fn setup(reply: Reply) -> (World, FakeUpstream) {
+    let world = World::start(WorldConfig::default());
     let up = FakeUpstream::start(
         Ipv4Addr::new(127, 0, 0, 2),
         &[HOST],
@@ -66,8 +64,8 @@ fn header<'a>(r: &'a Recorded, name: &str) -> Option<&'a str> {
 
 /// One request over HTTP/1.1 and one over h2. Both are redacted; the client gets the
 /// version it asked for, and the upstream gets the version mitmproxy picks for it.
-fn h1_and_h2_both_redact_run(kind: TargetKind) {
-    let (world, up) = setup(kind, ok_reply());
+fn h1_and_h2_both_redact_run() {
+    let (world, up) = setup(ok_reply());
     let mut g = Gen::new(40);
     let cases = [
         (Version::HTTP_11, g.aws_key()),
@@ -106,18 +104,12 @@ fn h1_and_h2_both_redact_run(kind: TargetKind) {
 
 #[test]
 fn h1_and_h2_both_redact() {
-    h1_and_h2_both_redact_run(target_or_skip!());
+    h1_and_h2_both_redact_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn h1_and_h2_both_redact_fails_without_addon() {
-    World::expect_fails_without_addon("the upstream got the key", h1_and_h2_both_redact_run);
-}
-
 /// The body goes in 3 pieces (h2: 3 DATA frames; HTTP/1.1: 3 chunks), the key cut
 /// between the second and the third. The proxy must scan the whole body, not the pieces.
-fn split_body_is_redacted(kind: TargetKind, version: Version, seed: u64) {
-    let (world, up) = setup(kind, ok_reply());
+fn split_body_is_redacted(version: Version, seed: u64) {
+    let (world, up) = setup(ok_reply());
     let key = Gen::new(seed).aws_key();
     let body = json_with(&format!("key {key} here"));
     let at = find(&body, key.as_bytes()).expect("the key is in the body");
@@ -144,52 +136,31 @@ fn split_body_is_redacted(kind: TargetKind, version: Version, seed: u64) {
     serde_json::from_slice::<serde_json::Value>(&got[0].body).expect("the body is still JSON");
 }
 
-fn h2_body_split_across_frames_is_redacted_run(kind: TargetKind) {
-    split_body_is_redacted(kind, Version::HTTP_2, 41);
+fn h2_body_split_across_frames_is_redacted_run() {
+    split_body_is_redacted(Version::HTTP_2, 41);
 }
 #[test]
 fn h2_body_split_across_frames_is_redacted() {
-    h2_body_split_across_frames_is_redacted_run(target_or_skip!());
+    h2_body_split_across_frames_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn h2_body_split_across_frames_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        h2_body_split_across_frames_is_redacted_run,
-    );
-}
-
-fn chunked_h1_body_split_is_redacted_run(kind: TargetKind) {
-    split_body_is_redacted(kind, Version::HTTP_11, 42);
+fn chunked_h1_body_split_is_redacted_run() {
+    split_body_is_redacted(Version::HTTP_11, 42);
 }
 #[test]
 fn chunked_h1_body_split_is_redacted() {
-    chunked_h1_body_split_is_redacted_run(target_or_skip!());
+    chunked_h1_body_split_is_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn chunked_h1_body_split_is_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        chunked_h1_body_split_is_redacted_run,
-    );
-}
-
 /// 5 server-sent events, 400 ms apart (1.6 s from first to last): the client must get the
 /// first at least 1 s before the last, so the proxy passed them on as they came instead of buffering the response.
 /// (mitmdump buffers responses by default: 0.6.0 streams them from its responseheaders hook.)
-fn sse_response_is_streamed_run(kind: TargetKind) {
+fn sse_response_is_streamed_run() {
     let chunks: Vec<Vec<u8>> = (0..5)
         .map(|i| format!("event: tick\ndata: {{\"n\":{i}}}\n\n").into_bytes())
         .collect();
-    let (world, up) = setup(
-        kind,
-        Reply::Sse {
-            chunks: chunks.clone(),
-            gap: Duration::from_millis(400),
-        },
-    );
+    let (world, up) = setup(Reply::Sse {
+        chunks: chunks.clone(),
+        gap: Duration::from_millis(400),
+    });
 
     let resp = send(
         &world,
@@ -222,24 +193,17 @@ fn sse_response_is_streamed_run(kind: TargetKind) {
 
 #[test]
 fn sse_response_is_streamed() {
-    sse_response_is_streamed_run(target_or_skip!());
+    sse_response_is_streamed_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn sse_response_is_streamed_fails_without_addon() {
-    World::expect_fails_without_addon("the response was buffered", sse_response_is_streamed_run);
-}
-
 /// Responses are never scanned: a key in the answer reaches the client as sent.
 #[test]
 fn response_body_is_not_modified() {
-    let kind = target_or_skip!();
     let key = Gen::new(43).aws_key();
     let answer = serde_json::to_vec(&serde_json::json!({
         "content": [{"type": "text", "text": format!("your key is {key}")}]
     }))
     .unwrap();
-    let (world, up) = setup(kind, Reply::Json(answer.clone()));
+    let (world, up) = setup(Reply::Json(answer.clone()));
 
     let resp = send(
         &world,
@@ -267,8 +231,7 @@ fn closed_port(ip: Ipv4Addr) -> SocketAddr {
 /// 502, not a hang), and the proxy still serves the next request.
 #[test]
 fn upstream_down_fails_fast_and_proxy_survives() {
-    let kind = target_or_skip!();
-    let (world, up) = setup(kind, ok_reply());
+    let (world, up) = setup(ok_reply());
     let dead = closed_port(Ipv4Addr::new(127, 0, 0, 3));
     let limit = Duration::from_secs(10);
 
@@ -303,9 +266,9 @@ fn upstream_down_fails_fast_and_proxy_survives() {
 
 /// 32 requests at once, each with its own key and `x-id`, half over HTTP/1.1, half over
 /// h2: each reaches the upstream with its own body and no key.
-fn concurrent_requests_each_get_their_own_redacted_body_run(kind: TargetKind) {
+fn concurrent_requests_each_get_their_own_redacted_body_run() {
     const N: usize = 32;
-    let (world, up) = setup(kind, ok_reply());
+    let (world, up) = setup(ok_reply());
     let keys = (0..N)
         .map(|i| Gen::new(200 + i as u64).aws_key())
         .collect::<Vec<_>>();
@@ -372,22 +335,13 @@ fn concurrent_requests_each_get_their_own_redacted_body_run(kind: TargetKind) {
 
 #[test]
 fn concurrent_requests_each_get_their_own_redacted_body() {
-    concurrent_requests_each_get_their_own_redacted_body_run(target_or_skip!());
+    concurrent_requests_each_get_their_own_redacted_body_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn concurrent_requests_each_get_their_own_redacted_body_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        concurrent_requests_each_get_their_own_redacted_body_run,
-    );
-}
-
 /// About 20 MB of JSON with keys at the start, the middle and the end: all three are
 /// replaced by markers, and every other byte arrives as sent.
-fn large_body_is_forwarded_redacted_run(kind: TargetKind) {
+fn large_body_is_forwarded_redacted_run() {
     const SIZE: usize = 20_000_000;
-    let (world, up) = setup(kind, ok_reply());
+    let (world, up) = setup(ok_reply());
     let mut g = Gen::new(44);
     let keys = [g.aws_key(), g.aws_key(), g.aws_key()];
     let sentence = "the quick brown fox jumps over the lazy dog. ";
@@ -460,23 +414,14 @@ fn large_body_is_forwarded_redacted_run(kind: TargetKind) {
 
 #[test]
 fn large_body_is_forwarded_redacted() {
-    large_body_is_forwarded_redacted_run(target_or_skip!());
+    large_body_is_forwarded_redacted_run();
 }
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn large_body_is_forwarded_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        large_body_is_forwarded_redacted_run,
-    );
-}
-
 /// The entry gate for h2 (README, "Not covered"): 16 requests as concurrent streams of ONE
 /// h2 connection, each with its own key and `x-id`. Each reaches the upstream once, with
 /// its own body and no key: no stream's body is mixed up with another's.
-fn h2_streams_on_one_connection_each_get_their_own_redacted_body_run(kind: TargetKind) {
+fn h2_streams_on_one_connection_each_get_their_own_redacted_body_run() {
     const N: usize = 16;
-    let (world, up) = setup(kind, ok_reply());
+    let (world, up) = setup(ok_reply());
     let keys = (0..N)
         .map(|i| Gen::new(500 + i as u64).aws_key())
         .collect::<Vec<_>>();
@@ -528,13 +473,5 @@ fn h2_streams_on_one_connection_each_get_their_own_redacted_body_run(kind: Targe
 
 #[test]
 fn h2_streams_on_one_connection_each_get_their_own_redacted_body() {
-    h2_streams_on_one_connection_each_get_their_own_redacted_body_run(target_or_skip!());
-}
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn h2_streams_on_one_connection_each_get_their_own_redacted_body_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        h2_streams_on_one_connection_each_get_their_own_redacted_body_run,
-    );
+    h2_streams_on_one_connection_each_get_their_own_redacted_body_run();
 }

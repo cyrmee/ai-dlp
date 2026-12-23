@@ -11,7 +11,7 @@
 //! runtime inside the crate.
 //!
 //! The full tier ([`system`], tests/system.rs) instead drives the installed package in a
-//! systemd container with the real redirect: see tests/e2e/container/run.sh.
+//! systemd container with the real redirect: see tests/e2e/container/run-arch.sh.
 
 pub mod ca;
 pub mod client;

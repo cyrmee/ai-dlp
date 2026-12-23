@@ -1,7 +1,6 @@
 //! A run killed mid-test (Ctrl-C, a CI or tool timeout) leaves no proxy running, and the
 //! next run removes the folder it left (it holds the CA key and the marker key).
 
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{cmdline_names_confdir, World, WorldConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +11,6 @@ const HELPER_ENV: &str = "AIDLP_E2E_INTERRUPT_HELPER";
 
 #[test]
 fn interrupted_run_leaves_no_proxy_and_no_keys() {
-    let kind = target_or_skip!();
     // This same test binary, running only the helper below: it starts a world and waits.
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([
@@ -69,7 +67,7 @@ fn interrupted_run_leaves_no_proxy_and_no_keys() {
         root.exists(),
         "expected the interrupted world's folder to be left behind"
     );
-    drop(World::start(kind, WorldConfig::default()));
+    drop(World::start(WorldConfig::default()));
     assert!(
         !root.exists(),
         "the next world did not remove the stale folder {}",
@@ -83,8 +81,7 @@ fn helper_world_then_wait() {
     if std::env::var_os(HELPER_ENV).is_none() {
         return;
     }
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let root = world
         .paths()
         .state

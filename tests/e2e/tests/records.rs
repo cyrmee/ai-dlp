@@ -4,8 +4,6 @@
 use aidlp_e2e::client::Req;
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
-use aidlp_e2e::target::TargetKind;
-use aidlp_e2e::target_or_skip;
 use aidlp_e2e::upstream::{FakeUpstream, Reply};
 use aidlp_e2e::world::{World, WorldConfig};
 use std::io::{Read, Write};
@@ -45,8 +43,8 @@ fn wait_for<T>(what: &str, within: Duration, mut f: impl FnMut() -> Option<T>) -
 
 // ---- certificate refusals ----
 
-fn refused_certificate_is_recorded_and_nothing_sent_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn refused_certificate_is_recorded_and_nothing_sent_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     let key = Gen::new(1).aws_key();
     let req = Req::post_json(HOST, "/v1/messages", json_body(&format!("key {key}")));
@@ -90,16 +88,7 @@ fn refused_certificate_is_recorded_and_nothing_sent_run(kind: TargetKind) {
 
 #[test]
 fn refused_certificate_is_recorded_and_nothing_sent() {
-    refused_certificate_is_recorded_and_nothing_sent_run(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn refused_certificate_is_recorded_and_nothing_sent_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "timed out waiting for a rejected event",
-        refused_certificate_is_recorded_and_nothing_sent_run,
-    );
+    refused_certificate_is_recorded_and_nothing_sent_run();
 }
 
 /// `CONNECT to`, a TLS ClientHello for `sni`, the wait for the proxy's first flight, then a TCP
@@ -148,8 +137,8 @@ fn hang_up_after_client_hello(proxy: SocketAddr, to: SocketAddr, sni: &str) {
     drop(tcp);
 }
 
-fn three_hangups_in_two_minutes_count_as_refusal_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn three_hangups_in_two_minutes_count_as_refusal_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     let rejected = || {
         world
@@ -198,22 +187,13 @@ fn three_hangups_in_two_minutes_count_as_refusal_run(kind: TargetKind) {
 
 #[test]
 fn three_hangups_in_two_minutes_count_as_refusal() {
-    three_hangups_in_two_minutes_count_as_refusal_run(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn three_hangups_in_two_minutes_count_as_refusal_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "timed out waiting for a rejected event",
-        three_hangups_in_two_minutes_count_as_refusal_run,
-    );
+    three_hangups_in_two_minutes_count_as_refusal_run();
 }
 
 // ---- events ----
 
-fn event_line_never_contains_secret_values_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn event_line_never_contains_secret_values_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     let mut gen = Gen::new(20);
     let keys: Vec<String> = (0..20).map(|_| gen.aws_key()).collect();
@@ -243,16 +223,7 @@ fn event_line_never_contains_secret_values_run(kind: TargetKind) {
 
 #[test]
 fn event_line_never_contains_secret_values() {
-    event_line_never_contains_secret_values_run(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn event_line_never_contains_secret_values_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        event_line_never_contains_secret_values_run,
-    );
+    event_line_never_contains_secret_values_run();
 }
 
 // ---- the request store ----
@@ -266,8 +237,7 @@ fn event_line_never_contains_secret_values_fails_without_addon() {
 // Absence-only test: no no-addon twin.
 #[test]
 fn request_store_skips_unidentified_account() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     let mut gen = Gen::new(31);
     for _ in 0..3 {
@@ -296,8 +266,8 @@ fn request_store_skips_unidentified_account() {
 
 // ---- learning and the allow list ----
 
-fn learned_value_is_redacted_later_without_a_rule_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn learned_value_is_redacted_later_without_a_rule_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     // A password with no rule of its own once it is bare: only PGPASSWORD='...' names it.
     let line = Gen::new(41).password_line();
@@ -357,20 +327,11 @@ fn learned_value_is_redacted_later_without_a_rule_run(kind: TargetKind) {
 
 #[test]
 fn learned_value_is_redacted_later_without_a_rule() {
-    learned_value_is_redacted_later_without_a_rule_run(target_or_skip!());
+    learned_value_is_redacted_later_without_a_rule_run();
 }
 
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn learned_value_is_redacted_later_without_a_rule_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        learned_value_is_redacted_later_without_a_rule_run,
-    );
-}
-
-fn allow_listed_value_is_not_redacted_run(kind: TargetKind) {
-    let world = World::start(kind, WorldConfig::default());
+fn allow_listed_value_is_not_redacted_run() {
+    let world = World::start(WorldConfig::default());
     let up = upstream(&world);
     let mut gen = Gen::new(51);
     let (allowed, other) = (gen.aws_key(), gen.aws_key());
@@ -404,14 +365,5 @@ fn allow_listed_value_is_not_redacted_run(kind: TargetKind) {
 
 #[test]
 fn allow_listed_value_is_not_redacted() {
-    allow_listed_value_is_not_redacted_run(target_or_skip!());
-}
-
-#[test]
-#[ignore = "no-addon proof: run with --ignored"]
-fn allow_listed_value_is_not_redacted_fails_without_addon() {
-    World::expect_fails_without_addon(
-        "the upstream got the key",
-        allow_listed_value_is_not_redacted_run,
-    );
+    allow_listed_value_is_not_redacted_run();
 }
