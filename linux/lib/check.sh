@@ -72,7 +72,7 @@ check_installed() {
     pass "no pacman package owns ai-dlp"
   fi
   if [[ -e $ETC/team.conf ]]; then
-    fail "a team policy is set up ($ETC/team.conf), and this version would stop applying it"
+    fail "0.6.0's team policy is set up ($ETC/team.conf), and this version has no team features. Turn it off first: ai-dlp team policy off; ai-dlp team report off"
   fi
   if [[ -s $ETC/owner ]] && ! routed_user >/dev/null; then
     fail "$ETC/owner names \"$(head -n1 "$ETC/owner")\", which is not a user of this machine. Write your user name there"

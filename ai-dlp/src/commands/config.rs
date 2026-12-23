@@ -337,13 +337,9 @@ fn option_lines(options: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// The options in effect, as the proxy takes them: options.conf's, and a team policy's,
-/// which win.
+/// The options in effect, as the proxy takes them: options.conf's, the last line of each.
 pub fn options_in_effect(paths: &UserPaths) -> HashMap<String, String> {
-    let own = option_lines(&paths.options);
-    own.into_iter()
-        .chain(option_lines(&paths.policy_options))
-        .collect()
+    option_lines(&paths.options).into_iter().collect()
 }
 
 /// `ai-dlp pii` (no arguments): the categories in effect ([`options_in_effect`]), each

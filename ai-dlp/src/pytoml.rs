@@ -1,8 +1,7 @@
 //! TOML as Python's `tomllib` reads it, and the values it gives as Python compares and shows
-//! them: for the files 0.6.0 checks with `tomllib` (gitleaks.toml, a team policy's rules).
+//! them: for the files 0.6.0 checks with `tomllib` (gitleaks.toml).
 //! Nothing here reads a file or the environment: the caller has the bytes.
 
-use crate::isodate::days_from_civil;
 use crate::py;
 
 /// `path.read_text(encoding="utf-8")` of the bytes `raw`: strict UTF-8, then universal
@@ -316,6 +315,16 @@ fn datetime_eq(x: &toml::value::Datetime, y: &toml::value::Datetime) -> bool {
         ((None, Some(xt)), (None, Some(yt))) => micros(&xt) == micros(&yt),
         _ => false,
     }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// The order duplicate ids are listed in: None, numbers, strings (by code point), dates

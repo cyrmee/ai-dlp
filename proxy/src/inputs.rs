@@ -1,12 +1,9 @@
 //! What the scan engine needs besides the body ([`aidlp_scan::ScanInput`]), read from
 //! 0.6.0's files the way core/ai_dlp.py reads them:
 //! - the listed values: secrets.txt and harvested.txt (`SecretList`);
-//! - the fingerprints of values marked as not secret: allow.txt, and a team policy's
-//!   allow-values.txt (`AllowList`);
-//! - options.conf, with a team policy's options.conf winning (`Options`): the personal-data
-//!   settings (`pii_settings`) and the engine's limits (`rust_scan_limits`);
-//! - the gitleaks rules: gitleaks.toml, combined with a team policy's rules.toml
-//!   (`Gitleaks.current_config`);
+//! - the fingerprints of values marked as not secret: allow.txt (`AllowList`);
+//! - options.conf (`Options`): the personal-data settings, the engine's limits, reveal;
+//! - the gitleaks rules: gitleaks.toml (`Gitleaks.current_config`);
 //! - the marker key, `<state>/marker.key` (`marker_key()`);
 //! - the marker labels (`MARKER_LABELS`), which grow with the engine's replies.
 //!
@@ -25,7 +22,7 @@ use crate::log;
 use crate::pytext::{first_word, py_repr, py_splitlines, py_splitlines_str, py_strip};
 use aidlp_scan::pypatterns as pp;
 use aidlp_scan::pyre::Rx;
-use aidlp_scan::text::{decode_surrogateescape, py_len, py_utf8};
+use aidlp_scan::text::{decode_surrogateescape, py_len};
 use rustls::crypto::CryptoProvider;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -68,19 +65,9 @@ impl Inputs {
         Inputs {
             secrets: SecretList::new(config.secrets_file.clone()),
             harvested: SecretList::new(config.harvested_file.clone()),
-            allow: AllowList::new(
-                config.allow_file.clone(),
-                config.policy_dir.join("allow-values.txt"),
-            ),
-            options: Options::new(
-                config.options_file.clone(),
-                config.policy_dir.join("options.conf"),
-            ),
-            gitleaks: GitleaksConfig::new(
-                config.gitleaks_config.clone(),
-                config.policy_dir.join("rules.toml"),
-                config.state_dir.clone(),
-            ),
+            allow: AllowList::new(config.allow_file.clone()),
+            options: Options::new(config.options_file.clone()),
+            gitleaks: GitleaksConfig::new(config.gitleaks_config.clone()),
             marker_key,
             labels: Mutex::new(pp::MARKER_LABELS.iter().map(|s| s.to_string()).collect()),
         }
@@ -115,7 +102,7 @@ impl Inputs {
     /// Everything a scan needs, as of now (blocking: it may read files).
     pub fn snapshot(&self) -> Snapshot {
         let known = self.known();
-        let allow = self.allow.current(&self.marker_key).as_ref().clone();
+        let allow = self.allow.current().as_ref().clone();
         let options = self.options();
         let (pii_enabled, email_allow) = pii_settings(&options);
         let (gitleaks_config, config_stamp) = self.gitleaks.current();
@@ -186,29 +173,26 @@ pub(crate) fn settled(stamp: &Option<FileStamp>) -> bool {
     })
 }
 
-/// The stamps of a file and of its team-policy counterpart.
-type Stamps = (Option<FileStamp>, Option<FileStamp>);
-
-/// A cached read: its stamps, whether it may be kept, and what was read.
+/// A cached read: its file's stamp, whether it may be kept, and what was read.
 struct Cached<T> {
-    stamps: Stamps,
+    stamp: Option<FileStamp>,
     keep: bool,
     value: Arc<T>,
 }
 
 impl<T> Cached<T> {
-    fn new(stamps: Stamps, value: T) -> Cached<T> {
+    fn new(stamp: Option<FileStamp>, value: T) -> Cached<T> {
         Cached {
-            keep: settled(&stamps.0) && settled(&stamps.1),
-            stamps,
+            keep: settled(&stamp),
+            stamp,
             value: Arc::new(value),
         }
     }
 
-    /// The value, if it was read at these stamps and may be kept.
-    fn hit(this: &Option<Cached<T>>, stamps: &Stamps) -> Option<Arc<T>> {
+    /// The value, if it was read at this stamp and may be kept.
+    fn hit(this: &Option<Cached<T>>, stamp: &Option<FileStamp>) -> Option<Arc<T>> {
         this.as_ref()
-            .filter(|c| c.keep && c.stamps == *stamps)
+            .filter(|c| c.keep && c.stamp == *stamp)
             .map(|c| c.value.clone())
     }
 }
@@ -242,16 +226,16 @@ impl SecretList {
                 .as_ref()
                 .map_or_else(|| Arc::new(Vec::new()), |c| c.value.clone())
         };
-        let stamps = match std::fs::metadata(&self.path) {
+        let now = match std::fs::metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                *state = Some(Cached::new((None, None), Vec::new()));
+                *state = Some(Cached::new(None, Vec::new()));
                 return Arc::new(Vec::new());
             }
             // 0.6.0 raises here; keep what was read before.
             Err(_) => return before(),
-            Ok(_) => (stamp(&self.path), None),
+            Ok(_) => stamp(&self.path),
         };
-        if let Some(values) = Cached::hit(&state, &stamps) {
+        if let Some(values) = Cached::hit(&state, &now) {
             return values;
         }
         let raw = match std::fs::read(&self.path) {
@@ -275,8 +259,8 @@ impl SecretList {
         // logged again.
         let same = state
             .as_ref()
-            .is_some_and(|c| c.stamps == stamps && *c.value == values);
-        *state = Some(Cached::new(stamps, values));
+            .is_some_and(|c| c.stamp == now && *c.value == values);
+        *state = Some(Cached::new(now, values));
         let values = state.as_ref().map(|c| c.value.clone()).unwrap_or_default();
         if same {
             return values;
@@ -295,27 +279,24 @@ impl SecretList {
 }
 
 /// Fingerprints of values marked as not secret (`AllowList`): the 64-hex-digit first word
-/// of each line of allow.txt, lowercased, and the keyed fingerprint of each line of a team
-/// policy's allow-values.txt. Read again when either file's modification time changes.
+/// of each line of allow.txt, lowercased. Read again when the file changes.
 struct AllowList {
     path: PathBuf,
-    plain: PathBuf,
     state: Mutex<Option<Cached<HashSet<String>>>>,
 }
 
 impl AllowList {
-    fn new(path: PathBuf, plain: PathBuf) -> AllowList {
+    fn new(path: PathBuf) -> AllowList {
         AllowList {
             path,
-            plain,
             state: Mutex::new(None),
         }
     }
 
-    fn current(&self, key: &[u8]) -> Arc<HashSet<String>> {
-        let stamps = (stamp(&self.path), stamp(&self.plain));
+    fn current(&self) -> Arc<HashSet<String>> {
+        let at = stamp(&self.path);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(values) = Cached::hit(&state, &stamps) {
+        if let Some(values) = Cached::hit(&state, &at) {
             return values;
         }
         let mut values = HashSet::new();
@@ -331,15 +312,7 @@ impl AllowList {
                 }
             }
         }
-        if let Ok(raw) = std::fs::read(&self.plain) {
-            let text = decode_surrogateescape(&raw);
-            for value in py_splitlines(&text) {
-                if !value.is_empty() {
-                    values.insert(aidlp_scan::marker::fingerprint(key, &py_utf8(value)));
-                }
-            }
-        }
-        let cached = Cached::new(stamps, values);
+        let cached = Cached::new(at, values);
         let values = cached.value.clone();
         *state = Some(cached);
         values
@@ -347,23 +320,19 @@ impl AllowList {
 }
 
 /// options.conf (`Options`): `key = value` lines, `#` comments, keys and values stripped
-/// and lowercased; a team policy's options.conf wins. Read again when either file's
-/// modification time changes. The local file's problems ([`option_problems`]) are logged
-/// once per change of that file, as 0.6.0's `Options.get` logs them when it reads it again
-/// (not the policy's, which the team policy's own checks cover).
+/// and lowercased. Read again when the file changes. Its problems ([`option_problems`]) are
+/// logged once per change, as 0.6.0's `Options.get` logs them when it reads it again.
 struct Options {
     path: PathBuf,
-    policy: PathBuf,
     state: Mutex<Option<Cached<HashMap<String, String>>>>,
-    /// The local file's stamp and problems when they were last logged.
+    /// The file's stamp and problems when they were last logged.
     logged: Mutex<Option<(Option<FileStamp>, Vec<String>)>>,
 }
 
 impl Options {
-    fn new(path: PathBuf, policy: PathBuf) -> Options {
+    fn new(path: PathBuf) -> Options {
         Options {
             path,
-            policy,
             state: Mutex::new(None),
             logged: Mutex::new(None),
         }
@@ -384,22 +353,21 @@ impl Options {
 
     /// [`Options::current`], with the problem lines given to `log`.
     fn current_logging(&self, log: &mut dyn FnMut(String)) -> Arc<HashMap<String, String>> {
-        let stamps = (stamp(&self.path), stamp(&self.policy));
+        let at = stamp(&self.path);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(values) = Cached::hit(&state, &stamps) {
+        if let Some(values) = Cached::hit(&state, &at) {
             return values;
         }
         let own = Options::read(&self.path);
-        self.log_problems(stamps.0, &own, log);
-        let mut values: HashMap<String, String> = own.into_iter().collect();
-        values.extend(Options::read(&self.policy));
-        let cached = Cached::new(stamps, values);
+        self.log_problems(at, &own, log);
+        let values: HashMap<String, String> = own.into_iter().collect();
+        let cached = Cached::new(at, values);
         let values = cached.value.clone();
         *state = Some(cached);
         values
     }
 
-    /// Logs the problems of the local file as read now (`own`, at `stamp`), unless the
+    /// Logs the problems of the file as read now (`own`, at `stamp`), unless the
     /// same stamp and problems were logged last: a file read again while it is unsettled
     /// is logged once, a rewrite within its mtime tick again.
     fn log_problems(
@@ -598,94 +566,29 @@ pub fn total_ram() -> u64 {
         .unwrap_or(8 << 30)
 }
 
-/// The gitleaks rules (`Gitleaks.current_config`): gitleaks.toml, or with a team policy's
-/// rules.toml present, both combined into `<state>/gitleaks-effective.toml`; and a stamp
-/// that changes whenever either file does.
+/// The gitleaks rules (`Gitleaks.current_config`): gitleaks.toml, when it is there, and a
+/// stamp that changes whenever it does.
 struct GitleaksConfig {
     config: PathBuf,
-    extra: PathBuf,
-    state_dir: PathBuf,
-    state: Mutex<Option<GitleaksRead>>,
 }
 
-type GitleaksRead = Cached<Option<PathBuf>>;
-
 impl GitleaksConfig {
-    fn new(config: PathBuf, extra: PathBuf, state_dir: PathBuf) -> GitleaksConfig {
-        GitleaksConfig {
-            config,
-            extra,
-            state_dir,
-            state: Mutex::new(None),
-        }
+    fn new(config: PathBuf) -> GitleaksConfig {
+        GitleaksConfig { config }
     }
 
     /// (the config path gitleaks is given, the stamp).
     fn current(&self) -> (Option<String>, String) {
-        let stamps = (stamp(&self.config), stamp(&self.extra));
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let effective = match Cached::hit(&state, &stamps) {
-            Some(effective) => effective.as_ref().clone(),
-            None => {
-                let effective = stamps.1.and_then(|_| self.combine());
-                *state = Some(Cached::new(stamps, effective.clone()));
-                effective
-            }
-        };
-        let path = effective.or_else(|| self.config.exists().then(|| self.config.clone()));
-        (
-            path.map(|p| p.to_string_lossy().into_owned()),
-            stamp_text(stamps),
-        )
-    }
-
-    /// The rules plus the team policy's, as one file in the state folder; None (logged)
-    /// when it cannot be written: gitleaks then reads the rules alone.
-    fn combine(&self) -> Option<PathBuf> {
-        // (the file, whether it was written now).
-        let write = || -> std::io::Result<(PathBuf, bool)> {
-            let text = std::fs::read_to_string(&self.config)?
-                + "\n\n# --- team policy ---\n"
-                + &std::fs::read_to_string(&self.extra)?;
-            let out = self.state_dir.join("gitleaks-effective.toml");
-            // Read again within a second of a change (FileStamp): written, and logged,
-            // only when the combined rules differ from the file already there.
-            let regular = std::fs::symlink_metadata(&out).is_ok_and(|m| m.is_file());
-            if regular && std::fs::read(&out).is_ok_and(|old| old == text.as_bytes()) {
-                return Ok((out, false));
-            }
-            let tmp = self.state_dir.join(format!(
-                ".gitleaks-effective.toml.{}.tmp",
-                std::process::id()
-            ));
-            write_private(&tmp, text.as_bytes())?;
-            std::fs::rename(&tmp, &out)?;
-            Ok((out, true))
-        };
-        match write() {
-            Ok((out, written)) => {
-                if written {
-                    log::line(format_args!(
-                        "ai-dlp: added the team policy's gitleaks rules"
-                    ));
-                }
-                Some(out)
-            }
-            Err(e) => {
-                log::line(format_args!(
-                    "ai-dlp: could not add the team policy's rules: {e}"
-                ));
-                None
-            }
-        }
+        let at = stamp(&self.config);
+        let path = at.map(|_| self.config.to_string_lossy().into_owned());
+        (path, stamp_text(at))
     }
 }
 
-/// The rules' stamp for the engine's gitleaks cache: 0.6.0's `repr` of the two
-/// modification times, with each file's size and inode too, so a rewrite within one mtime
-/// tick also changes it.
-fn stamp_text(stamps: Stamps) -> String {
-    let one = |s: Option<FileStamp>| match s {
+/// The rules' stamp for the engine's gitleaks cache: the modification time, with the size
+/// and inode too, so a rewrite within one mtime tick also changes it.
+fn stamp_text(stamp: Option<FileStamp>) -> String {
+    match stamp {
         Some(s) => {
             let secs = match s.mtime.duration_since(SystemTime::UNIX_EPOCH) {
                 Ok(d) => d.as_secs_f64(),
@@ -694,25 +597,7 @@ fn stamp_text(stamps: Stamps) -> String {
             format!("{secs:?}/{}/{}:{}", s.len, s.dev, s.ino)
         }
         None => "None".to_string(),
-    };
-    format!("({}, {})", one(stamps.0), one(stamps.1))
-}
-
-/// Writes a new file only its owner can read (O_EXCL, O_NOFOLLOW, mode 0600), replacing a
-/// leftover one first.
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    f.write_all(data)
 }
 
 /// `marker_key()`: `<state>/marker.key`, made with 32 random bytes when missing. A key that
@@ -870,7 +755,7 @@ mod tests {
         set_mtime(&file, tick);
         assert_eq!(list.current().as_slice(), [b"other-value".to_vec()]);
         // The same for a file replaced by another (a new inode), and for options.conf.
-        let options = Options::new(dir.join("options.conf"), dir.join("none.conf"));
+        let options = Options::new(dir.join("options.conf"));
         std::fs::write(dir.join("options.conf"), "").unwrap();
         set_mtime(&dir.join("options.conf"), tick);
         assert!(options.current().is_empty());
@@ -925,14 +810,12 @@ mod tests {
     }
 
     /// 0.6.0's `Options.get` logs the local file's problems each time it reads it again;
-    /// here once per change of that file (not at every read while it is unsettled), and
-    /// never the team policy's.
+    /// here once per change of that file (not at every read while it is unsettled).
     #[test]
     fn options_problems_are_logged_once_per_change() {
         let dir = scratch("options-log");
         let local = dir.join("options.conf");
-        let policy = dir.join("policy.conf");
-        let o = Options::new(local.clone(), policy.clone());
+        let o = Options::new(local.clone());
         let read = |o: &Options| {
             let mut logged = Vec::new();
             o.current_logging(&mut |line| logged.push(line));
@@ -952,12 +835,7 @@ mod tests {
             ]
         );
         assert!(read(&o).is_empty());
-        // The policy's own problems are never logged, and its change does not repeat the
-        // local file's.
-        std::fs::write(&policy, "bogus = 1\n").unwrap();
-        assert!(read(&o).is_empty());
-        assert!(read(&o).is_empty());
-        // A change of the local file, read again at every call while it is recent: logged
+        // A change of the file, read again at every call while it is recent: logged
         // once.
         std::fs::write(&local, "reveal = nope\n").unwrap();
         let tick = SystemTime::now();
@@ -998,17 +876,9 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::write(dir.join("allow-values.txt"), "plain-value\n\n").unwrap();
-        let list = AllowList::new(dir.join("allow.txt"), dir.join("allow-values.txt"));
-        let key = [9u8; 32];
-        let got = list.current(&key);
-        let want: HashSet<String> = [
-            "ab".repeat(32),
-            "c".repeat(64),
-            aidlp_scan::marker::fingerprint(&key, b"plain-value"),
-        ]
-        .into_iter()
-        .collect();
+        let list = AllowList::new(dir.join("allow.txt"));
+        let got = list.current();
+        let want: HashSet<String> = ["ab".repeat(32), "c".repeat(64)].into_iter().collect();
         assert_eq!(*got, want);
     }
 
@@ -1020,11 +890,10 @@ mod tests {
             "PII-Email = OFF # off\n pii-names=on\nscan-workers = 3\nnoequals\nemail-allow = @Example.org; .b.org,, @ \n",
         )
         .unwrap();
-        std::fs::write(dir.join("policy.conf"), "scan-workers = 5\n").unwrap();
-        let o = Options::new(dir.join("options.conf"), dir.join("policy.conf"));
+        let o = Options::new(dir.join("options.conf"));
         let values = o.current();
         assert_eq!(values.get("pii-email").map(String::as_str), Some("off"));
-        assert_eq!(values.get("scan-workers").map(String::as_str), Some("5"));
+        assert_eq!(values.get("scan-workers").map(String::as_str), Some("3"));
         assert!(!values.contains_key("noequals"));
         let (enabled, email_allow) = pii_settings(&values);
         assert!(!enabled.contains(&"email-address".to_string()));
@@ -1077,45 +946,16 @@ mod tests {
     }
 
     #[test]
-    fn gitleaks_rules_like_0_6_0() {
+    fn gitleaks_rules_and_their_stamp() {
         let dir = scratch("gitleaks");
-        let (config, extra) = (dir.join("gitleaks.toml"), dir.join("rules.toml"));
-        let g = GitleaksConfig::new(config.clone(), extra.clone(), dir.to_path_buf());
-        assert_eq!(g.current(), (None, "(None, None)".to_string()));
+        let config = dir.join("gitleaks.toml");
+        let g = GitleaksConfig::new(config.clone());
+        assert_eq!(g.current(), (None, "None".to_string()));
         std::fs::write(&config, "title = \"rules\"\n").unwrap();
         let (path, stamp) = g.current();
         assert_eq!(path.as_deref(), config.to_str());
-        assert!(
-            stamp.starts_with('(') && stamp.ends_with(", None)"),
-            "{stamp}"
-        );
-        std::fs::write(&extra, "[[rules]]\nid = \"team\"\n").unwrap();
-        let (path, stamp2) = g.current();
-        let effective = dir.join("gitleaks-effective.toml");
-        assert_eq!(path.as_deref(), effective.to_str());
-        assert_ne!(stamp, stamp2);
-        assert_eq!(
-            std::fs::read_to_string(&effective).unwrap(),
-            "title = \"rules\"\n\n\n# --- team policy ---\n[[rules]]\nid = \"team\"\n"
-        );
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&effective).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        // Read again within the second after the change: the same rules are not written
-        // again (the file keeps its inode); changed rules are.
-        use std::os::unix::fs::MetadataExt;
-        let ino = std::fs::metadata(&effective).unwrap().ino();
-        assert_eq!(g.current().0.as_deref(), effective.to_str());
-        assert_eq!(std::fs::metadata(&effective).unwrap().ino(), ino);
-        std::fs::write(&extra, "[[rules]]\nid = \"other\"\n").unwrap();
-        g.current();
-        assert!(
-            std::fs::read_to_string(&effective)
-                .unwrap()
-                .ends_with("\"other\"\n")
-        );
+        std::fs::write(&config, "title = \"other rules\"\n").unwrap();
+        assert_ne!(g.current().1, stamp);
     }
 
     #[test]

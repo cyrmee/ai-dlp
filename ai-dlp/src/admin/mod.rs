@@ -56,18 +56,16 @@ pub const ACCOUNT: &str = "ai-dlp";
 pub const HELPERS: &[&str] = &[
     "allow-values",
     "set-option",
-    "team-set",
     "merge-secrets",
     "renew-ca",
     "harvest",
-    "team-sync",
     "firewall-up",
     "firewall-down",
     "turn-on",
 ];
 
 /// The usage line for a name that is not a helper (exit 2).
-pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|team-set|merge-secrets|renew-ca|harvest|team-sync|firewall-up|firewall-down|turn-on ...";
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|merge-secrets|renew-ca|harvest|firewall-up|firewall-down|turn-on ...";
 
 /// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
 /// bound).
@@ -85,8 +83,6 @@ pub struct AdminPaths {
     pub config_dir: PathBuf,
     /// /etc/ai-dlp/options.conf.
     pub options: PathBuf,
-    /// /etc/ai-dlp/team.conf.
-    pub team_conf: PathBuf,
     /// /etc/ai-dlp/allow.txt.
     pub allow: PathBuf,
     /// /etc/ai-dlp/secrets.txt.
@@ -105,8 +101,6 @@ pub struct AdminPaths {
     pub nft: PathBuf,
     /// /etc/ai-dlp/ai-dlp-containers.nft: the container networks' rules.
     pub nft_containers: PathBuf,
-    /// /etc/ai-dlp/policy: the team policy's files.
-    pub policy_dir: PathBuf,
     /// /var/lib/ai-dlp: the proxy user's folder. Root reads marker.key there and writes
     /// nothing.
     pub state_dir: PathBuf,
@@ -116,8 +110,6 @@ pub struct AdminPaths {
     pub log_dir: PathBuf,
     /// /var/log/ai-dlp/events.jsonl.
     pub events: PathBuf,
-    /// /var/lib/ai-dlp-team: the team service's state.
-    pub team_state_dir: PathBuf,
     /// /usr/local/share/ca-certificates/ai-dlp.crt: the CA for update-ca-certificates.
     pub ca_install: PathBuf,
     /// The system's CA bundles, by distribution: a machine has the first that exists.
@@ -142,7 +134,6 @@ impl AdminPaths {
         AdminPaths {
             config_dir: at("/etc/ai-dlp"),
             options: at("/etc/ai-dlp/options.conf"),
-            team_conf: at("/etc/ai-dlp/team.conf"),
             allow: at("/etc/ai-dlp/allow.txt"),
             secrets: at("/etc/ai-dlp/secrets.txt"),
             harvested: at("/etc/ai-dlp/harvested.txt"),
@@ -152,12 +143,10 @@ impl AdminPaths {
             owner: at("/etc/ai-dlp/owner"),
             nft: at("/etc/ai-dlp/ai-dlp.nft"),
             nft_containers: at("/etc/ai-dlp/ai-dlp-containers.nft"),
-            policy_dir: at("/etc/ai-dlp/policy"),
             state_dir: at("/var/lib/ai-dlp"),
             marker_key: at("/var/lib/ai-dlp/marker.key"),
             log_dir: at("/var/log/ai-dlp"),
             events: at("/var/log/ai-dlp/events.jsonl"),
-            team_state_dir: at("/var/lib/ai-dlp-team"),
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
             bundles: crate::commands::doctor::BUNDLES.map(at),
             containers_refused: at(firewall_up::REFUSED),
@@ -199,10 +188,6 @@ fn helper(args: &[OsString]) -> i32 {
         "firewall-down" => firewall_down::run(),
         "turn-on" => turn_on::run(&AdminPaths::get()),
         "renew-ca" => renew_ca::run(),
-        name if HELPERS.contains(&name) => {
-            eprintln!("ai-dlp: admin {name} is not in this build yet; nothing was changed");
-            2
-        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -639,7 +624,6 @@ mod tests {
         assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
         assert_eq!(p.marker_key, Path::new("/var/lib/ai-dlp/marker.key"));
         assert_eq!(p.events, Path::new("/var/log/ai-dlp/events.jsonl"));
-        assert_eq!(p.team_state_dir, Path::new("/var/lib/ai-dlp-team"));
         assert_eq!(
             p.ca_install,
             Path::new("/usr/local/share/ca-certificates/ai-dlp.crt")
@@ -712,10 +696,7 @@ mod tests {
             let e = writable(Path::new(path), &admin).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{path}");
         }
-        for path in [
-            "/t/etc/ai-dlp/allow.txt",
-            "/t/var/lib/ai-dlp-team/state.json",
-        ] {
+        for path in ["/t/etc/ai-dlp/allow.txt", "/t/etc/ai-dlp/ca.pem"] {
             assert!(writable(Path::new(path), &admin).is_ok(), "{path}");
         }
     }

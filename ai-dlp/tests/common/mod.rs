@@ -37,7 +37,9 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("AI_DLP_ALLOW", "etc/allow.txt"),
     ("AI_DLP_OPTIONS", "etc/options.conf"),
     ("AI_DLP_GITLEAKS_CONFIG", "etc/gitleaks.toml"),
-    ("AI_DLP_POLICY_DIR", "etc/policy"),
+    // 0.6.0's team feature, which this version does not have: a folder that is not there,
+    // so its Python never reads the host's.
+    ("AI_DLP_POLICY_DIR", "no-policy"),
     ("AI_DLP_CA", "etc/ca.pem"),
     ("AI_DLP_EVENTS", "log/events.jsonl"),
     ("AI_DLP_REQUESTS_DIR", "log/requests"),
@@ -63,8 +65,8 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("PASSWORD_STORE_DIR", "home/.password-store"),
     // A test harness build's report of the environment `ai-dlp admin` read: off.
     ("AIDLP_TEST_ENV_READS", "="),
-    // The team service's state folder (systemd's StateDirectory=).
-    ("STATE_DIRECTORY", "team-state"),
+    // Its state folder: not there either.
+    ("STATE_DIRECTORY", "no-team-state"),
     // The commands' own HTTPS requests (src/net.rs) go to a closed port of this machine
     // until a test names its own proxy, and trust no CA but the test's. The same for
     // Python's urllib.
@@ -96,7 +98,6 @@ pub const SET_VARS: &[(&str, &str)] = &[
 pub const SYSROOT_LINKS: &[(&str, &str)] = &[
     ("etc/ai-dlp", "../../etc"),
     ("var/lib/ai-dlp", "../../../state"),
-    ("var/lib/ai-dlp-team", "../../../team-state"),
     ("var/log/ai-dlp", "../../../log"),
 ];
 
@@ -137,7 +138,6 @@ impl Sandbox {
         let sandbox = Sandbox(dir);
         for folder in [
             "etc",
-            "etc/policy",
             "state",
             "log",
             "lib",
@@ -145,7 +145,6 @@ impl Sandbox {
             "sysroot/run",
             "home/.config",
             "home/.cache",
-            "team-state",
             "tmp",
             "bin",
             "fakes",

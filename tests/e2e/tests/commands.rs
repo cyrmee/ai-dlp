@@ -1,5 +1,5 @@
 //! The `ai-dlp` commands that need no root, run against a world: stats, check-config,
-//! domains, doctor, team check-policy and the value-to-fingerprint part of allow.
+//! domains, doctor and the value-to-fingerprint part of allow.
 //!
 //! Outputs are pinned as goldens in `golden/<command>.txt` after normalising what varies
 //! (see `cmd::normalize`). Rewrite one deliberately with `AIDLP_E2E_BLESS=1`.
@@ -11,7 +11,7 @@
 
 use aidlp_e2e::client::Req;
 use aidlp_e2e::cmd::{
-    compare_golden, normalize, Cli, ENGINE_LINES, PLATFORM_LINES, RUST_ONLY_LINES,
+    compare_golden, normalize, Cli, ENGINE_LINES, PLATFORM_LINES, RUST_ONLY_LINES, TEAM_LINES,
 };
 use aidlp_e2e::fingerprint::fingerprint;
 use aidlp_e2e::gen::Gen;
@@ -303,7 +303,7 @@ fn without_host_lines(text: &str) -> String {
 ///
 /// Host-independent (golden, checked here): the version line, the world's CA and its validity,
 /// the settings, personal data, the engine line (until Rust drops it), the OCR line (the PATH
-/// is ours), the team line. Host-dependent (`HOST_LINES`, shape only here; the full tier,
+/// is ours), 0.6.0's team line. Host-dependent (`HOST_LINES`, shape only here; the full tier,
 /// Task 10, checks the verdicts): the /etc/environment line, the system-trust line, the
 /// gitleaks line and the summary. Also the full tier only: `proxy service running`, `routing
 /// on`, `harvest timer active`, `OCR tools present` and the live redaction test; here there are
@@ -359,197 +359,12 @@ fn doctor_reports_the_world_without_systemd() {
     } else {
         "No problems found."
     }));
-    let allowed_diffs = [ENGINE_LINES, PLATFORM_LINES].concat();
+    let allowed_diffs = [ENGINE_LINES, PLATFORM_LINES, TEAM_LINES].concat();
     compare_golden(
         kind,
         "doctor",
         &without_host_lines(&normalize(&out.stdout, cli.root())),
         &allowed_diffs,
-    );
-}
-
-// ---- team check-policy ----
-
-#[test]
-fn team_check_policy_accepts_a_valid_policy_and_names_what_is_wrong() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
-    let cli = Cli::new(&world);
-    let dir = cli.root().join("policies");
-    std::fs::create_dir_all(&dir).unwrap();
-    let write = |name: &str, text: &str| {
-        let p = dir.join(name);
-        std::fs::write(&p, text).unwrap();
-        p.display().to_string()
-    };
-
-    let valid = write(
-        "valid.json",
-        r#"{"version": 1, "serial": 3, "expires": "2999-01-01", "domains": ["example.org"],
-            "options": {"reveal": "off", "email-allow": "example.org"},
-            "allow": ["not-a-secret-value"],
-            "rules": "[[rules]]\nid = \"team-token\"\nregex = '''tt_[a-z0-9]{12}'''\n"}"#,
-    );
-    let ok = cli.run(&["team", "check-policy", &valid]);
-    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
-    assert!(ok.stdout.starts_with(
-        "  PASS  serial 3: 1 domain(s), 2 option(s), 1 allowed value(s), extra rules\n"
-    ));
-    assert!(ok
-        .stdout
-        .contains("sign it with: ssh-keygen -Y sign -f KEY -n "));
-
-    let cases = [
-        ("not-json.json", "this is not json", "  FAIL  "),
-        (
-            "no-version.json",
-            r#"{"serial": 1}"#,
-            "  FAIL  not an ai-dlp policy (needs \"version\": 1)\n",
-        ),
-        (
-            "no-serial.json",
-            r#"{"version": 1}"#,
-            "  FAIL  serial: a positive whole number, raised with every change\n",
-        ),
-        (
-            "expired.json",
-            r#"{"version": 1, "serial": 1, "expires": "2001-01-01"}"#,
-            "  FAIL  expired on 2001-01-01\n",
-        ),
-        (
-            "unknown-field.json",
-            r#"{"version": 1, "serial": 1, "colour": "red"}"#,
-            "  FAIL  unknown fields: colour\n",
-        ),
-        (
-            "bad-domain.json",
-            r#"{"version": 1, "serial": 1, "domains": ["not a domain"]}"#,
-            "  FAIL  domains: not a domain name: 'not a domain'\n",
-        ),
-        (
-            "reveal-on.json",
-            r#"{"version": 1, "serial": 1, "options": {"reveal": "on"}}"#,
-            "  FAIL  options: a policy may only set reveal to off\n",
-        ),
-        (
-            "forbidden-option.json",
-            r#"{"version": 1, "serial": 1, "options": {"scan-engine": "python"}}"#,
-            "  FAIL  options: 'scan-engine' cannot be set by a policy\n",
-        ),
-        (
-            "bad-toml.json",
-            r#"{"version": 1, "serial": 1, "rules": "[[rules"}"#,
-            "  FAIL  rules: not valid TOML",
-        ),
-    ];
-    for (name, text, expect) in cases {
-        let file = write(name, text);
-        let out = cli.run(&["team", "check-policy", &file]);
-        assert_eq!(out.code, 1, "{name}: {}{}", out.stdout, out.stderr);
-        assert!(out.stdout.contains(expect), "{name}: {}", out.stdout);
-        assert!(!out.stdout.contains("PASS"), "{name}: {}", out.stdout);
-    }
-    // A rule id the base rules already have is refused (the config dir's gitleaks.toml).
-    let base = std::fs::read_to_string(aidlp_e2e::checkout().join("core/gitleaks.toml")).unwrap();
-    std::fs::write(world.paths().etc.join("gitleaks.toml"), &base).unwrap();
-    let id = base
-        .lines()
-        .find_map(|l| l.strip_prefix("id = \"").and_then(|r| r.strip_suffix('"')))
-        .expect("a rule id in gitleaks.toml")
-        .to_string();
-    let clash = write(
-        "clash.json",
-        &format!(
-            r#"{{"version": 1, "serial": 1, "rules": "[[rules]]\nid = \"{id}\"\nregex = '''x+'''\n"}}"#
-        ),
-    );
-    let out = cli.run(&["team", "check-policy", &clash]);
-    assert_eq!(out.code, 1, "{}", out.stdout);
-    assert!(
-        out.stdout.contains("is already one of ai-dlp's rules"),
-        "{}",
-        out.stdout
-    );
-    // A missing file is a FAIL line too.
-    let missing = cli.run(&[
-        "team",
-        "check-policy",
-        &dir.join("nope.json").display().to_string(),
-    ]);
-    assert_eq!(missing.code, 1);
-    assert!(missing.stdout.starts_with("  FAIL  "), "{}", missing.stdout);
-
-    const ALLOWED_DIFFS: &[&str] = &[];
-    compare_golden(
-        kind,
-        "team-check-policy",
-        &normalize(&ok.stdout, cli.root()),
-        ALLOWED_DIFFS,
-    );
-}
-
-// ---- team ----
-
-/// `ai-dlp team`: the settings in team.conf and the team service's last results.
-#[test]
-fn team_status_reports_the_settings() {
-    let kind = target_or_skip!();
-    let world = World::start(kind, WorldConfig::default());
-    let cli = Cli::new(&world);
-    let status = || {
-        let out = cli.run(&["team"]);
-        assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
-        out.stdout
-    };
-    assert_eq!(
-        status(),
-        "  SKIP  no team policy or reports configured (optional: ai-dlp team)\n"
-    );
-
-    std::fs::write(
-        world.paths().etc.join("team.conf"),
-        "policy-url = https://policy.example/ai-dlp.json\n\
-         policy-signer = ssh-ed25519 AAAA\n\
-         report-url = file:///srv/reports\n",
-    )
-    .unwrap();
-    // The signer shows as the start of its SHA-256.
-    let from = "from https://policy.example/ai-dlp.json";
-    let signer = "(signer 9de8a23119db6492)";
-    assert_eq!(
-        status(),
-        format!(
-            "  WARN  team policy serial - (not applied ) {from} {signer}, applied never, last checked never\n  \
-             PASS  anonymous reports to file:///srv/reports, last sent never\n"
-        )
-    );
-
-    std::fs::write(
-        cli.team_state(),
-        r#"{"policy_serial": 7, "policy_checked": 1790003600, "policy_sha256": "0123456789abcdef",
-            "policy_applied": 1790000000, "report_until": 1790000000123}"#,
-    )
-    .unwrap();
-    let applied = format!(
-        "  PASS  team policy serial 7 (0123456789ab) {from} {signer}, applied 2026-09-21 14:13, last checked 2026-09-21 15:13\n"
-    );
-    let sent = "anonymous reports to file:///srv/reports, last sent 2026-09-21 14:13";
-    assert_eq!(status(), format!("{applied}  PASS  {sent}\n"));
-
-    // After a failed attempt: the policy in force stays, with why the last one failed.
-    std::fs::write(
-        cli.team_state(),
-        r#"{"policy_serial": 7, "policy_checked": 1790003600, "policy_sha256": "0123456789abcdef",
-            "policy_applied": 1790000000, "report_until": 1790000000123,
-            "policy_error": "signature missing, wrong or by another key", "report_error": "no route"}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        status(),
-        format!(
-            "  WARN  team policy {from}: last attempt failed: signature missing, wrong or by another key\n\
-             {applied}  WARN  {sent} (last attempt failed: no route)\n"
-        )
     );
 }
 

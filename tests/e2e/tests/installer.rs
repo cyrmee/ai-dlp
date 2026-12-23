@@ -973,7 +973,7 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         container_or_skip!();
         upgradable();
         root_ok("touch /etc/ai-dlp/team.conf");
-        refused("a team policy is set up", INSTALL);
+        refused("team policy is set up", INSTALL);
         root_ok(
             "rm /etc/ai-dlp/team.conf
              cp -p /var/lib/ai-dlp/config.yaml.off /var/lib/ai-dlp/config.yaml",

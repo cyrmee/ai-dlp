@@ -33,8 +33,7 @@ pub struct Config {
     /// `AI_DLP_DOMAINS` (DOMAINS_FILE), default `<config dir>/domains.txt`: the inspected
     /// domains, and the relayed ones on `relay <domain>` lines.
     pub domains_file: PathBuf,
-    /// `AI_DLP_STATE_DIR` (STATE_DIR), default /var/lib/ai-dlp: `marker.key`, and the
-    /// gitleaks rules combined with a team policy's.
+    /// `AI_DLP_STATE_DIR` (STATE_DIR), default /var/lib/ai-dlp: `marker.key`.
     pub state_dir: PathBuf,
     /// `AI_DLP_SECRETS` (SECRETS_FILE), default `<config dir>/secrets.txt`: listed values.
     pub secrets_file: PathBuf,
@@ -47,9 +46,6 @@ pub struct Config {
     pub options_file: PathBuf,
     /// `AI_DLP_GITLEAKS_CONFIG` (GITLEAKS_CONFIG), default `<config dir>/gitleaks.toml`.
     pub gitleaks_config: PathBuf,
-    /// `AI_DLP_POLICY_DIR` (POLICY_DIR), default `<config dir>/policy`: a team policy's
-    /// options.conf, allow-values.txt and rules.toml.
-    pub policy_dir: PathBuf,
     /// `AI_DLP_CA` (CA_FILE), default `<config dir>/ca.pem`: the CA certificate the system
     /// trusts, whose name constraint is what domains.txt is checked against.
     pub ca_file: PathBuf,
@@ -223,7 +219,6 @@ impl Config {
             allow_file: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             options_file: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
-            policy_dir: path("AI_DLP_POLICY_DIR", config_dir.join("policy")),
             ca_file: path("AI_DLP_CA", config_dir.join("ca.pem")),
             events_file: path("AI_DLP_EVENTS", log_dir.join("events.jsonl")),
             marker_ids: var("AI_DLP_MARKER_IDS").is_none_or(|v| v != "0"),
@@ -412,7 +407,6 @@ mod tests {
         assert_eq!(c.allow_file, PathBuf::from("/x/etc/allow.txt"));
         assert_eq!(c.options_file, PathBuf::from("/x/etc/options.conf"));
         assert_eq!(c.gitleaks_config, PathBuf::from("/x/etc/gitleaks.toml"));
-        assert_eq!(c.policy_dir, PathBuf::from("/x/etc/policy"));
         assert!(c.marker_ids);
         assert_eq!(c.events_file, PathBuf::from("/var/log/ai-dlp/events.jsonl"));
         // No PATH: found in the system's default path (shutil.which), else the bare name.

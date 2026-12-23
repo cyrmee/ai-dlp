@@ -219,19 +219,17 @@ fn status_lines() {
     std::fs::remove_file(sandbox.path("etc/ca.pem")).unwrap();
     check("no CA", None);
 
-    // Decision 4: reveal as it is in effect, a team policy's included.
-    for (own, policy, on) in [
-        ("REVEAL = on\n", "", true),
-        ("reveal = true\n", "", true),
-        ("reveal = onx\n", "", false),
-        ("reveal = on\nreveal = off\n", "", false),
-        ("reveal = on\n", "reveal = off\n", false),
+    // Decision 4: reveal as it is in effect.
+    for (own, on) in [
+        ("REVEAL = on\n", true),
+        ("reveal = true\n", true),
+        ("reveal = onx\n", false),
+        ("reveal = on\nreveal = off\n", false),
     ] {
         sandbox.write("etc/options.conf", own);
-        sandbox.write("etc/policy/options.conf", policy);
         let shown = sandbox.run(&["status"]).stdout();
         let line = format!("\nreveal:   {}\n", if on { "on" } else { "off" });
-        assert!(shown.contains(&line), "{own:?}, {policy:?}: {shown}");
+        assert!(shown.contains(&line), "{own:?}: {shown}");
     }
 
     // An empty CA file is trusted by no one (0.6.0 found its empty text in any bundle).
@@ -325,7 +323,6 @@ fn off_works_when_everything_else_is_broken() {
     use std::os::fd::AsRawFd;
     let sandbox = Sandbox::new("off-broken");
     std::fs::create_dir(sandbox.path("etc/options.conf")).unwrap();
-    std::fs::create_dir(sandbox.path("etc/policy/options.conf")).unwrap();
     sandbox.write("etc/domains.txt", b"\xff\xfe");
     let off = |what: &str| {
         units(&sandbox, "failed", "active", "");

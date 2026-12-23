@@ -14,4 +14,3 @@ pub mod proxy;
 pub mod selftest;
 pub mod services;
 pub mod stats;
-pub mod team;

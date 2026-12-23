@@ -201,7 +201,7 @@ fn py_repr(value: &Node, out: &mut Vec<u8>) {
 /// The events since `since_ms`, from `<path>.1` then `path`, test events left out. A file
 /// that cannot be read counts as empty, and a line that is not an event is skipped.
 pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
-    read(path, |event| is_event(event, since_ms, None))
+    read(path, |event| is_event(event, since_ms))
 }
 
 /// The notes of the test events (`ai-dlp test`, the doctor's live test) since `since_ms`,
@@ -209,7 +209,7 @@ pub fn read_events(path: &Path, since_ms: i64) -> Vec<Node> {
 pub fn test_notes(path: &Path, since_ms: i64) -> Option<Vec<String>> {
     let tests = || {
         let tests = read(path, |event| {
-            truthy(get(event, "test")) && in_range(event, since_ms, None)
+            truthy(get(event, "test")) && in_range(event, since_ms)
         });
         (!tests.is_empty()).then_some(tests)
     };
@@ -270,17 +270,16 @@ pub fn parse_line(line: &str) -> Option<Node> {
     }
 }
 
-/// Whether `event` counts: not a test, with an int time from `since_ms` on, and before
-/// `until_ms` when there is one (the team report's day).
-pub fn is_event(event: &Node, since_ms: i64, until_ms: Option<i64>) -> bool {
-    !truthy(get(event, "test")) && in_range(event, since_ms, until_ms)
+/// Whether `event` counts: not a test, with an int time from `since_ms` on.
+pub fn is_event(event: &Node, since_ms: i64) -> bool {
+    !truthy(get(event, "test")) && in_range(event, since_ms)
 }
 
-/// Whether `event` has an int time from `since_ms` on, and before `until_ms`.
-fn in_range(event: &Node, since_ms: i64, until_ms: Option<i64>) -> bool {
-    get(event, "time").and_then(int).is_some_and(|t| {
-        t >= i128::from(since_ms) && until_ms.is_none_or(|until| t < i128::from(until))
-    })
+/// Whether `event` has an int time from `since_ms` on.
+fn in_range(event: &Node, since_ms: i64) -> bool {
+    get(event, "time")
+        .and_then(int)
+        .is_some_and(|t| t >= i128::from(since_ms))
 }
 
 /// The three actions 0.6.0 counts, per day.
@@ -478,8 +477,6 @@ mod tests {
         assert_eq!(counts, [1, 2]);
         assert_eq!(s.days.len(), 2);
         assert!(s.days[0].0 > s.days[1].0, "{:?}", s.days);
-        let at = |since, until| is_event(&events[0], since, until);
-        assert!(at(40 * day, None) && !at(40 * day + 1, None));
-        assert!(at(0, Some(40 * day + 1)) && !at(0, Some(40 * day)));
+        assert!(is_event(&events[0], 40 * day) && !is_event(&events[0], 40 * day + 1));
     }
 }

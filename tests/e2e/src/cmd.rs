@@ -11,7 +11,7 @@
 //! [`SYSROOT_LINKS`] into the world) and the same PATH, HOME, TZ and LC_ALL.
 //!
 //! Subcommands that need root or systemd (`on`, `off`, `log`, `add-secrets`, `harvest`,
-//! `reveal`, `workers`, `engine`, `team policy/report/sync`, ...) and `test` (a live request
+//! `reveal`, `workers`, `engine`, ...) and `test` (a live request
 //! through the system proxy) are not here; the full tier covers them.
 //!
 //! Goldens (see [`compare_golden`]) live in `tests/e2e/golden/<name>.txt`. To rewrite one after
@@ -120,9 +120,9 @@ impl Cli {
         let home = root.join("home");
         let mut env: Vec<(String, String)> = world.env().to_vec();
         env.retain(|(k, _)| k != "HOME");
-        // The team service's state folder, which systemd names in STATE_DIRECTORY.
-        let team_state = root.join("team-state");
-        std::fs::create_dir_all(&team_state).expect("team-state");
+        // 0.6.0's doctor looks for its team service's results: a folder that is not there,
+        // never the host's.
+        let team_state = root.join("no-team-state");
         env.extend([
             ("STATE_DIRECTORY".into(), team_state.display().to_string()),
             ("PATH".into(), bin.display().to_string()),
@@ -159,12 +159,6 @@ impl Cli {
         &self.root
     }
 
-    /// The team service's results (`$STATE_DIRECTORY/state.json`). It does not exist until a
-    /// test writes it.
-    pub fn team_state(&self) -> PathBuf {
-        self.root.join("team-state/state.json")
-    }
-
     /// The harvest list the tool is told to read (`~/.config/ai-dlp/harvest.conf` of the
     /// world's home). It does not exist until a test writes it.
     pub fn harvest_conf(&self) -> &Path {
@@ -179,7 +173,7 @@ impl Cli {
     /// Runs `ai-dlp <args>` with `stdin` as its input.
     ///
     /// Supported: `domains`, `doctor`, `stats [--days N]`, `check-config`,
-    /// `team check-policy FILE`, `team` (status), `pii`, and `allow` in the tool's own form
+    /// `pii`, and `allow` in the tool's own form
     /// (values on stdin, `--fp HEX` arguments), written to the world's allow.txt.
     /// `doctor` is run with `--no-live`: the live test needs the system proxy and routing.
     pub fn run_with_stdin(&self, args: &[&str], stdin: &str) -> CmdOut {
@@ -193,12 +187,9 @@ impl Cli {
     /// `admin allow-values` (the python targets run the tool's helper too).
     fn run_rust(&self, args: &[&str], stdin: &str) -> CmdOut {
         let argv: Vec<String> = match args {
-            ["domains"]
-            | ["stats", ..]
-            | ["check-config"]
-            | ["pii"]
-            | ["team"]
-            | ["team", "check-policy", _] => args.iter().map(|a| a.to_string()).collect(),
+            ["domains"] | ["stats", ..] | ["check-config"] | ["pii"] => {
+                args.iter().map(|a| a.to_string()).collect()
+            }
             ["doctor", rest @ ..] => ["doctor", "--no-live"]
                 .iter()
                 .chain(rest)
@@ -242,10 +233,6 @@ impl Cli {
                 tool.extend(["check-config".into(), s(&self.etc)]);
                 tool.extend(["--harvest".into(), s(&self.harvest)]);
             }
-            ["team", "check-policy", file] => {
-                tool.extend(["check-policy".into(), file.to_string(), s(&self.etc)])
-            }
-            ["team"] => tool.extend(["team-status".into(), s(&self.etc)]),
             ["pii"] => tool.extend(["pii".into(), s(&self.etc.join("options.conf"))]),
             ["allow", rest @ ..] => {
                 tool.extend(["allow".into(), s(&self.etc.join("allow.txt")), s(&self.key)]);
@@ -323,6 +310,9 @@ pub const RUST_ONLY_LINES: &[&str] = &[
     "  WARN  the harvested list is full: ",
     "  FAIL  container networks NOT inspected: ",
 ];
+
+/// 0.6.0's team feature, which the Rust version does not have.
+pub const TEAM_LINES: &[&str] = &["  SKIP  no team policy or reports configured"];
 
 /// Lines that name the platform the commands run on: the doctor's first line, which on 0.6.0
 /// is `  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>` (aidlp_tool.py doctor_checks). The

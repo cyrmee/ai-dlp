@@ -127,7 +127,6 @@ pub const PATH_VARS: &[(&str, &str)] = &[
     ("AI_DLP_ALLOW", "allow.txt"),
     ("AI_DLP_OPTIONS", "options.conf"),
     ("AI_DLP_GITLEAKS_CONFIG", "gitleaks.toml"),
-    ("AI_DLP_POLICY_DIR", "policy"),
     ("AI_DLP_CA", "ca.pem"),
     ("AI_DLP_EVENTS", "events.jsonl"),
     ("AI_DLP_REQUESTS_DIR", "requests"),

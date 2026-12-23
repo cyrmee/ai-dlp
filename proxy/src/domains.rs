@@ -319,28 +319,6 @@ mod tests {
         );
     }
 
-    /// A team policy's domains are a managed block of comment-delimited lines in domains.txt
-    /// (core/aidlp_team.py, BLOCK_START and BLOCK_END): the proxy reads them as any others.
-    #[test]
-    fn a_team_policys_managed_block_is_read_as_domains() {
-        let text = "anthropic.com\nrelay relay.test\n\n\
-            # --- team policy: managed by `ai-dlp team`, changes here are replaced ---\n\
-            ai.example.org\nmodels.example.net\n\
-            # --- end of team policy ---\n";
-        let (lists, warned) = parse(text);
-        assert_eq!(
-            lists.inspect,
-            list(&["anthropic.com", "ai.example.org", "models.example.net"])
-        );
-        assert_eq!(lists.relay, list(&["relay.test"]));
-        assert!(warned.is_empty(), "{warned:?}");
-        // Covered only once the CA is renewed for them, like any other listed domain.
-        let permitted = list(&["anthropic.com", "relay.test"]);
-        let lists = Lists::parse(text, |_, _| {}).restricted(Some(&permitted));
-        assert_eq!(lists.inspect, ["anthropic.com"]);
-        assert_eq!(lists.uncovered, ["ai.example.org", "models.example.net"]);
-    }
-
     #[test]
     fn domain_rx_is_0_6_0s() {
         for ok in [

@@ -1,5 +1,5 @@
-//! The HTTPS requests the commands make themselves: the self-test, `version`, and the team
-//! service's policy and reports (0.6.0: urllib and curl).
+//! The HTTPS requests the commands make themselves: the self-test and `version` (0.6.0:
+//! urllib and curl).
 //!
 //! - **https only.** Any other scheme is refused, in a redirect too.
 //! - **The caller chooses what the environment may decide.** [`Environment`] holds the
@@ -760,7 +760,7 @@ impl Client {
     }
 }
 
-/// `ai-dlp/<version>`, the agent 0.6.0's team service names.
+/// `ai-dlp/<version>`, the agent of these requests.
 fn user_agent() -> String {
     format!("ai-dlp/{}", aidlp_scan::VERSION)
 }

@@ -67,32 +67,6 @@ The risk: a model that follows instructions injected into its context (from a we
 
 `ai-dlp containers on` also inspects HTTPS from Docker and rootful Podman containers (the `docker0`, `br-*`, `podman*` and `cni-podman*` networks); QUIC and IPv6 HTTPS from them are refused, as for your own apps. Rootless Podman needs nothing: its traffic already leaves through your own processes. A container must trust the ai-dlp CA to reach the listed AI services while this is on; `ai-dlp containers` shows how to mount it. Until it does, it cannot reach them at all, so nothing leaves unscanned. Other sites are not affected.
 
-### Team policy and reports (Linux, optional)
-
-An admin can manage many machines from one signed file:
-
-```sh
-# admin: write policy.json, check it, sign it, publish both files
-ai-dlp team check-policy policy.json
-ssh-keygen -Y sign -f ~/.ssh/id_ed25519 -n ai-dlp-policy policy.json    # writes policy.json.sig
-
-# each machine: follow the policy, trusting only that key
-ai-dlp team policy https://intranet.example/ai-dlp/policy.json ~/.ssh/admin_ed25519.pub
-```
-
-```json
-{"version": 1, "serial": 3, "expires": "2027-06-30",
- "domains": ["ai.example.org"],
- "options": {"pii-email": "on", "email-allow": "corp.example", "reveal": "off"},
- "allow": ["TEST-ID-0001"],
- "rules": "[[rules]]\nid = \"corp-token\"\nregex = 'corp_[a-z0-9]{32}'\n"}
-```
-
-- Machines check the policy every hour. A policy that is unsigned, signed by another key, changed after signing, expired, malformed, or older than the one applied (a lower `serial`, or the same `serial` with different content) is refused, and the previous one stays.
-- A policy can add inspected domains (the CA is renewed to cover them), set the personal-data options, forbid reveal (never turn it on), mark values as not secret, and add gitleaks rules. Its options win over the machine's own.
-- `ai-dlp team report URL` sends one JSON report a day: requests inspected and with redactions, counts per rule, per AI service and per day, refused certificates, and requests not fully scanned, with a random id. Never values, paths, user or machine names, or the text around a redaction.
-- `ai-dlp team` shows the settings and the last results; `ai-dlp team policy off` and `ai-dlp team report off` stop them.
-
 ### The certificate authority
 
 To read HTTPS, the proxy signs certificates with a local CA that your system trusts. That CA is **name-constrained**: the only site names it can vouch for are the domains in `domains.txt` and their subdomains. Even if its private key were stolen, it could not be used to impersonate your bank or any other site by name. It could be used to impersonate a server you reach by its bare IP address (`https://203.0.113.7`), because the constraint does not cover addresses.
@@ -138,7 +112,7 @@ On Linux, if the proxy stops while routing is on, HTTPS from your apps cannot co
 
 ### Trying the Rust version (Arch, unreleased)
 
-On this branch `linux/install.sh` installs a version of ai-dlp written in Rust, on Arch only, with no Python and no mitmproxy. It switches an installed 0.6.x in place and keeps its settings, secrets, logs and certificate authority. Team policies are not supported yet: the installer stops when one is set up. It builds the program as you, so [Rust](https://rustup.rs) must be installed.
+On this branch `linux/install.sh` installs a version of ai-dlp written in Rust, on Arch only, with no Python and no mitmproxy. It switches an installed 0.6.x in place and keeps its settings, secrets, logs and certificate authority. Everything stays on this machine: 0.6.0's team policies and reports are gone, and the installer stops when one is set up. It builds the program as you, so [Rust](https://rustup.rs) must be installed.
 
 Use a normal terminal, not one inside an AI tool: the switch restarts the proxy that the tool's own connection goes through. Save open AI work first.
 
@@ -236,11 +210,11 @@ Each release publishes the PKGBUILD to the AUR when the repository's `AUR_SSH_PR
   - an unlisted site keeps its real certificate;
   - with `--claude`, a new Claude Code session connects.
 - `ai-dlp log`: redactions, attachments, and notes such as files removed or sent unscanned.
-- `ai-dlp doctor`: checks everything ai-dlp needs and runs the live redaction test, one PASS/WARN/FAIL line each: the service, routing, the CA (valid and trusted), the Node CA setting, gitleaks, the OCR tools, your settings, the team policy, and the last day's refused certificates and requests not fully scanned. Paste its output into a bug report.
+- `ai-dlp doctor`: checks everything ai-dlp needs and runs the live redaction test, one PASS/WARN/FAIL line each: the service, routing, the CA (valid and trusted), the Node CA setting, gitleaks, the OCR tools, your settings, and the last day's refused certificates and requests not fully scanned. Paste its output into a bug report.
 - `ai-dlp stats [--days N]`: requests inspected and redacted, per rule, per AI service and per day, from the event log (default: the last 7 days).
 - `ai-dlp check-config`: finds unknown settings and typos in `options.conf`, invalid lines in `domains.txt` and `allow.txt`, domains the CA does not cover yet, and errors in `gitleaks.toml`. The proxy also logs unknown settings when it loads them.
 - `ai-dlp pii [CATEGORY on|off | email-allow DOMAIN,...]`: see Other personal data above.
-- `ai-dlp containers [on|off]` and `ai-dlp team ...` (Linux): see Containers and Team policy above.
+- `ai-dlp containers [on|off]` (Linux): see Containers above.
 - `ai-dlp workers [auto|N]` (Linux; elsewhere `scan-workers = N` in `options.conf`): with the Python engine (the default), how many processes scan requests in parallel; with the Rust engine, the most scan threads it uses.
   - Python engine: `auto` is half the CPU cores, at most 6. Each conversation stays with one worker, so its earlier turns are not scanned again. Each worker uses about 35 MB when idle and about 50 MB after big requests, and `0` scans in the proxy itself. A worker that crashes or hangs is replaced, and the request is scanned in the proxy instead.
   - Rust engine (`scan-engine = rust`): it starts and stops its threads with load; `auto` is the number of CPU cores, at most 16, and `0` means one thread. It needs no worker processes: one is started only for a request the engine leaves to Python, and stops again once the engine has needed no help for five minutes (or, while the engine is turned off, `scan-workers` of them scan everything).

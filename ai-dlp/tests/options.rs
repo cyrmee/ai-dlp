@@ -1048,35 +1048,6 @@ fn the_containers_listing_says_what_the_firewall_loads() {
     }
 }
 
-/// R-4.5: `pii` lists what a team policy's options leave in effect, as the proxy reads both.
-#[cfg(feature = "test-harness")]
-#[test]
-fn pii_lists_a_policys_options_too() {
-    let sandbox = Sandbox::new("pii-policy");
-    set_options(
-        &sandbox,
-        Some(b"pii-phone = off\nemail-allow = a.org\n"),
-        0o644,
-    );
-    sandbox.write(
-        "etc/policy/options.conf",
-        "pii-phone = on\nemail-allow = b.org\nbogus = 1\n",
-    );
-    let got = sandbox.run(&["pii"]);
-    assert!(
-        got.stdout().contains("  phone         on "),
-        "{}",
-        got.stdout()
-    );
-    assert!(
-        got.stdout().ends_with("never redacted at: b.org\n"),
-        "{}",
-        got.stdout()
-    );
-    // The policy's own problems are not this file's.
-    assert_eq!((got.code, got.stderr().as_str()), (0, ""));
-}
-
 #[cfg(feature = "test-harness")]
 #[test]
 fn containers_listing_text() {

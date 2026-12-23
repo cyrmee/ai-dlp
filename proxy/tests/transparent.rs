@@ -516,7 +516,7 @@ fn connection_cap_holds_and_frees() {
     wait_for_open(0, Duration::from_secs(10));
 }
 
-/// `containers = on|off` (options.conf, or a team policy's) changes only the firewall
+/// `containers = on|off` (options.conf) changes only the firewall
 /// (linux/firewall-up loads ai-dlp-containers.nft for it): the proxy listens on its container
 /// listener whatever the option says, because the unit's guard table (ai-dlp-guard.nft)
 /// already admits only redirected connections there. The packaged listeners are both, and
@@ -532,18 +532,9 @@ fn the_containers_option_does_not_change_the_listeners() {
     );
     assert_eq!(proxy::listen::CONTAINERS_LISTEN.port(), 18444);
     let mut folders = Vec::new();
-    for (local, policy) in [
-        ("containers = off\n", None),
-        ("containers = on\n", None),
-        ("", Some("containers = off\n")),
-        ("containers = on\n", Some("containers = off\n")),
-    ] {
+    for local in ["containers = off\n", "containers = on\n"] {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("options.conf"), local).unwrap();
-        if let Some(policy) = policy {
-            std::fs::create_dir(dir.path().join("policy")).unwrap();
-            std::fs::write(dir.path().join("policy/options.conf"), policy).unwrap();
-        }
         let (host, containers) = (free_addr(), free_addr());
         let config = config(dir.path(), None);
         start(

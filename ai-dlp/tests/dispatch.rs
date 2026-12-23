@@ -555,7 +555,6 @@ fn drift_every_variable_is_set_by_the_sandbox() {
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
-        "STATE_DIRECTORY",
         "AIDLP_TEST_PROC_NET",
     ] {
         assert!(
@@ -715,27 +714,18 @@ fn every_command_of_the_usage_is_there() {
             "{args:?} is unknown"
         );
         assert!(!(out + &err).is_empty(), "{args:?} says nothing");
-        assert!(!err.contains("not in this build"), "{args:?}: {err}");
     }
     assert_eq!(seen, aidlp_cli::USAGE.matches("\n  ai-dlp ").count());
-    // Not listed: the team commands this build does not have say so.
-    for name in ["policy", "report", "sync"] {
-        let got = sandbox.run(&["team", name, "off"]);
-        assert_eq!((got.code, got.stdout().as_str()), (2, ""));
-        let want =
-            format!("ai-dlp: `ai-dlp team {name}` is not in this build yet; nothing was changed\n");
-        assert_eq!(got.stderr(), want);
+    // 0.6.0's team feature is gone: `team` is as any other unknown word, and so are its
+    // root helpers.
+    for args in [&["team"][..], &["team", "policy", "off"], &["team", "sync"]] {
+        let got = sandbox.run(args);
+        assert_eq!((got.code, got.stdout().as_str()), (0, aidlp_cli::USAGE));
     }
-    // Another word is the usage, exit 2, as in 0.6.0.
-    let got = sandbox.run(&["team", "bogus"]);
-    assert_eq!((got.code, got.stdout().as_str()), (2, aidlp_cli::USAGE));
-    // The root helpers behind them.
     for helper in ["team-set", "team-sync"] {
         let got = sandbox.run(&["admin", helper]);
-        assert_eq!(got.code, 2);
-        let want =
-            format!("ai-dlp: admin {helper} is not in this build yet; nothing was changed\n");
-        assert_eq!(got.stderr(), want);
+        assert_eq!((got.code, got.stdout().as_str()), (2, ""));
+        assert_eq!(got.stderr(), format!("{}\n", aidlp_cli::admin::USAGE));
     }
 }
 

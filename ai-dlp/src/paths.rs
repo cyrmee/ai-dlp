@@ -14,9 +14,6 @@ use std::path::{Path, PathBuf};
 /// 0.6.0's folders (core/ai_dlp.py, linux/ai-dlp).
 pub use proxy::config::{DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR, DEFAULT_STATE_DIR};
 
-/// The team service's state folder when `STATE_DIRECTORY` is not set (core/aidlp_team.py).
-pub const DEFAULT_TEAM_STATE_DIR: &str = "/var/lib/ai-dlp-team";
-
 /// The variable a test harness build resolves the fixed paths under.
 #[cfg(feature = "test-harness")]
 const TEST_ROOT_VAR: &str = "AIDLP_TEST_ROOT";
@@ -43,9 +40,6 @@ pub struct UserPaths {
     /// `AI_DLP_OPTIONS`, default `<config_dir>/options.conf`: the options the proxy reads
     /// (linux/ai-dlp hard-codes /etc/ai-dlp/options.conf).
     pub options: PathBuf,
-    /// `AI_DLP_POLICY_DIR`, default `<config_dir>/policy`: its options.conf, a team policy's
-    /// options, which win over `options`.
-    pub policy_options: PathBuf,
     /// `AI_DLP_ALLOW`, default `<config_dir>/allow.txt`: the fingerprints of values marked
     /// as not secret.
     pub allow: PathBuf,
@@ -54,17 +48,11 @@ pub struct UserPaths {
     pub gitleaks_config: PathBuf,
     /// `<config_dir>/ai-dlp-containers.nft`: the container networks' routing rules.
     pub container_rules: PathBuf,
-    /// `<config_dir>/team.conf`: the team policy and report settings (0.6.0 has no variable
-    /// for it).
-    pub team_conf: PathBuf,
     /// `<config_dir>/harvest-status`: how the last harvest went (`admin harvest`).
     pub harvest_status: PathBuf,
     /// `${XDG_CONFIG_HOME:-$HOME/.config}/ai-dlp/harvest.conf` (the wrapper's
     /// `HARVEST_CONF`).
     pub harvest_conf: PathBuf,
-    /// `$STATE_DIRECTORY/state.json`, default /var/lib/ai-dlp-team/state.json: the team
-    /// service's last results (core/aidlp_team.py `state_file`).
-    pub team_state: PathBuf,
     /// [`test_root`], as `var` gave it.
     test_root: Option<PathBuf>,
 }
@@ -90,18 +78,13 @@ impl UserPaths {
                 PathBuf::from(home)
             }
         };
-        // Python's `os.environ.get("STATE_DIRECTORY", default)`: set is used as given.
-        let team_state = path("STATE_DIRECTORY", fixed(DEFAULT_TEAM_STATE_DIR)).join("state.json");
         UserPaths {
             domains: path("AI_DLP_DOMAINS", config_dir.join("domains.txt")),
             ca: path("AI_DLP_CA", config_dir.join("ca.pem")),
             options: path("AI_DLP_OPTIONS", config_dir.join("options.conf")),
-            policy_options: path("AI_DLP_POLICY_DIR", config_dir.join("policy"))
-                .join("options.conf"),
             allow: path("AI_DLP_ALLOW", config_dir.join("allow.txt")),
             gitleaks_config: path("AI_DLP_GITLEAKS_CONFIG", config_dir.join("gitleaks.toml")),
             container_rules: config_dir.join("ai-dlp-containers.nft"),
-            team_conf: config_dir.join("team.conf"),
             harvest_status: config_dir.join("harvest-status"),
             config_dir,
             state_dir,
@@ -109,7 +92,6 @@ impl UserPaths {
             events,
             requests_dir,
             harvest_conf: config_home.join("ai-dlp/harvest.conf"),
-            team_state,
             test_root,
         }
     }
@@ -210,13 +192,8 @@ mod tests {
         assert_eq!(p.domains, Path::new("/etc/ai-dlp/domains.txt"));
         assert_eq!(p.ca, Path::new("/etc/ai-dlp/ca.pem"));
         assert_eq!(p.options, Path::new("/etc/ai-dlp/options.conf"));
-        assert_eq!(
-            p.policy_options,
-            Path::new("/etc/ai-dlp/policy/options.conf")
-        );
         assert_eq!(p.allow, Path::new("/etc/ai-dlp/allow.txt"));
         assert_eq!(p.gitleaks_config, Path::new("/etc/ai-dlp/gitleaks.toml"));
-        assert_eq!(p.team_conf, Path::new("/etc/ai-dlp/team.conf"));
         assert_eq!(p.state_dir, Path::new("/var/lib/ai-dlp"));
         assert_eq!(p.events, Path::new("/var/log/ai-dlp/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/var/log/ai-dlp/requests"));
@@ -224,7 +201,6 @@ mod tests {
             p.harvest_conf,
             Path::new("/home/u/.config/ai-dlp/harvest.conf")
         );
-        assert_eq!(p.team_state, Path::new("/var/lib/ai-dlp-team/state.json"));
         assert_eq!(
             p.fixed("/usr/bin/systemctl"),
             Path::new("/usr/bin/systemctl")
@@ -239,18 +215,15 @@ mod tests {
             ("AI_DLP_REQUESTS_DIR", "/r"),
             ("XDG_CONFIG_HOME", "/x"),
             ("HOME", "/home/u"),
-            ("STATE_DIRECTORY", "/s"),
         ]));
         assert_eq!(p.ca, Path::new("/c/ca.pem"));
         assert_eq!(p.domains, Path::new("/c/domains.txt"));
         assert_eq!(p.options, Path::new("/c/options.conf"));
         assert_eq!(p.allow, Path::new("/c/allow.txt"));
         assert_eq!(p.gitleaks_config, Path::new("/c/gitleaks.toml"));
-        assert_eq!(p.team_conf, Path::new("/c/team.conf"));
         assert_eq!(p.events, Path::new("/l/events.jsonl"));
         assert_eq!(p.requests_dir, Path::new("/r"));
         assert_eq!(p.harvest_conf, Path::new("/x/ai-dlp/harvest.conf"));
-        assert_eq!(p.team_state, Path::new("/s/state.json"));
         let p = UserPaths::from_env(&vars(&[
             ("AI_DLP_CONFIG_DIR", "/c"),
             ("AI_DLP_DOMAINS", "/d/list.txt"),
@@ -264,15 +237,9 @@ mod tests {
         assert_eq!(p.options, Path::new("/o/opts"));
         assert_eq!(p.allow, Path::new("/a/allow"));
         assert_eq!(p.gitleaks_config, Path::new("/g/rules.toml"));
-        // An empty XDG_CONFIG_HOME is bash's unset; an empty STATE_DIRECTORY is Python's
-        // "" (the current folder).
-        let p = UserPaths::from_env(&vars(&[
-            ("XDG_CONFIG_HOME", ""),
-            ("HOME", "/h"),
-            ("STATE_DIRECTORY", ""),
-        ]));
+        // An empty XDG_CONFIG_HOME is bash's unset.
+        let p = UserPaths::from_env(&vars(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")]));
         assert_eq!(p.harvest_conf, Path::new("/h/.config/ai-dlp/harvest.conf"));
-        assert_eq!(p.team_state, Path::new("state.json"));
     }
 
     #[cfg(feature = "test-harness")]
@@ -285,7 +252,6 @@ mod tests {
         );
         assert_eq!(p.ca, Path::new("/t/etc/ai-dlp/ca.pem"));
         assert_eq!(p.events, Path::new("/t/var/log/ai-dlp/events.jsonl"));
-        assert_eq!(p.team_state, Path::new("/t/var/lib/ai-dlp-team/state.json"));
         // A variable still wins.
         let p = UserPaths::from_env(&vars(&[
             ("AIDLP_TEST_ROOT", "/t"),

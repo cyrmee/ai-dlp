@@ -11,7 +11,7 @@ use crate::events::{self, Kind, Summary};
 use crate::out::Out;
 use crate::paths::UserPaths;
 use crate::run::{capture, which_on_path};
-use crate::{harvest, py, team, time};
+use crate::{harvest, py, time};
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::inputs::{cpu_count, pii_settings, rust_scan_limits, total_ram};
 use proxy::pytext::{is_space, py_splitlines_str, py_strip};
@@ -77,17 +77,8 @@ pub fn doctor_checks(paths: &UserPaths, live: bool, say: &mut dyn FnMut(Level, S
             ),
         ),
     }
-    let team_closed = check_settings(paths, say);
+    check_settings(paths, say);
     check_events(paths, routing, say);
-    // A closed team.conf has been said, and would count as no team.
-    match team::status::read(paths) {
-        _ if team_closed => {}
-        Ok(lines) => lines.into_iter().for_each(|(level, line)| say(level, line)),
-        Err(why) => say(
-            Level::Warn,
-            format!("team settings unreadable: {}", first_chars(&why, 100)),
-        ),
-    }
     match (live, routing) {
         (false, _) => {}
         (true, false) => say(
@@ -361,21 +352,19 @@ fn warn_unreadable(path: &Path, say: &mut dyn FnMut(Level, String)) -> bool {
 
 /// The settings files, and what the options turn on (nothing when options.conf is there and
 /// cannot be read: the defaults may not be what is set). 0.6.0 reads options.conf again for
-/// each line, and names its problems on stderr each time. Gives whether team.conf is there
-/// and cannot be read.
-fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> bool {
+/// each line, and names its problems on stderr each time.
+fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) {
     let (problems, unread) = all_problems(paths);
-    let closed = [&paths.options, &paths.team_conf].map(|file| warn_unreadable(file, say));
-    if problems.is_empty() && unread.is_empty() && closed == [false, false] {
+    let closed = warn_unreadable(&paths.options, say);
+    if problems.is_empty() && unread.is_empty() && !closed {
         say(Level::Pass, "settings are valid".into());
     }
     problems
         .into_iter()
         .for_each(|(level, line)| say(level, line));
     unread.into_iter().for_each(|why| say(Level::Fail, why));
-    let [options_closed, team_closed] = closed;
-    if options_closed {
-        return team_closed;
+    if closed {
+        return;
     }
     let (enabled, _) = pii_settings(&read_options(&paths.options));
     let names: Vec<&str> = PII_CATEGORIES
@@ -425,7 +414,6 @@ fn check_settings(paths: &UserPaths, say: &mut dyn FnMut(Level, String)) -> bool
         ),
         (Containers::Off, None) => {}
     }
-    team_closed
 }
 
 /// The scan engine's limits, as the proxy takes them from `options` and this machine.

@@ -191,7 +191,7 @@ done
 machine; touch "$work/units/claude-dlp-proxy.service"; fails "claude-dlp" "named claude-dlp"
 machine; printf -- '-Qqo /usr/bin/ai-dlp\nai-dlp-git\n' > "$work/packages"; fails "a package owns it" "the pacman package ai-dlp-git"
 machine; printf -- '-Qq ai-dlp\nai-dlp\n' > "$work/packages";               fails "a package has the name" "the pacman package ai-dlp "
-machine; touch "$work/etc/team.conf";             fails "team policy" "a team policy is set up"
+machine; touch "$work/etc/team.conf";             fails "team policy" "team policy is set up"
 other_domains() { echo "ai-dlp CA check failed: permitted names ['a'] differ from the domain list" > "$work/ca-wrong"; }
 not_valid_now() { echo "ai-dlp CA check failed: it is not valid now" > "$work/ca-wrong"; }
 machine; echo 'ExecStart=/usr/bin/other' > "$work/units/ai-dlp-proxy.service"; fails "a unit of someone else's" "service file is missing or changed"

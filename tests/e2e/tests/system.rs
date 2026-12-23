@@ -10,7 +10,7 @@
 //! reveals values and learns secrets per account.
 
 use aidlp_e2e::client::{Client, Req, Resp};
-use aidlp_e2e::cmd::{compare_golden, normalize, CmdOut, ENGINE_LINES, PLATFORM_LINES};
+use aidlp_e2e::cmd::{compare_golden, normalize, CmdOut, ENGINE_LINES, PLATFORM_LINES, TEAM_LINES};
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::sse;
 use aidlp_e2e::system::{
@@ -577,7 +577,7 @@ fn system_commands() {
         kind,
         "system-doctor",
         &normalize(&doctor.stdout, no_world),
-        &[ENGINE_LINES, PLATFORM_LINES].concat(),
+        &[ENGINE_LINES, PLATFORM_LINES, TEAM_LINES].concat(),
     );
 
     // No command made the proxy crash or restart.

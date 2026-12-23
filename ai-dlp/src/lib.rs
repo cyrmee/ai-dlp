@@ -14,8 +14,7 @@
 //! - [`ca`]: the CA: made, kept and checked, for `make-ca` and `admin renew-ca`.
 //! - [`harvest`]: finding secret values in the user's folders.
 //! - [`events`]: the event log, and the counts `stats` and `doctor` take from it.
-//! - [`team`]: the team policy, its settings and state, for `ai-dlp team` and the sync.
-//! - [`time`]: local dates; [`isodate`]: dates as Python's `date.fromisoformat` reads them.
+//! - [`time`]: local dates.
 //! - [`pytoml`]: TOML as Python's `tomllib` reads it.
 //! - [`net`]: the commands' own HTTPS requests; [`x509name`]: who issued a certificate.
 
@@ -26,24 +25,22 @@ pub mod elevate;
 pub mod env;
 pub mod events;
 pub mod harvest;
-pub mod isodate;
 pub mod net;
 pub mod out;
 pub mod paths;
 pub mod py;
 pub mod pytoml;
 pub mod run;
-pub mod team;
 pub mod time;
 pub mod x509name;
 
 use std::ffi::OsString;
 
 /// 0.6.0's usage text (linux/ai-dlp's `usage`), printed for no subcommand or an unknown
-/// one. The `workers` and `scan-memory` entries lose their Python wording. `engine` and
-/// `team` are not listed (the user, 2026-12-22: Linux only, no Python engine, the features
-/// that block secrets): there is one engine, and `engine` answers only so that old scripts
-/// and options.conf files keep working. The internal subcommands (`proxy`, and the ones later tasks add:
+/// one. The `workers` and `scan-memory` entries lose their Python wording. The `team` entries
+/// are gone with the feature: everything is local to this machine. `engine` is not listed:
+/// there is one engine, and `engine` answers only so that old scripts and options.conf files
+/// keep working. The internal subcommands (`proxy`, and the ones later tasks add:
 /// `admin`, `make-ca`, `harvest-values`, `widget`) are not listed.
 pub const USAGE: &str = "\
 ai-dlp: redact secrets from everything sent to AI services
@@ -140,7 +137,6 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("harvest-values") => commands::harvest::harvest_values(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("make-ca") => commands::make_ca::run(&rest),
-        Some("team") => commands::team::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {
             let mut out = out::Out::stdout();

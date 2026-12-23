@@ -607,7 +607,7 @@ mod renew {
         assert_eq!(read(&ca), read(&sandbox.path("state").join(CERT)));
         assert_eq!(mode(&ca), 0o644);
         assert_eq!(mode(&sandbox.path("state")), 0o700);
-        assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+        assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt"]);
     }
 
     #[test]
@@ -684,7 +684,7 @@ mod renew {
             ]
         );
         assert!(trusted(&sandbox) == [new]);
-        assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+        assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt"]);
     }
 
     /// The helper is killed right after each program it runs, or in the middle of writing:
@@ -720,11 +720,7 @@ mod renew {
             let current = read(&sandbox.path("etc/ca.pem"));
             assert_eq!(current, read(&sandbox.path("state").join(CERT)), "{at}");
             assert!(trusted(&sandbox) == [current], "{at}");
-            assert_eq!(
-                names(&sandbox.etc()),
-                ["ca.pem", "domains.txt", "policy"],
-                "{at}"
-            );
+            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt"], "{at}");
         }
     }
 
@@ -775,7 +771,7 @@ mod renew {
                 ran.stderr()
             );
             assert!(!trust_runs(&sandbox).iter().any(|r| r.contains("--remove")));
-            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt"]);
         }
     }
 
@@ -903,7 +899,7 @@ mod renew {
             );
             assert!(read(&sandbox.path("etc/ca.pem")) == old, "{what}");
             assert!(read(&bundle) == before, "{what}");
-            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt", "policy"]);
+            assert_eq!(names(&sandbox.etc()), ["ca.pem", "domains.txt"]);
             if p11 {
                 assert!(trusted(&sandbox) == [old], "{what}");
             } else {
@@ -928,7 +924,7 @@ mod renew {
         openssl(&sandbox, "[[ $(grep -c BEGIN \"$4\") == 1 ]]");
         let ran = renew(&sandbox);
         assert_eq!(ran.code, 1);
-        assert_eq!(names(&sandbox.etc()), ["domains.txt", "policy"]);
+        assert_eq!(names(&sandbox.etc()), ["domains.txt"]);
         assert!(trusted(&sandbox) == [read(&public)]);
     }
 
@@ -1174,7 +1170,7 @@ mod renew {
                 format!("ai-dlp: {missing}: command not found\n")
             );
             assert!(names(&sandbox.path("state")).is_empty(), "{missing}");
-            assert_eq!(names(&sandbox.etc()), ["domains.txt", "policy"]);
+            assert_eq!(names(&sandbox.etc()), ["domains.txt"]);
         }
     }
 }

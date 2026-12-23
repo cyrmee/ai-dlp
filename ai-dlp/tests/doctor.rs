@@ -41,6 +41,8 @@ const BUNDLES: [&str; 3] = [
 ];
 const OCR: [&str; 3] = ["tesseract", "pdftotext", "pdftoppm"];
 
+const NO_TEAM: &str = "  SKIP  no team policy or reports configured";
+
 /// The lines that may differ from 0.6.0's (tests/e2e/src/cmd.rs `PLATFORM_LINES`,
 /// `ENGINE_LINES` and `RUST_ONLY_LINES`).
 const MAY_DIFFER: &[&str] = &[
@@ -52,6 +54,8 @@ const MAY_DIFFER: &[&str] = &[
     "  WARN  the Rust engine stopped answering",
     "  WARN  the last resort handled ",
     "  WARN  requests refused by ai-dlp in the last day: ",
+    // 0.6.0's team feature, which this version does not have.
+    NO_TEAM,
 ];
 
 fn same_lines(text: &str) -> String {
@@ -192,7 +196,6 @@ fn doctor_finds_nothing_wrong() {
   PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
   PASS  scans run in the Rust engine: up to 3 threads, 300 MB for scans in progress \
          (scan-workers = 3, scan-memory = 300m)
-  SKIP  no team policy or reports configured (optional: ai-dlp team)
 No problems found.\n",
         etc = etc.display(),
         bin = bin.display()
@@ -524,10 +527,9 @@ fn files_that_cannot_be_read() {
     let mode = |path: &std::path::Path, mode| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
     };
-    sandbox.write("etc/team.conf", "report-url = https://r.example/\n");
     sandbox.write("log/events.jsonl", event(1, "allowed", ""));
     sandbox.write("log/events.jsonl.1", "");
-    // An option turned off, a team and a container engine: each has its lines.
+    // An option turned off and a container engine: each has its lines.
     sandbox.write("etc/options.conf", "pii-phone = off\ncontainers = off\n");
     sandbox.fake("docker", "exit 9");
     lacks(&quiet(&sandbox), "cannot read");
@@ -536,12 +538,7 @@ fn files_that_cannot_be_read() {
         assert_eq!((got.code, got.stderr()), (0, String::new()));
         got.stdout()
     };
-    for file in [
-        "etc/options.conf",
-        "etc/team.conf",
-        "log/events.jsonl",
-        "log/events.jsonl.1",
-    ] {
+    for file in ["etc/options.conf", "log/events.jsonl", "log/events.jsonl.1"] {
         let path = sandbox.path(file);
         mode(&path, 0o000);
         let out = run();
@@ -561,9 +558,6 @@ fn files_that_cannot_be_read() {
         ] {
             assert_eq!(out.contains(line), options, "{file}, {line}:\n{out}");
         }
-        let team = file != "etc/team.conf";
-        assert_eq!(out.contains("r.example"), team, "{file}:\n{out}");
-        lacks(&out, "no team policy");
         mode(&path, 0o644);
     }
     mode(&sandbox.path("log"), 0o000);
@@ -714,7 +708,11 @@ fn last_day_of_events() {
         "{out}"
     );
     lacks(&out, "no AI requests");
-    assert!(out.contains("  SKIP  no team policy"), "{out}");
+    assert_eq!(
+        out.lines().filter(|l| l.contains("team")).count(),
+        0,
+        "{out}"
+    );
 }
 
 /// The requests the engine alone did not scan, and those the proxy refused.
@@ -773,28 +771,14 @@ fn engine_events() {
     assert_eq!(lines(&all[5..], 0), [none(), none(), none()]);
 }
 
+/// A team.conf left by 0.6.0 is not read, and nothing is said about teams.
 #[test]
-fn team_settings() {
-    let sandbox = healthy("doctor-team", &ca_for(1000));
-    sandbox.write(
-        "etc/team.conf",
-        "policy-url = ftp://x\nreport-url = https://r.example/\n",
-    );
-    let out = quiet(&sandbox);
-    has(
-        &out,
-        "  FAIL  team.conf: policy-url: not an https:// or file:/// URL",
-    );
-    has(
-        &out,
-        "  PASS  anonymous reports to https://r.example/, last sent never",
-    );
-    sandbox.write("etc/team.conf", b"report-url = https://r.example/\xff\n");
-    let out = quiet(&sandbox);
-    assert!(
-        out.contains("\n  WARN  team settings unreadable: 'utf-8' codec can't decode byte 0xff"),
-        "{out}"
-    );
+fn a_leftover_team_conf_says_nothing() {
+    let sandbox = healthy("doctor-leftover", &ca_for(41 * 24));
+    sandbox.write("etc/team.conf", b"policy-url = ftp://x\xff\n");
+    let got = sandbox.run(&["doctor", "--no-live"]);
+    assert_eq!((got.code, got.stderr()), (0, String::new()));
+    lacks(&got.stdout(), "team");
 }
 
 /// A gitleaks that works: it finds the four fake tokens (the built-in rules miss some of the
@@ -885,8 +869,8 @@ fn live_failures() {
     systemctl(&sandbox, &[], "success");
     std::fs::remove_file(sandbox.path("etc/ca.pem")).unwrap();
     let env = [("https_proxy", &*unused.url())];
-    let team = "  SKIP  no team policy or reports configured (optional: ai-dlp team)\n";
-    let out = goes_on(&sandbox, &[], &env, team);
+    let last = "tin, bank-account, passport\n";
+    let out = goes_on(&sandbox, &[], &env, last);
     let why = "cannot read the CA certificate: [Errno 2] ";
     assert!(out.contains(&format!("\n{failed}{why}")), "{out}");
     assert!(unused.hosts().is_empty());
@@ -1039,7 +1023,7 @@ fn doctor_matches_0_6_0_where_host_independent() {
     );
     sandbox.write("etc/ai-dlp-containers.nft", "table inet ai_dlp {\n}\n");
     sandbox.write("etc/allow.txt", "not-a-fingerprint\n");
-    sandbox.write("etc/team.conf", "policy-url = https://p.example/p.json\n");
+    sandbox.write("etc/gitleaks.toml", "[[rules]]\nregex = 'x'\n");
     sandbox.write(
         "log/events.jsonl.1",
         event(3, "rejected", ", \"host\": \"pin\\ud800\""),
@@ -1059,7 +1043,7 @@ fn doctor_matches_0_6_0_where_host_independent() {
         event(3, "rejected", ", \"host\": \"pin\""),
     );
     let out = quiet(&sandbox);
-    assert_eq!(out.matches("\n  WARN  ").count(), 7, "{out}");
+    assert_eq!(out.matches("\n  WARN  ").count(), 6, "{out}");
     assert_eq!(out.matches("\n  FAIL  ").count(), 1, "{out}");
 
     let ca = sandbox.write("other/ca.pem", ca_for(100 * 24 + 1));
