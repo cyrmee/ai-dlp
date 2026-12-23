@@ -328,6 +328,11 @@ impl<'a> Replay<'a> {
             .world
             .client()
             .try_send(Some(HOST), self.upstream.addr(), req);
+        // To compare two builds' answers byte by byte (the cases are made up: no real secret).
+        if let (Some(dir), Ok(resp)) = (std::env::var_os("AIDLP_E2E_ANSWERS_DIR"), &resp) {
+            let file = std::path::Path::new(&dir).join(case.id.replace([':', '/'], "_"));
+            std::fs::write(file, &resp.body).expect("AIDLP_E2E_ANSWERS_DIR is a folder");
+        }
         // The event is written before the echo is answered: no wait needed.
         let events = self.new_events();
         let got = answer(resp, &events);

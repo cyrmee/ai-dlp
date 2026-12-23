@@ -145,7 +145,7 @@ pub fn entropy(value: &[u8]) -> f64 {
 
 /// `_token_like(value)`: a long random-looking string: mixed case and digits, high entropy,
 /// no structure.
-fn token_like(value: &[u8]) -> Result<bool, ScanError> {
+pub(super) fn token_like(value: &[u8]) -> Result<bool, ScanError> {
     if token_skip().match_at(value, 0)?.is_some() || uuidish().search_at(value, 0)?.is_some() {
         return Ok(false);
     }
@@ -293,6 +293,9 @@ pub fn audit_text(text: &[u8]) -> Result<Vec<Finding>, ScanError> {
         let loose = rstrip(raw, b",;");
         if varref().match_at(loose, 0)?.is_some() || template().match_at(loose, 0)?.is_some() {
             continue; // ${DB_SECRET}, {self.token}, {{ .Values.key }}: the brace is part of it
+        }
+        if super::shapes::is_line_number(key, value)? {
+            continue; // password.rs:12:… in the output of grep
         }
         if py_len(value) >= 6 && key_skip().search_at(key, 0)?.is_none() && audit_value_ok(value)? {
             out.push(finding(

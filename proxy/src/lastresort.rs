@@ -117,7 +117,14 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
         s.config_stamp,
         body.len() < aidlp_scan::SMALL_BODY,
     ) {
-        Ok(found) => hits.extend(found),
+        Ok(found) => {
+            hits.extend(found.hits);
+            for rule in found.lost {
+                failures.push(format!(
+                    "a gitleaks finding ('{rule}') could not be located, the built-in rules ran too"
+                ));
+            }
+        }
         Err(GitleaksError::Scan(msg) | GitleaksError::Other(msg)) => {
             log.push(format!(
                 "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
@@ -148,7 +155,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
         }
     }
 
-    // As the engine filters them: words of the API, ai-dlp's own markers, Fayda numbers
+    // As the engine filters them: code and placeholders, words of the API, ai-dlp's own markers, Fayda numbers
     // whose check digit is wrong and that are not labelled, personal data that is a Fayda
     // number, allowed values.
     let api_word = |v: &[u8]| rules::API_WORDS.iter().any(|w| w.as_bytes() == v);
@@ -158,7 +165,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
     }
     let mut kept = BTreeSet::new();
     for (rule, value) in hits {
-        if is_own_marker(&value, s.labels)? {
+        if rules::is_code(&rule, &value)? || is_own_marker(&value, s.labels)? {
             continue;
         }
         if pp::CHECKSUM_RULES.contains(&rule.as_str())
@@ -186,6 +193,7 @@ pub(crate) fn every_view(body: &[u8], s: &Settings) -> Result<Swept, ScanError> 
     for (rule, value) in s.learned {
         if !known_set.contains(value.as_slice())
             && !api_word(value)
+            && !rules::is_code(rule, value)?
             && !s.allow.contains(&fingerprint(&s.key.key, value))
         {
             listed.push((rule.clone(), value.clone()));

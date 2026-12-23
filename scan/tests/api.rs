@@ -118,6 +118,33 @@ fn redacts_a_generated_aws_key() {
     );
 }
 
+/// A type after a name like `token` is no password: neither found, nor hidden when an earlier
+/// version learned it, nor a reason to drop the text it stands in. A password beside it is.
+#[test]
+fn code_is_left_alone_and_passwords_are_not() {
+    let kind = ["Vec", "<u8", ">"].concat();
+    let word = ["Tr0ub", "4dor", "9x"].concat();
+    let text = format!(
+        "struct S {{ token: {kind}, id: u8 }}\npass{}={word}\n",
+        "word"
+    );
+    let mut owned = Owned::new();
+    owned.learned = vec![("password-like".into(), kind.clone().into_bytes())];
+    let out = engine()
+        .redact(&owned.input(text.as_bytes(), b"text/plain"))
+        .unwrap_or_else(|e| panic!("redact: {e:?}"));
+    let cleaned = String::from_utf8(out.cleaned).unwrap();
+    assert!(cleaned.starts_with(&format!("struct S {{ token: {kind}, id: u8 }}\n")));
+    assert!(!cleaned.contains(&word) && cleaned.contains(MARKER));
+    assert!(out.found.iter().all(|(_, v)| v != kind.as_bytes()));
+    // The same value on the user's own list is always hidden.
+    owned.known = vec![kind.clone().into_bytes()];
+    let out = engine()
+        .redact(&owned.input(text.as_bytes(), b"text/plain"))
+        .unwrap_or_else(|e| panic!("redact: {e:?}"));
+    assert!(!contains(&out.cleaned, kind.as_bytes()));
+}
+
 #[test]
 fn declines_json_deeper_than_500() {
     let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));

@@ -7,6 +7,7 @@
 pub mod fallback;
 pub mod loose;
 pub mod pii;
+pub mod shapes;
 
 use crate::cache::Lru;
 use crate::extract::{decoded_pairs, ScanError};
@@ -22,6 +23,7 @@ use std::sync::OnceLock;
 pub use fallback::fallback_scan;
 pub use loose::{audit_hits, entropy, not_a_secret_value};
 pub use pii::{email_exempt, pii_scan};
+pub use shapes::is_code;
 
 pub const MIN_LEN: usize = pp::MIN_LEN as usize;
 pub const AUDIT_CACHE_MAX: usize = pp::AUDIT_CACHE_MAX as usize;

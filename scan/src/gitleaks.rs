@@ -13,7 +13,7 @@ use crate::pyre::Rx;
 use crate::text::{py_chars, py_len, py_utf8, PyChar};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -295,8 +295,25 @@ impl Drop for Permit<'_> {
     }
 }
 
-/// A finding of gitleaks: (rule id, secret, match).
-type Finding = (String, Vec<u8>, Vec<u8>);
+/// A finding of gitleaks. `secret` and `matched` are decoded text when gitleaks found it by
+/// decoding (base64, hex, `%67`, `\\u0067`); `encoded` is then the stretch of the input that
+/// holds it ([`encoded_stretch`]).
+#[derive(Debug, PartialEq)]
+struct Finding {
+    rule: String,
+    secret: Vec<u8>,
+    matched: Vec<u8>,
+    encoded: Option<Vec<u8>>,
+}
+
+/// What a scan found: the unique (rule id, literal text), longest first, and the rules of
+/// findings that stand nowhere in the texts (the caller then scans with the built-in rules
+/// too).
+#[derive(Debug, Default)]
+pub struct Found {
+    pub hits: Vec<(String, Vec<u8>)>,
+    pub lost: BTreeSet<String>,
+}
 
 /// One entry of the cache: the findings for a text, valid for the rules of `stamp`.
 struct Entry {
@@ -349,7 +366,7 @@ impl Runner {
         config: Option<&Path>,
         stamp: &str,
         urgent: bool,
-    ) -> Result<Vec<(String, Vec<u8>)>, GitleaksError> {
+    ) -> Result<Found, GitleaksError> {
         {
             let mut last = self.stamp.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() != Some(stamp) {
@@ -371,30 +388,38 @@ impl Runner {
             .map(|(k, _)| self.cache.get(k).filter(|e| e.stamp == stamp))
             .collect();
         let pending: Vec<usize> = (0..keyed.len()).filter(|&i| known[i].is_none()).collect();
+        let mut lost = BTreeSet::new();
         if !pending.is_empty() {
             let ptexts: Vec<&[u8]> = pending.iter().map(|&i| keyed[i].1.as_slice()).collect();
             let found = self.run_chunked(&ptexts, config, urgent)?;
             let mut per_text: Vec<Vec<(String, Vec<u8>)>> = vec![Vec::new(); pending.len()];
-            for (rule, secret, matched) in found {
-                let mut located = false;
-                for candidate in [&secret, &matched] {
-                    if candidate.is_empty() {
-                        continue;
-                    }
+            for f in found {
+                let mut place = |candidate: &[u8]| {
+                    let mut located = false;
                     for (j, t) in ptexts.iter().enumerate() {
-                        if contains(t, candidate) {
-                            per_text[j].push((rule.clone(), candidate.clone()));
+                        if !candidate.is_empty() && contains(t, candidate) {
+                            per_text[j].push((f.rule.clone(), candidate.to_vec()));
                             located = true;
                         }
                     }
-                    if located {
-                        break;
+                    located
+                };
+                // Readable base64 is among the texts, decoded, and a secret's own encodings are
+                // replaced with it: the encoded stretch is for what stands nowhere as text.
+                if place(&f.secret) {
+                    continue;
+                }
+                // A form's text as it was sent: its words are joined by "+", so a password
+                // seems to run on through them. The same rules read its decoded view.
+                if f.secret.contains(&b'+') {
+                    let words = f.secret.iter().map(|c| if *c == b'+' { b' ' } else { *c });
+                    let words: Vec<_> = words.collect();
+                    if keyed.iter().any(|(_, t)| contains(t, &words)) {
+                        continue;
                     }
                 }
-                if !located {
-                    return Err(GitleaksError::Scan(format!(
-                        "gitleaks finding '{rule}' could not be located (encoded secret?)"
-                    )));
+                if !(f.encoded.as_deref().is_some_and(&mut place) || place(&f.matched)) {
+                    lost.insert(f.rule);
                 }
             }
             for (j, hits) in per_text.into_iter().enumerate() {
@@ -402,7 +427,10 @@ impl Runner {
                     stamp: stamp.to_string(),
                     hits,
                 });
-                self.cache.insert(keyed[pending[j]].0, entry.clone());
+                // A lost finding is in one of these texts: they are scanned again next time.
+                if lost.is_empty() {
+                    self.cache.insert(keyed[pending[j]].0, entry.clone());
+                }
                 known[pending[j]] = Some(entry);
             }
         }
@@ -414,7 +442,10 @@ impl Runner {
         // Python sorts a set by length alone, so equal lengths have no fixed order; this order
         // is at least the same on every run.
         results.sort_by(|a, b| py_len(&b.1).cmp(&py_len(&a.1)).then_with(|| a.cmp(b)));
-        Ok(results)
+        Ok(Found {
+            hits: results,
+            lost,
+        })
     }
 
     /// `_run_chunked`: chunks of about `GITLEAKS_CHUNK` characters, several processes at once
@@ -508,7 +539,7 @@ impl Runner {
         Ok(found)
     }
 
-    /// `Gitleaks.run`: (rule id, secret, match) for every finding in `data` (what gitleaks
+    /// `Gitleaks.run`: every finding in `data` (what gitleaks
     /// reads on stdin).
     fn run(
         &self,
@@ -547,13 +578,14 @@ impl Runner {
             .spawn()
             .map_err(|e| Other(format!("gitleaks could not be started: {e}")))?;
         let started = Instant::now();
+        let input = data.clone();
         let mut stdin = child.stdin.take();
         let mut stderr = child.stderr.take();
         // Detached threads: a wrapper's own child can keep a pipe open long after gitleaks is
         // gone, and nothing here may wait for that beyond the timeout.
         std::thread::spawn(move || {
             if let Some(mut w) = stdin.take() {
-                let _ = w.write_all(&data); // a process that exits early closes the pipe
+                let _ = w.write_all(&input); // a process that exits early closes the pipe
             }
         });
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -603,7 +635,7 @@ impl Runner {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(Other(format!("gitleaks report could not be read: {e}"))),
         };
-        parse_report(&raw)
+        parse_report(&raw, &data)
     }
 }
 
@@ -621,7 +653,8 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 
 /// What Python does with a report: read it as UTF-8 with errors replaced, `json.loads` it
 /// unless it is blank, and take `RuleID` (default "secret"), `Secret` and `Match` (default "").
-fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
+/// `data` is what gitleaks read.
+fn parse_report(raw: &[u8], data: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
     let text = String::from_utf8_lossy(raw);
     if py_chars(text.as_bytes()).all(|(_, c)| matches!(c, PyChar::Char(c) if c.is_whitespace())) {
         return Ok(Vec::new());
@@ -664,9 +697,162 @@ fn parse_report(raw: &[u8]) -> Result<Vec<Finding>, GitleaksError> {
         };
         let secret = field("Secret")?;
         let matched = field("Match")?;
-        out.push((lossy(&rule), secret, matched));
+        let decoded = matches!(get("Tags"), Some(Node::Array(tags)) if tags.iter()
+            .any(|t| matches!(t, Node::Str(t) if t.starts_with(b"decoded:"))));
+        // One that stands there as text needs no search.
+        let encoded = if decoded && !contains(data, &secret) {
+            let number = |key: &str| match get(key) {
+                Some(Node::Int(i)) => i.parse::<usize>().ok(),
+                _ => None,
+            };
+            let place =
+                |line: &str, column: &str| line_start(data, number(line)?).zip(number(column));
+            place("StartLine", "StartColumn")
+                .zip(place("EndLine", "EndColumn"))
+                .and_then(|(start, end)| encoded_stretch(data, start, end, &secret))
+        } else {
+            None
+        };
+        out.push(Finding {
+            rule: lossy(&rule),
+            secret,
+            matched,
+            encoded,
+        });
     }
     Ok(out)
+}
+
+/// Where line `line` (from 1) starts in `data`.
+fn line_start(data: &[u8], line: usize) -> Option<usize> {
+    match line {
+        0 => None,
+        1 => Some(0),
+        n => memchr::memchr_iter(b'\n', data).nth(n - 2).map(|at| at + 1),
+    }
+}
+
+/// How many times gitleaks decodes what it decoded (its `--max-decode-depth`).
+const DECODE_DEPTH: usize = 5;
+
+/// The stretch of `data` that the decoded `value` was decoded from. `start` and `end` are a
+/// line's start and gitleaks' column: a place that holds the stretch, and often far more (it
+/// reaches from the first encoded piece near the finding to the last). So the place is
+/// decoded here again, with where each byte came from. None when the value is not in it.
+fn encoded_stretch(
+    data: &[u8],
+    start: (usize, usize),
+    end: (usize, usize),
+    value: &[u8],
+) -> Option<Vec<u8>> {
+    // Its columns count from 1 on the first line of what it reads at once, from 2 on others.
+    let a = (start.0 + start.1.saturating_sub(2)).min(data.len());
+    let b = (end.0 + end.1 + 1).min(data.len());
+    let place = data.get(a..b).filter(|_| !value.is_empty())?;
+    let mut text = place.to_vec();
+    let mut from: Vec<(usize, usize)> = (0..place.len()).map(|i| (i, i + 1)).collect();
+    for _ in 0..DECODE_DEPTH {
+        (text, from) = decode_once(&text, &from)?;
+        if let Some(at) = memchr::memmem::find(&text, value) {
+            let spans = &from[at..at + value.len()];
+            let first = spans.iter().map(|s| s.0).min()?;
+            let last = spans.iter().map(|s| s.1).max()?;
+            return Some(place[first..last].to_vec());
+        }
+    }
+    None
+}
+
+/// Decoded text, and the stretch each of its bytes came from.
+type Decoded = (Vec<u8>, Vec<(usize, usize)>);
+
+/// One round of what gitleaks decodes: `%67`, `\u0067`, `U+0067`, and runs of hex and base64
+/// that hold readable text (such a run is one piece: each byte came from all of it). None when
+/// there is nothing encoded in `text`.
+fn decode_once(text: &[u8], from: &[(usize, usize)]) -> Option<Decoded> {
+    let code = |at: usize, digits: usize| {
+        let hex = text.get(at..at + digits)?;
+        let hex = std::str::from_utf8(hex)
+            .ok()
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        u32::from_str_radix(hex?, 16).ok().and_then(char::from_u32)
+    };
+    let in_run = |c: u8| c.is_ascii_alphanumeric() || b"+/_-".contains(&c);
+    let mut out: Decoded = (
+        Vec::with_capacity(text.len()),
+        Vec::with_capacity(text.len()),
+    );
+    let mut changed = false;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let slashes = rest.iter().take_while(|c| **c == b'\\').count();
+        let one = if rest[0] == b'%' {
+            code(i + 1, 2).map(|c| (vec![c as u32 as u8], 3))
+        } else if slashes > 0 && rest.get(slashes) == Some(&b'u') {
+            code(i + slashes + 1, 4).map(|c| (c.to_string().into_bytes(), slashes + 5))
+        } else if rest.starts_with(b"U+") {
+            code(i + 2, 4).map(|c| (c.to_string().into_bytes(), 6))
+        } else {
+            None
+        };
+        let starts_run = in_run(rest[0]) && (i == 0 || !in_run(text[i - 1]));
+        let piece = one.or_else(|| {
+            let run = rest.iter().take_while(|c| in_run(**c)).count();
+            let readable = |t: &Vec<u8>| t.iter().all(|c| matches!(c, 9 | 10 | 13 | 32..=126));
+            if !starts_run || run < 16 {
+                return None;
+            }
+            let decoded = hex_text(&rest[..run])
+                .filter(readable)
+                .or_else(|| base64_text(&rest[..run]).filter(readable))?;
+            let padding = rest[run..].iter().take_while(|c| **c == b'=').count();
+            Some((decoded, run + padding.min(2)))
+        });
+        match piece {
+            Some((bytes, len)) => {
+                let span = (from[i].0, from[i + len - 1].1);
+                out.1.extend(bytes.iter().map(|_| span));
+                out.0.extend(bytes);
+                changed = true;
+                i += len;
+            }
+            None => {
+                out.0.push(text[i]);
+                out.1.push(from[i]);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+fn hex_text(run: &[u8]) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let (pairs, []) = run.as_chunks::<2>() else {
+        return None;
+    };
+    pairs
+        .iter()
+        .map(|[a, b]| Some(digit(*a)? << 4 | digit(*b)?))
+        .collect()
+}
+
+/// `run` as base64 or base64url without its padding.
+fn base64_text(run: &[u8]) -> Option<Vec<u8>> {
+    let mut plain: Vec<u8> = run
+        .iter()
+        .map(|c| match c {
+            b'-' => b'+',
+            b'_' => b'/',
+            c => *c,
+        })
+        .collect();
+    if plain.len() % 4 == 1 {
+        return None;
+    }
+    plain.resize(plain.len().next_multiple_of(4), b'=');
+    crate::pybin::a2b_base64(&plain, false).ok()
 }
 
 #[cfg(test)]
@@ -881,19 +1067,118 @@ mod tests {
 
     #[test]
     fn report_defaults() {
-        let r =
-            parse_report(br#"[{"Secret": "s"}, {"RuleID": "r", "Secret": null, "Match": "m"}]"#)
-                .unwrap();
-        assert_eq!(r[0], ("secret".to_string(), b"s".to_vec(), Vec::new()));
-        assert_eq!(r[1], ("r".to_string(), Vec::new(), b"m".to_vec()));
-        assert!(parse_report(b"  \n").unwrap().is_empty());
-        assert!(parse_report(b"{").is_err());
+        let r = parse_report(
+            br#"[{"Secret": "s"}, {"RuleID": "r", "Secret": null, "Match": "m"}]"#,
+            b"",
+        )
+        .unwrap();
+        let finding = |rule: &str, found: (&[u8], &[u8])| Finding {
+            rule: rule.to_string(),
+            secret: found.0.to_vec(),
+            matched: found.1.to_vec(),
+            encoded: None,
+        };
+        assert_eq!(r[0], finding("secret", (b"s", b"")));
+        assert_eq!(r[1], finding("r", (b"", b"m")));
+        assert!(parse_report(b"  \n", b"").unwrap().is_empty());
+        assert!(parse_report(b"{", b"").is_err());
     }
 
     #[test]
     fn report_lone_surrogate_escape_is_kept() {
-        let r = parse_report(br#"[{"Secret": "a\ud800b"}]"#).unwrap();
-        assert_eq!(r[0].1, b"a\xed\xa0\x80b".to_vec());
+        let r = parse_report(br#"[{"Secret": "a\ud800b"}]"#, b"").unwrap();
+        assert_eq!(r[0].secret, b"a\xed\xa0\x80b".to_vec());
+    }
+
+    /// Secrets gitleaks finds by decoding, on the first and later lines, after a character of
+    /// several bytes, at the ends of a line and in quotes: the encoded stretch is found, and
+    /// nothing around it but at most one delimiter goes with it. Needs the real gitleaks, as
+    /// the machines that build ai-dlp have (AI_DLP_GITLEAKS or on PATH).
+    #[test]
+    fn a_decoded_finding_is_the_stretch_it_was_decoded_from() {
+        let cmd = std::env::var("AI_DLP_GITLEAKS").unwrap_or("gitleaks".into());
+        if Command::new(&cmd).arg("version").output().is_err() {
+            eprintln!("skipped: no gitleaks");
+            return;
+        }
+        // Built here, so that no scanner takes this file for one that holds a token.
+        let token: String = ["gh", "p_", "x7Kq2Vn9Rt4", "Lw8Zp3Hs6Yb1", "Mc5Dg0Fj7Ua2e"].concat();
+        assert_eq!(token.len(), 40);
+        let every = |f: fn(u8) -> String| token.bytes().map(f).collect::<String>();
+        let runner = Runner::new(vec![cmd], Duration::from_secs(20));
+        let encoded = [
+            every(|b| format!("%{b:02X}")),
+            every(|b| format!("\\u{b:04x}")),
+            every(|b| format!("{b:02x}")),
+        ];
+        for (n, code) in encoded.iter().enumerate() {
+            for (m, (before, after)) in [
+                ("", ""),
+                ("key ", " end"),
+                ("one\ntwo\nx \"", "\" y\nz"),
+                ("one\n", "\ntwo"),
+                ("caf\u{e9}\n\u{e9}\u{20ac} '", "'\u{e9}\n"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let text = format!("{before}{code}{after}").into_bytes();
+                let found = runner
+                    .scan(std::slice::from_ref(&text), None, "s", true)
+                    .unwrap();
+                assert!(found.lost.is_empty(), "{n}, {m}: {found:?}");
+                let hit = found
+                    .hits
+                    .iter()
+                    .find(|(_, v)| contains(v, code.as_bytes()))
+                    .unwrap_or_else(|| panic!("{n}, {m}: {found:?}"));
+                assert_eq!(hit.1, code.as_bytes(), "{n}, {m}");
+            }
+        }
+    }
+
+    /// Exactly the value's own characters are taken, wherever in the place they are, however
+    /// often they were encoded; a place that does not hold the value gives nothing.
+    #[test]
+    fn encoded_stretches() {
+        let get = |data: &str, value: &str| {
+            let end = (0, data.len());
+            encoded_stretch(data.as_bytes(), (0, 1), end, value.as_bytes())
+                .map(|v| String::from_utf8(v).unwrap())
+        };
+        // The place of a form's finding reaches over the whole form.
+        let form = "a%3A+some+words%0Akey%3D%41b%43d%0Amore+words&b=%20end";
+        assert_eq!(get(form, "AbCd").as_deref(), Some("%41b%43d"));
+        assert_eq!(
+            get("x \\u0041b\\\\u0043 y", "AbC").as_deref(),
+            Some("\\u0041b\\\\u0043")
+        );
+        assert_eq!(get("x U+0041b", "Ab").as_deref(), Some("U+0041b"));
+        // base64 of "the value is AbCd here", and that encoded again as %XX.
+        let run = "dGhlIHZhbHVlIGlzIEFiQ2QgaGVyZQ==";
+        assert_eq!(get(&format!("x: \"{run}\""), "AbCd").as_deref(), Some(run));
+        let twice: String = run.bytes().map(|b| format!("%{b:02x}")).collect();
+        assert_eq!(get(&twice, "AbCd").as_deref(), Some(twice.as_str()));
+        for (data, value) in [
+            ("nothing here", "x"),
+            ("%41b", "zz"),
+            ("%41b", ""),
+            ("%4", "A"),
+            ("%", "A"),
+        ] {
+            assert_eq!(get(data, value), None, "{data}");
+        }
+        let plain = b"a\nb%41";
+        assert_eq!(encoded_stretch(plain, (0, 90), (0, 95), b"A"), None);
+        assert_eq!(encoded_stretch(plain, (0, 5), (0, 0), b"A"), None);
+        assert_eq!(
+            (
+                line_start(plain, 0),
+                line_start(plain, 2),
+                line_start(plain, 3)
+            ),
+            (None, Some(2), None)
+        );
     }
 
     #[test]

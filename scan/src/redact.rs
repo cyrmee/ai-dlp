@@ -33,8 +33,8 @@ use crate::pypatterns as pp;
 use crate::rebuild::{rebuild_form, rebuild_multipart, scrub, JsonRebuild, Removals, Secrets};
 use crate::replace::{encodings, is_binary, is_proto, replace_all, replace_fitting, Counts};
 use crate::rules::{
-    audit_hits, basic_auth_hits, by_length, encoded_hits, fallback_scan, password_rules_cached,
-    pii_scan, Hit, API_WORDS,
+    audit_hits, basic_auth_hits, by_length, encoded_hits, fallback_scan, is_code,
+    password_rules_cached, pii_scan, Hit, API_WORDS,
 };
 
 /// How every note about removed content starts: the marker prefix with a space after the
@@ -165,7 +165,8 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
     let mut log: Vec<String> = Vec::new();
     let mut counts = Counts::new();
 
-    // 1. Listed and learned values. A learned value that is a word of the API is not a secret.
+    // 1. Listed and learned values. A learned value that is a word of the API, or code
+    // (which 0.6.0 learned), is not a secret.
     let known_set: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
     let mut known_hits: Vec<Hit> = job
         .known
@@ -175,6 +176,7 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
     for (r, s) in &job.learned {
         if !known_set.contains(s.as_slice())
             && !api_word(s)
+            && !is_code(r, s)?
             && !job.allow.contains(&fingerprint(&key.key, s))
         {
             known_hits.push((r.clone(), s.clone()));
@@ -239,25 +241,36 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
     // 4. gitleaks; when it fails (Python's ScanError), the built-in rules.
     let mut hits: BTreeSet<Hit> = BTreeSet::new();
     if !scanned.is_empty() {
+        let mut built_in = None;
         match eng.gitleaks.scan(
             &scanned,
             job.gitleaks_config.as_deref().map(Path::new),
             &job.config_stamp,
             original.len() < crate::SMALL_BODY,
         ) {
-            Ok(found) => hits.extend(found),
-            Err(GitleaksError::Scan(msg)) => {
-                log.push(format!(
-                    "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
-                ));
-                let short = String::from_utf8_lossy(py_prefix(msg.as_bytes(), 80)).into_owned();
-                notes.add(
-                    format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
-                        .as_bytes(),
-                );
-                hits.extend(fallback_scan(&scanned, &[])?);
+            Ok(found) => {
+                hits.extend(found.hits);
+                // A finding that stands nowhere in the texts: what it is about may still be
+                // there, so the built-in rules scan too. All that was found stays.
+                if let Some(rule) = found.lost.first() {
+                    built_in = Some(format!(
+                        "gitleaks finding '{rule}' could not be located (encoded secret?)"
+                    ));
+                }
             }
+            Err(GitleaksError::Scan(msg)) => built_in = Some(msg),
             Err(GitleaksError::Other(msg)) => return Err(ScanError::refused(msg)),
+        }
+        if let Some(msg) = built_in {
+            log.push(format!(
+                "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
+            ));
+            let short = String::from_utf8_lossy(py_prefix(msg.as_bytes(), 80)).into_owned();
+            notes.add(
+                format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
+                    .as_bytes(),
+            );
+            hits.extend(fallback_scan(&scanned, &[])?);
         }
     }
 
@@ -297,9 +310,16 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
         hits.extend(loose_hints.keys().cloned());
     }
 
-    // 6. Words of the API, ai-dlp's own markers, Fayda check digits, personal data that is
+    // 6. Code and placeholders, words of the API, ai-dlp's own markers, Fayda check digits, personal data that is
     // a Fayda number, allowed values.
     hits.retain(|(_, s)| !api_word(s));
+    let mut kept = BTreeSet::new();
+    for h in hits {
+        if !is_code(&h.0, &h.1)? {
+            kept.insert(h);
+        }
+    }
+    let hits = kept;
     for (r, _) in &hits {
         labels.insert(r);
     }
