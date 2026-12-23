@@ -1174,7 +1174,7 @@ fn renew_ca_keeps_the_system_bundle_readable() {
 
     // A bundle that was broken before: the new CA is stored, the old one goes, and it says
     // so. The certificate that broke it is not in ca.pem, so it stays.
-    let bad = "/tmp/certs/odd-der-empty-serial";
+    let bad = "/src/tests/e2e/fixtures/unreadable-certs/odd-der-empty-serial";
     root_ok(&format!("trust anchor --store {bad} && update-ca-trust"));
     let out = renew();
     assert_eq!(out.code, 1, "{}", out.stdout);
