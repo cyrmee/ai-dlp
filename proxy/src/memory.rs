@@ -105,7 +105,7 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
 /// larger blocks from its heaps after the first large one is freed (its mmap threshold grows),
 /// and a freed block inside a heap stays with the process.
 pub(crate) fn settle() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(target_env = "gnu")]
     // SAFETY: mallopt takes two integers; a value it does not take changes nothing.
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
@@ -115,7 +115,7 @@ pub(crate) fn settle() {
 
 /// Gives the allocator's free pages back to the system.
 fn trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(target_env = "gnu")]
     // SAFETY: malloc_trim takes an integer and locks what it needs.
     unsafe {
         libc::malloc_trim(0);
@@ -165,7 +165,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn the_memory_in_use_is_known() {
         assert!(resident() > 1 << 20);
     }

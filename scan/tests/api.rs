@@ -33,7 +33,7 @@ fn generated_aws_key() -> String {
 
 /// An engine whose gitleaks fails: requests are scanned with the built-in rules, as the proxy
 /// does when gitleaks fails (Python's ScanError). The "gitleaks" is this test program, which
-/// rejects gitleaks' options (`--no-banner`) and exits 101, on every OS. (A gitleaks that
+/// rejects gitleaks' options (`--no-banner`) and exits 101. (A gitleaks that
 /// cannot start at all is another case: the engine declines the request.)
 fn engine() -> Engine {
     let me = std::env::current_exe().expect("the test program's path");

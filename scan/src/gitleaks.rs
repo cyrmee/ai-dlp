@@ -646,14 +646,11 @@ impl Runner {
 
 /// `proc.returncode`: the exit code, or minus the signal number.
 fn exit_code(status: &std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return -sig;
-        }
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(signal) => -signal,
+        None => status.code().unwrap_or(-1),
     }
-    status.code().unwrap_or(-1)
 }
 
 /// What Python does with a report: read it as UTF-8 with errors replaced, `json.loads` it
