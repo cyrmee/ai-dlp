@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{extract, gitleaks, json, marker, pool, present, pypatterns, redact, replace, rules};
+use crate::{
+    extract, gitleaks, json, marker, pool, present, pypatterns, pyre, redact, replace, rules,
+};
 
 pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
@@ -342,6 +344,17 @@ impl Engine {
             Ok(Err(e)) => Err(ScanError::Declined(e.message)),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Lets go of what the engine keeps between requests: every cache, and the regexes'
+    /// match data. Only speed depends on them: the next request is scanned as a new one is.
+    pub fn clear_caches(&self) {
+        present::clear_caches();
+        replace::clear_cache();
+        extract::clear_caches();
+        rules::clear_caches();
+        self.state.gitleaks.clear_cache();
+        pyre::drop_match_data();
     }
 
     /// Each cache's entries and bytes (`<name>_entries`, `<name>_bytes`), then the pool's

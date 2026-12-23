@@ -63,7 +63,8 @@ APP_NAMES = {"claude": "Claude Code", "chrome": "Chrome", "chromium": "Chromium"
              "codex": "Codex", "zed": "Zed", "windsurf": "Windsurf", "node": "Node"}
 # Older versions also logged "blocked"; nothing is blocked any more, so those lines are skipped.
 # "rejected": an app refused ai-dlp's certificate for a listed domain (pinning, or no trust).
-ACTIONS = ("allowed", "redacted", "rejected")
+# "refused": ai-dlp itself refused the request (it could not be scanned); nothing was sent.
+ACTIONS = ("allowed", "redacted", "rejected", "refused")
 
 
 def bounded(value, limit):

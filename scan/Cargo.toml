@@ -44,6 +44,9 @@ tempfile = "3.27.0"
 memchr = "2"
 mimalloc = { version = "0.1", optional = true }
 
+[dev-dependencies]
+libc = "0.2"
+
 [build-dependencies]
 pyo3-build-config = { version = "0.30", optional = true }
 # build.rs reads core/rules/*.json (serde_json) and writes their digest (sha2), with no Python.

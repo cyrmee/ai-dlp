@@ -196,6 +196,10 @@ anything_yours() {
 remove_data() {
   local keep=() file
   if (( purge )) || ! anything_yours; then
+    # A folder of these that you made a link: what it points to is yours to delete.
+    for file in "$ETC" "$STATE" "$LOGS"; do
+      if [[ -L $file && -d $file ]]; then left+=("$file was a link. Its files are still there: sudo rm -rf '$(readlink -f "$file")'"); fi
+    done
     rm -rf "$ETC" "$STATE" "$LOGS"
     if [[ -n $home ]] && (( purge )); then
       as_user rm -f "$home/.config/ai-dlp/harvest.conf"
@@ -207,13 +211,13 @@ remove_data() {
     return
   fi
   for file in "${YOURS[@]}"; do keep+=(! -name "$file"); done
-  if [[ -d $ETC ]]; then find "$ETC" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +; fi
+  if [[ -d $ETC ]]; then find "$ETC/" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +; fi
   # allow.txt holds fingerprints made with marker.key: without it, none of them means
   # anything, and what was marked as not secret would be redacted again.
   if [[ -d $STATE ]]; then
     keep=()
     if grep -qsE '^[[:space:]]*[0-9a-fA-F]{64}' "$ETC/allow.txt"; then keep=(! -name marker.key); fi
-    find "$STATE" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +
+    find "$STATE/" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +
     rmdir "$STATE" 2>/dev/null
   fi
 }

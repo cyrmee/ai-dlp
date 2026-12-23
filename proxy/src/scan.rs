@@ -702,6 +702,13 @@ impl Scanner {
         self.inspecting.load(Ordering::SeqCst)
     }
 
+    /// Empties what the engine keeps between requests (crate::memory).
+    pub(crate) fn clear_caches(&self) {
+        if let Some(engine) = &self.engine {
+            engine.clear_caches();
+        }
+    }
+
     /// Scans admitted here that wait inside the engine's own pool.
     pub(crate) fn engine_queued(&self) -> usize {
         self.engine.as_ref().map_or(0, |e| {

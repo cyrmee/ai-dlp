@@ -2180,6 +2180,20 @@ mod uninstall {
         assert_as_before(&before);
     }
 
+    /// Settings kept on another disk, with a link in /etc: the link goes, and the uninstaller
+    /// says that the files behind it, some of them secrets, are still there.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn purge_names_the_files_behind_a_link() {
+        container_or_skip!();
+        assert_eq!(install_rust(&[]).code, 0);
+        root_ok("mkdir /srv/disk && mv /etc/ai-dlp /srv/disk/settings && ln -s /srv/disk/settings /etc/ai-dlp");
+        let out = uninstall();
+        assert_ne!(root("test -L /etc/ai-dlp").code, 0);
+        assert!((out.stdout + &out.stderr).contains("sudo rm -rf '/srv/disk/settings'"));
+        root_ok("test -e /srv/disk/settings/domains.txt");
+    }
+
     /// Without `--purge`: the user's files stay as they are, nothing else does, and it says
     /// where they are. A later install works with them: the listed secret is redacted, the
     /// value marked as not secret passes, the domain is inspected, the log goes on.

@@ -351,6 +351,11 @@ impl Runner {
         }
     }
 
+    /// Empties the findings cache.
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
     /// (entries, bytes) of the findings cache.
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.len(), self.cache.bytes())

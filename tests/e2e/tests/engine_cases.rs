@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// The cases the Rust version answers otherwise on purpose, each with the sha256 of its
-/// answer (README "Differences from 0.6.0"). Each was compared with 0.6.0's answer byte by byte:
+/// answer, and the action of its event where that is another (README "Differences from 0.6.0"). Each was compared with 0.6.0's answer byte by byte:
 /// - a binary body: the same bytes around it, and in place of every marker a mask as long as
 ///   the value;
 /// - two labels 0.6.0 takes for passwords and learns (`Authorization:` and the like, on the line
@@ -97,11 +97,18 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
         match answer.got {
             Ok(got) if got == case.expect && !own.contains_key(case.id.as_str()) => {}
             Ok(got)
-                if own.get(case.id.as_str()) == Some(&got.sha256.as_str())
-                    && got.events_action == case.expect.events_action => {}
+                if own.get(case.id.as_str()).is_some_and(|own| {
+                    let (sha256, action) = own.split_once(' ').unwrap_or((own, ""));
+                    let action = Some(action).filter(|a| !a.is_empty());
+                    got.sha256 == sha256
+                        && got.events_action == action.unwrap_or(&case.expect.events_action)
+                }) => {}
             Ok(got) => {
                 // As a line of rust-own-cases.txt.
-                eprintln!("answered otherwise: {} {}", case.id, got.sha256);
+                eprintln!(
+                    "answered otherwise: {} {} {}",
+                    case.id, got.sha256, got.events_action
+                );
                 differ.push(case.id.as_str());
             }
             // What went wrong (a status, a count of events, a transport error): never the body.

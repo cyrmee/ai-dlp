@@ -817,13 +817,14 @@ mod paths {
             "{}",
             events[0]
         );
-        assert!(w.in_progress().is_empty(), "{:?}", w.in_progress());
-        // Still a suspect: never given to the engine again by this process.
+        // A plain line again, for the next process: the body is never given to the engine again.
+        let left = w.in_progress();
+        assert!(left.len() == 1 && !left[0].contains(' '), "{left:?}");
         let (status, _) = w.send(&child, true, "/third", &body, &abort).await.unwrap();
         assert_eq!(status, 200);
         assert_redacted(&w, "/third", &key);
         assert!(events_for(&w, "/third")[0].contains("crash on an earlier try"));
-        assert!(w.in_progress().is_empty(), "{:?}", w.in_progress());
+        assert_eq!(w.in_progress(), left);
         // Another body is scanned by the engine as usual.
         let other = aws_key();
         let (status, _) = w

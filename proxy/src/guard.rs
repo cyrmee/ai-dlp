@@ -8,8 +8,9 @@
 //!
 //! - **Suspect** (a plain line): the body died in the engine, or in decoding. It is not
 //!   given to the engine again for as long as this process runs: it gets the last resort,
-//!   with a note. While that runs, its line says `last-resort`, and the line goes once
-//!   that scan ends.
+//!   with a note. While that runs, its line says `last-resort`, and it is a
+//!   plain line again once that scan ends (until newer lines push it out), so that the next
+//!   process does not give the body to the engine again.
 //! - **Doomed** (a `last-resort` line): the body died in the last resort. For as long as
 //!   this process runs it gets the removal note, with nothing decoded or scanned, and its
 //!   line stays (until newer lines push it out), so a restart remembers it too.
@@ -239,8 +240,8 @@ impl CrashGuard {
                 id,
             };
         }
-        // A suspect's line from before: it now says the last resort runs, and goes when
-        // that ends.
+        // A suspect's line from before: it now says the last resort runs, and is a plain
+        // line again when that ends.
         let before = st
             .lines
             .iter()
@@ -276,7 +277,15 @@ impl CrashGuard {
         let mut st = self.lock();
         st.queued.remove(&id);
         if let Some(i) = st.lines.iter().position(|l| l.ours && l.id == id) {
-            st.lines.remove(i);
+            if st.lines[i].inherited {
+                // Its engine scan ended a process: were this one to die of something else, the
+                // next must not give the body to the engine again (a third restart).
+                let line = &mut st.lines[i];
+                line.ours = false;
+                line.last_resort = false;
+            } else {
+                st.lines.remove(i);
+            }
             self.write(&mut st);
         }
     }
@@ -472,7 +481,13 @@ mod tests {
         let entry = after.enter(fp.clone());
         assert_eq!(listed(&dir), vec![format!("{fp} last-resort")]);
         drop(entry);
-        assert!(listed(&dir).is_empty());
+        // A plain line again: were the process to die of something else now, the next one must
+        // not give the body to the engine again.
+        assert_eq!(listed(&dir), vec![fp.clone()]);
+        assert_eq!(CrashGuard::new(&dir, &key).status(&fp), Status::Suspect);
+        // Sent again, it uses the same line.
+        drop(after.enter(fp.clone()));
+        assert_eq!(listed(&dir), vec![fp.clone()]);
         // Still a suspect for the rest of this process's life.
         assert_eq!(after.status(&fp), Status::Suspect);
         // Its last resort "dies" this time.

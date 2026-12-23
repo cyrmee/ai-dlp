@@ -291,6 +291,7 @@ impl Sandbox {
         );
         let path = self.write(&format!("bin/{name}"), body);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        no_writer_left(&path);
         path
     }
 
@@ -307,6 +308,23 @@ impl Sandbox {
             })
             .collect()
     }
+}
+
+/// Waits until no process has `path` open for writing. A program another test thread starts just
+/// then holds a copy of this process's open files until its own exec, and a script that is open
+/// for writing anywhere cannot be run (ETXTBSY). A read lease is given only without writers.
+fn no_writer_left(path: &Path) {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).expect("open the fake");
+    for _ in 0..500 {
+        // SAFETY: the descriptor is open for the call; F_SETLEASE takes an integer.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
+            // Closing the file gives the lease back.
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{} stays open for writing", path.display());
 }
 
 /// The variable that makes a test harness build's `ai-dlp admin` report, as its last line

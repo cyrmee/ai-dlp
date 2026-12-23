@@ -32,6 +32,7 @@ pub mod listen;
 pub mod log;
 mod looselog;
 mod lru;
+mod memory;
 pub mod notes;
 mod ocr;
 pub mod passthrough;
@@ -257,6 +258,7 @@ async fn serve(
         refusals: refusal::Refusals::default(),
         tunnels: websocket::TunnelWatch::default(),
     });
+    memory::settle();
     // Read domains.txt now, so its "inspecting N domain(s)" line comes first.
     shared.domains.current().await;
     // Resolve the listed domains now and every RESOLVE_EVERY seconds (0.6.0's `running`).
@@ -267,6 +269,8 @@ async fn serve(
     tokio::spawn(websocket::tunnel_watch_loop(shared.clone()));
     // A proxy whose scans no longer end exits, to be restarted (crate::watchdog).
     tokio::spawn(watchdog::run(shared.scanner.clone()));
+    // What is free goes back to the system when there is nothing to do (crate::memory).
+    tokio::spawn(memory::run(shared.scanner.clone()));
     // Learned values are saved every LEARN_SAVE_EVERY seconds, and when the proxy is
     // stopped (0.6.0's `done()`); a stop is not a crash, so the crash guard forgets this
     // process's scans then (crate::guard).

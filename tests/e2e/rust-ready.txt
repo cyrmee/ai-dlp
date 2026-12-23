@@ -128,3 +128,5 @@ reveal_never_fills_text_blocks
 request_store_keeps_redacted_body
 
 # Every test but the no-addon twins, which run mitmdump, is listed above.
+# Memory: a measurement run by hand (tests/memory.rs).
+memory_comes_back_after_load
