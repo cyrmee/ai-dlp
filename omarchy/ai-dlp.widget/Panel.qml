@@ -25,7 +25,7 @@ Panel {
   property bool cursorActive: false
   // The version of this file; the shell keeps loaded QML until it restarts, so a newer
   // manifest on disk means the panel is out of date (see the banner).
-  readonly property string builtVersion: "1.3.0"
+  readonly property string builtVersion: "1.4.0"
   // "all", "flagged", "notes", or one category: "allowed", "redacted", "attachments".
   property string filter: dlp.showAllowedSetting ? "all" : "flagged"
   property string query: ""

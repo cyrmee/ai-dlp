@@ -236,7 +236,7 @@ turn_on() {
 
 commands() {
   install -d -m755 /usr/local/bin /usr/local/lib/ai-dlp
-  # The bar widget calls these two paths.
+  # The bar widget calls the first; the second is what it called before 0.7.1.
   ln -sfn "$RUST" /usr/local/bin/.ai-dlp.new
   mv -fT /usr/local/bin/.ai-dlp.new /usr/local/bin/ai-dlp
   put 755 root:root "$STAGE/new/allow-values" /usr/local/lib/ai-dlp/allow-values
@@ -292,7 +292,7 @@ owner_files() {   # in the owner's home, as the owner
     printf "%s\n" "# Folders ai-dlp scans for secret values (.env files, configs), one per line." \
       "# Add with: ai-dlp harvest add ~/source" > "$HOME/.config/ai-dlp/harvest.conf"; }' || return 1
   # shellcheck disable=SC2016
-  as_user "$ROUTED_USER" sh -c '[ ! -d "$HOME/$1" ] || [ ! -r "$2" ] || cp -r "$2/." "$HOME/$1/"' \
+  as_user "$ROUTED_USER" sh -c '[ ! -d "$HOME/$1" ] || [ ! -r "$2" ] || { cp -r "$2/." "$HOME/$1/" && rm -f "$HOME/$1/dlpwatch"; }' \
     sh .config/omarchy/plugins/ai-dlp.widget "$CHECKOUT/omarchy/ai-dlp.widget"
 }
 

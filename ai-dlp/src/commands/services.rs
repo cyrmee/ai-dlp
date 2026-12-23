@@ -48,9 +48,7 @@ pub fn status_command(paths: &UserPaths) -> i32 {
 fn print_status(paths: &UserPaths, proxy: &str, routing: &str, out: &mut Out) {
     out.line(format!("proxy:    {proxy}"));
     out.line(format!("routing:  {routing}"));
-    let bundles = BUNDLES.map(|bundle| paths.fixed(bundle));
-    let trusted = std::fs::read(&paths.ca).is_ok_and(|pem| in_bundles(&pem, &bundles));
-    out.line(match trusted {
+    out.line(match ca_is_trusted(paths) {
         true => [
             b"CA:       trusted (",
             paths.ca.as_os_str().as_bytes(),
@@ -60,14 +58,25 @@ fn print_status(paths: &UserPaths, proxy: &str, routing: &str, out: &mut Out) {
         false => b"CA:       NOT trusted (re-run the installer)".to_vec(),
     });
     out.line(format!("version:  {VERSION}"));
-    let reveal = options_in_effect(paths)
-        .get("reveal")
-        .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "yes" | "1"));
-    out.line(format!("reveal:   {}", if reveal { "on" } else { "off" }));
+    let reveal = if reveal_is_on(paths) { "on" } else { "off" };
+    out.line(format!("reveal:   {reveal}"));
     let node = crate::env::var("NODE_EXTRA_CA_CERTS")
         .filter(|v| !v.is_empty())
         .map_or(b"<not set>".to_vec(), OsString::into_vec);
     out.line([b"NODE_EXTRA_CA_CERTS in this shell: ", &node[..]].concat());
+}
+
+/// Whether the system trusts ai-dlp's CA.
+pub(crate) fn ca_is_trusted(paths: &UserPaths) -> bool {
+    let bundles = BUNDLES.map(|bundle| paths.fixed(bundle));
+    std::fs::read(&paths.ca).is_ok_and(|pem| in_bundles(&pem, &bundles))
+}
+
+/// Whether reveal is on, as the proxy takes options.conf.
+pub(crate) fn reveal_is_on(paths: &UserPaths) -> bool {
+    options_in_effect(paths)
+        .get("reveal")
+        .is_some_and(|v| matches!(v.as_str(), "on" | "true" | "yes" | "1"))
 }
 
 /// What `program ARGS` prints on stdout, without its last line ends; None when it cannot be
@@ -84,7 +93,7 @@ fn ask_program(program: &str, args: &[&str]) -> Option<String> {
 
 /// `systemctl is-active UNIT`: `active`, `inactive`, `failed`, ...; `unknown` when it does
 /// not say.
-fn shown_state(unit: &str) -> String {
+pub(crate) fn shown_state(unit: &str) -> String {
     ask_program("systemctl", &["is-active", unit])
         .filter(|state| !state.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
@@ -230,7 +239,7 @@ fn logged_version(log: &str) -> Option<String> {
 
 /// The latest release's version: what follows `/tag/` (and a `v`) in the address GitHub
 /// redirects [`RELEASES`] to. None when it cannot be reached or does not say.
-fn latest_version() -> Option<String> {
+pub(crate) fn latest_version() -> Option<String> {
     let client = Client::new(Roots::System, Environment::of_process(), RELEASES_TIMEOUT).ok()?;
     let to = client.head_location(RELEASES).ok()??;
     let (_, tag) = to.rsplit_once("/tag/")?;

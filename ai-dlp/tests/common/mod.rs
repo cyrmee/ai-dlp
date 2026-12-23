@@ -73,6 +73,8 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("AIDLP_TEST_PASSTHROUGH", "=127.0.0.1:1"),
     // The seconds its Claude Code check waits (test harness builds), at 0.6.0's.
     ("AIDLP_TEST_CLAUDE_TIMEOUT", "=120"),
+    // `ai-dlp widget`: whether it asks GitHub for the latest release.
+    ("AI_DLP_CHECK_UPDATES", "="),
     // `ai-dlp doctor` compares it with the CA's path: empty is as not set.
     ("NODE_EXTRA_CA_CERTS", "="),
     ("TMPDIR", "tmp"),

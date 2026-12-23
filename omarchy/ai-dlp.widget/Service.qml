@@ -2,8 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// State and actions for the AI DLP widget. The dlpwatch helper beside this
-// file tails the proxy's event log and reports the systemd units; switching
+// State and actions for the AI DLP widget. `ai-dlp widget` follows the
+// proxy's event log and reports the systemd units; switching
 // routing on or off goes through the ai-dlp command (pkexec asks for
 // authentication). No shell command line is ever built from data.
 Item {
@@ -13,7 +13,9 @@ Item {
   property var strings: null
   property bool panelOpen: false
 
-  readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("dlpwatch")).replace(/^file:\/\//, ""))
+  // The files' own folder: the helper reads the version in manifest.json there.
+  readonly property string pluginPath: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, ""))
+  readonly property var helper: ["/usr/bin/ai-dlp", "widget"]
   readonly property string controlPath: "/usr/local/bin/ai-dlp"
   readonly property bool showAllowedSetting: setting("showAllowed", true) !== false
   readonly property bool notifyRedacted: setting("notifyRedacted", true) !== false
@@ -69,7 +71,7 @@ Item {
       return
     }
     detail = null
-    detailProcess.command = [helperPath, "detail", id]
+    detailProcess.command = helper.concat(["detail", id])
     detailProcess.running = true
   }
 
@@ -126,7 +128,7 @@ Item {
     if (actionProcess.running || !/^\d{13}-[0-9a-f]{8}$/.test(String(id || ""))) return
     if (!/^\[REDACTED:[A-Za-z0-9_.\-]{1,64}:[0-9a-f]{4}\]$/.test(String(marker || ""))) return
     actionMessage = ""
-    actionProcess.command = [helperPath, "allowfp", String(id), String(marker)]
+    actionProcess.command = helper.concat(["allowfp", String(id), String(marker)])
     actionProcess.running = true
   }
 
@@ -288,7 +290,7 @@ Item {
 
   Process {
     id: watchProcess
-    command: root.checkUpdates ? [root.helperPath, "watch"] : ["env", "AI_DLP_CHECK_UPDATES=0", root.helperPath, "watch"]
+    command: (root.checkUpdates ? [] : ["env", "AI_DLP_CHECK_UPDATES=0"]).concat(root.helper, ["watch", root.pluginPath])
     running: true
     stdout: SplitParser { onRead: function(line) { root.apply(line) } }
     // The watcher only stops if something kills it; bring it back.
@@ -303,7 +305,7 @@ Item {
 
   Process {
     id: statusProcess
-    command: [root.helperPath, "status"]
+    command: root.helper.concat(["status", root.pluginPath])
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     onExited: function(exitCode) { if (exitCode === 0) root.apply(statusOut.text) }
   }
@@ -317,7 +319,7 @@ Item {
 
   Process {
     id: historyProcess
-    command: [root.helperPath, "history"]
+    command: root.helper.concat(["history"])
     stdout: StdioCollector { id: historyOut; waitForEnd: true }
     onExited: function(exitCode) { root.applyHistory(historyOut.text) }
   }

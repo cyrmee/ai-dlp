@@ -137,6 +137,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("harvest-values") => commands::harvest::harvest_values(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("make-ca") => commands::make_ca::run(&rest),
+        Some("widget") => commands::widget::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {
             let mut out = out::Out::stdout();
