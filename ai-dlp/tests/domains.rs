@@ -7,18 +7,18 @@ use common::{Ran, Sandbox};
 use std::ffi::OsString;
 
 /// 0.6.0's output for the sandbox's domains.txt and ca.pem.
-fn python_domains(sandbox: &Sandbox) -> Ran {
+fn old_domains(sandbox: &Sandbox) -> Ran {
     let domains = sandbox.etc().join("domains.txt").into_os_string();
     let ca = sandbox.etc().join("ca.pem").into_os_string();
-    sandbox.run_python(
-        "aidlp_tool.py",
-        &[&OsString::from("domains"), &domains, &ca],
+    common::run(
+        sandbox.old(&[&OsString::from("domains"), &domains, &ca]),
+        None,
     )
 }
 
 /// Runs both and checks they print the same and end the same; returns the output.
 fn same_as_0_6_0(sandbox: &Sandbox, case: &str) -> String {
-    let want = python_domains(sandbox);
+    let want = old_domains(sandbox);
     let got = sandbox.run(&["domains"]);
     assert_eq!(
         got.stdout(),
@@ -45,7 +45,7 @@ fn same_as_0_6_0(sandbox: &Sandbox, case: &str) -> String {
     got.stdout()
 }
 
-/// A CA from 0.6.0's own maker (core/make_ca.py) for the domains in `domains`, written to
+/// A CA for the domains in `domains`, written to
 /// the sandbox's ca.pem.
 fn make_ca(sandbox: &Sandbox, name: &str, domains: &str) {
     make_ca_at(sandbox, name, domains, &sandbox.etc().join("ca.pem"));
@@ -162,13 +162,13 @@ fn domains_honours_ai_dlp_domains_and_ai_dlp_ca() {
     let list = sandbox.write("elsewhere/list.txt", "openai.com\nrelay google.com\n");
     let ca = sandbox.path("elsewhere/ca-cert.pem");
     make_ca_at(&sandbox, "elsewhere", "openai.com\n", &ca);
-    let want = sandbox.run_python(
-        "aidlp_tool.py",
-        &[
+    let want = common::run(
+        sandbox.old(&[
             &OsString::from("domains"),
             &list.clone().into_os_string(),
             &ca.clone().into_os_string(),
-        ],
+        ]),
+        None,
     );
     let mut cmd = sandbox.ai_dlp(&["domains"]);
     cmd.env("AI_DLP_DOMAINS", &list).env("AI_DLP_CA", &ca);

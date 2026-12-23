@@ -12,7 +12,7 @@ mod common;
 mod shell;
 
 use common::{OnPty, Ran, Sandbox};
-use shell::{reference, run_args, system_fake, take_calls};
+use shell::{run_args, system_fake, take_calls};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -54,18 +54,7 @@ fn display(sandbox: &Sandbox, rel: &str) -> String {
 
 /// 0.6.0's set-option on the sandbox's options.conf; its systemctl is the fake, by path.
 fn old_set_option(sandbox: &Sandbox) -> Command {
-    let systemctl = format!("  {} ", display(sandbox, "bin/systemctl"));
-    reference(
-        sandbox,
-        "set-option",
-        &[
-            (
-                "/etc/ai-dlp/options.conf",
-                &display(sandbox, "etc/options.conf"),
-            ),
-            ("  systemctl ", &systemctl),
-        ],
-    )
+    sandbox.old::<&str>(&[])
 }
 
 fn new_set_option(sandbox: &Sandbox) -> Command {
@@ -275,15 +264,7 @@ fn set_option_keeps_bytes_that_are_not_utf8() {
     let sandbox = Sandbox::new("set-option-bytes");
     let file = b"# caf\xe9\nreveal = on # \xff\xfe\nx = \xe9\n";
     set_options(&sandbox, Some(file), 0o644);
-    let mut old = reference(
-        &sandbox,
-        "set-option",
-        &[(
-            "/etc/ai-dlp/options.conf",
-            &display(&sandbox, "etc/options.conf"),
-        )],
-    );
-    old.env("LC_ALL", "C");
+    let old = old_set_option(&sandbox);
     let want = run_args(old, &["reveal", "off"], None);
     let want_file = options_state(&sandbox);
     set_options(&sandbox, Some(file), 0o644);
@@ -576,14 +557,7 @@ fn take_nft(sandbox: &Sandbox) -> Option<Vec<u8>> {
 }
 
 fn old_firewall_up(sandbox: &Sandbox) -> Command {
-    reference(
-        sandbox,
-        "firewall-up",
-        &[
-            ("/etc/ai-dlp/", &format!("{}/", display(sandbox, "etc"))),
-            ("/usr/bin/nft", &display(sandbox, "bin/nft")),
-        ],
-    )
+    sandbox.old::<&str>(&[])
 }
 
 #[cfg(feature = "test-harness")]
@@ -776,22 +750,7 @@ fn firewall_up_loads_the_base_rules_when_nft_refuses_the_others() {
 
 /// 0.6.0's wrapper on the sandbox's files, elevating the program `/HELPERS/<name>`.
 fn old_wrapper(sandbox: &Sandbox) -> Command {
-    reference(
-        sandbox,
-        "ai-dlp",
-        &[
-            (
-                "CA=/etc/ai-dlp/ca.pem",
-                &format!("CA={}", display(sandbox, "etc/ca.pem")),
-            ),
-            (
-                "/etc/ai-dlp/options.conf",
-                &display(sandbox, "etc/options.conf"),
-            ),
-            ("/usr/local/lib/ai-dlp/", "/HELPERS/"),
-            ("/usr/bin/python3", "/NO-PYTHON"),
-        ],
-    )
+    sandbox.old::<&str>(&[])
 }
 
 /// Each setter's command line: what the wrapper elevates, or how it refuses. The Rust

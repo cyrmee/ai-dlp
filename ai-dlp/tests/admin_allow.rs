@@ -26,12 +26,7 @@ const PIPE_HINT: &str = "Pipe the values in, one per line: ... | ai-dlp allow\n"
 
 /// 32 random bytes, as the installer makes marker.key.
 fn random_key() -> Vec<u8> {
-    use std::io::Read;
-    let mut key = vec![0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut key))
-        .expect("read /dev/urandom");
-    key
+    (0..4).flat_map(|_| common::seed()).collect()
 }
 
 /// A sandbox with a fresh marker key (0600) in its state folder.
@@ -68,16 +63,15 @@ fn set_allow(sandbox: &Sandbox, state: &AllowState) {
     }
 }
 
-/// 0.6.0's helper: `aidlp_tool.py allow <etc>/allow.txt <state>/marker.key ARGS`.
-fn python_allow(sandbox: &Sandbox, args: &[&OsStr], stdin: &[u8]) -> Ran {
+/// 0.6.0's helper with ARGS.
+fn old_allow(sandbox: &Sandbox, args: &[&OsStr], stdin: &[u8]) -> Ran {
     let mut all: Vec<OsString> = vec![
         "allow".into(),
         allow_txt(sandbox).into(),
         sandbox.path("state/marker.key").into(),
     ];
     all.extend(args.iter().map(|a| a.to_os_string()));
-    let refs: Vec<&OsString> = all.iter().collect();
-    common::run(sandbox.python("aidlp_tool.py", &refs), Some(stdin))
+    common::run(sandbox.old(&all), Some(stdin))
 }
 
 /// `ai-dlp admin allow-values ARGS`.
@@ -142,14 +136,11 @@ fn run_within(mut cmd: Command, stdin: Option<&[u8]>, limit: Duration) -> Ran {
     }
 }
 
-/// The fingerprint 0.6.0 writes for `value` with the sandbox's key (Python's `hmac`).
-fn python_fingerprint(sandbox: &Sandbox, value: &[u8]) -> String {
-    let code = "import hmac, hashlib, sys, os\n\
-                key = open(sys.argv[1], 'rb').read()\n\
-                print(hmac.new(key, os.fsencode(sys.argv[2]), hashlib.sha256).hexdigest())";
+/// The fingerprint 0.6.0 writes for `value` with the sandbox's key.
+fn old_fingerprint(sandbox: &Sandbox, value: &[u8]) -> String {
     let key = sandbox.path("state/marker.key");
     let out = common::run(
-        sandbox.python_code(code, &[key.as_os_str(), OsStr::from_bytes(value)]),
+        sandbox.old(&[key.as_os_str(), OsStr::from_bytes(value)]),
         None,
     );
     assert_eq!(out.code, 0, "{}", out.stderr());
@@ -194,7 +185,7 @@ fn run_both(
     set_allow(sandbox, start);
     for c in calls {
         let args: Vec<&OsStr> = c.args.iter().map(|a| a.as_os_str()).collect();
-        let ran = python_allow(sandbox, &args, &c.stdin);
+        let ran = old_allow(sandbox, &args, &c.stdin);
         want.push((ran, allow_state(sandbox)));
     }
     let mut got = Vec::new();
@@ -268,7 +259,7 @@ fn same_as_0_6_0(sandbox: &Sandbox, case: &str, start: AllowState, calls: &[Call
 #[test]
 fn allow_values_matches_0_6_0() {
     let sandbox = sandbox("allow-parity");
-    let known = python_fingerprint(&sandbox, b"known-value");
+    let known = old_fingerprint(&sandbox, b"known-value");
     let upper = known.to_uppercase();
     let hand_edited = format!(
         "# values the team agreed on\r\n\r\n   \n{known}  # 2020-01-01\nnot-a-fingerprint here\n\u{a0}nbsp-first\nlast-line-without-end"
@@ -652,8 +643,8 @@ fn allow_elevates_the_helper() {
         fps,
         [
             hex.as_str(),
-            &python_fingerprint(&sandbox, b"first-value"),
-            &python_fingerprint(&sandbox, b"second-value")
+            &old_fingerprint(&sandbox, b"first-value"),
+            &old_fingerprint(&sandbox, b"second-value")
         ]
     );
 

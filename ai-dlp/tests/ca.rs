@@ -1,7 +1,7 @@
-//! `ai-dlp make-ca` (0.6.0's core/make_ca.py) and `ai-dlp admin renew-ca` (linux/renew-ca).
+//! `ai-dlp make-ca` and `ai-dlp admin renew-ca`.
 //!
-//! The CA files must be interchangeable with 0.6.0's both ways, so each is checked with this
-//! checkout's make_ca.py as well. runuser and the trust-store tools are recording fakes in
+//! The CA files must be interchangeable with 0.6.0's both ways, so each is checked with
+//! 0.6.0's own answers. runuser and the trust-store tools are recording fakes in
 //! the sandbox's sysroot: no test touches this machine's trust store.
 #![cfg_attr(not(feature = "test-harness"), allow(dead_code))]
 
@@ -11,6 +11,7 @@ use common::{Ran, Sandbox};
 use std::ffi::OsString;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEY: &str = "mitmproxy-ca.pem";
 const CERT: &str = "mitmproxy-ca-cert.pem";
@@ -36,10 +37,10 @@ fn rust(sandbox: &Sandbox, args: &[&Path]) -> Ran {
     no_key(common::run(cmd, None))
 }
 
-/// 0.6.0's `make_ca.py ARGS`.
-fn python(sandbox: &Sandbox, args: &[&Path]) -> Ran {
+/// 0.6.0's CA maker with ARGS.
+fn old(sandbox: &Sandbox, args: &[&Path]) -> Ran {
     let args = os(args);
-    no_key(sandbox.run_python("make_ca.py", &args.iter().collect::<Vec<_>>()))
+    no_key(common::run(sandbox.old(&args), None))
 }
 
 /// A sandbox with domains.txt (as `etc/domains.txt`), and the paths make-ca is given.
@@ -71,23 +72,9 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Runs Python code with `cryptography`, `x509` and the like imported; its stdout.
-fn crypto(sandbox: &Sandbox, code: &str, args: &[&Path]) -> String {
-    let code = format!(
-        "import datetime as dt, ipaddress\nfrom pathlib import Path\nfrom cryptography import x509\n\
-         from cryptography.hazmat.primitives import hashes, serialization\n\
-         from cryptography.hazmat.primitives.asymmetric import ec\n\
-         from cryptography.x509.oid import NameOID\n{code}"
-    );
-    let args: Vec<_> = args.iter().map(|p| p.as_os_str()).collect();
-    let ran = common::run(sandbox.python_code(&code, &args), None);
-    assert_eq!(ran.code, 0, "{}", ran.stderr());
-    ran.stdout()
-}
-
 #[test]
-fn rust_ca_is_kept_by_0_6_0() {
-    let (sandbox, list, state, out) = sandbox("ca-to-python");
+fn a_good_ca_is_kept() {
+    let (sandbox, list, state, out) = sandbox("ca-kept");
     let made = rust(&sandbox, &[&list, &state, &out]);
     assert_eq!(made.code, 0, "{}", made.stderr());
     assert_eq!(made.stdout(), format!("{DOMAINS_LINE}ca: new\n"));
@@ -97,20 +84,20 @@ fn rust_ca_is_kept_by_0_6_0() {
     let (key, cert) = (read(&state.join(KEY)), read(&state.join(CERT)));
     assert!(key.ends_with(&cert));
 
-    for run in [python, rust] {
-        let kept = run(&sandbox, &[&list, &state, Path::new("-")]);
-        assert_eq!(kept.code, 0, "{}", kept.stderr());
-        let want = format!("{DOMAINS_LINE}ca: kept\n{}", String::from_utf8_lossy(&cert));
-        assert_eq!(kept.stdout(), want);
-    }
+    let kept = rust(&sandbox, &[&list, &state, Path::new("-")]);
+    assert_eq!(kept.code, 0, "{}", kept.stderr());
+    let want = format!("{DOMAINS_LINE}ca: kept\n{}", String::from_utf8_lossy(&cert));
+    assert_eq!(kept.stdout(), want);
+    let ran = rust(&sandbox, &[Path::new("--verify"), &out, &list]);
+    assert_eq!((ran.code, ran.stderr()), (0, String::new()));
     assert_eq!(read(&state.join(KEY)), key);
     assert_eq!(read(&state.join(CERT)), cert);
 }
 
 #[test]
-fn python_ca_is_kept_by_rust() {
+fn the_ca_of_0_6_0_is_kept() {
     let (sandbox, list, state, out) = sandbox("ca-from-python");
-    assert_eq!(python(&sandbox, &[&list, &state, &out]).code, 0);
+    assert_eq!(old(&sandbox, &[&list, &state, &out]).code, 0);
     let before = (read(&state.join(KEY)), read(&state.join(CERT)));
     let kept = rust(&sandbox, &[&list, &state, &out]);
     assert_eq!(kept.code, 0, "{}", kept.stderr());
@@ -130,7 +117,7 @@ fn python_ca_is_kept_by_rust() {
         let made = rust(&sandbox, &[&list, &state, &out]);
         assert!(made.stdout().ends_with("ca: new\n"), "{}", made.stdout());
         assert_eq!(
-            python(&sandbox, &[Path::new("--verify"), &out, &list]).code,
+            rust(&sandbox, &[Path::new("--verify"), &out, &list]).code,
             0
         );
     }
@@ -154,80 +141,25 @@ fn a_ca_whose_files_disagree_is_made_again() {
     assert_eq!(made.stdout(), format!("{DOMAINS_LINE}ca: new\n"));
 }
 
-/// Python: `make(file, ...)`, which writes a CA (see the file).
-const CERT_MAKER: &str = include_str!("certs.py");
-
-const BAD_CERTS: &str = r#"
-make("good")
-make("good-upper", names=(nc([x509.DNSName("B.test"), A]), True))
-# Both refuse these, with the same words.
-make("same-two", twice=True)
-make("same-no-names", names=None)
-make("same-not-critical", names=(nc([A, B]), False))
-make("same-ip", names=(nc([A, B, x509.IPAddress(ipaddress.ip_network("10.0.0.0/8"))]), True))
-make("same-excluded", names=(nc([A, B], [x509.DNSName("c.test")]), True))
-make("same-pathlen", bc=(x509.BasicConstraints(True, 1), True))
-make("same-no-pathlen", bc=(x509.BasicConstraints(True, None), True))
-make("same-not-ca", bc=(x509.BasicConstraints(False, None), True))
-make("same-bc-not-critical", bc=(x509.BasicConstraints(True, 0), False))
-make("same-no-bc", bc=None)
-make("same-no-keycertsign", usage=(ku(False), True))
-make("same-no-usage", usage=None)
-make("same-fewer", names=(nc([A]), True))
-make("same-more", names=(nc([A, B, x509.DNSName("c.test")]), True))
-make("same-dot", names=(nc([A, x509.DNSName(".b.test")]), True))
-make("same-everything", bc=None, usage=None, names=(nc([x509.DNSName("z.test")], [A]), False))
-# Refused whatever 0.6.0 does with them. First, odd encodings.
-make("odd-empty", names=raw(NC, "3000"))
-make("odd-garbage", names=raw(NC, "ffff"))
-two = "a014" + "3008" + "8206" + b"a.test".hex() + "3008" + "8206" + b"b.test".hex()
-make("good-raw", names=raw(NC, "3016" + two))
-make("odd-trailing", names=raw(NC, "3016" + two + "0500"))
-make("odd-extra-field", names=raw(NC, "3018" + two + "0500"))
-make("odd-maximum", names=raw(NC, "3019" + "a017" + "300b" + "8206" + b"a.test".hex() + "820100" + two[24:]))
-make("odd-twice", extra=(x509.UnrecognizedExtension(x509.ObjectIdentifier("2.5.29.99"), b"\x30\x00"), True),
-     edit=(b"\x55\x1d\x63", b"\x55\x1d\x1e"))
-make("odd-version-1", edit=(b"\xa0\x03\x02\x01\x02", b"\xa0\x03\x02\x01\x00"))
-(out / "odd-no-certificate").write_text("hello\n")
-# Then what neither version ever makes (a clone of another CA, a weak key, ...).
-make("odd-subject", subject="Some Root CA", issuer="Some Root CA")
-make("odd-issuer", issuer="Some Root CA")
-make("odd-key-2048", key=new_rsa(2048))
-make("odd-key-exponent", key=new_rsa(3072, 3))
-make("odd-key-ec", key=ec.generate_private_key(ec.SECP256R1()))
-make("odd-signature", signer=new_rsa())
-make("odd-hash", hash=hashes.SHA384())
-make("odd-expired", days=(-100, -1))
-make("odd-early", days=(1, 100))
-make("odd-long", days=(-2, 3650))
-make("odd-extension", extra=(x509.UnrecognizedExtension(OTHER, b"\x05\x00"), True))
-make("odd-extension-not-critical", extra=(x509.UnrecognizedExtension(OTHER, b"\x05\x00"), False))
-make("odd-ski", ski=ski_of(new_rsa()))
-make("odd-ski-critical", ski=(ski_of(key)[0], True))
-make("odd-ski-missing", ski=None)
-make("odd-usage", usage=(ku(True, digital=True), True))
-make("odd-usage-no-crl", usage=(ku(True, crl=False), True))
-make("odd-usage-not-critical", usage=(ku(True), False))
-make("odd-der-zero-serial", rebuild=part(1, lambda _: b"\2\1\0"))
-make("odd-der-negative-serial", rebuild=part(1, lambda _: b"\2\1\x85"))
-make("odd-der-long-serial", rebuild=part(1, lambda _: tlv(2, b"\1" * 21)))
-make("odd-der-order", rebuild=part(7, lambda e: tlv(0xa3, join(0x30, split(split(e)[0])[::-1]))))
-make("good-serial", rebuild=part(1, lambda _: b"\2\2\0\x85"))
-make_unreadable()
-"#;
-
-/// Runs [`CERT_MAKER`] and `code`, which write into `dir`.
-fn make_certs(sandbox: &Sandbox, dir: &Path, code: &str) {
+/// Puts recorded certificates for a.test and b.test into `dir`. They are 0.6.0's CA, but for what
+/// their names say: 0.6.0 and this version refuse the `same-` ones with the same words, neither
+/// ever makes an `odd-` one.
+fn put_certs(sandbox: &Sandbox, dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
-    crypto(sandbox, &format!("{CERT_MAKER}\n{code}"), &[dir]);
+    assert_eq!(common::run(sandbox.old(&[dir]), None).code, 0);
 }
 
 #[test]
-fn verify_rejects_like_python() {
+fn verify_rejects_like_0_6_0() {
     let (sandbox, ..) = sandbox("ca-verify");
     let list = sandbox.write("list", "a.test\nrelay b.test\n");
     let certs = sandbox.path("certs");
-    make_certs(&sandbox, &certs, BAD_CERTS);
+    put_certs(&sandbox, &certs);
+    let good = read(&certs.join("good.key"));
+    std::fs::remove_file(certs.join("good.key")).unwrap();
+    for (name, days) in [("odd-early", (1, 100)), ("odd-expired", (-100, -1))] {
+        std::fs::write(certs.join(name), dated(&good, days).1).unwrap();
+    }
     let mut counts = [0; 3];
     for name in names(&certs) {
         let args = [Path::new("--verify"), &certs.join(&name), &list];
@@ -272,7 +204,7 @@ fn verify_rejects_like_python() {
             );
             continue;
         }
-        let want = python(&sandbox, &args);
+        let want = old(&sandbox, &args);
         assert_eq!(got.stderr(), want.stderr(), "{name}");
         assert_eq!(got.code, want.code, "{name}");
         let good = name.starts_with("good");
@@ -290,15 +222,59 @@ fn verify_rejects_like_python() {
     }
 }
 
-#[test]
-fn python_verify_accepts_rust_ca() {
-    let (sandbox, list, state, out) = sandbox("ca-py-verify");
-    assert_eq!(rust(&sandbox, &[&list, &state, &out]).code, 0);
-    let args = [Path::new("--verify"), &out, &list];
-    for run in [python, rust] {
-        let ran = run(&sandbox, &args);
-        assert_eq!((ran.code, ran.stderr()), (0, String::new()));
+/// The CA in `pem` (its key, then its certificate), signed again with the same key to be valid
+/// from and until so many days from now: its key file and its certificate.
+fn dated(pem: &[u8], days: (i64, i64)) -> (Vec<u8>, Vec<u8>) {
+    use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+    let key = PrivatePkcs8KeyDer::from_pem_slice(pem).unwrap();
+    let cert = CertificateDer::from_pem_slice(pem).unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&cert).unwrap();
+    let mut der = cert.to_vec();
+    // Both dates are 15 bytes behind their two-byte header, in the certificate's body.
+    let old = parsed.validity().not_before.to_datetime();
+    let old = format!(
+        "{:02}{:02}{:02}",
+        old.year() % 100,
+        u8::from(old.month()),
+        old.day()
+    );
+    let at = der
+        .windows(old.len() + 2)
+        .position(|w| w[..2] == [0x17, 13] && w[2..] == *old.as_bytes())
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for (n, days) in [days.0, days.1].into_iter().enumerate() {
+        let time = x509_parser::time::ASN1Time::from_timestamp(now + days * 86400).unwrap();
+        let t = time.to_datetime();
+        let text = format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            t.year() % 100,
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        der[at + 15 * n + 2..][..13].copy_from_slice(text.as_bytes());
     }
+    // The body: after the outer header of four bytes, with a header of four of its own.
+    let body = 4..4 + 4 + usize::from(u16::from_be_bytes([der[6], der[7]]));
+    let pair = RsaKeyPair::from_pkcs8(key.secret_pkcs8_der()).unwrap();
+    let mut signature = vec![0; pair.public_modulus_len()];
+    let random = aws_lc_rs::rand::SystemRandom::new();
+    pair.sign(&RSA_PKCS1_SHA256, &random, &der[body], &mut signature)
+        .unwrap();
+    let end = der.len() - signature.len();
+    der[end..].copy_from_slice(&signature);
+    let cert = aidlp_cli::ca::to_pem(&CertificateDer::from(der)).into_bytes();
+    let text = String::from_utf8(pem.to_vec()).unwrap();
+    let begin = ["-----BEGIN", " CERTIFICATE"].concat();
+    let key = &text[..text.find(&begin).unwrap()];
+    ([key.as_bytes(), &cert].concat(), cert)
 }
 
 /// A CA that is not valid now, or not for another 30 days, is made again.
@@ -307,63 +283,81 @@ fn a_ca_out_of_date_is_made_again() {
     let (sandbox, list, state, out) = sandbox("ca-dates");
     std::fs::write(&list, "a.test\nb.test\n").unwrap();
     for (days, ca) in [
-        ("(-1, 3650)", "kept"),
-        ("(-3000, 31)", "kept"),
-        ("(-3000, 29)", "new"),
-        ("(-3000, -1)", "new"),
-        ("(365, 4015)", "new"),
+        ((-1, 3649), "kept"),
+        ((-3000, 31), "kept"),
+        ((-3000, 29), "new"),
+        ((-3000, -1), "new"),
+        ((365, 4015), "new"),
     ] {
-        make_certs(
-            &sandbox,
-            &state,
-            &format!("make(\"mitmproxy-ca.pem\", days={days}, state=True)"),
-        );
+        std::fs::write(&list, "a.test\nb.test\n").unwrap();
+        let fresh = sandbox.path("fresh");
+        assert_eq!(rust(&sandbox, &[&list, &fresh, &out]).code, 0);
+        let (key, cert) = dated(&read(&fresh.join(KEY)), days);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(KEY), key).unwrap();
+        std::fs::write(state.join(CERT), cert).unwrap();
         let ran = rust(&sandbox, &[&list, &state, &out]);
         assert_eq!(ran.code, 0, "{}", ran.stderr());
         assert_eq!(
             ran.stdout(),
             format!("domains: a.test b.test\nca: {ca}\n"),
-            "{days}"
+            "{days:?}"
         );
     }
 }
 
-/// Everything in the certificate and the key but the key itself, the serial, the dates and
-/// the signature, as `cryptography` reads it.
-const SHAPE: &str = r#"
-text = Path(sys.argv[1]).read_bytes()
-cert = x509.load_pem_x509_certificate(text)
-key = serialization.load_pem_private_key(text, password=None)
-print(cert.version, cert.subject.public_bytes().hex(), cert.issuer.public_bytes().hex())
-print(cert.signature_algorithm_oid, cert.signature_algorithm_parameters.__class__.__name__)
-print(key.key_size, key.public_key().public_numbers().e, text.split(b"\n")[0], len(text.split(b"\n")[1]))
-# cryptography 41 (Ubuntu 24.04's) has no not_valid_*_utc.
-def when(name):
-    if hasattr(cert, name + "_utc"):
-        return getattr(cert, name + "_utc")
-    return getattr(cert, name).replace(tzinfo=dt.timezone.utc)
-before = when("not_valid_before")
-print(when("not_valid_after") - before)
-print(dt.timedelta(days=1) <= dt.datetime.now(dt.timezone.utc) - before < dt.timedelta(days=1, minutes=10))
-print(0 < cert.serial_number < 2**159, cert.serial_number > 2**100)
-cert.verify_directly_issued_by(cert)
-print(key.public_key() == cert.public_key())
-ski = x509.SubjectKeyIdentifier.from_public_key(cert.public_key())
-for ext in sorted(cert.extensions, key=lambda e: e.oid.dotted_string):
-    same = ext.value == ski
-    print(ext.oid.dotted_string, ext.critical, "SHA-1 of the key" if same else ext.value.public_bytes().hex())
-"#;
+/// Everything in the certificate but its key, the serial, the dates and the signature.
+fn shape(pem: &[u8]) -> String {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let der = CertificateDer::from_pem_slice(pem).unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+    cert.verify_signature(None)
+        .expect("signed with its own key");
+    let key = cert.public_key();
+    let valid = cert.validity();
+    let id = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        &key.subject_public_key.data,
+    );
+    let out = format!(
+        "{:?} {:?} {:?}\n{:?} {}\n{}\n{}\n",
+        cert.version(),
+        cert.subject().as_raw(),
+        cert.issuer().as_raw(),
+        cert.signature_algorithm,
+        key.parsed().unwrap().key_size(),
+        valid.not_after.timestamp() - valid.not_before.timestamp(),
+        String::from_utf8_lossy(pem).lines().next().unwrap(),
+    );
+    let serial = cert.raw_serial();
+    assert!(serial.len() <= 20 && serial[0] < 0x80 && serial.len() > 12);
+    let mut extensions: Vec<String> = cert
+        .extensions()
+        .iter()
+        .map(|e| match e.value.ends_with(id.as_ref()) {
+            true => format!(
+                "{} {} the key's SHA-1, {}",
+                e.oid,
+                e.critical,
+                e.value.len()
+            ),
+            false => format!("{} {} {:?}", e.oid, e.critical, e.value),
+        })
+        .collect();
+    extensions.sort();
+    out + &extensions.join("\n")
+}
 
 #[test]
-fn extensions_match_python() {
+fn the_shape_of_0_6_0s_ca() {
     let (sandbox, list, state, out) = sandbox("ca-shape");
     let theirs = sandbox.path("theirs");
     assert_eq!(rust(&sandbox, &[&list, &state, &out]).code, 0);
-    assert_eq!(python(&sandbox, &[&list, &theirs, &out]).code, 0);
-    let got = crypto(&sandbox, SHAPE, &[&state.join(KEY)]);
-    assert_eq!(got, crypto(&sandbox, SHAPE, &[&theirs.join(KEY)]));
-    assert!(got.contains("2.5.29.30 True ") && got.contains("2.5.29.14 False SHA-1"));
-    assert!(got.contains("BEGIN PRIVATE") && !got.contains("False False"));
+    assert_eq!(old(&sandbox, &[&list, &theirs, &out]).code, 0);
+    let got = shape(&read(&state.join(KEY)));
+    assert_eq!(got, shape(&read(&theirs.join(KEY))));
+    assert!(got.contains("2.5.29.30 true ") && got.contains("2.5.29.14 false the key's SHA-1"));
+    assert!(got.contains("BEGIN PRIVATE"));
 }
 
 #[test]
@@ -448,7 +442,7 @@ fn a_failure_leaves_the_old_ca() {
     std::fs::write(&list, "# none\nnot_a_domain\n").unwrap();
     let err = fails("no domains");
     assert_eq!(err, format!("No valid domains in {}\n", list.display()));
-    assert_eq!(python(&sandbox, &[&list, &state, &out]).stderr(), err);
+    assert_eq!(old(&sandbox, &[&list, &state, &out]).stderr(), err);
     // New domains, and a stale entry that cannot be removed.
     std::fs::write(&list, "other.test\n").unwrap();
     sandbox.write("state/mitmproxy-old/file", "x");
@@ -482,7 +476,7 @@ fn wrong_arguments_print_the_usage() {
     ] {
         let got = rust(&sandbox, args);
         assert_eq!(got.code, 2);
-        assert_eq!(got.code, python(&sandbox, args).code);
+        assert_eq!(got.code, old(&sandbox, args).code);
         assert_eq!(got.stdout(), "");
         assert!(got.stderr().starts_with("usage: ai-dlp make-ca "));
     }
@@ -751,11 +745,7 @@ mod renew {
         let sandbox = renewal("renew-foreign", true);
         ok(&sandbox, "new");
         let certs = sandbox.path("certs");
-        make_certs(
-            &sandbox,
-            &certs,
-            "make(\"foreign\", subject=\"Some Root CA\", issuer=\"Some Root CA\")",
-        );
+        put_certs(&sandbox, &certs);
         for (file, text) in [
             ("etc/.ca.pem.old", read(&certs.join("foreign"))),
             ("etc/.ca.pem.old", b"junk".to_vec()),

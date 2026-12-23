@@ -23,7 +23,13 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
             }
         }
     }
-    let since = time::now_ms() - days * 86_400_000;
+    let now = time::now_ms();
+    // A test compares the output with one recorded at that time.
+    #[cfg(feature = "test-harness")]
+    let now = crate::env::var("AIDLP_TEST_NOW")
+        .and_then(|at| at.to_str()?.parse().ok())
+        .unwrap_or(now);
+    let since = now - days * 86_400_000;
     let summary = events::summarize(&events::read_events(&paths.events, since));
     let (s, from) = match (summary, time::local(since)) {
         (Ok(s), Some(from)) => (s, time::fmt_ymd_hm(&from)),

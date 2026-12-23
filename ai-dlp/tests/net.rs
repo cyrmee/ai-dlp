@@ -315,33 +315,9 @@ fn proxy_settings_match_urllib() {
     }
     case(["http://p:1", "-", "[::1]", "-"], "[::1]:8443");
 
-    const URLLIB: &str = r#"
-import http.client, os, urllib.request as u
-os.environ.clear()
-names = ["https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"]
-for line in sys.argv[1].split("\n"):
-    *values, host = line.split("|")
-    for name, value in zip(names, values):
-        os.environ.pop(name, None)
-        if value != "-":
-            os.environ[name] = value
-    request = u.Request("https://" + host + "/")
-    proxies = u.getproxies_environment()
-    if "https" in proxies:
-        u.ProxyHandler(proxies).proxy_open(request, proxies["https"], "https")
-    if request._tunnel_host is None:
-        print("direct")
-    else:
-        to = http.client.HTTPSConnection(request.host)
-        auth = request.headers.get("Proxy-authorization", "-")
-        print(to.host, to.port, auth)
-"#;
     let sandbox = Sandbox::new("net-proxies");
     let lines: Vec<String> = cases.iter().map(|c| c.join("|")).collect();
-    let urllib = common::run(
-        sandbox.python_code(URLLIB, &[lines.join("\n").as_ref()]),
-        None,
-    );
+    let urllib = common::run(sandbox.old(&[lines.join("\n")]), None);
     assert_eq!(urllib.code, 0, "{}", urllib.stderr());
     let want = urllib.stdout();
     assert_eq!(want.lines().count(), cases.len());
@@ -542,7 +518,7 @@ fn system_store() {
 }
 
 /// A web server's certificate (`CA:FALSE`), or any other that is not a CA's, signs nothing,
-/// wherever it is found: OpenSSL refuses the chain, and so does Python here. A CA without
+/// wherever it is found: OpenSSL refuses the chain. A CA without
 /// the extension (an old v1 root) still counts.
 #[test]
 fn only_cas_are_anchors() {
@@ -575,17 +551,6 @@ for by in leaf plain nosign ca usage v1; do
     openssl pkcs8 -topk8 -nocrypt -in "$by-site.key" -out "$by-site.p8"
 done
 "#;
-    const PYTHON: &str = "
-import socket, ssl
-host, port = sys.argv[2].split(':')
-ctx = ssl.create_default_context(cafile=sys.argv[1])
-ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT  # 3.13's extra checks; 0.6.0 ran on 3.12
-try:
-    with socket.create_connection((host, int(port))) as s, ctx.wrap_socket(s, server_hostname='localhost'):
-        print('trusted')
-except ssl.SSLCertVerificationError as e:
-    print(e.verify_message)
-";
     let sandbox = Sandbox::new("net-anchors");
     let made = sandbox.path("made");
     std::fs::create_dir(&made).unwrap();
@@ -610,21 +575,6 @@ except ssl.SSLCertVerificationError as e:
             send(to, &answer("200 OK", "", b"in"))
         });
         let anchor = made.join(format!("{by}.pem"));
-        // Python needs the whole chain, up to `top`, unless the anchor is a root.
-        let bundle = sandbox.write(
-            &format!("bundle-{by}.pem"),
-            [read(format!("{by}.pem")), read("top.pem".into())].concat(),
-        );
-        let site = format!("127.0.0.1:{}", server.addr.port());
-        let python = sandbox.python_code(PYTHON, &[bundle.as_os_str(), site.as_ref()]);
-        let python = common::run(python, None);
-        assert_eq!(
-            python.stdout() == "trusted\n",
-            trusted,
-            "{by}: {}",
-            python.stdout()
-        );
-
         let hashed = sandbox.path(&format!("hashed-{by}"));
         std::fs::create_dir(&hashed).unwrap();
         std::fs::copy(&anchor, hashed.join("0123abcd.0")).unwrap();

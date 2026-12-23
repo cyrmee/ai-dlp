@@ -12,17 +12,15 @@
 //! - The test root (`<sandbox>/sysroot`) holds only [`SYSROOT_LINKS`], into the sandbox,
 //!   and `usr/bin/ai-dlp`, this build: the program the user commands elevate.
 //! - [`run_on_pty`] runs a command with its stdin or stdout on a terminal (`openpty`).
-//! - [`Sandbox::python`] runs this checkout's core/*.py (the 0.6.0 reference) with
-//!   `/usr/bin/python3 -I` in the same environment.
+//! - [`Sandbox::old`] stands for a run of 0.6.0, played back from a recording ([`reference`]).
 #![allow(dead_code)]
+
+pub mod reference;
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-/// The Python 0.6.0's tools run with on this machine (`-I`: no user site, no PYTHON*).
-pub const PYTHON: &str = "/usr/bin/python3";
 
 /// Every variable the sandbox sets, and where it points (relative to the sandbox folder,
 /// `=` for a fixed value). A child sees these and nothing else.
@@ -37,15 +35,10 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("AI_DLP_ALLOW", "etc/allow.txt"),
     ("AI_DLP_OPTIONS", "etc/options.conf"),
     ("AI_DLP_GITLEAKS_CONFIG", "etc/gitleaks.toml"),
-    // 0.6.0's team feature, which this version does not have: a folder that is not there,
-    // so its Python never reads the host's.
-    ("AI_DLP_POLICY_DIR", "no-policy"),
     ("AI_DLP_CA", "etc/ca.pem"),
     ("AI_DLP_EVENTS", "log/events.jsonl"),
     ("AI_DLP_REQUESTS_DIR", "log/requests"),
     ("AI_DLP_GITLEAKS", "bin/gitleaks"),
-    // An empty folder: Python never loads the host's compiled scan engine.
-    ("AI_DLP_LIB_DIR", "lib"),
     // 0.6.0's defaults, set so the host's values never reach a child.
     ("AI_DLP_MARKER_IDS", "=1"),
     ("AI_DLP_MAX_CONNECTIONS", "=4096"),
@@ -53,6 +46,8 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("AI_DLP_KEEP_REQUESTS", "=0"),
     // The proxy's scan deadline (test harness builds), at 0.6.0's WORKER_TIMEOUT.
     ("AIDLP_TEST_WORKER_TIMEOUT", "=360"),
+    // The time (test harness builds): the real one.
+    ("AIDLP_TEST_NOW", "="),
     // The proxy's socket tables (test harness builds): a folder with none, so no account.
     ("AIDLP_TEST_PROC_NET", "proc-net"),
     // Where a test harness build resolves the paths 0.6.0 hard-codes (/etc/ai-dlp/...,
@@ -65,8 +60,6 @@ pub const SET_VARS: &[(&str, &str)] = &[
     ("PASSWORD_STORE_DIR", "home/.password-store"),
     // A test harness build's report of the environment `ai-dlp admin` read: off.
     ("AIDLP_TEST_ENV_READS", "="),
-    // Its state folder: not there either.
-    ("STATE_DIRECTORY", "no-team-state"),
     // The commands' own HTTPS requests (src/net.rs) go to a closed port of this machine
     // until a test names its own proxy, and trust no CA but the test's. The same for
     // Python's urllib.
@@ -135,12 +128,12 @@ impl Sandbox {
             .prefix(&format!("{name}-"))
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .expect("make a sandbox folder");
+        reference::folder_made(dir.path(), name);
         let sandbox = Sandbox(dir);
         for folder in [
             "etc",
             "state",
             "log",
-            "lib",
             "proc-net",
             "sysroot/run",
             "home/.config",
@@ -228,55 +221,23 @@ impl Sandbox {
         run(self.ai_dlp(args), Some(stdin))
     }
 
-    /// `/usr/bin/python3 -I -B <checkout>/core/<script> <args>` in the sandbox (`-B`: no
-    /// __pycache__ written into the checkout).
-    pub fn python(&self, script: &str, args: &[&OsString]) -> Command {
-        let mut cmd = self.command(PYTHON);
-        cmd.args(["-I", "-B"])
-            .arg(checkout().join("core").join(script))
-            .args(args);
+    /// Stands for the next recorded run of 0.6.0 in this sandbox, given `args`.
+    pub fn old<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Command {
+        let mut cmd = self.command("/0.6.0/ai-dlp");
+        cmd.args(args).env(reference::VAR, "");
         cmd
     }
 
-    /// Runs [`Sandbox::python`].
-    pub fn run_python(&self, script: &str, args: &[&OsString]) -> Ran {
-        run(self.python(script, args), None)
-    }
-
-    /// `/usr/bin/python3 -I -B -c <code> <args>` in the sandbox, with this checkout's core/
-    /// first on `sys.path` (`import ai_dlp` is 0.6.0's module).
-    pub fn python_code(&self, code: &str, args: &[&std::ffi::OsStr]) -> Command {
-        let core = checkout().join("core");
-        let code = format!(
-            "import sys; sys.path.insert(0, {:?})\n{code}",
-            core.display().to_string()
-        );
-        let mut cmd = self.command(PYTHON);
-        cmd.args(["-I", "-B", "-c", &code]).args(args);
-        cmd
-    }
-
-    /// A CA from 0.6.0's own maker (core/make_ca.py) for the domains.txt text `domains`,
-    /// its certificate written to `out` (`name` keeps its scratch files apart).
+    /// A CA (`ai-dlp make-ca`) for the domains.txt text `domains`, its certificate written to
+    /// `out` (`name` keeps its scratch files apart).
     pub fn make_ca(&self, name: &str, domains: &str, out: &Path) {
         let list = self.write(&format!("ca-{name}/domains.txt"), domains);
         let state = self.path(&format!("ca-{name}/state"));
         std::fs::create_dir_all(&state).expect("CA state folder");
-        let made = self.run_python(
-            "make_ca.py",
-            &[
-                &list.into_os_string(),
-                &state.into_os_string(),
-                &out.as_os_str().to_os_string(),
-            ],
-        );
-        assert_eq!(
-            made.code,
-            0,
-            "make_ca.py: {}{}",
-            made.stdout(),
-            made.stderr()
-        );
+        let mut cmd = self.ai_dlp(&["make-ca"]);
+        cmd.args([&list, &state]).arg(out);
+        let made = run(cmd, None);
+        assert_eq!(made.code, 0, "make-ca: {}{}", made.stdout(), made.stderr());
     }
 
     /// A program `name` on the sandbox's PATH that appends its arguments, one line per run
@@ -384,6 +345,9 @@ pub enum OnPty {
 /// What the command writes to a terminal stdout is read from the master side, with the
 /// terminal's `\r\n` line ends turned back into `\n`.
 pub fn run_on_pty(mut cmd: Command, on: OnPty) -> Ran {
+    if reference::is(&cmd) {
+        return reference::play(&cmd, None);
+    }
     use std::io::Read;
     use std::os::fd::{FromRawFd, OwnedFd};
     let (mut master, mut slave) = (-1, -1);
@@ -463,6 +427,20 @@ pub fn limit_address_space(cmd: &mut Command, bytes: libc::rlim_t) {
     }
 }
 
+/// Eight bytes for a test's made-up values: another eight at each call in a test, and the same
+/// in every run (0.6.0's recorded answers are about these values).
+pub fn seed() -> [u8; 8] {
+    thread_local!(static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    let n = CALLS.replace(CALLS.get() + 1);
+    let thread = std::thread::current();
+    let mut x = 0xcbf2_9ce4_8422_2325u64 ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in thread.name().unwrap_or("-").bytes() {
+        x = (x ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    x ^= x >> 32;
+    x.wrapping_mul(0xd6e8_feb8_6659_fd93).to_le_bytes()
+}
+
 /// The checkout this crate is in.
 pub fn checkout() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -471,8 +449,12 @@ pub fn checkout() -> PathBuf {
         .to_path_buf()
 }
 
-/// Runs `cmd`, feeding it `stdin`, and collects what it printed.
+/// Runs `cmd`, feeding it `stdin`, and collects what it printed. A command that stands for a run
+/// of 0.6.0 is played back.
 pub fn run(mut cmd: Command, stdin: Option<&[u8]>) -> Ran {
+    if reference::is(&cmd) {
+        return reference::play(&cmd, stdin);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());

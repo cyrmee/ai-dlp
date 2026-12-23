@@ -36,17 +36,12 @@ fn line_digests(bytes: &[u8]) -> Vec<String> {
     lines.into_iter().map(digest).collect()
 }
 
-/// A small generator of test data, seeded from /dev/urandom or fixed.
+/// A small generator of test data, seeded per test or fixed.
 struct Random(u64);
 
 impl Random {
     fn fresh() -> Random {
-        use std::io::Read;
-        let mut seed = [0u8; 8];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut seed))
-            .expect("read /dev/urandom");
-        Random(u64::from_le_bytes(seed) | 1)
+        Random(u64::from_le_bytes(common::seed()) | 1)
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -84,24 +79,15 @@ fn filled(random: &mut Random, template: &[u8]) -> Vec<u8> {
 }
 
 /// What 0.6.0's `harvest_text` finds in each (name, content), as digests.
-fn python_harvest_text(sandbox: &Sandbox, cases: &[(String, Vec<u8>)]) -> Vec<BTreeSet<String>> {
+fn old_harvest_text(sandbox: &Sandbox, cases: &[(String, Vec<u8>)]) -> Vec<BTreeSet<String>> {
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let input: String = cases
         .iter()
         .map(|(name, text)| format!("{} {}\n", hex(name.as_bytes()), hex(text)))
         .collect();
     let input = sandbox.write("tmp/cases", input);
-    let code = r#"
-import hashlib, aidlp_tool
-for line in open(sys.argv[1]):
-    name, text = (bytes.fromhex(h) for h in line.rstrip("\n").split(" "))
-    # Path.read_text(encoding="utf-8", errors="surrogateescape")
-    text = text.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
-    found = aidlp_tool.harvest_text(name.decode(), text)
-    print(",".join(hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest() for v in found))
-"#;
-    let ran = common::run(sandbox.python_code(code, &[input.as_os_str()]), None);
-    assert_eq!(ran.code, 0, "python: {}", ran.stderr());
+    let ran = common::run(sandbox.old(&[&input]), None);
+    assert_eq!(ran.code, 0, "{}", ran.stderr());
     let out: Vec<BTreeSet<String>> = ran
         .stdout()
         .lines()
@@ -117,7 +103,7 @@ for line in open(sys.argv[1]):
 }
 
 fn same_harvest_text(sandbox: &Sandbox, cases: &[(String, Vec<u8>)]) -> usize {
-    let theirs = python_harvest_text(sandbox, cases);
+    let theirs = old_harvest_text(sandbox, cases);
     let mut total = 0;
     for (n, ((name, text), theirs)) in cases.iter().zip(&theirs).enumerate() {
         let ours = digests(&aidlp_cli::harvest::harvest_text(name.as_bytes(), text));
@@ -375,9 +361,9 @@ const NOT_COMPLETE: &str = "harvest: the scan is not complete (";
 /// `ai-dlp harvest-values <conf>` and 0.6.0's `aidlp_tool.py harvest-values <conf>` give the
 /// same bytes and the same count. Returns ours.
 fn same_harvest_values(sandbox: &Sandbox, conf: &Path) -> Ran {
-    let theirs = sandbox.run_python(
-        "aidlp_tool.py",
-        &[&"harvest-values".into(), &conf.as_os_str().to_os_string()],
+    let theirs = common::run(
+        sandbox.old(&["harvest-values".as_ref(), conf.as_os_str()]),
+        None,
     );
     let mut cmd = sandbox.ai_dlp(&["harvest-values"]);
     cmd.arg(conf);
@@ -653,29 +639,9 @@ fn admin_harvest(sandbox: &Sandbox) -> Ran {
     common::run_admin_checking_env(cmd, None)
 }
 
-/// linux/harvest itself, its fixed paths the sandbox's, with the same fake runuser.
-fn python_admin_harvest(sandbox: &Sandbox) -> Ran {
-    let text = std::fs::read_to_string(common::checkout().join("linux/harvest")).unwrap();
-    let core = common::checkout().join("core/aidlp_tool.py");
-    let text = text
-        .replace(
-            "/etc/ai-dlp/aidlp_tool.py",
-            &format!("'{}'", core.display()),
-        )
-        .replace("/etc/ai-dlp/", &format!("{}/", sandbox.etc().display()))
-        .replace("python3 -I", "python3 -I -B")
-        .replace("cat ", "/usr/bin/cat ")
-        .replace("cut ", "/usr/bin/cut ")
-        .replace("-- env ", "-- /usr/bin/env ");
-    let script = sandbox.write("tmp/harvest", text);
-    let passwd = sandbox.path("sysroot/etc/passwd");
-    sandbox.fake(
-        "getent",
-        &format!("/usr/bin/grep \"^$2:\" '{}'", passwd.display()),
-    );
-    let mut cmd = sandbox.command("/bin/bash");
-    cmd.arg(script);
-    common::run(cmd, None)
+/// 0.6.0's helper, with the same fake runuser.
+fn old_admin_harvest(sandbox: &Sandbox) -> Ran {
+    common::run(sandbox.old::<&str>(&[]), None)
 }
 
 #[cfg(feature = "test-harness")]
@@ -705,7 +671,7 @@ fn admin_harvest_flow() {
     // 0.6.0's own list. (It makes a missing file root's; an existing one is kept.)
     std::fs::write(&list, "before\n").unwrap();
     std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let theirs = python_admin_harvest(&sandbox);
+    let theirs = old_admin_harvest(&sandbox);
     assert_eq!(theirs.code, 0, "{}", theirs.stderr());
     let want = line_digests(&std::fs::read(&list).unwrap());
     assert!(want.len() > 50);
@@ -784,7 +750,7 @@ fn admin_harvest_with_nothing_to_do() {
     let sandbox = admin_sandbox("harvest-none", AS_OWNER);
     std::fs::write(harvested(&sandbox), "before\n").unwrap();
     let same = |case: &str, want: &str| {
-        let theirs = python_admin_harvest(&sandbox);
+        let theirs = old_admin_harvest(&sandbox);
         let ours = admin_harvest(&sandbox);
         assert_eq!(ours.stdout(), want, "{case}");
         assert_eq!(ours.stdout(), theirs.stdout(), "{case}");
@@ -1166,10 +1132,7 @@ fn the_list_is_write_lists() {
 
     let theirs_list = sandbox.path("tmp/list.txt");
     let theirs = common::run(
-        sandbox.python(
-            "aidlp_tool.py",
-            &[&"write-list".into(), &theirs_list.clone().into()],
-        ),
+        sandbox.old(&["write-list".as_ref(), theirs_list.as_os_str()]),
         Some(&input),
     );
     let got = admin_harvest(&sandbox);
@@ -1703,17 +1666,7 @@ impl User {
             let mut cmd = if ours {
                 self.sandbox.ai_dlp(&[])
             } else {
-                let mut cmd = self.sandbox.command("/bin/bash");
-                cmd.arg(common::checkout().join("linux/ai-dlp"));
-                cmd.env(
-                    "PATH",
-                    format!(
-                        "{}:{}",
-                        self.sandbox.path("bin").display(),
-                        self.sandbox.path("tools").display()
-                    ),
-                );
-                cmd
+                self.sandbox.old::<&str>(&[])
             };
             cmd.arg("harvest").args(args);
             let ran = common::run(cmd, None);

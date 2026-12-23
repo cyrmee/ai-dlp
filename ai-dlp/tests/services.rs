@@ -15,7 +15,7 @@ mod shell;
 use aidlp_cli::commands::services::version_newer;
 use common::{OnPty, Ran, Sandbox};
 use local::{Front, Route, TestCa, answer, https};
-use shell::{reference, run_args, system_fake, take_calls};
+use shell::{run_args, system_fake, take_calls};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -42,29 +42,7 @@ const BUNDLE: &str = "sysroot/etc/ssl/certs/ca-certificates.crt";
 
 /// 0.6.0's wrapper on the sandbox's files. Its installed version is this build's.
 fn old_wrapper(sandbox: &Sandbox) -> Command {
-    sandbox.write("reference/ai_dlp.py", format!("VERSION = \"{NEW}\"\n"));
-    let root = |rel: &str| display(sandbox, &format!("sysroot{rel}"));
-    reference(
-        sandbox,
-        "ai-dlp",
-        &[
-            (
-                "CA=/etc/ai-dlp/ca.pem",
-                &format!("CA={}", display(sandbox, "etc/ca.pem")),
-            ),
-            (
-                "/etc/ai-dlp/options.conf",
-                &display(sandbox, "etc/options.conf"),
-            ),
-            (
-                "/etc/ai-dlp/ai_dlp.py",
-                &display(sandbox, "reference/ai_dlp.py"),
-            ),
-            ("/etc/ssl/certs/", &root("/etc/ssl/certs/")),
-            ("/etc/pki/", &root("/etc/pki/")),
-            ("/etc/ca-certificates/", &root("/etc/ca-certificates/")),
-        ],
-    )
+    sandbox.old::<&str>(&[])
 }
 
 /// Units in these states, a systemctl that reports and changes them as systemd does (the

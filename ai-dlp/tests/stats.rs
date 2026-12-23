@@ -2,6 +2,8 @@
 //! linux/ai-dlp runs, with /var/log/ai-dlp/events.jsonl) on the same scratch event log, and
 //! the lines only the Rust version has (README "ALLOWED_DIFFS", `RUST_ONLY_LINES`).
 
+#![cfg(feature = "test-harness")]
+
 mod common;
 
 use common::{Ran, Sandbox};
@@ -10,39 +12,25 @@ use std::path::PathBuf;
 
 const HOUR: i64 = 3_600_000;
 
+/// The time of the runs.
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+    common::reference::NOW_MS
 }
 
 fn log(sandbox: &Sandbox) -> PathBuf {
     sandbox.path("log/events.jsonl")
 }
 
-/// `ai-dlp stats <args>` and 0.6.0's tool, in time zone `tz`. The first line names the
-/// minute, so a pair that straddles one is run again.
+/// `ai-dlp stats <args>` and 0.6.0's tool, in time zone `tz`, at [`now_ms`].
 fn both(sandbox: &Sandbox, args: &[&str], tz: &str) -> (Ran, Ran) {
     let mut py_args = vec![OsString::from("stats"), log(sandbox).into_os_string()];
     py_args.extend(args.iter().map(OsString::from));
-    let py_args: Vec<&OsString> = py_args.iter().collect();
-    let first = |r: &Ran| r.stdout().lines().next().map(str::to_string);
-    let mut pair = None;
-    for _ in 0..3 {
-        let mut py = sandbox.python("aidlp_tool.py", &py_args);
-        py.env("TZ", tz);
-        let want = common::run(py, None);
-        let mut rs = sandbox.ai_dlp(&[&["stats"], args].concat());
-        rs.env("TZ", tz);
-        let got = common::run(rs, None);
-        let same = first(&got) == first(&want);
-        pair = Some((got, want));
-        if same {
-            break;
-        }
-    }
-    pair.unwrap()
+    let mut py = sandbox.old(&py_args);
+    py.env("TZ", tz).env(common::reference::VAR, "clock");
+    let want = common::run(py, None);
+    let mut rs = sandbox.ai_dlp(&[&["stats"], args].concat());
+    rs.env("TZ", tz).env("AIDLP_TEST_NOW", now_ms().to_string());
+    (common::run(rs, None), want)
 }
 
 /// Both print the same and end the same; returns the output.

@@ -9,15 +9,15 @@ use common::{Ran, Sandbox};
 use std::ffi::{OsStr, OsString};
 
 /// 0.6.0's check-config for the sandbox's config folder and harvest list.
-fn python_check_config(sandbox: &Sandbox) -> Ran {
-    sandbox.run_python(
-        "aidlp_tool.py",
-        &[
+fn old_check_config(sandbox: &Sandbox) -> Ran {
+    common::run(
+        sandbox.old(&[
             &OsString::from("check-config"),
             &sandbox.etc().into_os_string(),
             &OsString::from("--harvest"),
             &harvest_conf(sandbox).into_os_string(),
-        ],
+        ]),
+        None,
     )
 }
 
@@ -30,7 +30,7 @@ fn harvest_conf(sandbox: &Sandbox) -> std::path::PathBuf {
 /// the same, and returns the output. Where 0.6.0 stops with a traceback (exit 1), Rust
 /// prints one line on stderr instead.
 fn same_check_config(sandbox: &Sandbox, case: &str) -> String {
-    let want = python_check_config(sandbox);
+    let want = old_check_config(sandbox);
     let got = sandbox.run(&["check-config"]);
     same(&got, &want, case);
     got.stdout()
@@ -116,14 +116,9 @@ const OPTIONS_CASES: &[&[u8]] = &[
 
 /// Python's `option_problems(Options._read(path))` for each options file: the problems of
 /// each case, one per line, each case ended by a NUL line.
-fn python_option_problems(sandbox: &Sandbox, files: &[std::path::PathBuf]) -> Vec<Vec<String>> {
-    let code = "from pathlib import Path\n\
-                from ai_dlp import Options, option_problems\n\
-                for p in sys.argv[1:]:\n\
-                \x20   for line in option_problems(Options._read(Path(p))): print(line)\n\
-                \x20   print('\\0')\n";
+fn old_option_problems(sandbox: &Sandbox, files: &[std::path::PathBuf]) -> Vec<Vec<String>> {
     let args: Vec<&OsStr> = files.iter().map(|f| f.as_os_str()).collect();
-    let out = common::run(sandbox.python_code(code, &args), None);
+    let out = common::run(sandbox.old(&args), None);
     assert_eq!(out.code, 0, "{}", out.stderr());
     let mut cases = vec![Vec::new()];
     for line in out.stdout().lines() {
@@ -145,7 +140,7 @@ fn option_problems_match_0_6_0() {
         .enumerate()
         .map(|(i, text)| sandbox.write(&format!("cases/{i}.conf"), text))
         .collect();
-    let want = python_option_problems(&sandbox, &files);
+    let want = old_option_problems(&sandbox, &files);
     assert_eq!(want.len(), OPTIONS_CASES.len());
     for (text, want) in OPTIONS_CASES.iter().zip(&want) {
         let values = proxy::inputs::parse_options_ordered(&String::from_utf8_lossy(text));
@@ -393,7 +388,7 @@ fn gitleaks_toml_problems() {
     };
     for (name, text, as_set, cut) in GITLEAKS_CASES {
         std::fs::write(&rules, text).unwrap();
-        let want = python_check_config(&sandbox);
+        let want = old_check_config(&sandbox);
         let got = sandbox.run(&["check-config"]);
         assert_eq!(got.code, want.code, "{name}: {}", got.stderr());
         assert_eq!(got.stderr(), "", "{name}");
@@ -466,13 +461,13 @@ fn harvest_lines_that_are_not_folders() {
 }
 
 /// 0.6.0's `pii` for the sandbox's options.conf.
-fn python_pii(sandbox: &Sandbox) -> Ran {
-    sandbox.run_python(
-        "aidlp_tool.py",
-        &[
+fn old_pii(sandbox: &Sandbox) -> Ran {
+    common::run(
+        sandbox.old(&[
             &OsString::from("pii"),
             &sandbox.etc().join("options.conf").into_os_string(),
-        ],
+        ]),
+        None,
     )
 }
 
@@ -491,23 +486,23 @@ fn pii_matches_0_6_0() {
     // No options.conf.
     same(
         &sandbox.run(&["pii"]),
-        &python_pii(&sandbox),
+        &old_pii(&sandbox),
         "no options.conf",
     );
     for (i, text) in cases.iter().enumerate() {
         std::fs::write(&options, text).unwrap();
         let got = sandbox.run(&["pii"]);
-        same(&got, &python_pii(&sandbox), &format!("pii case {i}"));
+        same(&got, &old_pii(&sandbox), &format!("pii case {i}"));
         assert_eq!(got.stdout().lines().count(), 9);
     }
     // `ai-dlp pii ""`: the wrapper's `${1:-}` is empty, so it lists.
     let got = sandbox.run(&["pii", ""]);
-    same(&got, &python_pii(&sandbox), "pii \"\"");
+    same(&got, &old_pii(&sandbox), "pii \"\"");
     std::fs::remove_file(&options).unwrap();
     std::fs::create_dir(&options).unwrap();
     same(
         &sandbox.run(&["pii"]),
-        &python_pii(&sandbox),
+        &old_pii(&sandbox),
         "options.conf is a folder",
     );
 }
@@ -571,14 +566,14 @@ fn check_config_and_pii_honour_the_proxys_variables() {
         }
         common::run(cmd, None)
     };
-    let want = sandbox.run_python(
-        "aidlp_tool.py",
-        &[
+    let want = common::run(
+        sandbox.old(&[
             &OsString::from("check-config"),
             &other.clone().into_os_string(),
             &OsString::from("--harvest"),
             &harvest_conf(&sandbox).into_os_string(),
-        ],
+        ]),
+        None,
     );
     let got = with_vars(&["check-config"]);
     same(&got, &want, "check-config with the variables");
@@ -593,12 +588,12 @@ fn check_config_and_pii_honour_the_proxys_variables() {
         assert!(out.contains(what), "{what}: {out}");
     }
     assert!(!out.contains("/etc/"), "{out}");
-    let want = sandbox.run_python(
-        "aidlp_tool.py",
-        &[
+    let want = common::run(
+        sandbox.old(&[
             &OsString::from("pii"),
             &other.join("options.conf").into_os_string(),
-        ],
+        ]),
+        None,
     );
     let got = with_vars(&["pii"]);
     same(&got, &want, "pii with AI_DLP_OPTIONS");

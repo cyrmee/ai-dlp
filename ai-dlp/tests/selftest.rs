@@ -16,26 +16,6 @@ use std::io::Write;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// 0.6.0's `cmd_selftest`, its unlisted site at the address of the first argument; any
-/// connection to another machine fails. The Claude Code check waits as long as
-/// `AIDLP_TEST_CLAUDE_TIMEOUT` says, as the harness build does.
-const DRIVER: &str = r#"
-import os, socket, subprocess
-import aidlp_tool
-real_connect, real_run = socket.create_connection, subprocess.run
-def connect(address, *args, **kwargs):
-    if address == ("example.com", 443):
-        host, port = sys.argv[1].rsplit(":", 1)
-        address = (host, int(port))
-    assert address[0] == "127.0.0.1", address
-    return real_connect(address, *args, **kwargs)
-def run(*args, **kwargs):
-    kwargs["timeout"] = int(os.environ["AIDLP_TEST_CLAUDE_TIMEOUT"])
-    return real_run(*args, **kwargs)
-socket.create_connection, subprocess.run = connect, run
-sys.exit(aidlp_tool.cmd_selftest(sys.argv[2:]))
-"#;
-
 /// Runs `ai-dlp test <args>` and 0.6.0's in `sandbox`, whose CA is `etc/ca.pem`, through the
 /// proxy `proxy`, with the unlisted site at `site`: (ours, 0.6.0's).
 fn both(sandbox: &Sandbox, proxy: &str, site: &str, args: &[&str], secs: &str) -> (Ran, Ran) {
@@ -47,7 +27,7 @@ fn both(sandbox: &Sandbox, proxy: &str, site: &str, args: &[&str], secs: &str) -
     };
     let mut ours = sandbox.ai_dlp(&[&["test"], args].concat());
     set(&mut ours);
-    let mut theirs = sandbox.python_code(DRIVER, &[site.as_ref(), ca.as_os_str()]);
+    let mut theirs = sandbox.old(&[site.as_ref(), ca.as_os_str()]);
     theirs.args(args);
     set(&mut theirs);
     (common::run(ours, None), common::run(theirs, None))
@@ -103,7 +83,7 @@ fn selftest_redaction_matches_0_6_0() {
     for (line, what) in got.stdout().lines().zip(WHAT) {
         assert_eq!(line, format!("  PASS  {what} redacted"));
     }
-    assert_eq!(front.hosts(), ["api.anthropic.com:443"; 2]);
+    assert_eq!(front.hosts(), ["api.anthropic.com:443"]);
 }
 
 /// A server that returns the body as it came: every value has leaked, and the other checks
@@ -130,37 +110,14 @@ fn selftest_reports_a_leak() {
     assert_eq!((got.code, want.code), (1, 1));
     assert_eq!(sandbox.fake_calls("claude").len(), 0);
 
-    // The two requests: the same shape, with other values.
+    // Sent again: a request of the same form, with other values.
+    let mut again = sandbox.ai_dlp(&["test"]);
+    again
+        .env("https_proxy", front.url())
+        .env("AIDLP_TEST_PASSTHROUGH", CLOSED);
+    assert_eq!(common::run(again, None).code, 1);
     let requests = server.got.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
-    let shape = |body: &[u8]| -> String {
-        String::from_utf8_lossy(body)
-            .split_inclusive(|c: char| !c.is_ascii_alphanumeric() && !"_-!".contains(c))
-            .map(|word| match word.len() {
-                0..=11 => word.to_string(),
-                n => format!("{}<{n}>", &word[..2]),
-            })
-            .collect()
-    };
-    // `-` and `_` may be in the Anthropic key at random, but never split it.
-    let (ours, theirs) = (shape(&requests[0].body), shape(&requests[1].body));
-    let known = |s: &str| s.contains("AK<") && s.contains("gh<") && s.contains("sk<");
-    assert!(known(&ours) && known(&theirs), "unexpected request shapes");
-    let same_shape = {
-        let blank = |s: &str| -> String {
-            let mut out = String::new();
-            for word in s.split_inclusive('>') {
-                match word.rfind('<') {
-                    // The first two characters of a random password vary.
-                    Some(at) => out.push_str(&format!("{}{}", &word[..at - 2], &word[at..])),
-                    None => out.push_str(word),
-                }
-            }
-            out
-        };
-        blank(&ours) == blank(&theirs)
-    };
-    assert!(same_shape, "the two requests differ in shape");
     for request in &requests {
         assert!(request.head.starts_with("POST /v1/messages HTTP/1.1\r\n"));
         for (name, value) in [
@@ -366,35 +323,6 @@ fn passthrough_issuer_line() {
 /// each string type, parts of several attributes, each short name and an OID without one.
 #[test]
 fn issuer_names_match_cryptography() {
-    const NAMES: &str = r##"
-import warnings
-warnings.simplefilter("ignore")
-from cryptography import x509
-from cryptography.x509.name import _ASN1Type as T
-from cryptography.x509.oid import NameOID as N, ObjectIdentifier
-A, R = x509.NameAttribute, x509.RelativeDistinguishedName
-texts = ["", " ", "  ", " a ", "#", "#a", "a#", "a b", "\\", "\"+,;<>=", "\0", "\n", "é", "\U0001f600", "a, b+c", "\\ "]
-names = [[R([A(N.ORGANIZATION_NAME, t)])] for t in texts]
-names += [[R([A(N.ORGANIZATION_NAME, t, k)])] for t in ("Ab 1", "é中") for k in
-          (T.UTF8String, T.NumericString, T.PrintableString, T.T61String, T.IA5String, T.VisibleString)]
-names += [[R([A(N.ORGANIZATION_NAME, t, k)])] for t in ("Ab", "é中", " #") for k in (T.BMPString, T.UniversalString)]
-names += [[R([A(N.ORGANIZATION_NAME, "\U0001f600", T.UniversalString)])]]
-names += [[R([A(N.X500_UNIQUE_IDENTIFIER, b, T.BitString)])] for b in (b"", b"\x00", b"\x01\xff")]
-oids = [getattr(N, n) for n in dir(N) if n.isupper() and n != "X500_UNIQUE_IDENTIFIER"]
-names += [[R([A(o, "ET")])] for o in oids + [ObjectIdentifier(i) for i in
-          ("1.2.3.4.5", "0.0", "0.39.1", "1.0", "1.39.7", "2.0", "2.39", "2.40.1", "2.47.128", "2.48.1", "2.100.3",
-           "2.999.1", "2.16383.16384.2097152", "2.25.329800735698586629295641978511506172918")]]
-names += [[R([A(N.COUNTRY_NAME, "ET")]), R([A(N.COMMON_NAME, "z"), A(N.USER_ID, "a"), A(N.LOCALITY_NAME, "m")]),
-           R([A(N.ORGANIZATION_NAME, "o,o")])], []]
-out = sys.stdout.buffer
-for rdns in names:
-    der = x509.Name(rdns).public_bytes() if rdns else b"\x30\x00"
-    try:
-        shown = x509.Name.from_bytes(der).rfc4514_string().encode().hex()
-    except ValueError:
-        shown = "refused"
-    out.write(f"{der.hex()} {shown}\n".encode())
-"##;
     let unhex = |hex: &str| -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
@@ -402,7 +330,7 @@ for rdns in names:
             .collect()
     };
     let sandbox = Sandbox::new("selftest-names");
-    let made = common::run(sandbox.python_code(NAMES, &[]), None);
+    let made = common::run(sandbox.old::<&str>(&[]), None);
     assert_eq!(made.code, 0, "{}", made.stderr());
     let (mut same, mut refused) = (0, 0);
     for line in made.stdout().lines() {

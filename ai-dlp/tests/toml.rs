@@ -163,11 +163,7 @@ fn toml_dates_match_tomllib() {
     let input = json::dumps(&Node::Array(
         texts.iter().map(|t| Node::Str(t.clone().into())).collect(),
     ));
-    let code = "import json, tomllib\n\
-                for s in json.load(sys.stdin):\n    \
-                try: print(repr(tomllib.loads('x = ' + s)['x']))\n    \
-                except ValueError: print('-')\n";
-    let want = common::run(sandbox.python_code(code, &[]), Some(&input));
+    let want = common::run(sandbox.old::<&str>(&[]), Some(&input));
     assert_eq!(want.code, 0, "{}", want.stderr());
     let want = want.stdout();
     assert_eq!(want.lines().count(), texts.len());

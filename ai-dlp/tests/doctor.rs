@@ -14,24 +14,6 @@ use local::{CLOSED, Front, ProxyChild, Route, ai_dlp_ca, answer, https};
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 0.6.0's `cmd_doctor`, the host paths it hard-codes looked up under `AIDLP_TEST_ROOT`; any
-/// connection to another machine fails.
-const DRIVER: &str = r#"
-import os, pathlib, socket
-import aidlp_tool
-HOST = ("/etc/environment", "/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf",
-        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/certs/ca-certificates.crt")
-def path(p):
-    return pathlib.Path(os.environ["AIDLP_TEST_ROOT"] + p if p in HOST else p)
-real_connect = socket.create_connection
-def connect(address, *args, **kwargs):
-    assert address[0] == "127.0.0.1", address
-    return real_connect(address, *args, **kwargs)
-aidlp_tool.Path, socket.create_connection = path, connect
-sys.exit(aidlp_tool.cmd_doctor(sys.argv[1:]))
-"#;
-
 const ENVIRONMENT: &str = "sysroot/etc/environment";
 const DROP_IN: &str = "sysroot/etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf";
 const BUNDLES: [&str; 3] = [
@@ -70,14 +52,12 @@ fn both(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Ran, Ran) {
     let mut ours = sandbox.ai_dlp(&[&["doctor"], args].concat());
     let (etc, events) = (sandbox.etc(), sandbox.path("log/events.jsonl"));
     let harvest = sandbox.path("home/.config/ai-dlp/harvest.conf");
-    let mut theirs = sandbox.python_code(DRIVER, &[etc.as_ref(), events.as_ref()]);
+    let mut theirs = sandbox.old(&[&etc, &events]);
     theirs.arg("--harvest").arg(harvest).args(args);
     ours.envs(env.iter().copied());
     theirs.envs(env.iter().copied());
-    std::thread::scope(|scope| {
-        let theirs = scope.spawn(|| common::run(theirs, None));
-        (common::run(ours, None), theirs.join().unwrap())
-    })
+    let theirs = common::run(theirs, None);
+    (common::run(ours, None), theirs)
 }
 
 /// Both say the same, but for [`MAY_DIFFER`], and end the same; returns our output.
@@ -810,7 +790,7 @@ fn live_through_a_real_proxy() {
     let out = same_as_0_6_0(&sandbox, &[], &env);
     let line = "  PASS  live test: fake secrets sent to api.anthropic.com came back redacted";
     has(&out, line);
-    assert_eq!(front.hosts(), ["api.anthropic.com:443"; 2]);
+    assert_eq!(front.hosts(), ["api.anthropic.com:443"]);
 }
 
 /// The live test's failures in one line, and no live test when routing is off.

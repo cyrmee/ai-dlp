@@ -1,9 +1,9 @@
 //! The command dispatch, the Python formatting helpers (`aidlp_cli::py`) against
-//! `/usr/bin/python3 -I`, and the sandbox's environment.
+//! what Python printed, and the sandbox's environment.
 
 mod common;
 
-use common::{PYTHON, Sandbox, checkout};
+use common::{Sandbox, checkout};
 
 // ---- dispatch ----
 
@@ -129,12 +129,10 @@ fn cps(s: &str) -> Vec<u32> {
     s.chars().map(|c| c as u32).collect()
 }
 
-/// Runs `code` with `/usr/bin/python3 -I` in a sandbox and returns its stdout lines.
-fn python_lines(sandbox: &Sandbox, code: &str) -> Vec<String> {
-    let mut cmd = sandbox.command(PYTHON);
-    cmd.args(["-I", "-B", "-c", code]);
-    let out = common::run(cmd, None);
-    assert_eq!(out.code, 0, "python: {}", out.stderr());
+/// What Python printed for the cases of a test, one line each.
+fn old_lines(sandbox: &Sandbox) -> Vec<String> {
+    let out = common::run(sandbox.old::<&str>(&[]), None);
+    assert_eq!(out.code, 0, "{}", out.stderr());
     out.stdout().lines().map(str::to_string).collect()
 }
 
@@ -159,11 +157,7 @@ fn repr_matches_python() {
         cps("日本語 ﾃｽﾄ"),
     ];
     let sandbox = Sandbox::new("dispatch-repr");
-    let code = format!(
-        "cases = {:?}\nfor c in cases: print(repr(''.join(map(chr, c))))",
-        cases
-    );
-    let want = python_lines(&sandbox, &code);
+    let want = old_lines(&sandbox);
     assert_eq!(want.len(), cases.len());
     for (case, want) in cases.iter().zip(&want) {
         assert_eq!(
@@ -202,12 +196,7 @@ fn sort_matches_python() {
     ];
     let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let sandbox = Sandbox::new("dispatch-sort");
-    let code = format!(
-        "vals = [bytes.fromhex(h).decode('utf-8', 'surrogateescape') for h in {:?}]\n\
-         for v in sorted(vals): print(v.encode('utf-8', 'surrogateescape').hex())",
-        values.iter().map(|v| hex(v)).collect::<Vec<_>>()
-    );
-    let want = python_lines(&sandbox, &code);
+    let want = old_lines(&sandbox);
     // Python prints nothing visible for the empty value: the line is there, empty.
     let mut got = values.clone();
     aidlp_cli::py::sort(&mut got);
@@ -227,16 +216,7 @@ fn text_helpers_match_python() {
         vec![0xd800, 0x61],
         vec![0x61, 0xdcff, 0xdc80, 0x1f600],
     ];
-    // Each result in surrogatepass form, as hex.
-    let code = format!(
-        "cases = {:?}\n\
-         for c in cases:\n\
-         \x20w = ''.join(map(chr, c))\n\
-         \x20print('|'.join(x.encode('utf-8', 'surrogatepass').hex() for x in \
-         (w.ljust(6), w.rjust(6), w[:2], w[:3])) + '|' + str(len(w)))",
-        cases
-    );
-    let want = python_lines(&sandbox, &code);
+    let want = old_lines(&sandbox);
     assert_eq!(want.len(), cases.len());
     let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
     for (case, want) in cases.iter().zip(&want) {
@@ -261,12 +241,7 @@ fn os_error_matches_python() {
     let missing = sandbox.path("no such file");
     let quoted = sandbox.path("it's here");
     std::fs::create_dir(&quoted).unwrap();
-    let code = format!(
-        "for p in [{:?}, {:?}]:\n try: open(p).read()\n except OSError as e: print(e)",
-        missing.display().to_string(),
-        quoted.display().to_string()
-    );
-    let want = python_lines(&sandbox, &code);
+    let want = old_lines(&sandbox);
     let got: Vec<String> = [&missing, &quoted]
         .iter()
         .map(|p| {
@@ -605,6 +580,7 @@ fn drift_every_variable_is_set_by_the_sandbox() {
 const HARNESS_VARS: &[&str] = &[
     "AIDLP_TEST_CLAUDE_TIMEOUT",
     "AIDLP_TEST_ENV_READS",
+    "AIDLP_TEST_NOW",
     "AIDLP_TEST_PASSTHROUGH",
     "AIDLP_TEST_PROC_NET",
     "AIDLP_TEST_ROOT",

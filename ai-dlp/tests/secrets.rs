@@ -11,7 +11,7 @@ mod common;
 mod shell;
 
 use common::{OnPty, Ran, Sandbox};
-use shell::{patched, reference, run_args, take_calls};
+use shell::{run_args, take_calls};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -23,25 +23,14 @@ fn display(sandbox: &Sandbox, rel: &str) -> String {
 
 /// A random value, made at run time.
 fn random_value(name: &str) -> String {
-    use std::io::Read;
-    let mut raw = [0u8; 12];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .expect("read /dev/urandom");
+    let raw: Vec<u8> = [common::seed(), common::seed()].concat()[..12].to_vec();
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     format!("{name}-{hex}")
 }
 
 /// 0.6.0's ai-dlp-secrets, elevating `/HELPERS/merge-secrets`.
 fn old_add_secrets(sandbox: &Sandbox) -> Command {
-    let script = patched(
-        sandbox,
-        "ai-dlp-secrets",
-        &[("/usr/local/lib/ai-dlp/", "/HELPERS/")],
-    );
-    let mut cmd = sandbox.command(common::PYTHON);
-    cmd.args(["-I", "-B"]).arg(script);
-    cmd
+    sandbox.old::<&str>(&[])
 }
 
 fn new_add_secrets(sandbox: &Sandbox) -> Command {
@@ -408,14 +397,7 @@ fn group_file(sandbox: &Sandbox) {
 
 /// 0.6.0's merge-secrets on the sandbox's secrets.txt, without its chown.
 fn old_merge(sandbox: &Sandbox) -> Command {
-    reference(
-        sandbox,
-        "merge-secrets",
-        &[
-            ("/etc/ai-dlp/", &format!("{}/", display(sandbox, "etc"))),
-            ("chown root:ai-dlp \"$tmp\"\n", ""),
-        ],
-    )
+    sandbox.old::<&str>(&[])
 }
 
 fn new_merge(sandbox: &Sandbox) -> Command {
