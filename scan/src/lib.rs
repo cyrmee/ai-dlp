@@ -16,6 +16,7 @@ pub mod marker;
 pub mod mime;
 pub mod pool;
 pub mod present;
+pub mod proto;
 pub mod pybin;
 pub mod pyre;
 #[cfg(feature = "python")]

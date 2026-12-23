@@ -19,8 +19,13 @@ use aidlp_e2e::fixtures::{self, Replay};
 use aidlp_e2e::target::TargetKind;
 use aidlp_e2e::target_or_skip;
 use aidlp_e2e::world::{World, WorldConfig};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+
+/// The cases the Rust version answers otherwise on purpose, each with the sha256 of its
+/// answer: binary bodies (README "Differences from 0.6.0"). Each was compared with 0.6.0's
+/// answer: the same bytes around it, and in place of every marker a mask as long as the value.
+const RUST_MASKED: &str = include_str!("../fixtures/rust-masked-cases.txt");
 
 /// At most this many ids are listed in a failure message.
 const IDS_SHOWN: usize = 40;
@@ -62,6 +67,18 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
         );
     }
 
+    // The Rust version writes no marker into a binary body: a mask of the value's length.
+    let masked: HashMap<&str, &str> = match kind {
+        TargetKind::Rust => RUST_MASKED
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .collect(),
+        _ => HashMap::new(),
+    };
+    for id in masked.keys() {
+        assert!(ids.contains(id), "{id} is in rust-masked-cases.txt only");
+    }
+
     // The marker key is WorldConfig's default, as when the fixture was recorded.
     let engine = scan_engine();
     let mut cfg = WorldConfig::default();
@@ -77,8 +94,15 @@ fn engine_cases_match_saved_results_run(kind: TargetKind) {
     for case in &cases {
         let answer = replay.run(case);
         match answer.got {
-            Ok(got) if got == case.expect => {}
-            Ok(_) => differ.push(case.id.as_str()),
+            Ok(got) if got == case.expect && !masked.contains_key(case.id.as_str()) => {}
+            Ok(got)
+                if masked.get(case.id.as_str()) == Some(&got.sha256.as_str())
+                    && got.events_action == case.expect.events_action => {}
+            Ok(got) => {
+                // As a line of rust-masked-cases.txt.
+                eprintln!("answered otherwise: {} {}", case.id, got.sha256);
+                differ.push(case.id.as_str());
+            }
             // What went wrong (a status, a count of events, a transport error): never the body.
             Err(why) => failed.push(format!("{} ({why})", case.id)),
         }

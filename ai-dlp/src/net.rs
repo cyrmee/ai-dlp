@@ -762,7 +762,7 @@ impl Client {
 
 /// `ai-dlp/<version>`, the agent 0.6.0's team service names.
 fn user_agent() -> String {
-    format!("ai-dlp/{}", aidlp_scan::pypatterns::VERSION)
+    format!("ai-dlp/{}", aidlp_scan::VERSION)
 }
 
 /// An answer whose body is not read yet, with what keeps its connection open.

@@ -248,7 +248,7 @@ commands() {
 cleanup() {
   local version file ok=1
   flush   # what replaces these files is on disk first
-  version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$CORE/ai_dlp.py")
+  version=$(new_version)
   put 644 root:root - "$ETC/ai_dlp.py" <<TEXT || ok=0
 # ai-dlp is now /usr/bin/ai-dlp. The bar widget reads the version from this file.
 VERSION = "$version"

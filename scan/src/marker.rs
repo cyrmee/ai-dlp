@@ -145,6 +145,9 @@ pub fn marker_rx() -> &'static Rx {
 /// True if value is exactly a marker ai-dlp writes (`is_own_marker`): MARKER_RX matches all
 /// of it and its label is one of `labels`.
 pub fn is_own_marker(value: &[u8], labels: &Labels) -> Result<bool, Error> {
+    if is_own_mask(value) {
+        return Ok(true);
+    }
     Ok(match marker_rx().fullmatch(value)? {
         Some(m) => match m.get(1) {
             Some((a, b)) => std::str::from_utf8(&value[a..b]).is_ok_and(|l| labels.contains(l)),
@@ -152,6 +155,20 @@ pub fn is_own_marker(value: &[u8], labels: &Labels) -> Result<bool, Error> {
         },
         None => false,
     })
+}
+
+/// What a value gives way to in a binary message (`replace::mask`), or a part of it: a rule
+/// that finds a password by its name sees `[REDACTED]**` as one when the text is sent again.
+fn is_own_mask(value: &[u8]) -> bool {
+    const WORD: &[u8] = b"[REDACTED]";
+    let word = value.trim_ascii_end();
+    let stars = word.iter().rev().take_while(|&&b| b == b'*').count();
+    let word = &word[..word.len() - stars];
+    match word.len() {
+        0 => stars > 0,
+        // The whole word, or its end when a rule leaves the bracket out.
+        _ => word == WORD || word == &WORD[1..] || (stars > 0 && WORD.ends_with(word)),
+    }
 }
 
 /// `_without_markers`: text with every marker carrying one of `labels` replaced by a space.
@@ -210,6 +227,21 @@ mod tests {
         assert!(is_own_marker(&m("known-secret:3f9a]"), &labels).unwrap());
         assert!(!is_own_marker(&m("other]"), &labels).unwrap());
         assert!(!is_own_marker(&m("known-secret]x"), &labels).unwrap());
+        let mask = |s: &str| is_own_marker(s.as_bytes(), &labels).unwrap();
+        for own in ["[REDACTED]", "[REDACTED]***", "REDACTED]**", "****"] {
+            assert!(mask(own), "{own}");
+        }
+        for other in [
+            "",
+            "[REDACTED]x**",
+            "a****",
+            "REDACTED",
+            "ED",
+            "**a**",
+            "]a*",
+        ] {
+            assert!(!mask(other), "{other}");
+        }
         let text = [m("url-password:abcd]"), b"x".to_vec(), m("nope]")].concat();
         assert_eq!(
             without_markers(&text, &labels).unwrap(),

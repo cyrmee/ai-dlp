@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 
-use crate::engine::{self, EngineConfig, GITLEAKS_TIMEOUT, VERSION};
+use crate::engine::{self, EngineConfig, GITLEAKS_TIMEOUT};
 use crate::{json, pool, pypatterns, redact, PY_VERSION, UNIDATA_VERSION};
 
 pyo3::create_exception!(
@@ -1086,7 +1086,7 @@ mod parity {
 
 #[pymodule]
 fn aidlp_scan(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("VERSION", VERSION)?;
+    m.add("VERSION", pypatterns::VERSION)?;
     m.add("UNIDATA_VERSION", UNIDATA_VERSION)?;
     m.add("PY_VERSION", PY_VERSION)?;
     m.add("Refused", m.py().get_type::<Refused>())?;

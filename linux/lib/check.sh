@@ -44,17 +44,20 @@ check_system() {
   if [[ -d $SYSTEMD_RUN ]]; then pass "systemd is running"; else fail "systemd is not running"; fi
 }
 
+# The version of this checkout's Rust program.
+new_version() { sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' "$CHECKOUT/scan/src/engine.rs"; }
+
 check_installed() {
   local version="" new="" owner
-  new=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$CHECKOUT/core/ai_dlp.py")
+  new=$(new_version)
   state=$(installed_kind)
   version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$ETC/ai_dlp.py" 2>/dev/null) || true
   if [[ $state == none ]]; then
     pass "ai-dlp is not installed: this would be a new install"
   elif [[ $state == unknown ]]; then
     fail "ai-dlp ${version:-of an unknown version} is installed, but its service file is missing or changed ($UNITS/ai-dlp-proxy.service). Run its own installer again first"
-  elif [[ $state == rust && -n $version && $version == "$new" ]]; then
-    pass "the Rust ai-dlp $version is installed: it would be replaced by this build, its settings and data kept"
+  elif [[ $state == rust && ( $version == "$new" || $version =~ ^0\.[67]\.[0-9]+$ ) ]]; then
+    pass "the Rust ai-dlp $version is installed: it would be replaced by this build ($new), its settings and data kept"
   elif [[ $version =~ ^0\.6\.[0-9]+$ ]]; then
     pass "ai-dlp $version is installed: it would be switched to the Rust version, its settings and data kept"
   else

@@ -28,9 +28,10 @@ use crate::json::{self, JsonError, Node};
 use crate::marker::{fingerprint, is_own_marker, without_markers, Labels, MarkerKey};
 use crate::present::find_bytes;
 use crate::present::{contains_secret, present_in_body, present_in_views, FormSet};
+use crate::proto;
 use crate::pypatterns as pp;
 use crate::rebuild::{rebuild_form, rebuild_multipart, scrub, JsonRebuild, Removals, Secrets};
-use crate::replace::{encodings, replace_all, Counts};
+use crate::replace::{encodings, is_binary, is_proto, replace_all, replace_fitting, Counts};
 use crate::rules::{
     audit_hits, basic_auth_hits, by_length, encoded_hits, fallback_scan, password_rules_cached,
     pii_scan, Hit, API_WORDS,
@@ -126,10 +127,39 @@ fn audit_reads_texts_of(body: &[u8], ctype_lower: &[u8], is_json: bool) -> bool 
 
 /// `redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, found, loose, pii)`.
 pub fn redact(job: &Job, eng: &EngineState) -> Result<Redacted, ScanError> {
+    let body: &[u8] = (*job.body).as_ref();
+    let ctype = job.content_type.as_slice();
+    // A protobuf message is scanned field by field: its tags and lengths are no part of any
+    // text, and stay as they are.
+    if is_proto(ctype) {
+        if let Some(contents) = proto::contents(body) {
+            let mut done = redact_body(job, eng, &contents)?;
+            if done.cleaned.len() != body.len() {
+                return Ok(done); // removed whole
+            }
+            done.cleaned = proto::restore(body, &contents, done.cleaned);
+            // Never sent: a listed value that lies across fields.
+            let mut left = false;
+            for value in &job.known {
+                left = left || contains_secret(&done.cleaned, value)?;
+            }
+            if !left {
+                return Ok(done);
+            }
+        }
+    }
+    redact_body(job, eng, body)
+}
+
+fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted, ScanError> {
     let key = &eng.key;
-    let original: &[u8] = (*job.body).as_ref();
     let ctype = job.content_type.as_slice();
     let ctype_lower = py_lower(ctype);
+    // A binary message (protobuf, say) keeps its length: masks, not markers.
+    let replace_all = match is_binary(original, &ctype_lower) {
+        true => replace_fitting,
+        false => replace_all,
+    };
     let labels = Labels::new(job.labels.iter().cloned());
     let mut notes = Notes::new();
     let mut log: Vec<String> = Vec::new();

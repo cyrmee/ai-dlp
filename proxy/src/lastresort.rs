@@ -24,7 +24,7 @@ use aidlp_scan::extract::{ScanError, decoded_pairs, readable_runs};
 use aidlp_scan::gitleaks::{GitleaksError, Runner};
 use aidlp_scan::marker::{Labels, MarkerKey, fingerprint, is_own_marker, without_markers};
 use aidlp_scan::pypatterns as pp;
-use aidlp_scan::replace::{Counts, replace_all};
+use aidlp_scan::replace::{Counts, is_binary, replace_all, replace_fitting};
 use aidlp_scan::rules::{self, Hit};
 use aidlp_scan::text::{decode_surrogateescape, py_len, unquote_plus};
 use std::collections::{BTreeSet, HashSet};
@@ -489,6 +489,11 @@ fn replace_batched(
     key: &MarkerKey,
 ) -> Result<Vec<u8>, ScanError> {
     let mut tried = counts.clone();
+    // As the engine: a binary message keeps its length. The type is not known here.
+    let replace_all = match is_binary(body, b"") {
+        true => replace_fitting,
+        false => replace_all,
+    };
     match replace_all(body, secrets, &mut tried, labels, key) {
         Ok(out) => {
             *counts = tried;

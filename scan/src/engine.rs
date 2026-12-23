@@ -14,9 +14,9 @@ use crate::{extract, gitleaks, json, marker, pool, present, pypatterns, redact, 
 pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
 
-/// `ai_dlp.VERSION`, read from core/ai_dlp.py's VERSION line by build.rs (Cargo.toml's version
-/// is not used): the import path refuses a module of another version.
-pub const VERSION: &str = pypatterns::VERSION;
+/// The version of the Rust ai-dlp. linux/install.sh reads this line. (The Python module has
+/// 0.6.0's own, `pypatterns::VERSION`.)
+pub const VERSION: &str = "0.7.0";
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;

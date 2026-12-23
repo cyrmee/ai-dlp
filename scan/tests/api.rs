@@ -200,3 +200,157 @@ fn configure_takes_new_limits() {
         .expect("redact after configure");
     assert_eq!(out.cleaned, b"still plain".to_vec());
 }
+
+// ---- binary messages ----
+
+/// One protobuf field of bytes: its tag, its length, and the bytes.
+fn field(number: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![number << 3 | 2];
+    let mut n = value.len();
+    while n > 127 {
+        out.push((n & 127) as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out.extend_from_slice(value);
+    out
+}
+
+/// The fields of a protobuf message of byte fields, or None when its lengths do not fit.
+fn fields(mut data: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
+    let mut out = Vec::new();
+    while let Some((&tag, rest)) = data.split_first() {
+        let (mut n, mut shift, mut at) = (0usize, 0, 0);
+        loop {
+            let b = *rest.get(at)?;
+            n |= usize::from(b & 127) << shift;
+            (shift, at) = (shift + 7, at + 1);
+            if b < 128 {
+                break;
+            }
+        }
+        if tag & 7 != 2 {
+            return None;
+        }
+        out.push((tag >> 3, rest.get(at..at + n)?.to_vec()));
+        data = &rest[at + n..];
+    }
+    Some(out)
+}
+
+/// The byte after a password is the next field's tag, which can look like a letter, as can its
+/// length: the password ends where its field does, and the next field stays as it was. Also
+/// when the values taken from such a message are learned, and it is sent again.
+#[test]
+fn the_field_after_a_password_is_left_alone() {
+    let engine = engine();
+    let id = b"0b9d1c1e-1111-4222-8333-abcdefabcdef";
+    for tag in [2u8, 3, 4, 5, 6, 7, 8, 11, 12, 15] {
+        for length in [8, 10, 16] {
+            let password = &generated_aws_key()[4..4 + length].to_lowercase();
+            let text = format!("db_host=localhost\ndb_{}={password}", "pwd");
+            let inner = [field(1, text.as_bytes()), field(tag, id)].concat();
+            let message = [field(1, id), field(4, &inner), field(6, id)].concat();
+            let mut framed = vec![0];
+            framed.extend((message.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&message);
+            let mut owned = Owned::new();
+            for (ctype, body, head) in [
+                ("application/proto", &message, 0),
+                ("application/connect+proto", &framed, 5),
+            ] {
+                for _ in 0..2 {
+                    let got = engine.redact(&owned.input(body, ctype.as_bytes())).unwrap();
+                    let at = format!("{ctype}, field {tag}, {length}");
+                    assert_eq!(got.cleaned[..head], body[..head], "{at}");
+                    let outer = fields(&got.cleaned[head..]).expect(&at);
+                    assert_eq!(outer[0], (1, id.to_vec()), "{at}");
+                    assert_eq!(outer[2], (6, id.to_vec()), "{at}");
+                    let inner = fields(&outer[1].1).expect(&at);
+                    assert_eq!(inner[1], (tag, id.to_vec()), "{at}");
+                    let said = String::from_utf8(inner[0].1.clone()).unwrap();
+                    assert!(said.starts_with("db_host=localhost\ndb_"), "{at}");
+                    assert!(!said.contains(password.as_str()), "{at}");
+                    assert_eq!(got.found.len(), 1, "{at}");
+                    assert_eq!(got.found[0].1, password.as_bytes(), "{at}");
+                    // What the installed version took for the password, and learned.
+                    owned.learned = got.found;
+                    let mut grabbed = password.as_bytes().to_vec();
+                    grabbed.extend(field(tag, id));
+                    owned
+                        .learned
+                        .push(("password-assignment".to_string(), grabbed));
+                }
+            }
+        }
+    }
+}
+
+/// claude.ai's page sends a message as protobuf, each text behind its length. A secret in it
+/// gives way to a mask of its own length: the message can still be read, and the service
+/// takes it. (0.6.0 wrote a marker there, and the service refused the message.)
+#[test]
+fn a_binary_message_keeps_its_lengths() {
+    let engine = engine();
+    let aws = generated_aws_key();
+    let password: String = generated_aws_key()[4..].to_lowercase();
+    let listed = "a listed \u{e9} value";
+    let long = "x".repeat(300);
+    let text = format!(
+        "host=localhost\ndb_{}={password}\nkey {aws} and {listed}\n{long}",
+        "pwd"
+    );
+    let message = |text: &str| {
+        let inner = [field(1, text.as_bytes()), field(3, b"after")].concat();
+        [field(1, b"conversation"), field(2, &inner)].concat()
+    };
+    let body = message(&text);
+    let mut owned = Owned::new();
+    owned.known.push(listed.as_bytes().to_vec());
+    for ctype in [
+        "application/proto",
+        "application/connect+proto",
+        "",
+        "application/octet-stream",
+    ] {
+        let out = engine
+            .redact(&owned.input(&body, ctype.as_bytes()))
+            .unwrap()
+            .cleaned;
+        assert_eq!(out.len(), body.len(), "{ctype}");
+        let outer = fields(&out).expect("the message can be read");
+        assert_eq!(outer[0], (1, b"conversation".to_vec()));
+        let inner = fields(&outer[1].1).expect("and the one in it");
+        assert_eq!(inner[1], (3, b"after".to_vec()));
+        let said = String::from_utf8(inner[0].1.clone()).unwrap();
+        for value in [&aws, &password, &listed.to_string()] {
+            assert!(!said.contains(value.as_str()), "{ctype}: a value is left");
+        }
+        assert!(said.starts_with("host=localhost\n") && said.contains(&long));
+        assert!(
+            said.contains(concat!("[", "REDACTED", "]")),
+            "{ctype}: {said}"
+        );
+        assert!(!said.contains(MARKER), "{ctype}");
+        // The message once more, as a page that shows it would send it: nothing changes.
+        let again = engine.redact(&owned.input(&out, ctype.as_bytes())).unwrap();
+        assert_eq!(again.cleaned.len(), out.len(), "{ctype}");
+    }
+    // Texts and JSON get markers, as before.
+    for (ctype, body) in [
+        ("text/plain", text.clone()),
+        ("", text.clone()),
+        ("application/json", format!("{{\"a\": \"key {aws}\"}}")),
+        ("application/json+protobuf", format!("[\"key {aws}\"]")),
+    ] {
+        let out = engine
+            .redact(&owned.input(body.as_bytes(), ctype.as_bytes()))
+            .unwrap()
+            .cleaned;
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains(MARKER) && !out.contains(&aws),
+            "{ctype}: {out}"
+        );
+    }
+}
