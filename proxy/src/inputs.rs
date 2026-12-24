@@ -149,13 +149,13 @@ pub(crate) struct FileStamp {
 
 /// A file's stamp, or None when it cannot be read (missing or not reachable).
 pub(crate) fn stamp(path: &Path) -> Option<FileStamp> {
-    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
+    let (dev, ino) = crate::sys::file_id(&meta);
     Some(FileStamp {
         mtime: meta.modified().ok()?,
         len: meta.len(),
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev,
+        ino,
     })
 }
 
@@ -618,13 +618,9 @@ fn marker_key(state_dir: &Path, provider: &CryptoProvider) -> Vec<u8> {
         Ok(key) => key,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let made = (|| {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)?;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                let mut f = crate::sys::private(&mut options, 0o600).open(&path)?;
                 f.write_all(&random())?;
                 drop(f);
                 std::fs::read(&path)

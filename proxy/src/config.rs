@@ -6,6 +6,7 @@
 //! and its default. A later task adds the fields it needs there (AI_DLP_CA,
 //! AI_DLP_EVENTS, ...); nothing else reads the environment.
 
+use crate::sys;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
@@ -295,38 +296,19 @@ fn worker_timeout(var: &impl Fn(&str) -> Option<OsString>) -> Duration {
 /// PATH unset is the system's default (`os.confstr("CS_PATH")`, else `os.defpath`); PATH
 /// set but empty finds nothing.
 pub fn which(name: &str, path: Option<OsString>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = path.unwrap_or_else(default_path);
+    let path = path.unwrap_or_else(sys::default_path);
     if path.is_empty() {
         return None;
     }
     std::env::split_paths(&path)
-        .map(|dir| {
-            if dir.as_os_str().is_empty() {
-                PathBuf::from(".").join(name)
-            } else {
-                dir.join(name)
-            }
+        .flat_map(|dir| {
+            let dir = match dir.as_os_str().is_empty() {
+                true => PathBuf::from("."),
+                false => dir,
+            };
+            sys::program_names(name).map(|name| dir.join(name))
         })
-        .find(|file| {
-            std::fs::metadata(file)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-}
-
-/// `os.confstr("CS_PATH")` (glibc: `/bin:/usr/bin`), else `os.defpath` (`/bin:/usr/bin`).
-fn default_path() -> OsString {
-    use std::os::unix::ffi::OsStringExt;
-    let mut buf = vec![0u8; 256];
-    // SAFETY: confstr writes at most buf.len() bytes, NUL included, into buf.
-    let n = unsafe { libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), buf.len()) };
-    match n {
-        n if n > 1 && n <= buf.len() => {
-            buf.truncate(n - 1);
-            OsString::from_vec(buf)
-        }
-        _ => OsString::from("/bin:/usr/bin"),
-    }
+        .find(|file| sys::is_program(file))
 }
 
 #[cfg(test)]
@@ -454,18 +436,13 @@ mod tests {
 
     #[test]
     fn gitleaks_is_looked_up_on_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = crate::test_support::Scratch::new("aidlp-which");
         let (plain, exec) = (dir.join("plain"), dir.join("exec"));
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::create_dir_all(&exec).unwrap();
         std::fs::write(plain.join("gitleaks"), "").unwrap();
         std::fs::write(exec.join("gitleaks"), "").unwrap();
-        std::fs::set_permissions(
-            exec.join("gitleaks"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::test_support::set_mode(exec.join("gitleaks"), 0o755);
         let path = std::env::join_paths([&plain, &exec]).unwrap();
         let path = path.to_str().unwrap().to_string();
         let c = Config::from_vars(confdir(), vars(&[("PATH", &path), ("AI_DLP_GITLEAKS", "")]))
@@ -476,7 +453,7 @@ mod tests {
     /// As `shutil.which`: PATH unset is the system's default path, PATH empty finds nothing.
     #[test]
     fn which_without_path_is_shutil_which() {
-        assert_eq!(super::default_path(), OsString::from("/bin:/usr/bin"));
+        assert_eq!(sys::default_path(), OsString::from("/bin:/usr/bin"));
         let sh = super::which("sh", None).expect("sh in /bin or /usr/bin");
         assert!(sh == std::path::Path::new("/bin/sh") || sh == std::path::Path::new("/usr/bin/sh"));
         assert_eq!(super::which("sh", Some(OsString::new())), None);

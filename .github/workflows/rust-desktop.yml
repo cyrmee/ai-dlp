@@ -24,6 +24,8 @@ jobs:
         crate: [scan, proxy, ai-dlp]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      FEATURES: ${{ matrix.crate != 'scan' && '--features test-harness' || '' }}
     defaults:
       run:
         shell: bash
@@ -42,10 +44,21 @@ jobs:
         run: cargo build --locked --release
       - name: the tests build
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-run
+        run: cargo test --locked --no-run $FEATURES
+      # One that hangs is stopped, and the log says which: nothing here takes 15 minutes.
       - name: tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast $FEATURES 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: their log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.crate }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/tests.log
+          if-no-files-found: ignore
 
   macos-capture:
     name: can pf hand HTTPS to a proxy (${{ matrix.os }})

@@ -38,8 +38,6 @@ use aidlp_scan::marker::{MarkerKey, fingerprint};
 use aidlp_scan::pypatterns as pp;
 use aidlp_scan::text::py_len;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -173,11 +171,9 @@ impl Requests {
         make_dir(&self.dir)?;
         let tmp = self.dir.join(format!(".{id}.tmp"));
         let file = self.dir.join(format!("{id}.json"));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let written = crate::sys::private(&mut options, 0o640)
             .open(&tmp)
             .and_then(|mut f| f.write_all(data))
             .and_then(|()| std::fs::rename(&tmp, &file));
@@ -190,7 +186,7 @@ impl Requests {
             Ok(entries) => entries
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name())
-                .filter(|n| n.as_bytes().ends_with(b".json"))
+                .filter(|n| n.as_encoded_bytes().ends_with(b".json"))
                 .collect(),
             Err(e) => {
                 log::line(format_args!(
@@ -199,7 +195,7 @@ impl Requests {
                 return Ok(());
             }
         };
-        stored.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        stored.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
         let excess = stored.len().saturating_sub(self.keep);
         for old in &stored[..excess] {
             match std::fs::remove_file(self.dir.join(old)) {
@@ -218,7 +214,7 @@ impl Requests {
 /// `REQUESTS_DIR.mkdir(mode=0o750, exist_ok=True)`: not its parents; an existing folder is
 /// fine.
 pub(crate) fn make_dir(dir: &Path) -> std::io::Result<()> {
-    match std::fs::DirBuilder::new().mode(0o750).create(dir) {
+    match crate::sys::make_dir(dir, 0o750) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         other => other,
     }
@@ -233,8 +229,7 @@ fn now_ms() -> u128 {
 /// `os.urandom(4).hex()`.
 fn random_hex() -> String {
     let mut bytes = [0u8; 4];
-    // SAFETY: the buffer is 4 bytes long, as passed.
-    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+    if !crate::sys::random(&mut bytes) {
         // No entropy source (a sandbox without it): the clock's low bits and the
         // address of a local make ids that still differ between requests.
         let t = SystemTime::now()
@@ -357,7 +352,6 @@ pub(crate) fn displayable_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fields(pairs: &[(&str, &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
         pairs
@@ -526,9 +520,9 @@ mod tests {
         names.sort();
         let want: Vec<String> = ids[2..].iter().map(|id| format!("{id}.json")).collect();
         assert_eq!(names, want);
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir) & !0o750, 0);
-        assert_eq!(mode(&dir.join(&names[0])) & !0o640, 0);
+        let mode = crate::test_support::mode_or;
+        assert_eq!(mode(&dir, 0o750) & !0o750, 0);
+        assert_eq!(mode(&dir.join(&names[0]), 0o640) & !0o640, 0);
         let text = std::fs::read_to_string(dir.join(&names[2])).unwrap();
         let key = &store.key;
         let marker =

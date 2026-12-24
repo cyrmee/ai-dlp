@@ -427,24 +427,19 @@ fn parse(raw: &[u8], id: u64) -> Option<Line> {
 /// A new file only its owner can read (O_EXCL, O_NOFOLLOW, mode 0600), replacing a
 /// leftover one.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut f = crate::sys::private(&mut options, 0o600).open(path)?;
     f.write_all(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn scratch(name: &str) -> crate::test_support::Scratch {
         crate::test_support::Scratch::new(&format!("guard-{name}"))
@@ -468,11 +463,8 @@ mod tests {
         assert_eq!(guard.status(&fp), Status::Fresh);
         let entry = guard.enter(fp.clone());
         assert_eq!(listed(&dir), vec![fp.clone()]);
-        let mode = std::fs::metadata(dir.join("scan-in-progress"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let file = dir.join("scan-in-progress");
+        assert_eq!(crate::test_support::mode_or(&file, 0o600), 0o600);
         // The process "dies" here: the entry is never dropped.
         std::mem::forget(entry);
         let after = CrashGuard::new(&dir, &key);
@@ -618,9 +610,9 @@ mod tests {
         std::mem::forget(guard.enter("12".repeat(32)));
         let path = dir.join("scan-in-progress");
         let before = std::fs::read(&path).unwrap();
-        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        crate::test_support::set_mode(&*dir, 0o500);
         guard.stop();
-        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::set_mode(&*dir, 0o700);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(guard.enter("34".repeat(32)));
         assert_eq!(

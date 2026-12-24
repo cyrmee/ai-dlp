@@ -860,6 +860,7 @@ mod paths {
         task
     }
 
+    #[cfg(unix)]
     /// A deliberate stop is not a crash: SIGTERM while a scan runs takes that scan's line
     /// out of `scan-in-progress` (keeping the line a real crash left before), so after the
     /// restart the same body gets the engine's full scan, and the start does not report it
@@ -2108,6 +2109,7 @@ mod account {
         got[0].clone()
     }
 
+    #[cfg(unix)]
     /// Learned values are per account; what was learned since the last save is saved when
     /// the proxy is stopped (0.6.0's `done()`), owner-only, and the next proxy redacts it.
     #[tokio::test(flavor = "multi_thread")]
@@ -2219,11 +2221,6 @@ mod account {
             .collect()
     }
 
-    fn mode_of(path: &std::path::Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
     /// `text` as the inside of a JSON string.
     fn esc(text: &str) -> String {
         text.replace('\\', "\\\\")
@@ -2273,8 +2270,11 @@ mod account {
         assert!(is_id(id), "{name}");
         // Modes: the folder 0750 and the file 0640 (the umask only takes away).
         let requests = w.dir.join("requests");
-        assert_eq!(mode_of(&requests) & !0o750, 0);
-        assert_eq!(mode_of(&requests.join(name)) & !0o640, 0);
+        assert_eq!(crate::common::mode_or(&requests, 0o750) & !0o750, 0);
+        assert_eq!(
+            crate::common::mode_or(&requests.join(name), 0o640) & !0o640,
+            0
+        );
         // No temporary file is left.
         assert!(
             std::fs::read_dir(&requests)
@@ -2406,6 +2406,7 @@ mod account {
         assert_eq!(left, want);
     }
 
+    #[cfg(unix)]
     /// The loose-hits log: a line per value only the loose patterns found, naming the
     /// copy, with the value's shape and fingerprint and the text around its marker, and
     /// never the value; owner-only like the copies. Written for the installer's requests

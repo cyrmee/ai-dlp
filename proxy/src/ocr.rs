@@ -619,14 +619,13 @@ impl Ocr {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // SAFETY: limit_resources only calls setrlimit, which is async-signal-safe, so it
-        // may run between fork and exec; it allocates nothing and takes no lock.
-        unsafe {
-            cmd.pre_exec(limit_resources);
-        }
+        crate::sys::limit_before(&mut cmd);
         let began = Instant::now();
+        let child = cmd.spawn().map_err(|e| failed(&e))?;
+        // One that cannot be limited is not run (it is killed as it is dropped).
+        let _limited = crate::sys::limit_running(&child).map_err(|e| failed(&e))?;
         let mut tool = Running {
-            child: Some(cmd.spawn().map_err(|e| failed(&e))?),
+            child: Some(child),
             settled: false,
             keep: keep.cloned(),
             name: &name,
@@ -824,26 +823,6 @@ async fn read_kept(pipe: Option<impl AsyncRead + Unpin>, keep: usize) -> Vec<u8>
     }
 }
 
-/// `_limit_resources`, in the tool's process between fork and exec: its address space at
-/// most `OCR_MEMORY`, and no file it writes over `OCR_FILE_SIZE`. Only setrlimit, which is
-/// async-signal-safe; on failure the tool does not run.
-fn limit_resources() -> std::io::Result<()> {
-    for (resource, limit) in [
-        (libc::RLIMIT_AS, pp::OCR_MEMORY),
-        (libc::RLIMIT_FSIZE, pp::OCR_FILE_SIZE),
-    ] {
-        let limit = libc::rlimit {
-            rlim_cur: limit as libc::rlim_t,
-            rlim_max: limit as libc::rlim_t,
-        };
-        // SAFETY: a plain system call on a value on this stack.
-        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 /// `tempfile.TemporaryDirectory(prefix="ai-dlp-ocr-")`: a new folder of the process's own
 /// in `base` (0700, made where nothing was: an existing name is never reused), removed
 /// with all it holds when dropped.
@@ -851,7 +830,6 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(base: &Path) -> std::io::Result<TempDir> {
-        use std::os::unix::fs::DirBuilderExt;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut tries = 0;
         loop {
@@ -863,7 +841,7 @@ impl TempDir {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            match crate::sys::make_dir(&dir, 0o700) {
                 Ok(()) => return Ok(TempDir(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
                     tries += 1;
@@ -1065,7 +1043,6 @@ mod tests {
 
         /// A fake tool: logs `<name> <args>` to `runs`, then runs `body` (sh).
         fn tool(&self, name: &str, body: &str) -> &Scratch {
-            use std::os::unix::fs::PermissionsExt;
             let file = self.dir.join("bin").join(name);
             let runs = self.dir.join("runs");
             let script = format!(
@@ -1073,7 +1050,7 @@ mod tests {
                 runs.display()
             );
             std::fs::write(&file, script).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::set_mode(&file, 0o755);
             self
         }
 

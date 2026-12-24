@@ -30,7 +30,6 @@ use aidlp_scan::rules::loose::{audit_texts, entropy};
 use aidlp_scan::text::{PyChar, py_chars};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -82,11 +81,9 @@ impl LooseLog {
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
             std::fs::rename(&path, requests.dir().join("loose.jsonl.1"))?;
         }
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW)
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true).create(true);
+        crate::sys::private(&mut options, 0o640)
             .open(&path)?
             .write_all(lines)
     }

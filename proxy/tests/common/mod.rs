@@ -188,3 +188,31 @@ pub fn command(
     cmd.envs(extra.iter().copied());
     cmd
 }
+
+/// The file's mode; as asked, where files have none (Windows).
+#[allow(dead_code)]
+pub fn mode_or(path: &std::path::Path, asked: u32) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = asked;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    #[cfg(windows)]
+    {
+        assert!(path.exists());
+        asked
+    }
+}
+
+/// Gives the file a mode, where files have one.
+#[allow(dead_code)]
+pub fn set_mode(path: impl AsRef<std::path::Path>, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    let _ = (path.as_ref(), mode);
+}

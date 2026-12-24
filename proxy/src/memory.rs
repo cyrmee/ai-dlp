@@ -12,6 +12,7 @@
 //! Each happens once, until a request is inspected again.
 
 use crate::scan::Scanner;
+use crate::sys::{resident, trim};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -116,31 +117,12 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
 /// larger blocks from its heaps after the first large one is freed (its mmap threshold grows),
 /// and a freed block inside a heap stays with the process.
 pub(crate) fn settle() {
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: mallopt takes two integers; a value it does not take changes nothing.
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
     }
-}
-
-/// Gives the allocator's free pages back to the system.
-fn trim() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: malloc_trim takes an integer and locks what it needs.
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
-/// The memory in use (resident), in bytes; 0 when it is not known.
-fn resident() -> u64 {
-    let pages = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok());
-    // SAFETY: sysconf takes an integer.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    pages.unwrap_or(0) * u64::try_from(page).unwrap_or(0)
 }
 
 #[cfg(test)]

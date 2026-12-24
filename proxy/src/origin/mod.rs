@@ -12,3 +12,10 @@ mod macos;
 pub use macos::open_firewall;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::original_destination;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::original_destination;
+#[cfg(windows)]
+pub use windows::{ended, turned};
