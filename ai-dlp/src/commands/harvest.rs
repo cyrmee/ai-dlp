@@ -39,7 +39,7 @@ pub const NO_LIST: i32 = 66;
 /// The largest harvest.conf read.
 const LIST_LIMIT: u64 = 1 << 20;
 
-/// `ai-dlp harvest [add DIR | remove DIR | now]` with the list `conf`.
+/// `ai-dlp harvest [add DIR | remove DIR | now | auto on|off]` with the list `conf`.
 pub fn harvest_command(conf: &Path, args: &[OsString]) -> i32 {
     if let Err(e) = make_list(conf) {
         return failed("write", conf, &e);
@@ -49,6 +49,7 @@ pub fn harvest_command(conf: &Path, args: &[OsString]) -> i32 {
         b"add" => add_folder(conf, arg(1)),
         b"remove" => remove_folder(conf, arg(1)),
         b"now" => scan_now(),
+        b"auto" => set_auto(conf, arg(1)),
         b"" => show_folders(conf),
         _ => {
             let mut out = Out::stdout();
@@ -130,6 +131,48 @@ fn add_folder(conf: &Path, dir: &OsStr) -> i32 {
     out.exit_code(scan_now())
 }
 
+/// `harvest auto on|off`: whether env files and tools' logins are collected by themselves.
+fn set_auto(conf: &Path, to: &OsStr) -> i32 {
+    let on = match to.as_bytes() {
+        b"on" => true,
+        b"off" => false,
+        _ => {
+            eprintln!("usage: ai-dlp harvest auto on|off");
+            return 2;
+        }
+    };
+    let text = match std::fs::read(conf) {
+        Ok(text) => text,
+        Err(e) => return failed("read", conf, &e),
+    };
+    let is_off_line = |line: &[u8]| line.trim_ascii() == harvest::OFF_LINE.as_bytes();
+    let mut kept: Vec<u8> = Vec::with_capacity(text.len() + 16);
+    for line in file_lines(&text).filter(|line| !is_off_line(line)) {
+        kept.extend_from_slice(line);
+        kept.push(b'\n');
+    }
+    if !on {
+        kept.extend_from_slice(harvest::OFF_LINE.as_bytes());
+        kept.push(b'\n');
+    }
+    if let Err(e) = replace_list(conf, &kept) {
+        return failed("write", conf, &e);
+    }
+    let mut out = Out::stdout();
+    out.line(auto_line(on));
+    out.exit_code(scan_now())
+}
+
+fn auto_line(on: bool) -> &'static str {
+    match on {
+        true => {
+            "Found by itself: env files in your home folder, and the logins of tools such as \
+             AWS, GitHub, Docker, npm and Kubernetes (ai-dlp harvest auto off)"
+        }
+        false => "Env files and tools' logins are not looked for (ai-dlp harvest auto on)",
+    }
+}
+
 fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
     let text = match std::fs::read(conf) {
         Ok(text) => text,
@@ -179,6 +222,10 @@ fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
         ]
         .concat(),
     );
+    if harvest::is_on(&String::from_utf8_lossy(&kept)) {
+        // Its env files are still read, when it is in the home folder.
+        out.line(auto_line(true));
+    }
     out.exit_code(0)
 }
 
@@ -249,6 +296,7 @@ fn show_folders(conf: &Path) -> i32 {
     if none {
         out.line("  (none: ai-dlp harvest add ~/source)");
     }
+    out.line(auto_line(harvest::is_on(&String::from_utf8_lossy(&text))));
     // Why the scan is not complete, with the paths the journal does not name.
     let folders = std::str::from_utf8(&text).ok();
     let folders = folders.and_then(|text| harvest::listed_folders(text).ok());
@@ -321,12 +369,12 @@ pub fn harvest_values(args: &[OsString]) -> i32 {
     }
     let list = Path::new(list);
     let shown = py::path(list);
-    let folders = match read_folder_list(list) {
-        Ok(folders) => folders,
+    let (folders, auto) = match read_folder_list(list) {
+        Ok(listed) => listed,
         Err(NoFolders::NoList) if need => return NO_LIST,
         // 0.6.0 then reads the home folder's two files alone.
-        Err(NoFolders::NoList) => Vec::new(),
-        Err(NoFolders::Unreadable(_)) if !need => Vec::new(),
+        Err(NoFolders::NoList) => (Vec::new(), false),
+        Err(NoFolders::Unreadable(_)) if !need => (Vec::new(), false),
         Err(NoFolders::Unreadable(why) | NoFolders::Bad(why)) => {
             eprintln!("ai-dlp: cannot read the folder list: {shown}: {why}");
             return 1;
@@ -339,7 +387,7 @@ pub fn harvest_values(args: &[OsString]) -> i32 {
             return 1;
         }
     };
-    let found = harvest::harvest_folders(&folders, Path::new(&home));
+    let found = harvest::harvest_folders(&folders, Path::new(&home), auto);
     let count = found.values.len();
     let mut values = found.values;
     values.retain(|v| !v.contains(&b'\n'));
@@ -382,8 +430,8 @@ enum NoFolders {
     Bad(String),
 }
 
-/// The folders the file `list` names.
-fn read_folder_list(list: &Path) -> Result<Vec<PathBuf>, NoFolders> {
+/// The folders the file `list` names, and whether it leaves `harvest auto` on.
+fn read_folder_list(list: &Path) -> Result<(Vec<PathBuf>, bool), NoFolders> {
     let unreadable = |e: io::Error| match e.raw_os_error() {
         Some(libc::ENOENT | libc::ENOTDIR | libc::ENXIO) => NoFolders::NoList,
         _ => NoFolders::Unreadable(py::strerror(e.raw_os_error().unwrap_or(libc::EIO))),
@@ -407,5 +455,6 @@ fn read_folder_list(list: &Path) -> Result<Vec<PathBuf>, NoFolders> {
     }
     let text = std::str::from_utf8(&text)
         .map_err(|e| NoFolders::Bad(crate::pytoml::utf8_error(&text, &e)))?;
-    harvest::listed_folders(text).map_err(NoFolders::Bad)
+    let folders = harvest::listed_folders(text).map_err(NoFolders::Bad)?;
+    Ok((folders, harvest::is_on(text)))
 }

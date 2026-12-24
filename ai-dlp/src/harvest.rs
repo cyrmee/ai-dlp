@@ -8,6 +8,8 @@
 //!   (a FIFO or a device never is), and everything is bounded: the depth, the files, the
 //!   entries looked at ([`MAX_ENTRIES`]) and the values ([`FILE_VALUES`], [`MAX_VALUE`],
 //!   [`MAX_BYTES`]). What was not looked at, or left out, is told as a [`Gap`].
+//! - `auto` (src/harvest/auto.rs): the env files of the whole home folder, and the files tools
+//!   keep their logins in, without a folder being listed.
 //! - [`lines`]: Python's `splitlines()` of a list of any size, without a table of its lines.
 //!
 //! Values are secrets: nothing here prints one or puts one in an error, and [`Harvest`] has
@@ -26,6 +28,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+mod auto;
+pub use auto::{OFF_LINE, is_on};
 
 /// The largest file read (`HARVEST_MAX_FILE`).
 const MAX_FILE: u64 = 256 << 10;
@@ -539,6 +544,11 @@ pub fn harvest_text(name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
         }
         harvest_settings(text, &mut out);
     }
+    kept(&out)
+}
+
+/// The found values that are worth hiding, as raw bytes.
+fn kept(out: &Found) -> Vec<Vec<u8>> {
     out.list
         .iter()
         .filter(|v| {
@@ -599,8 +609,9 @@ impl Gaps {
     }
 }
 
-/// The values in `home`'s .pgpass and .netrc, and in every matching file under `folders`.
-pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
+/// The values in `home`'s .pgpass and .netrc, and in every matching file under `folders`; with
+/// `auto`, those of [`mod@auto`] too.
+pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest {
     let mut walk = Walk {
         files: Vec::new(),
         entries: MAX_ENTRIES,
@@ -615,6 +626,13 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
         starts.push(walk.files.len());
         walk.folder(top);
     }
+    let listed = walk.files.len();
+    if auto {
+        let known: HashSet<PathBuf> = walk.files.iter().cloned().collect();
+        let more = auto::files(home, &mut walk.entries);
+        walk.files
+            .extend(more.into_iter().filter(|f| !known.contains(f)));
+    }
     let mut gave = vec![false; folders.len()];
     let (mut found, mut files, mut bytes, mut gaps) = (Found::default(), 0, 0, walk.gaps);
     for (n, path) in walk.files.iter().enumerate() {
@@ -622,9 +640,12 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
             gaps.at(Gap::Walk, path);
             break;
         }
+        let by_itself = n >= listed;
         let text = match read(path) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
+            // Nobody listed it: one that cannot be read must not keep old values for ever.
+            Err(_) if by_itself => continue,
             Err(gap) => {
                 gaps.at(gap, path);
                 continue;
@@ -632,9 +653,13 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path) -> Harvest {
         };
         files += 1;
         let name = path.file_name().unwrap_or_default();
-        let mut values = harvest_text(&decode_surrogateescape(name.as_bytes()), &text);
+        let name = decode_surrogateescape(name.as_bytes());
+        let mut values = match by_itself {
+            true => auto::values(path, &name, &text),
+            false => harvest_text(&name, &text),
+        };
         let folder = starts.partition_point(|&start| start <= n);
-        if folder > 0 && !values.is_empty() {
+        if folder > 0 && !by_itself && !values.is_empty() {
             gave[folder - 1] = true;
         }
         if values.len() > FILE_VALUES {

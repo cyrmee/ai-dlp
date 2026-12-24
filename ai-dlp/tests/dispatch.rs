@@ -51,7 +51,12 @@ fn unknown_command_prints_usage_and_exits_0() {
         let out = sandbox.run(args);
         assert_eq!(out.code, 0, "ai-dlp {args:?}: {}", out.stderr());
         assert_eq!(out.stderr(), "", "ai-dlp {args:?}");
-        let (got, engine) = without_engine_entries(&out.stdout());
+        // New in 0.7.5.
+        let auto = "  ai-dlp harvest auto on|off ";
+        let text = out.stdout();
+        let (before, rest) = text.split_once(auto).expect("harvest auto");
+        let after: String = rest.split_inclusive('\n').skip(2).collect();
+        let (got, engine) = without_engine_entries(&format!("{before}{after}"));
         assert_eq!(got, want, "ai-dlp {args:?}: the usage is not 0.6.0's");
         for entry in ["  ai-dlp workers ", "  ai-dlp scan-memory "] {
             assert!(engine.contains(entry), "no {entry:?} entry: {engine}");

@@ -58,6 +58,8 @@ ai-dlp: redact secrets from everything sent to AI services
   ai-dlp harvest add DIR   scan DIR (.env files, configs) every 15 minutes
   ai-dlp harvest remove DIR
   ai-dlp harvest now       scan now
+  ai-dlp harvest auto on|off   also env files anywhere in your home folder, and the logins
+                           of tools such as AWS and GitHub (on by default)
   ai-dlp allow             mark values (one per line on stdin) as not secret
   ai-dlp reveal on|off     fill redacted values back into tool calls the model writes
                            (off by default; see the README before turning it on)
