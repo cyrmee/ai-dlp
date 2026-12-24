@@ -414,6 +414,11 @@ fn program_sources() -> Vec<(String, String)> {
                 .expect("in the checkout")
                 .display()
                 .to_string();
+            // The other systems' own: not in the program the tests run.
+            let other = ["windows", "macos"];
+            if cfg!(target_os = "linux") && other.iter().any(|os| rel.contains(os)) {
+                continue;
+            }
             sources.push((rel, std::fs::read_to_string(&file).expect("source")));
         }
     }

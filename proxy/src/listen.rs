@@ -106,10 +106,13 @@ impl Listeners {
     pub fn packaged_default() -> Listeners {
         Listeners {
             // Only Linux has container networks of its own.
-            transparent: match cfg!(target_os = "linux") {
-                true => vec![HOST_LISTEN, CONTAINERS_LISTEN],
-                false => vec![HOST_LISTEN],
-            },
+            #[cfg(target_os = "linux")]
+            transparent: vec![HOST_LISTEN, CONTAINERS_LISTEN],
+            // Turned connections arrive at the address the app used (crate::origin).
+            #[cfg(windows)]
+            transparent: vec![(Ipv4Addr::UNSPECIFIED, HOST_LISTEN.port()).into()],
+            #[cfg(target_os = "macos")]
+            transparent: vec![HOST_LISTEN],
             ..Listeners::default()
         }
     }
@@ -263,7 +266,7 @@ pub(crate) mod transparent {
     /// proxy's own listeners, or that nothing redirected, is closed: serving it would
     /// connect the proxy to itself, over and over.
     async fn serve(conn: TcpStream, shared: &Arc<Shared>) {
-        let client = conn.peer_addr().ok();
+        let client = crate::origin::client(&conn).ok();
         let peer = client.map_or_else(|| "?".into(), |a| a.to_string());
         let (dest, redirected) = match destination_or_local(&conn) {
             Ok(found) => found,

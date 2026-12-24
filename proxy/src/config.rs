@@ -13,12 +13,24 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// 0.6.0's config folder on Linux (CONFIG_DIR).
-pub const DEFAULT_CONFIG_DIR: &str = "/etc/ai-dlp";
+pub const DEFAULT_CONFIG_DIR: &str = if cfg!(windows) {
+    "C:\\ProgramData\\ai-dlp"
+} else {
+    "/etc/ai-dlp"
+};
 /// 0.6.0's log folder on Linux (LOG_DIR).
-pub const DEFAULT_LOG_DIR: &str = "/var/log/ai-dlp";
+pub const DEFAULT_LOG_DIR: &str = if cfg!(windows) {
+    "C:\\ProgramData\\ai-dlp\\logs"
+} else {
+    "/var/log/ai-dlp"
+};
 /// 0.6.0's state folder on Linux (STATE_DIR), which the service also passes to mitmdump as
 /// its confdir (`--set confdir=/var/lib/ai-dlp` in linux/ai-dlp-proxy.service).
-pub const DEFAULT_STATE_DIR: &str = "/var/lib/ai-dlp";
+pub const DEFAULT_STATE_DIR: &str = if cfg!(windows) {
+    "C:\\ProgramData\\ai-dlp\\state"
+} else {
+    "/var/lib/ai-dlp"
+};
 
 /// The default of `AI_DLP_MAX_CONNECTIONS`.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;

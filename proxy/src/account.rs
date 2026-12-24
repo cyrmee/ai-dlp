@@ -14,6 +14,8 @@ mod table;
 #[path = "account/windows.rs"]
 mod table;
 #[cfg(windows)]
+pub(crate) use table::connection_pid;
+#[cfg(windows)]
 pub use table::own_account;
 
 use crate::http::Conn;

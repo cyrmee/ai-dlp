@@ -23,7 +23,7 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetConsoleCtrlHandler, SetStdHandle};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -63,13 +63,18 @@ pub(crate) fn program_names(name: &str) -> [String; 1] {
 /// Where programs are looked for when PATH is not set: the system's folder, as Windows says it is
 /// (no variable is asked, a program's caller can set those).
 pub(crate) fn default_path() -> OsString {
+    system_folder().into_os_string()
+}
+
+/// C:\\Windows\\System32.
+pub fn system_folder() -> std::path::PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = [0u16; 260];
     // SAFETY: the buffer has as many characters as said.
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
     match len {
-        n if n > 0 && n < buffer.len() => OsString::from_wide(&buffer[..n]),
-        _ => OsString::from(r"C:\Windows\System32"),
+        n if n > 0 && n < buffer.len() => OsString::from_wide(&buffer[..n]).into(),
+        _ => r"C:\Windows\System32".into(),
     }
 }
 
@@ -219,6 +224,23 @@ pub(crate) fn resident() -> u64 {
         match K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, size) {
             FALSE => 0,
             _ => info.WorkingSetSize as u64,
+        }
+    }
+}
+
+/// Sends what the program prints on stderr to the end of `file`: a service has no window. A file
+/// over 8 MB is put aside first, over the one before.
+pub fn log_to(file: &Path) {
+    use std::os::windows::io::IntoRawHandle;
+    if std::fs::metadata(file).is_ok_and(|m| m.len() > 8 << 20) {
+        let _ = std::fs::rename(file, file.with_extension("log.1"));
+    }
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    if let Ok(log) = options.open(file) {
+        // SAFETY: the handle is open and stays so: it is given away here.
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, log.into_raw_handle());
         }
     }
 }

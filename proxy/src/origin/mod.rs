@@ -16,6 +16,12 @@ pub(crate) use macos::original_destination;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::original_destination;
+pub use windows::{PORT, start};
 #[cfg(windows)]
-pub use windows::{ended, turned};
+pub(crate) use windows::{client, original_destination};
+
+/// The address of the app at the other end.
+#[cfg(not(windows))]
+pub(crate) fn client(conn: &tokio::net::TcpStream) -> std::io::Result<std::net::SocketAddr> {
+    conn.peer_addr()
+}

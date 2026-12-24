@@ -9,9 +9,9 @@ pub(crate) use unix::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::run_stop_jobs;
-#[cfg(windows)]
 pub(crate) use windows::*;
+#[cfg(windows)]
+pub use windows::{log_to, run_stop_jobs, system_folder};
 
 /// What is done when the proxy is stopped.
 pub(crate) type StopJob = Box<dyn FnOnce() + Send>;

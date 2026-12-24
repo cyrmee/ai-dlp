@@ -22,6 +22,10 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
         crate: [scan, proxy, ai-dlp]
+        # The commands' tests are the Linux program's; Windows has few commands, tried with the MSI.
+        exclude:
+          - os: windows-latest
+            crate: ai-dlp
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -95,5 +99,41 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: package-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
+
+  windows-package:
+    name: the package, and on a Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: bash
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add x86_64-pc-windows-msvc
+      - run: windows/build-msi.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-windows
+          path: dist/*.msi
+          if-no-files-found: error
+      - name: installed, on, off, upgraded, removed
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $msi = (Get-ChildItem dist\*.msi).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\ci-package.ps1 $msi *>&1 | Tee-Object "$env:RUNNER_TEMP\package.log"
+          exit $LASTEXITCODE
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-windows
           path: ${{ runner.temp }}/package.log
           if-no-files-found: ignore

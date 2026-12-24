@@ -2,7 +2,7 @@
 //! account that process runs as. Accounts have no numbers there but security identifiers, of
 //! many bytes: a digest of them stands for the account, as a uid does elsewhere.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -18,9 +18,9 @@ use windows_sys::Win32::System::Threading::{
 
 type End = (IpAddr, u16);
 
-/// The account of the connection `local` -> `remote`; None when it is not listed.
-pub(super) fn uid_of(local: End, remote: End) -> Option<u32> {
-    let pid = match local.0 {
+/// The process that has the connection `local` -> `remote`; None when it is not listed.
+fn pid_of(local: End, remote: End) -> Option<u32> {
+    match local.0 {
         IpAddr::V4(_) => find(&table(AF_INET)?, |row: &MIB_TCPROW_OWNER_PID| {
             let ip = |raw: u32| IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes()));
             let ends = [
@@ -37,7 +37,17 @@ pub(super) fn uid_of(local: End, remote: End) -> Option<u32> {
             ];
             (ends == [local, remote]).then_some(row.dwOwningPid)
         }),
-    }?;
+    }
+}
+
+/// [`pid_of`], for the one that turns connections (crate::origin).
+pub(crate) fn connection_pid(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+    pid_of((local.ip(), local.port()), (remote.ip(), remote.port()))
+}
+
+/// The account of the connection `local` -> `remote`; None when it is not listed.
+pub(super) fn uid_of(local: End, remote: End) -> Option<u32> {
+    let pid = pid_of(local, remote)?;
     // SAFETY: the handle, when there is one, is new and owned from here on.
     let process = unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);

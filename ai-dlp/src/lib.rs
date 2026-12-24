@@ -18,26 +18,52 @@
 //! - [`pytoml`]: TOML as Python's `tomllib` reads it.
 //! - [`net`]: the commands' own HTTPS requests; [`x509name`]: who issued a certificate.
 
+#[cfg(unix)]
+pub mod admin;
+#[cfg(windows)]
+#[path = "windows/admin.rs"]
 pub mod admin;
 pub mod ca;
+#[cfg(unix)]
 pub mod commands;
+#[cfg(windows)]
+#[path = "windows/commands.rs"]
+pub mod commands;
+#[cfg(unix)]
 pub mod elevate;
+#[cfg(unix)]
 pub mod env;
+#[cfg(unix)]
 pub mod events;
+#[cfg(unix)]
 pub mod harvest;
 // Compiled for the tests everywhere: how pf.conf is changed is tested on any system.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos;
+#[cfg(unix)]
 pub mod net;
 pub mod out;
+#[cfg(unix)]
 pub mod paths;
+#[cfg(unix)]
 pub mod py;
+#[cfg(unix)]
 pub mod pytoml;
+#[cfg(unix)]
 pub mod run;
+#[cfg(unix)]
 pub mod time;
+#[cfg(unix)]
 pub mod x509name;
 
+#[cfg(windows)]
+#[path = "windows/main.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::run;
+
+#[cfg(unix)]
 use std::ffi::OsString;
 
 /// 0.6.0's usage text (linux/ai-dlp's `usage`), printed for no subcommand or an unknown
@@ -46,6 +72,7 @@ use std::ffi::OsString;
 /// there is one engine, and `engine` answers only so that old scripts and options.conf files
 /// keep working. The internal subcommands (`proxy`, and the ones later tasks add:
 /// `admin`, `make-ca`, `harvest-values`, `widget`) are not listed.
+#[cfg(unix)]
 pub const USAGE: &str = "\
 ai-dlp: redact secrets from everything sent to AI services
 
@@ -82,6 +109,7 @@ ai-dlp: redact secrets from everything sent to AI services
 
 /// Runs the command line `args` (the arguments after the program's name) and returns the
 /// exit code.
+#[cfg(unix)]
 pub fn run(args: Vec<OsString>) -> i32 {
     let mut args = args.into_iter();
     let command = args.next();
