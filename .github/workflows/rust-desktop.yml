@@ -1,0 +1,60 @@
+name: rust-desktop
+
+# The Rust ai-dlp on macOS and Windows, while it is being ported: only on the branch
+# desktop. No secrets, nothing published. Every step runs whatever the ones before it
+# did, so that one push shows all that is left.
+on:
+  push:
+    branches: [desktop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-desktop
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: ${{ matrix.crate }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        crate: [scan, proxy, ai-dlp]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    steps:
+      # As in the repository on every system: tests compare files byte by byte.
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . ../packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: the program builds
+        run: cargo build --locked --release
+      - name: the tests build
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-run
+      - name: tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast
+
+  macos-capture:
+    name: can pf hand HTTPS to a proxy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: .github/macos-capture-probe.sh

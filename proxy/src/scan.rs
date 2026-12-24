@@ -2289,6 +2289,7 @@ fn raw_fault(fault: Option<Fault>) -> Result<(), ScanError> {
 fn abort() -> ! {
     // SAFETY: prctl(PR_SET_DUMPABLE, 0) takes no pointer and only changes this process's
     // dumpable flag.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
     }

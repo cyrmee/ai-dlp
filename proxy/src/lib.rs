@@ -35,6 +35,7 @@ mod lru;
 mod memory;
 pub mod notes;
 mod ocr;
+pub mod origin;
 pub mod passthrough;
 pub mod pytext;
 mod refusal;

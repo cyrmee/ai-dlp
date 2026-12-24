@@ -234,9 +234,8 @@ fn now_ms() -> u128 {
 fn random_hex() -> String {
     let mut bytes = [0u8; 4];
     // SAFETY: the buffer is 4 bytes long, as passed.
-    let got = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if usize::try_from(got) != Ok(bytes.len()) {
-        // No entropy source (a sandbox without getrandom): the clock's low bits and the
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        // No entropy source (a sandbox without it): the clock's low bits and the
         // address of a local make ids that still differ between requests.
         let t = SystemTime::now()
             .duration_since(UNIX_EPOCH)

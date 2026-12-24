@@ -686,9 +686,18 @@ static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 /// A stop signal came already.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
+/// Where this thread's errno is.
+fn errno_place() -> *mut libc::c_int {
+    // SAFETY: it only tells the place.
+    #[cfg(target_os = "macos")]
+    return unsafe { libc::__error() };
+    #[cfg(not(target_os = "macos"))]
+    return unsafe { libc::__errno_location() };
+}
+
 extern "C" fn on_stop_signal(sig: libc::c_int) {
     // SAFETY: errno is this thread's; it is put back as it was before the handler returns.
-    let errno = unsafe { *libc::__errno_location() };
+    let errno = unsafe { *errno_place() };
     if STOPPING.swap(true, Ordering::SeqCst) {
         // A second stop signal: the process ends by it at once (it is delivered as the
         // handler returns). signal(2) and raise(3) are async-signal-safe.
@@ -708,7 +717,7 @@ extern "C" fn on_stop_signal(sig: libc::c_int) {
         }
     }
     // SAFETY: as above.
-    unsafe { *libc::__errno_location() = errno };
+    unsafe { *errno_place() = errno };
 }
 
 /// 0.6.0's `done()`: when the proxy is stopped (SIGTERM or SIGINT), what was learned since
@@ -718,11 +727,12 @@ extern "C" fn on_stop_signal(sig: libc::c_int) {
 /// ends by it, as before), whether or not they finished. A second signal meanwhile ends it
 /// at once.
 pub(crate) fn save_on_exit(learned: Arc<Learned>, on_stop: impl FnOnce() + Send + 'static) {
-    let mut fds = [-1; 2];
-    // SAFETY: pipe2 fills the two descriptors it is given.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    use std::os::fd::IntoRawFd;
+    // Closed in programs the proxy starts, as std opens it.
+    let Ok((stops, on_signal)) = std::io::pipe() else {
         return;
-    }
+    };
+    let fds = [stops.into_raw_fd(), on_signal.into_raw_fd()];
     SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
     for sig in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: a plain sigaction with a handler that only writes one byte or re-raises;

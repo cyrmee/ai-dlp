@@ -331,9 +331,8 @@ pub fn write_temp(
 /// A random number, for a name nobody can guess.
 fn random() -> io::Result<u64> {
     let mut bytes = [0u8; 8];
-    // SAFETY: getrandom writes at most the length given into `bytes`.
-    let n = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-    if n != bytes.len() as isize {
+    // SAFETY: getentropy fills the length given of `bytes`.
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(u64::from_ne_bytes(bytes))

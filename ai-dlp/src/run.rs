@@ -255,11 +255,14 @@ pub fn capture_apart(cmd: &mut Command, timeout: Duration, limit: usize) -> io::
 fn close_the_rest() {
     // SAFETY: both calls only set a flag on this process's descriptors.
     unsafe {
-        let flag = libc::CLOSE_RANGE_CLOEXEC;
-        if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, flag) == 0 {
-            return;
+        #[cfg(target_os = "linux")]
+        {
+            let flag = libc::CLOSE_RANGE_CLOEXEC;
+            if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, flag) == 0 {
+                return;
+            }
         }
-        // Linux before 5.11.
+        // Linux before 5.11, and macOS.
         for fd in 3..65_536 {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }

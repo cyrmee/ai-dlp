@@ -367,10 +367,7 @@ fn low_open_file_limit_lowers_the_cap() {
 /// for its firewall) the kernel answers with the connection's own destination, which is
 /// the local address too. Either way, the destination is the listener's own address.
 fn check_unredirected(conn: &tokio::net::TcpStream, local: SocketAddr) {
-    if let Ok(addr) = proxy::listen::original_destination(conn) {
-        assert_eq!(addr, local, "SO_ORIGINAL_DST of an unredirected connection");
-    }
-    let (dest, _from_conntrack) = proxy::listen::destination_or_local(conn).unwrap();
+    let (dest, _from_the_firewall) = proxy::listen::destination_or_local(conn).unwrap();
     assert_eq!(dest, local);
 }
 

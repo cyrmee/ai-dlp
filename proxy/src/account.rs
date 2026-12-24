@@ -7,6 +7,9 @@
 //! be a listening one, and when the rows for that exact pair name different owners the
 //! answer is None: a request is never attributed to an account by guesswork.
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 use crate::http::Conn;
 use crate::listen::Destination;
 use std::io::{BufRead, BufReader};
@@ -114,6 +117,10 @@ pub(crate) async fn uid_of(proc_net: PathBuf, peer: SocketAddr, dest: SocketAddr
 /// (an unreadable table is skipped); the first answer wins.
 pub(crate) fn uid_in(proc_net: &Path, peer: SocketAddr, dest: SocketAddr) -> Option<u32> {
     let (peer_ip, dest_ip) = (canonical(peer.ip()), canonical(dest.ip()));
+    #[cfg(target_os = "macos")]
+    if proc_net == Path::new("/proc/net") {
+        return macos::uid_of((peer_ip, peer.port()), (dest_ip, dest.port()));
+    }
     ["tcp", "tcp6"].iter().find_map(|table| {
         let file = std::fs::File::open(proc_net.join(table)).ok()?;
         uid_from_table(
