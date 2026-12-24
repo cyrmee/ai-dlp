@@ -189,8 +189,22 @@ fn lowered(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
         return Cow::Owned(text.to_ascii_lowercase());
     }
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
-    Cow::Owned(text.chars().map(lower).collect())
+    let mut out = String::with_capacity(text.len());
+    for run in text
+        .as_bytes()
+        .chunk_by(|a, b| a.is_ascii() == b.is_ascii())
+    {
+        let from = run.as_ptr() as usize - text.as_ptr() as usize;
+        let run = &text[from..from + run.len()];
+        if run.is_ascii() {
+            let at = out.len();
+            out.push_str(run);
+            out[at..].make_ascii_lowercase();
+        } else {
+            out.extend(run.chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn slice(text: &str, span: (usize, usize)) -> &str {

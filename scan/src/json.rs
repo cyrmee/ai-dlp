@@ -245,6 +245,27 @@ fn hex4(s: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+/// How many bytes of `s` come before a quote, a backslash or a control character: eight looked
+/// at in one step (most of a request is strings).
+fn plain_run(s: &[u8]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // The lowest byte marked is right: only those above one can be marked by a borrow.
+    let below = |x: u64, n: u64| x.wrapping_sub(ONES * n) & !x & HIGH;
+    let is = |x: u64, c: u8| below(x ^ (ONES * u64::from(c)), 1);
+    let mut at = 0;
+    while let Some(eight) = s.get(at..at + 8) {
+        let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+        let stops = below(x, 0x20) | is(x, b'"') | is(x, b'\\');
+        if stops != 0 {
+            return at + stops.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    let stop = |c: &u8| *c == b'"' || *c == b'\\' || *c < 0x20;
+    at + s[at..].iter().position(stop).unwrap_or(s.len() - at)
+}
+
 impl Parser<'_> {
     fn ws(&mut self) {
         while matches!(self.s.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
@@ -362,12 +383,7 @@ impl Parser<'_> {
         let mut out = Vec::new();
         loop {
             let run = self.i;
-            while let Some(&c) = self.s.get(self.i) {
-                if c == b'"' || c == b'\\' || c < 0x20 {
-                    break;
-                }
-                self.i += 1;
-            }
+            self.i += plain_run(&self.s[run..]);
             out.extend_from_slice(&self.s[run..self.i]);
             match self.s.get(self.i) {
                 Some(b'"') => {
@@ -720,6 +736,29 @@ pub fn text_indent(node: &Node, indent: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_run_ends_at_the_first_byte_that_stops_it() {
+        let mut state = 7u32;
+        for n in 0..200_000 {
+            let mut s = [0u8; 21];
+            for b in &mut s {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Mostly the bytes around those that count.
+                let near = [
+                    0x1f, 0x20, 0x21, 0x22, 0x23, 0x5b, 0x5c, 0x5d, 0x80, 0xa2, 0xff, 0,
+                ];
+                *b = match (state >> 24) % 4 {
+                    0 => near[(state >> 16) as usize % near.len()],
+                    _ => b'a',
+                };
+            }
+            let s = &s[..n % 22];
+            let stop = |c: &u8| *c == b'"' || *c == b'\\' || *c < 0x20;
+            let want = s.iter().position(stop).unwrap_or(s.len());
+            assert_eq!(plain_run(s), want, "{s:?}");
+        }
+    }
 
     #[test]
     fn float_repr_pairs() {

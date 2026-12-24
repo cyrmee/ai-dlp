@@ -475,3 +475,43 @@ fn kept_lists_answer_as_new_ones() {
     }
     assert!(redacted > 200, "{redacted} of 400 had something in them");
 }
+
+/// Hundreds of learned values, of which some come and go with each request, as when each finds a
+/// new secret: the changes are kept apart from the list until there are many (redact.rs `Listed`),
+/// and the answers are those of an engine that has seen nothing before.
+#[test]
+fn a_long_list_that_changes_answers_as_a_new_one() {
+    let value = |n: usize| match n % 4 {
+        0 => format!("Kw{n}-Rt7mVb"),
+        1 => format!("Kw{}-Rt7mVb-more", n - 1),
+        2 => format!("a/b+{n}=Q\"w"),
+        _ => format!("ሰላም{n}ቤት"),
+    };
+    let pair = |n: usize| ("password-like".to_string(), value(n).into_bytes());
+    let mut owned = Owned::new();
+    owned.known = vec![b"Zz-listed-9x".to_vec()];
+    owned.learned = (0..400).map(pair).collect();
+    let kept = engine();
+    let mut next = 400;
+    for round in 0..60 {
+        // Now and then more than is kept apart.
+        let some = if round % 15 == 14 { 300 } else { 1 + round % 7 };
+        owned.learned.extend((next..next + some).map(pair));
+        next += some;
+        owned.learned.drain(..some / 2);
+        let gone = value(next - owned.learned.len() - 1);
+        let old = String::from_utf8(owned.learned[round].1.clone()).unwrap();
+        let text = format!("{round} {old} {} {gone} Zz-listed-9x", value(next - 1));
+        let body = serde_json::json!({ "a": text }).to_string();
+        let input = owned.input(body.as_bytes(), b"application/json");
+        let (got, want) = (
+            kept.redact(&input).unwrap(),
+            engine().redact(&input).unwrap(),
+        );
+        let shown = |r: &Redacted| String::from_utf8_lossy(&r.cleaned).into_owned();
+        assert_eq!(shown(&got), shown(&want), "round {round}");
+        assert!(!shown(&want).contains("Zz-listed-9x"));
+        assert_eq!(got.counts, want.counts, "round {round}");
+        assert_eq!(got.found, want.found, "round {round}");
+    }
+}

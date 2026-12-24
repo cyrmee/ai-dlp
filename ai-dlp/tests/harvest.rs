@@ -449,7 +449,7 @@ fn walk_matches_0_6_0() {
     let conf = sandbox.write(
         "conf",
         format!(
-            "# folders\n\n  ~/source  # mine\n{}/./work place//x/\n/no/such/folder\n{}\n",
+            "#auto: off\n# folders\n\n  ~/source  # mine\n{}/./work place//x/\n/no/such/folder\n{}\n",
             sandbox.root().display(),
             sandbox.path("home/.pgpass").display()
         ),
@@ -462,7 +462,7 @@ fn walk_matches_0_6_0() {
         format!("harvest: {n} value(s) from {n} file(s)\n")
     );
     // A folder listed twice is read twice; a listed link is followed.
-    std::fs::write(&conf, "~/source\n~/source\n~/link\n").unwrap();
+    std::fs::write(&conf, "#auto: off\n~/source\n~/source\n~/link\n").unwrap();
     same_harvest_values(&sandbox, &conf);
     // No list (or a folder in its place): the two files of the home folder.
     let got = same_harvest_values(&sandbox, &sandbox.path("missing"));
@@ -665,7 +665,7 @@ fn admin_harvest_flow() {
     }
     // Over the size limit: the scan would not be complete.
     std::fs::remove_file(sandbox.path("home/source/big.env")).unwrap();
-    let conf = sandbox.write(OWNER_CONF, "~/source\n");
+    let conf = sandbox.write(OWNER_CONF, "#auto: off\n~/source\n");
     let list = harvested(&sandbox);
 
     // 0.6.0's own list. (It makes a missing file root's; an existing one is kept.)
@@ -1195,7 +1195,7 @@ fn an_incomplete_scan_only_adds() {
         sandbox.write("home/p/.env", &line);
         let other = sandbox.path("home/other");
         std::fs::create_dir_all(other.join("below")).unwrap();
-        sandbox.write(OWNER_CONF, "~/p\n~/other\n");
+        sandbox.write(OWNER_CONF, "#auto: off\n~/p\n~/other\n");
         let mut shut = None;
         match case {
             "missing" => std::fs::remove_dir_all(&other).unwrap(),
@@ -1234,10 +1234,51 @@ fn an_incomplete_scan_only_adds() {
             _ => assert!(got.stderr().ends_with(&warning), "{case}: {}", got.stderr()),
         }
         // The folder no longer listed: the scan is complete, and the old value goes.
-        sandbox.write(OWNER_CONF, "~/p\n");
+        sandbox.write(OWNER_CONF, "#auto: off\n~/p\n");
         assert_eq!(admin_harvest(&sandbox).code, 0);
         assert_eq!(listed(&sandbox), [new], "{case}");
     }
+}
+
+/// With no folder listed: env files in the home folder and a tool's login are on the list, one
+/// that has gone comes off it, and `harvest auto off` takes them all off.
+#[cfg(feature = "test-harness")]
+#[test]
+fn env_files_are_found_without_a_folder() {
+    let sandbox = admin_sandbox("harvest-auto", AS_OWNER);
+    let mut random = Random::fresh();
+    let mut put = |file: &str| {
+        let line = env_line(&mut random);
+        sandbox.write(file, &line);
+        digest(line.trim_end().split_once('=').unwrap().1.as_bytes())
+    };
+    let deep = put("home/work/a/b/.env.production.local");
+    let shell = put("home/.bashrc");
+    put("home/.claude/.credentials");
+    sandbox.write(OWNER_CONF, "# none\n");
+    let run = || {
+        let got = admin_harvest(&sandbox);
+        assert_eq!(got.code, 0, "{}", got.stderr());
+        assert!(!got.stderr().contains("not complete"), "{}", got.stderr());
+        listed(&sandbox).into_iter().collect::<BTreeSet<_>>()
+    };
+    assert_eq!(run(), BTreeSet::from([deep.clone(), shell]));
+    std::fs::remove_file(sandbox.path("home/.bashrc")).unwrap();
+    assert_eq!(run(), BTreeSet::from([deep]));
+
+    let set = |to: &str| {
+        let got = sandbox.run(&["harvest", "auto", to]);
+        assert!(got.stdout().contains("harvest auto"), "{}", got.stdout());
+        std::fs::read_to_string(sandbox.path(OWNER_CONF)).unwrap()
+    };
+    sandbox.fake("pkexec", "exit 0");
+    sandbox.fake("journalctl", "echo harvest");
+    assert_eq!(set("off"), "# none\n#auto: off\n");
+    assert_eq!(set("off"), "# none\n#auto: off\n", "once");
+    assert!(run().is_empty());
+    assert_eq!(set("on"), "# none\n");
+    assert_eq!(run().len(), 1);
+    assert_eq!(sandbox.run(&["harvest", "auto", "x"]).code, 2);
 }
 
 /// A harvest.conf that is there and cannot be read: an error, and the list as it was.
@@ -1688,7 +1729,9 @@ impl User {
         // The rest of 0.6.0's words, and of its journal's lines, are kept.
         let said = theirs.0.stdout();
         let said = said.replace("at the next scan)", "at the next complete scan)");
-        assert_eq!(ours.0.stdout(), said, "{case}");
+        let auto = |line: &&str| !line.starts_with("Found by itself: ");
+        let ours_said: String = ours.0.stdout().split_inclusive('\n').filter(auto).collect();
+        assert_eq!(ours_said, said, "{case}");
         assert_eq!(ours.0.stderr(), theirs.0.stderr(), "{case}");
         assert_eq!(ours.0.code, theirs.0.code, "{case}");
         assert_eq!(

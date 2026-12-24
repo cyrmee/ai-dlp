@@ -230,7 +230,7 @@ fn replace_with(
     };
     let texts: Vec<&[u8]> = pieces.iter().map(|&(a, b, _)| &body[a..b]).collect();
     let forms: FormSet = marks.keys().filter(|f| !quoted(f)).cloned().collect();
-    let present = present::present_each(&texts, forms, PresenceKind::Raw, &labels)?;
+    let present = present::present_each(&texts, forms, PresenceKind::Raw)?;
     // The top-level "tools" range, found only if a bare number needs it.
     let tools: OnceCell<Option<(usize, usize)>> = OnceCell::new();
     let limit_at = |pos: usize| schema_limit(body, pos, *tools.get_or_init(|| tools_span(body)));

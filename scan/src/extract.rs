@@ -174,6 +174,10 @@ pub fn py_lower(text: &[u8]) -> Vec<u8> {
 
 /// `text.strip()`.
 pub fn py_strip(text: &[u8]) -> &[u8] {
+    if let Ok(text) = std::str::from_utf8(text) {
+        // Only the ends are looked at.
+        return text.trim_matches(|c| PyChar::Char(c).is_space()).as_bytes();
+    }
     let mut start = 0;
     let mut end = 0;
     let mut seen = false;
