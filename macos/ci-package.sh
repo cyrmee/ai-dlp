@@ -1,0 +1,58 @@
+#!/bin/bash
+# The package on a real Mac, for GitHub's machines only: installed, turned on, off, upgraded and
+# removed.   macos/ci-package.sh FILE.pkg
+set -uo pipefail
+[[ ${GITHUB_ACTIONS:-} == true ]] || { echo "for GitHub's machines only" >&2; exit 2; }
+failed=0 log=/var/log/ai-dlp/proxy.log
+check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
+# GitHub's agent reports over HTTPS too: the rules go after 5 minutes at most.
+undo() { sudo launchctl bootout system/dev.ai-dlp.firewall; sudo pfctl -q -a ai-dlp -F all; }
+( sleep 300; undo ) >/dev/null 2>&1 &
+trap 'undo >/dev/null 2>&1' EXIT
+redacts() {
+  local key said
+  key=$(python3 -c 'import secrets; print("AK" + "IA" + "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(16)))')
+  said=$(curl -sS -m 20 -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' "$@" \
+    --data "{\"text\": \"the key is $key now\"}" https://api.anthropic.com/v1/messages) || return 1
+  [[ $said == *REDACTED* && $said != *"$key"* ]]
+}
+direct() { curl -sSv -m 20 https://api.anthropic.com/ -o /dev/null 2>&1 | grep -i 'issuer:' | grep -qv ai-dlp; }
+
+sudo installer -pkg "$1" -target / -verboseR || { echo "FAIL the package installs"; sudo tail -30 /var/log/install.log; exit 1; }
+echo "PASS the package installs"
+ls -ld /etc/ai-dlp /var/lib/ai-dlp /var/log/ai-dlp /etc/ai-dlp/*; file /Library/ai-dlp/bin/ai-dlp
+check "the command is on the PATH" ai-dlp version
+check "nothing is routed yet" direct
+# No one can click here: GitHub's machines let a script trust a certificate this way.
+sudo security authorizationdb write com.apple.trust-settings.admin allow
+check "it turns on" ai-dlp on
+ai-dlp status; check "status says so" ai-dlp status
+check "a secret is redacted, with the system's own trust" redacts
+check "a site that is not listed works" curl -sS -m 20 https://example.com/ -o /dev/null
+check "the live test passes" ai-dlp test
+echo "== another program replaces the firewall's rules"
+sudo pfctl -q -f /etc/pf.conf 2>/dev/null; sleep 22
+check "they are back within seconds" redacts
+echo "== the proxy is killed"
+sudo pkill -9 -f 'ai-dlp proxy --confdir'; sleep 6
+check "it is running again" redacts
+echo "== the same package again"
+before=$(openssl x509 -in /etc/ai-dlp/ca.pem -noout -fingerprint)
+echo 'example.org' | sudo tee -a /etc/ai-dlp/domains.txt >/dev/null
+sudo installer -pkg "$1" -target / >/dev/null || failed=1
+check "an upgrade keeps the settings" grep -qx example.org /etc/ai-dlp/domains.txt
+sudo sed -i '' /example.org/d /etc/ai-dlp/domains.txt
+sudo installer -pkg "$1" -target / >/dev/null || failed=1
+ai-dlp on >/dev/null
+check "routing works after it" redacts
+echo "(certificate: $before, now $(openssl x509 -in /etc/ai-dlp/ca.pem -noout -fingerprint))"
+check "it turns off" ai-dlp off
+check "AI sites are reached directly" direct
+check "status says that it is off" bash -c '! ai-dlp status'
+ai-dlp on >/dev/null; check "on again" redacts
+echo "== the log"; sudo tail -30 $log | cut -c1-300
+sudo /Library/ai-dlp/uninstall.sh --purge
+check "nothing is left" bash -c '! ls -d /Library/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /var/log/ai-dlp /usr/local/bin/ai-dlp /Library/Launch*/dev.ai-dlp* 2>/dev/null'
+check "its certificate is gone" bash -c '! security find-certificate -a -c "ai-dlp" /Library/Keychains/System.keychain | grep -q alis'
+check "HTTPS works as before" direct
+exit $failed

@@ -55,7 +55,13 @@ pub fn run(paths: &AdminPaths) -> i32 {
         Err(e) => return fail("cannot read the secret list", &e, path),
     };
     let merged = merge(&existing, &new);
-    if let Err(e) = super::write_atomic(&lock, path, &merged, 0o640, Owner::RootGroup("ai-dlp")) {
+    if let Err(e) = super::write_atomic(
+        &lock,
+        path,
+        &merged,
+        0o640,
+        Owner::RootGroup(super::ACCOUNT),
+    ) {
         return fail("cannot write the secret list", &e, path);
     }
     let count = merged.iter().filter(|&&b| b == b'\n').count();

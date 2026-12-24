@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>ai-dlp @VERSION@</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <domains enable_localSystem="true"/>
+  <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
+  <choices-outline><line choice="ai-dlp"/></choices-outline>
+  <choice id="ai-dlp" title="ai-dlp"><pkg-ref id="dev.ai-dlp.pkg"/></choice>
+  <pkg-ref id="dev.ai-dlp.pkg" version="@VERSION@" onConclusion="none">ai-dlp.pkg</pkg-ref>
+</installer-gui-script>

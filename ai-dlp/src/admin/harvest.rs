@@ -157,7 +157,9 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
     // An existing list keeps its owner and mode; a new one is the proxy's to read.
     let (before, as_whose) = match super::read_private(&admin.harvested, INPUT_LIMIT) {
         Ok(list) => (list, Owner::Keep),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), Owner::RootGroup("ai-dlp")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (Vec::new(), Owner::RootGroup(super::ACCOUNT))
+        }
         Err(e) => {
             let why = super::error_text(&e, &admin.harvested);
             return Err(fail(format!("cannot read the list: {why}")));

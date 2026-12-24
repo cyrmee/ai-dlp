@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ai-dlp.environment</string>
+  <!-- Node programs (Claude Code) trust only the certificates this variable names besides their
+       own. For every app started after the login. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/launchctl</string>
+    <string>setenv</string>
+    <string>NODE_EXTRA_CA_CERTS</string>
+    <string>/etc/ai-dlp/ca.pem</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>

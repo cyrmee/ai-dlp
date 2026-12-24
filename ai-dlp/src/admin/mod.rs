@@ -47,10 +47,18 @@ use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 /// The program the user commands elevate: `ADMIN_EXE admin <name> ...`.
+#[cfg(not(target_os = "macos"))]
 pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
+/// /usr/local is a user's to write in where Homebrew is: root runs the one under /Library.
+#[cfg(target_os = "macos")]
+pub const ADMIN_EXE: &str = "/Library/ai-dlp/bin/ai-dlp";
 
 /// The proxy's account, and its group.
-pub const ACCOUNT: &str = "ai-dlp";
+pub const ACCOUNT: &str = if cfg!(target_os = "macos") {
+    "_ai-dlp"
+} else {
+    "ai-dlp"
+};
 
 /// The helpers, by 0.6.0's file names (`firewall-down` and `turn-on` are new).
 pub const HELPERS: &[&str] = &[
@@ -150,7 +158,11 @@ impl AdminPaths {
             ca_install: at("/usr/local/share/ca-certificates/ai-dlp.crt"),
             bundles: crate::commands::doctor::BUNDLES.map(at),
             containers_refused: at(firewall_up::REFUSED),
-            lock: at("/run/ai-dlp-admin.lock"),
+            lock: at(if cfg!(target_os = "macos") {
+                "/var/run/ai-dlp-admin.lock"
+            } else {
+                "/run/ai-dlp-admin.lock"
+            }),
             admin_exe: at(ADMIN_EXE),
         }
     }
@@ -179,6 +191,17 @@ fn helper(args: &[OsString]) -> i32 {
         Some((name, rest)) => (name.to_str().unwrap_or_default(), rest),
         None => ("", &[][..]),
     };
+    #[cfg(target_os = "macos")]
+    match name {
+        "firewall-up" => return crate::macos::firewall_up(),
+        "firewall-down" => return crate::macos::turn_off(),
+        "turn-on" => return crate::macos::turn_on(),
+        "harvest" | "renew-ca" => {
+            eprintln!("ai-dlp: `admin {name}` is not on macOS yet");
+            return 2;
+        }
+        _ => {}
+    }
     match name {
         "allow-values" => allow_values::run(rest),
         "harvest" => harvest::run(rest),

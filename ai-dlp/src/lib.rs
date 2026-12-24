@@ -25,6 +25,10 @@ pub mod elevate;
 pub mod env;
 pub mod events;
 pub mod harvest;
+// Compiled for the tests everywhere: how pf.conf is changed is tested on any system.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod macos;
 pub mod net;
 pub mod out;
 pub mod paths;
@@ -94,6 +98,21 @@ pub fn run(args: Vec<OsString>) -> i32 {
     {
         eprintln!("{why}");
         return 2;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(command) = command {
+        let paths = paths::UserPaths::from_process_env();
+        match command {
+            "on" => return macos::on_command(&paths),
+            "off" => return macos::off_command(),
+            "status" | "doctor" => return macos::status_command(&paths),
+            "log" => return macos::log_command(&rest),
+            "containers" | "harvest" | "widget" => {
+                eprintln!("ai-dlp: `{command}` is not on macOS yet");
+                return 2;
+            }
+            _ => {}
+        }
     }
     match command {
         Some("proxy") => commands::proxy::run(rest),

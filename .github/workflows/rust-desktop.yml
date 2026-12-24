@@ -64,14 +64,14 @@ jobs:
           path: ${{ runner.temp }}/tests.log
           if-no-files-found: ignore
 
-  macos-capture:
-    name: the real program on a Mac (${{ matrix.os }})
+  macos-package:
+    name: the package, and on a Mac (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - name: Rust (RUST_VERSION in packaging/runtime.env)
@@ -79,13 +79,21 @@ jobs:
           . packaging/runtime.env
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-      - run: cd ai-dlp && cargo build --locked --release
-      - timeout-minutes: 6
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-macos-${{ matrix.os }}
+          path: dist/*.pkg
+          if-no-files-found: error
+      - name: installed, on, off, upgraded, removed
+        timeout-minutes: 12
         run: |
           set -o pipefail
-          macos/ci-capture.sh ai-dlp/target/release/ai-dlp 2>&1 | tee "$RUNNER_TEMP/capture.log"
+          macos/ci-package.sh dist/*.pkg 2>&1 | tee "$RUNNER_TEMP/package.log"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: capture-${{ matrix.os }}
-          path: ${{ runner.temp }}/capture.log
+          name: package-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
