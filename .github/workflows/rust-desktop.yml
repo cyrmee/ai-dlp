@@ -42,6 +42,10 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: the program builds
         run: cargo build --locked --release
+      - name: the loopback addresses the tests listen at (Linux has all of 127.0.0.0/8)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: for n in 2 3 4 5 6 7 8 9; do sudo ifconfig lo0 alias 127.0.0.$n; done
       - name: the tests build
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-run $FEATURES

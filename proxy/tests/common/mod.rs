@@ -84,6 +84,12 @@ pub fn dead_addr() -> std::net::SocketAddr {
     let pid = std::process::id();
     let high = 200 + (pid >> 16) % 56;
     let ip = std::net::Ipv4Addr::new(127, high as u8, (pid >> 8) as u8, pid as u8);
+    // macOS has only the addresses it is given: .9 is, for the tests on GitHub.
+    #[cfg(target_os = "macos")]
+    let ip = {
+        let _ = ip;
+        std::net::Ipv4Addr::new(127, 0, 0, 9)
+    };
     std::net::TcpListener::bind((ip, 0))
         .unwrap()
         .local_addr()
