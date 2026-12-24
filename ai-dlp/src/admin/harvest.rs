@@ -63,7 +63,13 @@ pub fn run(args: &[OsString]) -> i32 {
         return 2;
     }
     #[cfg(target_os = "macos")]
-    let _one = one_at_a_time();
+    let _one = match one_at_a_time() {
+        Ok(lock) => lock,
+        Err(why) => {
+            eprintln!("ai-dlp: harvest: {why}");
+            return 1;
+        }
+    };
     match update(&AdminPaths::get()) {
         Ok(line) => {
             let mut out = Out::stdout();
@@ -80,25 +86,39 @@ pub fn run(args: &[OsString]) -> i32 {
 }
 
 /// Waits for a scan that runs already: launchd's and `harvest now` may meet, and the one that
-/// looked first must not write last. (On Linux both are the same unit, which runs once.)
+/// looked first must not write last. (On Linux both are the same unit, which runs once.) At most
+/// as long as a scan may take.
 #[cfg(target_os = "macos")]
-fn one_at_a_time() -> Option<std::fs::File> {
+fn one_at_a_time() -> Result<std::fs::File, String> {
     use std::os::fd::AsRawFd;
-    // Only root writes in this folder.
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Only root writes in this folder; and only root opens the file, or anyone could hold the lock.
     let path = paths::under(
         paths::test_root().as_deref(),
         "/var/run/ai-dlp-harvest.lock",
     );
+    let cannot = |e: io::Error| format!("cannot lock the scan: {}", super::error_text(&e, &path));
     let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false).mode(0o600);
     let file = options
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .ok()?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(cannot)?;
+    let private = std::fs::Permissions::from_mode(0o600);
+    file.set_permissions(private).map_err(cannot)?;
+    let since = std::time::Instant::now();
     // SAFETY: the descriptor is open; the lock goes when it is closed.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    Some(file)
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
+            return Err(cannot(e));
+        }
+        if since.elapsed() > time_limit() {
+            return Err("another scan does not end".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(file)
 }
 
 /// Runs the scan and writes the list; the line to print, or the exit code and why not.

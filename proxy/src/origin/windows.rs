@@ -27,17 +27,18 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 pub const PORT: u16 = 18443;
 const HTTPS: u16 = 443;
 
-/// What the driver hands over: HTTPS to a public address, and the proxy's answers.
+/// What the driver hands over: HTTPS to a public address, and the proxy's answers. (Its `not` stands
+/// before one test only, never before brackets.)
 const FILTER: &str = "outbound and !loopback and ip and tcp and (tcp.SrcPort == 18443 or \
      (tcp.DstPort == 443 and \
-     not (ip.DstAddr >= 0.0.0.0 and ip.DstAddr <= 0.255.255.255) and \
-     not (ip.DstAddr >= 10.0.0.0 and ip.DstAddr <= 10.255.255.255) and \
-     not (ip.DstAddr >= 100.64.0.0 and ip.DstAddr <= 100.127.255.255) and \
-     not (ip.DstAddr >= 127.0.0.0 and ip.DstAddr <= 127.255.255.255) and \
-     not (ip.DstAddr >= 169.254.0.0 and ip.DstAddr <= 169.254.255.255) and \
-     not (ip.DstAddr >= 172.16.0.0 and ip.DstAddr <= 172.31.255.255) and \
-     not (ip.DstAddr >= 192.168.0.0 and ip.DstAddr <= 192.168.255.255) and \
-     not (ip.DstAddr >= 224.0.0.0 and ip.DstAddr <= 239.255.255.255)))";
+     ip.DstAddr > 0.255.255.255 and \
+     (ip.DstAddr < 10.0.0.0 or ip.DstAddr > 10.255.255.255) and \
+     (ip.DstAddr < 100.64.0.0 or ip.DstAddr > 100.127.255.255) and \
+     (ip.DstAddr < 127.0.0.0 or ip.DstAddr > 127.255.255.255) and \
+     (ip.DstAddr < 169.254.0.0 or ip.DstAddr > 169.254.255.255) and \
+     (ip.DstAddr < 172.16.0.0 or ip.DstAddr > 172.31.255.255) and \
+     (ip.DstAddr < 192.168.0.0 or ip.DstAddr > 192.168.255.255) and \
+     (ip.DstAddr < 224.0.0.0 or ip.DstAddr > 239.255.255.255)))";
 
 /// A connection: the app's address and port, and the site's address.
 type Flow = (Ipv4Addr, u16, Ipv4Addr);
@@ -301,6 +302,13 @@ mod tests {
         p[22..24].copy_from_slice(&to.1.to_be_bytes());
         p[33] = flags;
         p
+    }
+
+    #[test]
+    fn the_filter_is_one_the_driver_takes() {
+        assert!(!FILTER.contains("not (") && !FILTER.contains("!("));
+        assert!(!FILTER.contains("  "), "{FILTER}");
+        assert_eq!(FILTER.matches('(').count(), FILTER.matches(')').count());
     }
 
     #[test]
