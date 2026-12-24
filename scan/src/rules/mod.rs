@@ -149,21 +149,21 @@ pub fn basic_auth_hits(texts: &[Vec<u8>]) -> Result<Vec<Hit>, ScanError> {
 /// decoded text holds a secret. A listed value ("known-secret") names it first, then the
 /// rule that sorts first. Sorted.
 pub fn encoded_hits(texts: &[Vec<u8>], secrets: &[Hit]) -> Result<Vec<Hit>, ScanError> {
-    encoded_hits_among(texts, |_| Ok(secrets.iter().collect()))
+    encoded_hits_among(texts, |_| Ok(secrets.to_vec()))
 }
 
 /// [`encoded_hits`], where `among(decoded)` gives the secrets that may be in a decoded text, in
 /// their order.
-pub fn encoded_hits_among<'a>(
+pub fn encoded_hits_among(
     texts: &[Vec<u8>],
-    among: impl Fn(&[u8]) -> Result<Vec<&'a Hit>, ScanError>,
+    among: impl Fn(&[u8]) -> Result<Vec<Hit>, ScanError>,
 ) -> Result<Vec<Hit>, ScanError> {
     let rank = |r: &str| (r != "known-secret", r.to_string());
     let mut out: BTreeSet<Hit> = BTreeSet::new();
     for t in texts {
         for (run, decoded, _) in decoded_pairs(t)?.iter() {
             let mut best: Option<(bool, String)> = None;
-            for (r, s) in among(decoded)? {
+            for (r, s) in &among(decoded)? {
                 if s == run {
                     continue;
                 }

@@ -355,6 +355,7 @@ fn build(file: File) -> Result<Rules> {
         always.dedup();
     }
     let keywords = AhoCorasickBuilder::new()
+        .kind(Some(aho_corasick::AhoCorasickKind::DFA))
         .build(words.keys())
         .map_err(|e| e.to_string())?;
     Ok(Rules {

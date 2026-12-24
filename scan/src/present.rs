@@ -16,6 +16,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind};
 use sha2::{Digest, Sha256};
 
 use crate::cache::Lru;
@@ -661,65 +662,65 @@ pub fn present_anywhere(
 
 // --- per piece, cached --------------------------------------------------------------------
 
-/// A set of forms with the find-all matcher of them, built once when first needed.
+/// A set of forms, with a searcher for all of them at once, built when first needed.
 pub struct Forms {
     set: FormSet,
-    matcher: OnceLock<Arc<Matcher>>,
-    needles: OnceLock<Needles>,
+    search: OnceLock<AhoCorasick>,
 }
 
 impl Forms {
     fn new(set: FormSet) -> Forms {
         Forms {
             set,
-            matcher: OnceLock::new(),
-            needles: OnceLock::new(),
+            search: OnceLock::new(),
         }
     }
 
-    fn matcher(&self, mode: Mode, labels: &Labels) -> Result<Arc<Matcher>, ScanError> {
-        if let Some(m) = self.matcher.get() {
-            return Ok(m.clone());
+    /// The searcher; its patterns are the forms in the set's order. (Python has one regular
+    /// expression for them all, [`Matcher`], which takes far longer to make and to run.)
+    fn search(&self) -> Result<&AhoCorasick, ScanError> {
+        if let Some(search) = self.search.get() {
+            return Ok(search);
         }
-        // In bytes mode Python decodes each form with surrogateescape and `_matcher` encodes
-        // it back with `_utf8`: the same bytes.
-        let long: Vec<Vec<u8>> = self.set.iter().cloned().collect();
-        let m = Matcher::new(&[], &[], &long, mode, true, false, labels)?;
-        Ok(self.matcher.get_or_init(|| m).clone())
+        // As much as the regular expression took: past it the searcher would take hundreds of
+        // megabytes, and the proxy looks for the values in batches.
+        let bytes: usize = self.set.iter().map(|form| form.len() + 8).sum();
+        let weight = bytes * MATCHER_WEIGHT_PER_BYTE + 65_536;
+        if weight > MATCHER_MAX_WEIGHT {
+            return Err(ScanError::refused(format!(
+                "value matcher too large to cache ({weight} bytes, at most {MATCHER_MAX_WEIGHT})"
+            )));
+        }
+        let made = AhoCorasickBuilder::new()
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .build(&self.set)
+            .map_err(|e| ScanError::refused(format!("too many values to look for: {e}")))?;
+        Ok(self.search.get_or_init(|| made))
     }
 
-    /// `_substrings_in(text, forms)`.
-    fn substrings_in(
-        &self,
-        text: &[u8],
-        mode: Mode,
-        labels: &Labels,
-    ) -> Result<FormSet, ScanError> {
-        if self.set.is_empty() {
+    /// `_substrings_in(text, forms)`. On texts in surrogatepass form, as on bytes, a substring
+    /// is one of the bytes ([`find_bytes`]).
+    fn substrings_in(&self, text: &[u8]) -> Result<FormSet, ScanError> {
+        if self.set.len() <= SUBSTRING_LOOP_MAX {
+            let there = self.set.iter().filter(|f| find_bytes(text, f));
+            return Ok(there.cloned().collect());
+        }
+        let mut there: BTreeSet<usize> = BTreeSet::new();
+        for found in self.search()?.find_overlapping_iter(text) {
+            there.insert(found.pattern().as_usize());
+        }
+        if there.is_empty() {
             return Ok(FormSet::new());
         }
-        if self.set.len() <= SUBSTRING_LOOP_MAX {
-            return Ok(self
-                .set
-                .iter()
-                .filter(|f| find_bytes(text, f))
-                .cloned()
-                .collect());
-        }
-        let m = self.matcher(mode, labels)?;
-        by_matcher(text, &self.set, &self.needles, &m)
+        let nth = |(n, form): (usize, &Vec<u8>)| there.contains(&n).then(|| form.clone());
+        Ok(self.set.iter().enumerate().filter_map(nth).collect())
     }
 }
 
 /// `_substrings_in(text, forms)`: the forms (texts in text mode, bytes in bytes mode) that
 /// occur in text as plain substrings.
-pub fn substrings_in(
-    text: &[u8],
-    forms: FormSet,
-    mode: Mode,
-    labels: &Labels,
-) -> Result<FormSet, ScanError> {
-    Forms::new(forms).substrings_in(text, mode, labels)
+pub fn substrings_in(text: &[u8], forms: FormSet) -> Result<FormSet, ScanError> {
+    Forms::new(forms).substrings_in(text)
 }
 
 /// What `_present_each` caches its findings under (Python's `kind`).
@@ -735,15 +736,10 @@ pub enum PresenceKind {
     Found,
     /// Texts decoded from base64, for `encoded_hits`.
     Decoded,
-}
-
-impl PresenceKind {
-    fn mode(self) -> Mode {
-        match self {
-            PresenceKind::Listed | PresenceKind::Raw => Mode::Bytes,
-            PresenceKind::View | PresenceKind::Found | PresenceKind::Decoded => Mode::Text,
-        }
-    }
+    /// As `Listed`, `View` and `Decoded`, for the values new on the lists (redact.rs `Listed`).
+    NewListed,
+    NewView,
+    NewDecoded,
 }
 
 /// What a text is known by. Python's `_digest` hashes `_utf8(text)`, which is the same for a
@@ -836,9 +832,8 @@ pub fn present_each(
     texts: &[&[u8]],
     forms: FormSet,
     kind: PresenceKind,
-    labels: &Labels,
 ) -> Result<Vec<Arc<FormSet>>, ScanError> {
-    present_each_of(texts, &canonical(forms), kind, labels)
+    present_each_of(texts, &canonical(forms), kind)
 }
 
 /// [`present_each`] for a set the caller keeps.
@@ -846,9 +841,10 @@ pub fn present_each_of(
     texts: &[&[u8]],
     forms: &Arc<Forms>,
     kind: PresenceKind,
-    labels: &Labels,
 ) -> Result<Vec<Arc<FormSet>>, ScanError> {
-    let mode = kind.mode();
+    if forms.set.is_empty() {
+        return Ok(vec![none_present(); texts.len()]);
+    }
     let cache = presence();
     let mut out = Vec::with_capacity(texts.len());
     // The forms checked before (by identity) -> those forms, and the forms still to check.
@@ -878,7 +874,7 @@ pub fn present_each_of(
                 (checked.clone(), need)
             });
         let mut found: FormSet = present.intersection(&forms.set).cloned().collect();
-        found.extend(need.substrings_in(text, mode, labels)?);
+        found.extend(need.substrings_in(text)?);
         let found = if found.is_empty() {
             none_present()
         } else {
@@ -951,10 +947,9 @@ pub fn segments(body: &[u8]) -> Result<Option<Segments>, ScanError> {
 pub fn present_in_body<'a>(
     body: &[u8],
     forms: impl IntoIterator<Item = &'a [u8]>,
-    labels: &Labels,
 ) -> Result<FormSet, ScanError> {
     let forms = BodyForms::new(forms.into_iter().map(|f| f.to_vec()));
-    present_in_body_of(body, &forms, labels)
+    present_in_body_of(body, &forms, PresenceKind::Listed)
 }
 
 /// The forms of [`present_in_body`], kept from request to request.
@@ -964,7 +959,23 @@ pub struct BodyForms {
     rest: Arc<Forms>,
 }
 
+/// The forms of `set` for a caller that keeps them: they are not among the sets kept here.
+pub fn forms_of(set: FormSet) -> Arc<Forms> {
+    Arc::new(Forms::new(set))
+}
+
 impl BodyForms {
+    /// The forms of values that stay on the lists, whose plain values are `values`: often the same
+    /// set, which is then held once.
+    pub fn lasting(forms: impl IntoIterator<Item = Vec<u8>>, values: &Arc<Forms>) -> BodyForms {
+        let (quoted, rest): (FormSet, FormSet) = forms.into_iter().partition(|f| f.contains(&b'"'));
+        let rest = match rest == values.set {
+            true => values.clone(),
+            false => forms_of(rest),
+        };
+        BodyForms { quoted, rest }
+    }
+
     pub fn new(forms: impl IntoIterator<Item = Vec<u8>>) -> BodyForms {
         let (quoted, rest) = forms.into_iter().partition(|f| f.contains(&b'"'));
         BodyForms {
@@ -977,7 +988,7 @@ impl BodyForms {
 pub fn present_in_body_of(
     body: &[u8],
     forms: &BodyForms,
-    labels: &Labels,
+    kind: PresenceKind,
 ) -> Result<FormSet, ScanError> {
     let segs = segments(body)?;
     let pieces: Vec<&[u8]> = match &segs {
@@ -986,7 +997,7 @@ pub fn present_in_body_of(
     };
     let mut found = FormSet::new();
     if !pieces.is_empty() {
-        for set in present_each_of(&pieces, &forms.rest, PresenceKind::Listed, labels)? {
+        for set in present_each_of(&pieces, &forms.rest, kind)? {
             found.extend(set.iter().cloned());
         }
     }
@@ -1020,10 +1031,7 @@ pub fn present_in_views_of(
         return Ok(found);
     }
     let views: Vec<&[u8]> = views.iter().map(|v| v.as_ref()).collect();
-    for (view, there) in views
-        .iter()
-        .zip(present_each_of(&views, values, kind, labels)?)
-    {
+    for (view, there) in views.iter().zip(present_each_of(&views, values, kind)?) {
         let new: Vec<&Vec<u8>> = there.difference(&found).collect();
         if new.is_empty() {
             continue;
@@ -1069,10 +1077,9 @@ mod tests {
     /// in the cache without it: only the last `FORM_SETS_MAX` sets are kept.
     #[test]
     fn old_form_sets_are_let_go() {
-        let labels = Labels::default();
         let look = |text: &[u8], n: usize| {
             let forms = (0..=n).map(|i| format!("old-form-{i:04}-end").into_bytes());
-            present_each(&[text], forms.collect(), PresenceKind::Listed, &labels).unwrap()
+            present_each(&[text], forms.collect(), PresenceKind::Listed).unwrap()
         };
         let first = canonical(FormSet::from([b"old-form-0000-end".to_vec()]));
         let held = Arc::downgrade(&first);
@@ -1160,7 +1167,6 @@ mod tests {
                 let (sets, texts) = (&sets, &texts);
                 threads.spawn(move || {
                     let mut x = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
-                    let labels = Labels::default();
                     for round in 0..300 {
                         if round % 97 == 96 {
                             presence().clear();
@@ -1173,7 +1179,7 @@ mod tests {
                             .map(|_| texts[next(&mut x, texts.len())].as_slice())
                             .collect();
                         let kind = KINDS[next(&mut x, 3)];
-                        let got = present_each(&some, set.clone(), kind, &labels).unwrap();
+                        let got = present_each(&some, set.clone(), kind).unwrap();
                         assert_eq!(got.len(), some.len());
                         for (text, got) in some.iter().zip(&got) {
                             let want: FormSet = set
@@ -1293,11 +1299,11 @@ mod tests {
         .unwrap();
         eprintln!("5,000 values: {:?}", t.elapsed());
         assert!(found.contains(&values[1234]) && found.contains(&values[4321]));
-        for mode in [Mode::Text, Mode::Bytes] {
-            let set: FormSet = values.iter().cloned().collect();
-            let got = substrings_in(&text, set, mode, &labels).unwrap();
-            assert!(got.contains(&values[1234]) && got.contains(&values[4321]));
-        }
+        let set: FormSet = values.iter().cloned().collect();
+        let got = substrings_in(&text, set.clone()).unwrap();
+        // As the regular expression of them all finds them.
+        assert_eq!(got, present_anywhere(&text, &set, &labels).unwrap());
+        assert!(got.contains(&values[1234]) && got.contains(&values[4321]));
     }
 
     #[test]

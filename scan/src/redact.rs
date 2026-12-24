@@ -29,7 +29,7 @@ use crate::json::{self, JsonError, Node};
 use crate::marker::{fingerprint, is_own_marker, without_markers, Labels, MarkerKey};
 use crate::present::find_bytes;
 use crate::present::{
-    canonical, contains_secret, present_each_of, present_in_body_of, present_in_views_of,
+    canonical, contains_secret, forms_of, present_each_of, present_in_body_of, present_in_views_of,
     BodyForms, FormSet, Forms, PresenceKind,
 };
 use crate::proto;
@@ -37,7 +37,7 @@ use crate::pypatterns as pp;
 use crate::rebuild::{rebuild_form, rebuild_multipart, scrub, JsonRebuild, Removals, Secrets};
 use crate::replace::{encodings, is_binary, is_proto, replace_all, replace_fitting, Counts};
 use crate::rules::{
-    audit_hits, basic_auth_hits, by_length, cmp_length, encoded_hits_among, fallback_scan, is_code,
+    audit_hits, basic_auth_hits, by_length, encoded_hits_among, fallback_scan, is_code,
     password_rules_cached, pii_scan, Hit, API_WORDS,
 };
 
@@ -81,105 +81,259 @@ pub struct EngineState {
     pub lists: Lists,
 }
 
-/// The listed and learned values of a request, made ready to look for. There may be thousands,
-/// and they are the same from one request to the next: made once, not for each.
-struct Listed {
-    /// What it was made of.
-    known: Vec<Vec<u8>>,
-    /// Each with a number of its own, below their count.
-    learned: HashMap<Hit, usize>,
-    allow: HashSet<String>,
-    /// The values that count, the listed ones first.
+/// Values made ready to look for.
+struct Part {
     hits: Vec<Hit>,
-    /// The same, as `by_length` sorts them.
-    sorted: Vec<Hit>,
-    /// Their values.
-    values: HashSet<Vec<u8>>,
-    /// The values, as `present_in_views_of` looks for them.
-    views: Arc<Forms>,
-    /// Every way they can stand in a body, and which of `hits` each stands for.
-    body: BodyForms,
+    /// Which of `hits` have a value, and which can stand in a body as a form that is not the
+    /// value itself.
+    of_value: HashMap<Vec<u8>, Vec<usize>>,
     of_form: HashMap<Vec<u8>, Vec<usize>>,
+    /// The values, as `present_in_views_of` looks for them, and every form of them.
+    views: Arc<Forms>,
+    body: BodyForms,
 }
 
-impl Listed {
-    fn new(job: &Job, key: &MarkerKey) -> Result<Listed, ScanError> {
-        let known_set: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
-        let mut hits: Vec<Hit> = job
-            .known
-            .iter()
-            .map(|s| ("known-secret".to_string(), s.clone()))
-            .collect();
-        // A learned value that is a word of the API, or code (which 0.6.0 learned), is not a
-        // secret.
-        for (r, s) in job.learned.iter() {
-            if !known_set.contains(s.as_slice())
-                && !api_word(s)
-                && !is_code(r, s)?
-                && !job.allow.contains(&fingerprint(&key.key, s))
-            {
-                hits.push((r.clone(), s.clone()));
-            }
-        }
-        let mut learned = HashMap::new();
-        for pair in job.learned.iter() {
-            let n = learned.len();
-            learned.entry(pair.clone()).or_insert(n);
-        }
+impl Part {
+    /// `lasting`: it stays while the lists change ([`Base`]).
+    fn new(hits: Vec<Hit>, lasting: bool) -> Part {
+        let mut of_value: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         let mut of_form: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut forms = FormSet::new();
         for (n, (_, value)) in hits.iter().enumerate() {
+            of_value.entry(value.clone()).or_default().push(n);
             for form in encodings(value) {
-                of_form.entry(form).or_default().push(n);
+                if form != *value {
+                    of_form.entry(form.clone()).or_default().push(n);
+                }
+                forms.insert(form);
             }
         }
-        Ok(Listed {
-            known: job.known.clone(),
-            learned,
-            allow: job.allow.clone(),
-            sorted: by_length(hits.iter().cloned()),
-            values: hits.iter().map(|(_, s)| s.clone()).collect(),
-            views: canonical(hits.iter().map(|(_, s)| s.clone()).collect()),
-            body: BodyForms::new(of_form.keys().cloned()),
-            of_form,
+        let values: FormSet = of_value.keys().cloned().collect();
+        let (views, body) = match lasting {
+            true => {
+                let views = forms_of(values);
+                let body = BodyForms::lasting(forms, &views);
+                (views, body)
+            }
+            false => (canonical(values), BodyForms::new(forms)),
+        };
+        Part {
             hits,
+            of_value,
+            of_form,
+            views,
+            body,
+        }
+    }
+
+    fn with_value(&self, value: &[u8]) -> &[usize] {
+        self.of_value.get(value).map_or(&[], Vec::as_slice)
+    }
+
+    fn place_of(&self, pair: &Hit) -> Option<usize> {
+        let mut same = self.with_value(&pair.1).iter();
+        same.find(|&&n| self.hits[n].0 == pair.0).copied()
+    }
+
+    /// Which of `hits` stand in a body that holds `forms`.
+    fn of_forms<'a>(&'a self, forms: &'a FormSet) -> impl Iterator<Item = usize> + 'a {
+        let other = |f: &Vec<u8>| self.of_form.get(f).map_or(&[][..], Vec::as_slice);
+        let both = move |f: &'a Vec<u8>| self.with_value(f).iter().chain(other(f)).copied();
+        forms.iter().flat_map(both)
+    }
+}
+
+/// The lists as they were when this was made. There may be thousands of values, and they change
+/// by one at a time: the changes are kept apart ([`Listed`]) until there are many.
+struct Base {
+    known: Vec<Vec<u8>>,
+    allow: HashSet<String>,
+    /// The listed values first (`known.len()` of them), then the learned ones.
+    part: Part,
+    /// Learned, but no secret or allowed.
+    skipped: HashSet<Hit>,
+}
+
+/// The most changes kept apart.
+const CHANGES_MAX: usize = 256;
+
+impl Base {
+    fn is_for(&self, job: &Job) -> bool {
+        self.known == job.known && self.allow == job.allow
+    }
+
+    fn new(job: &Job, key: &MarkerKey) -> Result<Base, ScanError> {
+        let listed = |s: &Vec<u8>| ("known-secret".to_string(), s.clone());
+        let mut hits: Vec<Hit> = job.known.iter().map(listed).collect();
+        let known: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
+        let mut skipped = HashSet::new();
+        for pair in job.learned.iter() {
+            match !known.contains(pair.1.as_slice()) && counts_as_secret(pair, job, key)? {
+                true => hits.push(pair.clone()),
+                false => drop(skipped.insert(pair.clone())),
+            }
+        }
+        Ok(Base {
+            known: job.known.clone(),
+            allow: job.allow.clone(),
+            part: Part::new(hits, true),
+            skipped,
         })
     }
 
-    /// Whether these are the job's, in any order: a learned value found again moves to the end.
-    /// `last`: the learned list it was last used for.
-    fn is_of(&self, job: &Job, last: &Arc<Vec<Hit>>) -> bool {
-        if self.known != job.known || self.allow != job.allow {
-            return false;
+    /// Whether `other` is this list later on, not another account's: it has half of the learned
+    /// values, at least.
+    fn grew_into(&self, other: &Base) -> bool {
+        let learned = &self.part.hits[self.known.len()..];
+        let there = learned.iter().filter(|p| other.part.place_of(p).is_some());
+        2 * there.count() >= learned.len()
+    }
+
+    /// What of the job's learned values is not here, and which places here are not in the job's.
+    /// None when that is too much.
+    fn changes(&self, job: &Job) -> Option<(Vec<Hit>, HashSet<usize>)> {
+        let listed = self.known.len();
+        let mut there = vec![false; self.part.hits.len()];
+        there[..listed].fill(true);
+        let mut new: Vec<Hit> = Vec::new();
+        for pair in job.learned.iter() {
+            match self.part.place_of(pair) {
+                Some(n) => there[n] = true,
+                None if self.skipped.contains(pair) => {}
+                None if new.len() == CHANGES_MAX => return None,
+                None => new.push(pair.clone()),
+            }
         }
-        if Arc::ptr_eq(last, &job.learned) {
-            return true;
+        let places = there.iter().enumerate();
+        let gone: HashSet<usize> = places
+            .filter(|(_, there)| !**there)
+            .map(|(n, _)| n)
+            .collect();
+        (gone.len() <= CHANGES_MAX).then_some((new, gone))
+    }
+}
+
+/// A learned value that is a word of the API, or code (which 0.6.0 learned), or allowed, is not a
+/// secret.
+fn counts_as_secret(pair: &Hit, job: &Job, key: &MarkerKey) -> Result<bool, ScanError> {
+    let (rule, value) = pair;
+    Ok(!api_word(value)
+        && !is_code(rule, value)?
+        && !job.allow.contains(&fingerprint(&key.key, value)))
+}
+
+/// The listed and learned values of a request, made ready to look for: once, not for each
+/// request, and a new value without the others being made ready again.
+struct Listed {
+    base: Arc<Base>,
+    /// Learned since: all of them, and those that count.
+    changed: (Vec<Hit>, HashSet<usize>),
+    new: Part,
+}
+
+impl Listed {
+    fn new(
+        base: Arc<Base>,
+        changed: (Vec<Hit>, HashSet<usize>),
+        job: &Job,
+        key: &MarkerKey,
+    ) -> Result<Listed, ScanError> {
+        let mut hits: Vec<Hit> = Vec::new();
+        for pair in &changed.0 {
+            let listed = base.part.with_value(&pair.1).iter();
+            let mut listed = listed.filter(|&&n| n < base.known.len());
+            if listed.next().is_none() && counts_as_secret(pair, job, key)? && !hits.contains(pair)
+            {
+                hits.push(pair.clone());
+            }
         }
-        let mut seen = vec![false; self.learned.len()];
-        job.learned.iter().all(|pair| {
-            let n = self.learned.get(pair);
-            n.is_some_and(|&n| {
-                seen[n] = true;
-                true
-            })
-        }) && seen.iter().all(|&s| s)
+        Ok(Listed {
+            base,
+            changed,
+            new: Part::new(hits, false),
+        })
+    }
+
+    /// The places in the base of those that are still on the lists.
+    fn still<'a>(
+        &'a self,
+        places: impl Iterator<Item = usize> + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        places.filter(|n| !self.changed.1.contains(n))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.new.hits.is_empty() && self.base.part.hits.len() == self.changed.1.len()
+    }
+
+    /// The values' hits, with the listed ones first.
+    fn with_value<'a>(&'a self, value: &'a [u8]) -> impl Iterator<Item = &'a Hit> + 'a {
+        let base = self.still(self.base.part.with_value(value).iter().copied());
+        let new = self.new.with_value(value).iter();
+        base.map(|n| &self.base.part.hits[n])
+            .chain(new.map(|&n| &self.new.hits[n]))
+    }
+
+    fn has_value(&self, value: &[u8]) -> bool {
+        self.with_value(value).next().is_some()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Hit> {
+        let base = self.still(0..self.base.part.hits.len());
+        base.map(|n| &self.base.part.hits[n]).chain(&self.new.hits)
     }
 
     /// Those that are in the job's `body`, in the job's order.
-    fn present(&self, job: &Job, body: &[u8], labels: &Labels) -> Result<Vec<Hit>, ScanError> {
-        if self.hits.is_empty() {
+    fn present(&self, job: &Job, body: &[u8]) -> Result<Vec<Hit>, ScanError> {
+        if self.is_empty() {
             return Ok(Vec::new());
         }
-        let there = present_in_body_of(body, &self.body, labels)?;
-        let there: BTreeSet<usize> = there
-            .iter()
-            .flat_map(|f| &self.of_form[f])
-            .copied()
-            .collect();
-        let mut there: Vec<Hit> = there.into_iter().map(|n| self.hits[n].clone()).collect();
+        let (base, new) = (&self.base.part, &self.new);
+        let old = present_in_body_of(body, &base.body, PresenceKind::Listed)?;
+        let old: BTreeSet<usize> = self.still(base.of_forms(&old)).collect();
+        let mut there: Vec<Hit> = old.into_iter().map(|n| base.hits[n].clone()).collect();
+        if !new.hits.is_empty() {
+            let kind = PresenceKind::NewListed;
+            let forms = present_in_body_of(body, &new.body, kind)?;
+            let new_ones: BTreeSet<usize> = new.of_forms(&forms).collect();
+            there.extend(new_ones.into_iter().map(|n| new.hits[n].clone()));
+        }
         if there.len() > 1 {
-            let places: HashMap<&Hit, usize> = job.learned.iter().zip(1..).collect();
             // A listed one has no place there: they stay first, in their order.
+            let found: HashSet<&Hit> = there.iter().collect();
+            let places = job.learned.iter().zip(1usize..);
+            let places: HashMap<Hit, usize> = places
+                .filter(|(pair, _)| found.contains(pair))
+                .map(|(pair, n)| (pair.clone(), n))
+                .collect();
             there.sort_by_key(|h| places.get(h).copied().unwrap_or(0));
+        }
+        Ok(there)
+    }
+
+    /// The values that are in any of `views` (`base`, `new`: what the answers are kept under).
+    fn in_views(&self, views: &[impl AsRef<[u8]>], labels: &Labels) -> Result<FormSet, ScanError> {
+        let (old, new) = (&self.base.part.views, &self.new.views);
+        let mut there = present_in_views_of(views, old, PresenceKind::View, labels)?;
+        there.extend(present_in_views_of(
+            views,
+            new,
+            PresenceKind::NewView,
+            labels,
+        )?);
+        Ok(there)
+    }
+
+    /// The values that stand in `text`, as they are.
+    fn within(&self, text: &[u8]) -> Result<FormSet, ScanError> {
+        let (old, new) = (&self.base.part.views, &self.new.views);
+        let mut there = FormSet::new();
+        for (forms, kind) in [
+            (old, PresenceKind::Decoded),
+            (new, PresenceKind::NewDecoded),
+        ] {
+            let found = present_each_of(&[text], forms, kind)?;
+            there.extend(found[0].iter().cloned());
         }
         Ok(there)
     }
@@ -197,21 +351,50 @@ impl Lists {
 
     fn of(&self, job: &Job, key: &MarkerKey) -> Result<Arc<Listed>, ScanError> {
         let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
-        {
+        let kept: Vec<ListedFor> = {
             let mut kept = lock();
-            if let Some(n) = kept.iter().rposition(|(l, last)| l.is_of(job, last)) {
-                let (listed, _) = kept.remove(n);
-                kept.push((listed.clone(), job.learned.clone()));
-                return Ok(listed);
+            let same =
+                |(l, last): &ListedFor| Arc::ptr_eq(last, &job.learned) && l.base.is_for(job);
+            if let Some(n) = kept.iter().rposition(same) {
+                kept[n..].rotate_left(1);
+                return Ok(kept.last().expect("just found").0.clone());
+            }
+            kept.iter()
+                .filter(|(l, _)| l.base.is_for(job))
+                .cloned()
+                .collect()
+        };
+        // The one with the fewest changes: another account's has many.
+        let near = kept.iter().rev().filter_map(|(old, _)| {
+            let changed = old.base.changes(job)?;
+            Some((changed.0.len() + changed.1.len(), old, changed))
+        });
+        let (old, listed) = match near.min_by_key(|(n, ..)| *n) {
+            Some((_, old, changed)) if changed == old.changed => (Some(old), old.clone()),
+            Some((_, old, changed)) => {
+                let made = Listed::new(old.base.clone(), changed, job, key)?;
+                (Some(old), Arc::new(made))
+            }
+            None => {
+                let base = Arc::new(Base::new(job, key)?);
+                let made = Listed::new(base, Default::default(), job, key)?;
+                (None, Arc::new(made))
+            }
+        };
+        let mut kept = lock();
+        // In place of the one it was made from: an older state of the same list. A new base is in
+        // place of the ones of older lists.
+        match old {
+            Some(old) => kept.retain(|(l, _)| !Arc::ptr_eq(&l.base, &old.base)),
+            None => {
+                kept.retain(|(l, _)| l.base.is_for(job) && !l.base.grew_into(&listed.base));
+                if kept.len() >= Lists::KEPT {
+                    kept.remove(0);
+                }
             }
         }
-        let made = Arc::new(Listed::new(job, key)?);
-        let mut kept = lock();
-        if kept.len() >= Lists::KEPT {
-            kept.remove(0);
-        }
-        kept.push((made.clone(), job.learned.clone()));
-        Ok(made)
+        kept.push((listed.clone(), job.learned.clone()));
+        Ok(listed)
     }
 
     pub fn clear(&self) {
@@ -310,7 +493,7 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
 
     // 1. Listed and learned values: which of them are in the body at all.
     let listed = eng.lists.of(job, key)?;
-    let present_known = listed.present(job, original, &labels)?;
+    let present_known = listed.present(job, original)?;
     let body: Cow<[u8]> = if present_known.is_empty() {
         Cow::Borrowed(original)
     } else {
@@ -392,7 +575,7 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
     let enabled: Vec<&str> = job.pii_enabled.iter().map(String::as_str).collect();
     let email_allow: Vec<&str> = job.email_allow.iter().map(String::as_str).collect();
     hits.extend(pii_scan(&scanned, &enabled, &email_allow)?);
-    hits.extend(basic_auth_hits(&texts)?);
+    hits.extend(basic_auth_hits(texts)?);
     let mut loose_hints: HashMap<Hit, Vec<u8>> = HashMap::new();
     let is_json = valid_json(original)?;
     {
@@ -405,7 +588,7 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
         match audit_hits(original, ctype) {
             Ok(found) => {
                 for ((r, v), hint) in found {
-                    if !named.contains(v.as_slice()) && !listed.values.contains(&v) {
+                    if !named.contains(v.as_slice()) && !listed.has_value(&v) {
                         loose_hints.entry((r, v)).or_insert(hint);
                     }
                 }
@@ -465,26 +648,18 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
         })
         .collect();
     let mut hits: Vec<Hit> = by_length(hits);
-    // The lists' values and what was found, by length; and the values only found.
-    let with_lists = |hits: &[Hit]| -> (Cow<[Hit]>, FormSet) {
-        let known = |h: &&Hit| {
-            listed
-                .sorted
-                .binary_search_by(|l| cmp_length(l, h))
-                .is_err()
-        };
-        let more: Vec<&Hit> = hits.iter().filter(known).collect();
-        let all = match more.is_empty() {
-            true => Cow::Borrowed(listed.sorted.as_slice()),
-            false => {
-                let more = more.iter().copied();
-                Cow::Owned(by_length(listed.sorted.iter().chain(more).cloned()))
-            }
-        };
-        let values = more.iter().map(|(_, s)| s.clone());
-        (all, values.filter(|s| !listed.values.contains(s)).collect())
+    // Of the lists' values and the found ones, those that are in `there`, by length.
+    let among = |there: &FormSet, hits: &[Hit]| -> Vec<Hit> {
+        let on_lists = there.iter().flat_map(|v| listed.with_value(v)).cloned();
+        let found = hits.iter().filter(|(_, s)| there.contains(s)).cloned();
+        by_length(on_lists.chain(found))
     };
-    let (mut secrets, mut only_found) = with_lists(&hits);
+    // The values that were only found.
+    let only_found = |hits: &[Hit]| -> FormSet {
+        let values = hits.iter().map(|(_, s)| s);
+        values.filter(|s| !listed.has_value(s)).cloned().collect()
+    };
+    let mut new_ones = only_found(&hits);
 
     // 7. Base64 whose decoded text holds any of these: the encoded run itself. (Not in a
     // multipart body's raw view: a part sent as base64 is replaced whole when rebuilt.)
@@ -492,25 +667,22 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
     let enc_texts: &[Vec<u8>] = if multipart {
         texts.get(1..).unwrap_or(&[])
     } else {
-        &texts
+        texts
     };
     let mut encoded = Vec::new();
-    let among = |decoded: &[u8]| {
-        let there = present_each_of(&[decoded], &listed.views, PresenceKind::Decoded, &labels)?;
-        let may = |s: &Vec<u8>| there[0].contains(s) || only_found.contains(s);
-        Ok(match there[0].is_empty() && only_found.is_empty() {
-            true => Vec::new(),
-            false => secrets.iter().filter(|(_, s)| may(s)).collect(),
-        })
+    let may_be_in = |decoded: &[u8]| {
+        let mut there = listed.within(decoded)?;
+        there.extend(new_ones.iter().cloned());
+        Ok(among(&there, &hits))
     };
-    for h in encoded_hits_among(enc_texts, among)? {
+    for h in encoded_hits_among(enc_texts, may_be_in)? {
         if !job.allow.contains(&fingerprint(&key.key, &h.1)) {
             encoded.push(h);
         }
     }
     if !encoded.is_empty() {
         hits = by_length(hits.into_iter().chain(encoded.iter().cloned()));
-        (secrets, only_found) = with_lists(&hits);
+        new_ones = only_found(&hits);
     }
     let found = by_length(hits.iter().cloned().chain(present_known.iter().cloned()));
 
@@ -532,14 +704,12 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
                 .map_or(&b""[..], |(_, t)| t.as_slice()),
         ];
         let mut rules = BTreeSet::new();
-        for (rule, sec) in secrets.iter() {
-            if rules.contains(rule) {
-                continue;
-            }
-            for v in views {
-                if contains_secret(v, sec)? {
-                    rules.insert(rule.clone());
-                    break;
+        for v in views {
+            let mut there = listed.within(v)?;
+            there.extend(new_ones.iter().filter(|s| find_bytes(v, s)).cloned());
+            for (rule, sec) in among(&there, &hits) {
+                if !rules.contains(&rule) && contains_secret(v, &sec)? {
+                    rules.insert(rule);
                 }
             }
         }
@@ -549,13 +719,13 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
         }
     }
 
-    let only_found = canonical(only_found);
+    let only_found = canonical(new_ones);
     let remaining = |b: &[u8], notes: &mut Notes| -> Result<Vec<String>, ScanError> {
         let mut views = Vec::new();
         for t in texts_of(b, ctype, None, notes)? {
             views.push(without_markers(&t, &labels)?);
         }
-        let mut there = present_in_views_of(&views, &listed.views, PresenceKind::View, &labels)?;
+        let mut there = listed.in_views(&views, &labels)?;
         there.extend(present_in_views_of(
             &views,
             &only_found,
@@ -565,11 +735,8 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
         if there.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(secrets
-            .iter()
-            .filter(|(_, s)| there.contains(s))
-            .map(|(r, _)| r.clone())
-            .collect())
+        let there = among(&there, &hits).into_iter();
+        Ok(there.map(|(rule, _)| rule).collect())
     };
     let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Redacted {
         cleaned,
@@ -596,6 +763,7 @@ fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted
 
     // Otherwise rebuild the request from its decoded form, so nothing is left behind.
     let mut counts = Counts::new();
+    let secrets = by_length(listed.all().chain(&hits).cloned());
     let marked = Secrets::new(&secrets, key)?;
     let mut rebuilt = if let Some(doc) = if is_json { parse_json(original)? } else { None } {
         let doc = JsonRebuild {
