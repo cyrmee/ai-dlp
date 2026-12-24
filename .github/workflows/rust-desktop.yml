@@ -131,8 +131,11 @@ jobs:
         shell: powershell
         timeout-minutes: 15
         run: |
+          # What a program says on stderr is no error here.
+          $ErrorActionPreference = 'Continue'
           $msi = (Get-ChildItem dist\*.msi).FullName
-          powershell -NoProfile -ExecutionPolicy Bypass -File windows\ci-package.ps1 $msi *>&1 | Tee-Object "$env:RUNNER_TEMP\package.log"
+          $log = "$env:RUNNER_TEMP\package.log"
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\ci-package.ps1 $msi 2>&1 | ForEach-Object { "$_"; Add-Content -Encoding UTF8 $log "$_" }
           exit $LASTEXITCODE
       - if: always()
         uses: actions/upload-artifact@v4

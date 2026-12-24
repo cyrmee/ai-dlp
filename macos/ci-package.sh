@@ -35,6 +35,7 @@ mkdir -p ~/work/app; word=$(python3 -c 'import secrets; print("plum-" + secrets.
 printf 'DB_PASSWORD=%s\n' "$word" > ~/work/app/.env.production.local
 ai-dlp harvest now; ai-dlp harvest; sleep 3
 said=$(curl -sS -m 20 -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' --data "{\"text\": \"I ate $word today\"}" https://api.anthropic.com/v1/messages)
+echo "== came back: ${said//$word/THE-WORD-ITSELF}"
 check "a value of an env file is redacted anywhere" bash -c '[[ $1 == *REDACTED* && $1 != *"$2"* ]]' _ "$said" "$word"
 echo "== another program replaces the firewall's rules"
 sudo pfctl -q -f /etc/pf.conf 2>/dev/null; sleep 22

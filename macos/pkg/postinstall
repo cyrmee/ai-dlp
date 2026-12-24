@@ -32,9 +32,10 @@ install -m 644 "$app/share/gitleaks.toml" "$app/share/ai-dlp.pf" "$etc/"
 
 [[ -f $etc/harvested.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/harvested.txt"
 # Whose env files and logins are collected: the one who sits at the Mac.
-owner=$(stat -f %Su /dev/console)
-if [[ $owner != root && $owner != _* ]]; then
-  printf '%s\n' "$owner" > "$etc/owner"; chmod 644 "$etc/owner"
+# An upgrade keeps the account: another's scan would take the first one's values off the list.
+if [[ -s $etc/owner ]]; then owner=$(head -n 1 "$etc/owner"); else owner=$(stat -f %Su /dev/console); fi
+if [[ $owner != root && $owner != _* ]] && id "$owner" >/dev/null 2>&1; then
+  [[ -s $etc/owner ]] || { printf '%s\n' "$owner" > "$etc/owner"; chmod 644 "$etc/owner"; }
   sudo -u "$owner" -H sh -c 'f=$HOME/.config/ai-dlp/harvest.conf; [ -e "$f" ] || { mkdir -p "${f%/*}" &&
     echo "# Folders ai-dlp scans for secret values (.env files, configs), one per line." > "$f"; }' || true
 fi

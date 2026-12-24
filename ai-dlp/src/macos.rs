@@ -16,7 +16,6 @@ use crate::paths::UserPaths;
 use aidlp_scan::VERSION;
 use std::ffi::OsString;
 use std::io::Write;
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -233,9 +232,22 @@ fn start(label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the proxy's service runs, and something listens where the rules send HTTPS. (A
+/// connection from here does not get there while the rules are loaded.)
 fn proxy_answers() -> bool {
-    let wait = Duration::from_millis(500);
-    TcpStream::connect_timeout(&proxy::listen::HOST_LISTEN, wait).is_ok()
+    let (known, service) = launchctl(&["print", &format!("system/{PROXY}")]);
+    let (asked, sockets) = ask("/usr/sbin/netstat", &["-an", "-p", "tcp"], None);
+    known && asked && service.contains("state = running") && listens(&sockets)
+}
+
+/// Whether netstat's list has the proxy's listener: `tcp4 0 0 127.0.0.1.18443 *.* LISTEN`.
+fn listens(sockets: &str) -> bool {
+    let at = proxy::listen::HOST_LISTEN;
+    let at = format!("{}.{}", at.ip(), at.port());
+    sockets.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.get(3) == Some(&at.as_str()) && words.last() == Some(&"LISTEN")
+    })
 }
 
 fn trusted(ca: &Path) -> bool {
@@ -379,9 +391,17 @@ pub fn log_command(args: &[OsString]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::with_anchors;
+    use super::{listens, with_anchors};
 
     const APPLE: &str = "# comment\nscrub-anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\nrdr-anchor \"com.apple/*\"\ndummynet-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\nload anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"\n";
+
+    #[test]
+    fn the_listener_in_netstats_list() {
+        let line = |at: &str, state: &str| format!("tcp4  0  0  {at}  *.*  {state}\n");
+        assert!(listens(&line("127.0.0.1.18443", "LISTEN")));
+        assert!(!listens(&line("127.0.0.1.18443", "TIME_WAIT")));
+        assert!(!listens(&line("127.0.0.1.184431", "LISTEN")));
+    }
 
     #[test]
     fn the_anchors_stand_where_pf_wants_them() {

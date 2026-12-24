@@ -62,6 +62,8 @@ pub fn run(args: &[OsString]) -> i32 {
         eprintln!("usage: ai-dlp admin harvest");
         return 2;
     }
+    #[cfg(target_os = "macos")]
+    let _one = one_at_a_time();
     match update(&AdminPaths::get()) {
         Ok(line) => {
             let mut out = Out::stdout();
@@ -75,6 +77,28 @@ pub fn run(args: &[OsString]) -> i32 {
             code
         }
     }
+}
+
+/// Waits for a scan that runs already: launchd's and `harvest now` may meet, and the one that
+/// looked first must not write last. (On Linux both are the same unit, which runs once.)
+#[cfg(target_os = "macos")]
+fn one_at_a_time() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    // Only root writes in this folder.
+    let path = paths::under(
+        paths::test_root().as_deref(),
+        "/var/run/ai-dlp-harvest.lock",
+    );
+    let mut options = std::fs::OpenOptions::new();
+    let file = options
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    // SAFETY: the descriptor is open; the lock goes when it is closed.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    Some(file)
 }
 
 /// Runs the scan and writes the list; the line to print, or the exit code and why not.

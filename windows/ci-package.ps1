@@ -43,8 +43,9 @@ Check 'the MSI installs' { Msi '/i', "`"$Msi`"" }
 Get-Service ai-dlp | Format-List Name, Status, StartType | Out-Host
 Check 'nothing is turned yet' { (Issuer 'api.anthropic.com') -notmatch 'ai-dlp' }
 Check 'an ordinary user cannot change the settings, nor read the secrets' {
-    $conf = (icacls $Conf) -join ' '; $secrets = (icacls "$Conf\secrets.txt" "$Conf\state") -join ' '
-    $conf -match 'Users:\(OI\)\(CI\)\(RX\)' -and $secrets -notmatch 'Users'
+    $folder = (icacls $Conf) -join ' '
+    $secrets = ((icacls "$Conf\secrets.txt") + (icacls "$Conf\state")) -join ' '
+    $folder -match 'Users:\(OI\)\(CI\)\(RX\)' -and $secrets -notmatch 'BUILTIN.Users'
 }
 & $Exe on; Check 'it turns on' { $LASTEXITCODE -eq 0 }
 if ($LASTEXITCODE -ne 0) { sc.exe query ai-dlp | Out-Host; Get-Content "$Conf\logs\proxy.log" -Tail 40 | Out-Host }

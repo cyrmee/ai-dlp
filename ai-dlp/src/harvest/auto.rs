@@ -99,8 +99,15 @@ static AUTO: LazyLock<AutoPatterns> = LazyLock::new(|| {
 
 /// Whether this account may not read `path`: it is another's.
 pub(super) fn closed(path: &Path) -> bool {
-    let e = std::fs::File::open(path).err();
-    e.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    std::fs::File::open(path).is_err_and(|e| is_anothers(&e))
+}
+
+/// macOS keeps some of the user's own folders (Documents, Desktop) from programs without "Full
+/// Disk Access", and says so with another number: those are not another account's, and what was
+/// found there before must not be dropped.
+fn is_anothers(e: &std::io::Error) -> bool {
+    let kept_by_macos = cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EPERM);
+    e.kind() == ErrorKind::PermissionDenied && !kept_by_macos
 }
 
 /// The files to read, the tools' logins first (each with its name in [`LOGINS`], whatever it is a
@@ -186,7 +193,7 @@ pub(super) fn files(
 
 /// A failure is a gap, unless there is nothing there, or it is another account's.
 fn failed(e: &std::io::Error, gap: Gap, path: &Path, gaps: &mut Gaps) {
-    if !super::gone(e) && e.kind() != ErrorKind::PermissionDenied {
+    if !super::gone(e) && !is_anothers(e) {
         gaps.at(gap, path);
     }
 }
