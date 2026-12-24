@@ -8,10 +8,12 @@
 //!   every conversation does more harm than good.
 //! - `ai-dlp harvest auto off` writes [`OFF_LINE`] in harvest.conf: a comment to older versions.
 
-use super::{Found, PATTERNS, SKIP_DIRS, found, kept, strip};
+use super::{Found, Gap, Gaps, PATTERNS, SKIP_DIRS, found as found_in, kept, strip};
 use aidlp_scan::pyre::Rx;
 use aidlp_scan::text::{decode_surrogateescape, py_len};
 use proxy::pytext::{py_splitlines, py_splitlines_str};
+use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -95,32 +97,73 @@ static AUTO: LazyLock<AutoPatterns> = LazyLock::new(|| {
     }
 });
 
-/// The files to read: the logins first, then the env files, nearest first. At most `entries`
-/// more folder entries are looked at.
-pub(super) fn files(home: &Path, entries: &mut usize) -> Vec<PathBuf> {
+/// Whether this account may not read `path`: it is another's.
+pub(super) fn closed(path: &Path) -> bool {
+    let e = std::fs::File::open(path).err();
+    e.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
+/// The files to read, the tools' logins first (each with its name in [`LOGINS`], whatever it is a
+/// link to), then the env files, nearest first. At most `entries` more folder entries are looked
+/// at. What was not looked at is a gap, but for folders of other accounts.
+pub(super) fn files(
+    home: &Path,
+    entries: &mut usize,
+    gaps: &mut Gaps,
+) -> Vec<(PathBuf, Option<String>)> {
     let mut out = Vec::new();
-    for name in LOGINS {
+    let mut add_login = |name: String, gaps: &mut Gaps| {
+        let path = home.join(&name);
         // Often a link into a folder of dotfiles.
-        out.extend(std::fs::canonicalize(home.join(name)));
-    }
-    let environment = std::fs::read_dir(home.join(".config/environment.d"));
-    for entry in environment.into_iter().flatten().flatten() {
-        if entry.path().extension().is_some_and(|e| e == "conf") {
-            out.extend(std::fs::canonicalize(entry.path()));
+        match std::fs::canonicalize(&path) {
+            Ok(real) => out.push((real, Some(name))),
+            Err(e) => failed(&e, Gap::File, &path, gaps),
         }
-    }
-    let Ok(disk) = std::fs::metadata(home).map(|m| m.dev()) else {
-        return out;
     };
-    let mut todo = std::collections::VecDeque::from([(home.to_path_buf(), 0)]);
+    for name in LOGINS {
+        add_login((*name).to_string(), gaps);
+    }
+    let environment = home.join(".config/environment.d");
+    match std::fs::read_dir(&environment) {
+        Ok(found) => {
+            for entry in found.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".conf") {
+                    add_login(format!(".config/environment.d/{name}"), gaps);
+                }
+            }
+        }
+        Err(e) => failed(&e, Gap::Folder, &environment, gaps),
+    }
+    let disk = match std::fs::metadata(home) {
+        Ok(meta) => meta.dev(),
+        Err(_) => {
+            gaps.at(Gap::Folder, home);
+            return out;
+        }
+    };
+    let most = out.len() + MAX_FILES;
+    let mut todo = VecDeque::from([(home.to_path_buf(), 0)]);
     while let Some((dir, depth)) = todo.pop_front() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if *entries == 0 || out.len() >= MAX_FILES {
+        let found = match std::fs::read_dir(&dir) {
+            Ok(found) => found,
+            Err(e) => {
+                failed(&e, Gap::Folder, &dir, gaps);
+                continue;
+            }
+        };
+        for entry in found {
+            if *entries == 0 || out.len() >= most {
+                gaps.at(Gap::Walk, &dir);
                 return out;
             }
             *entries -= 1;
-            let Ok(kind) = entry.file_type() else {
-                continue;
+            let (entry, kind) = match entry.and_then(|e| e.file_type().map(|kind| (e, kind))) {
+                Ok(both) => both,
+                Err(e) => {
+                    failed(&e, Gap::Folder, &dir, gaps);
+                    continue;
+                }
             };
             let name = entry.file_name();
             if kind.is_dir() {
@@ -132,8 +175,8 @@ pub(super) fn files(home: &Path, entries: &mut usize) -> Vec<PathBuf> {
                 }
             } else if kind.is_file() {
                 let name = decode_surrogateescape(name.as_bytes());
-                if found(&AUTO.files, &name) && !found(&PATTERNS.skip_files, &name) {
-                    out.push(entry.path());
+                if found_in(&AUTO.files, &name) && !found_in(&PATTERNS.skip_files, &name) {
+                    out.push((entry.path(), None));
                 }
             }
         }
@@ -141,17 +184,25 @@ pub(super) fn files(home: &Path, entries: &mut usize) -> Vec<PathBuf> {
     out
 }
 
-/// The values in the text of the file `path`, called `name`.
-pub(super) fn values(path: &Path, name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
-    let mut values = super::harvest_text(name, text);
+/// A failure is a gap, unless there is nothing there, or it is another account's.
+fn failed(e: &std::io::Error, gap: Gap, path: &Path, gaps: &mut Gaps) {
+    if !super::gone(e) && e.kind() != ErrorKind::PermissionDenied {
+        gaps.at(gap, path);
+    }
+}
+
+/// The values in a file's text. `login`: its name in [`LOGINS`]; `name`: its own.
+pub(super) fn values(login: Option<&str>, name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
+    let known_as = login.map(|l| l.rsplit('/').next().unwrap_or(l).as_bytes());
+    let mut values = super::harvest_text(known_as.unwrap_or(name), text);
     let mut own = Found::default();
     let decoded = decode_surrogateescape(text);
     let group = |rx: &Rx, n: usize, line: &[u8]| {
         let m = rx.match_at(line, 0).ok().flatten()?;
         m.get(n).map(|(a, b)| line[a..b].to_vec())
     };
-    let is = |end: &str| path.ends_with(end);
-    if is(".docker/config.json") || is("containers/auth.json") {
+    let is = |file: &str| login == Some(file);
+    if is(".docker/config.json") || is(".config/containers/auth.json") {
         for auth in super::groups(&AUTO.docker, &decoded) {
             own.insert(auth.to_vec());
             // user:password
@@ -164,7 +215,11 @@ pub(super) fn values(path: &Path, name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
     } else if is(".m2/settings.xml") {
         own.extend(super::groups(&AUTO.maven, &decoded).map(<[u8]>::to_vec));
     } else {
-        let (npm, fish, kube) = (is(".npmrc"), is("config.fish"), is(".kube/config"));
+        let (npm, fish, kube) = (
+            is(".npmrc"),
+            is(".config/fish/config.fish"),
+            is(".kube/config"),
+        );
         for line in py_splitlines(&decoded) {
             if npm {
                 own.extend(group(&AUTO.npm, 1, line).into_iter());
@@ -320,6 +375,33 @@ mod tests {
         assert!(is_on("# Folders\n~/x\n"));
         assert!(!is_on("~/x\n#auto: off\n"));
         assert!(super::super::listed_folders(OFF_LINE).unwrap().is_empty());
+    }
+
+    /// A linked login file is read in its own format, one of a listed folder too; a file over the
+    /// size limit and a walk cut short are gaps.
+    #[test]
+    fn links_listed_folders_and_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let text = format!("//registry.example/:_authToken={}\n", fake(1));
+        put(home, "dotfiles/npm-settings", text);
+        std::os::unix::fs::symlink("dotfiles/npm-settings", home.join(".npmrc")).unwrap();
+        assert_eq!(collected(home, true), [fake(1)]);
+
+        let auth = aidlp_scan_base64(&format!("bob:{}", fake(2)));
+        let text = format!("{{\"auths\": {{\"r\": {{\"auth\": \"{auth}\"}}}}}}");
+        put(home, ".docker/config.json", text);
+        let folders = [home.join(".docker")];
+        let harvest = crate::harvest::harvest_folders(&folders, home, true);
+        assert!(harvest.values.contains(&auth.into_bytes()));
+        assert!(harvest.values.contains(&fake(2).into_bytes()));
+
+        put(home, "big/.env", "#".repeat((256 << 10) + 1));
+        let gaps = crate::harvest::harvest_folders(&[], home, true).gaps;
+        assert_eq!(gaps.into_iter().collect::<Vec<_>>(), [Gap::Size]);
+        let mut gaps = Gaps::default();
+        files(home, &mut 1, &mut gaps);
+        assert!(gaps.kinds.contains(&Gap::Walk));
     }
 
     #[test]

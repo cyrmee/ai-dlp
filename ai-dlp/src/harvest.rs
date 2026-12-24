@@ -627,11 +627,17 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest 
         walk.folder(top);
     }
     let listed = walk.files.len();
+    let mut logins: Vec<Option<String>> = Vec::new();
     if auto {
         let known: HashSet<PathBuf> = walk.files.iter().cloned().collect();
-        let more = auto::files(home, &mut walk.entries);
-        walk.files
-            .extend(more.into_iter().filter(|f| !known.contains(f)));
+        let more = auto::files(home, &mut walk.entries, &mut walk.gaps);
+        // A tool's login file is read as such even when a listed folder has it.
+        for (path, login) in more {
+            if login.is_some() || !known.contains(&path) {
+                walk.files.push(path);
+                logins.push(login);
+            }
+        }
     }
     let mut gave = vec![false; folders.len()];
     let (mut found, mut files, mut bytes, mut gaps) = (Found::default(), 0, 0, walk.gaps);
@@ -644,8 +650,8 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest 
         let text = match read(path) {
             Ok(Some(text)) => text,
             Ok(None) => continue,
-            // Nobody listed it: one that cannot be read must not keep old values for ever.
-            Err(_) if by_itself => continue,
+            // Another account's: nobody listed it, so it is no reason to keep old values for ever.
+            Err(Gap::File) if by_itself && auto::closed(path) => continue,
             Err(gap) => {
                 gaps.at(gap, path);
                 continue;
@@ -655,7 +661,7 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest 
         let name = path.file_name().unwrap_or_default();
         let name = decode_surrogateescape(name.as_bytes());
         let mut values = match by_itself {
-            true => auto::values(path, &name, &text),
+            true => auto::values(logins[n - listed].as_deref(), &name, &text),
             false => harvest_text(&name, &text),
         };
         let folder = starts.partition_point(|&start| start <= n);
