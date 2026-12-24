@@ -33,10 +33,10 @@ check "the proxy gave up root" bash -c "ps -axo user,args | grep '[a]i-dlp proxy
 # The system's own rules, with ai-dlp's anchor after them.
 awk '/^rdr-anchor/ {print; print "rdr-anchor \"ai-dlp\""; next} {print} END {print "anchor \"ai-dlp\""}' \
   /etc/pf.conf > /tmp/pf.conf
-sudo pfctl -q -f /tmp/pf.conf; sudo pfctl -q -a ai-dlp -f "$here/ai-dlp.pf"; sudo pfctl -E 2>&1 | tail -1
+{ sudo pfctl -q -f /tmp/pf.conf; sudo pfctl -q -a ai-dlp -f "$here/ai-dlp.pf"; sudo pfctl -E; } 2>&1 | grep -v -e flushing -e 'main ruleset' -e pf.conf -e '^$'
 sudo pfctl -a ai-dlp -s nat 2>/dev/null; sudo pfctl -a ai-dlp -s rules 2>/dev/null
 
-key="AKIA$(LC_ALL=C tr -dc 'A-Z2-7' < /dev/urandom | head -c 16 || true)"
+key=$(python3 -c 'import secrets; print("AK" + "IA" + "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(16)))')
 said=$(curl -sS -m 20 --cacert $etc/ca.pem -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' \
   --data "{\"text\": \"the key is $key now\", \"password\": \"Tr0ub${RANDOM}xQ9\"}" https://api.anthropic.com/v1/messages) || true
 echo "== came back: ${said//$key/THE-KEY-ITSELF}"
