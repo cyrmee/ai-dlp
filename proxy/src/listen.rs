@@ -105,7 +105,11 @@ impl Listeners {
     #[allow(clippy::needless_update)] // the test-harness field
     pub fn packaged_default() -> Listeners {
         Listeners {
-            transparent: vec![HOST_LISTEN, CONTAINERS_LISTEN],
+            // Only Linux has container networks of its own.
+            transparent: match cfg!(target_os = "linux") {
+                true => vec![HOST_LISTEN, CONTAINERS_LISTEN],
+                false => vec![HOST_LISTEN],
+            },
             ..Listeners::default()
         }
     }

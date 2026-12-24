@@ -46,6 +46,9 @@ const HARNESS_USAGE: &str = "  test harness build only:\n\
 struct ProxyArgs {
     confdir: Option<PathBuf>,
     listen: Vec<std::net::SocketAddr>,
+    /// The account to run as, once what only root can open is open.
+    #[cfg(target_os = "macos")]
+    user: Option<String>,
     #[cfg(feature = "test-harness")]
     connect_listen: Vec<std::net::SocketAddr>,
     #[cfg(feature = "test-harness")]
@@ -102,6 +105,14 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             parsed.listen.push(addr);
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(value) = flag_value(&arg, "--user", &mut args) {
+            parsed.user = Some(value?).filter(|name| !name.is_empty());
+            if parsed.user.is_none() {
+                return Err("--user needs an account".into());
+            }
+            continue;
+        }
         #[cfg(feature = "test-harness")]
         {
             if let Some(value) = flag_value(&arg, "--connect-listen", &mut args) {
@@ -130,7 +141,44 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     Ok(Command::Proxy(parsed))
 }
 
+/// Opens what only root can (pf's device, which says where a connection was going), then goes on
+/// as the account `name` for good.
+#[cfg(target_os = "macos")]
+fn become_user(name: &str) -> Result<(), String> {
+    proxy::origin::open_firewall().map_err(|e| format!("cannot open /dev/pf: {e}"))?;
+    let c_name = std::ffi::CString::new(name).map_err(|_| "a NUL in --user".to_string())?;
+    let failed = |what: &str| format!("{what} {name}: {}", std::io::Error::last_os_error());
+    // SAFETY: the name ends with a NUL; the entry is read at once, and no other thread runs yet.
+    unsafe {
+        let entry = libc::getpwnam(c_name.as_ptr());
+        if entry.is_null() {
+            return Err(format!("no account {name}"));
+        }
+        let (uid, gid) = ((*entry).pw_uid, (*entry).pw_gid);
+        if uid == 0 {
+            return Err("--user must not be root".into());
+        }
+        if libc::initgroups(c_name.as_ptr(), gid as libc::c_int) != 0 || libc::setgid(gid) != 0 {
+            return Err(failed("cannot take the groups of"));
+        }
+        if libc::setuid(uid) != 0 {
+            return Err(failed("cannot become"));
+        }
+        if libc::setuid(0) == 0 || libc::geteuid() != uid {
+            return Err("root was not given up".into());
+        }
+    }
+    Ok(())
+}
+
 fn run_proxy(args: ProxyArgs) -> i32 {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = &args.user
+        && let Err(why) = become_user(name)
+    {
+        eprintln!("ai-dlp: {why}");
+        return FAILURE;
+    }
     let confdir = args.confdir.unwrap_or_else(proxy::config::default_confdir);
     #[allow(unused_mut)]
     let mut config = match Config::from_env(confdir) {
@@ -287,6 +335,8 @@ mod tests {
             ],
             trust_upstream_ca: Some(PathBuf::from("/up.pem")),
             no_address_lookup: true,
+            #[cfg(target_os = "macos")]
+            user: None,
         });
         assert_eq!(got, Ok(want));
         assert!(parse_strs(&["--connect-listen=localhost"]).is_err());
