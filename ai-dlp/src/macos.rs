@@ -28,7 +28,7 @@ const ANCHOR: &str = "ai-dlp";
 const RULES: &str = "/etc/ai-dlp/ai-dlp.pf";
 const PF_CONF: &str = "/etc/pf.conf";
 const KEYCHAIN: &str = "/Library/Keychains/System.keychain";
-const LOG: &str = "/var/log/ai-dlp/proxy.log";
+const LOG: &str = "/var/log/ai-dlp-proxy.log";
 
 /// Runs a system program: whether it ended well, and what it printed (both streams).
 fn ask(program: &str, args: &[&str], input: Option<&[u8]>) -> (bool, String) {

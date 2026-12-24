@@ -21,7 +21,7 @@ codesign --force --sign - "$app/bin/ai-dlp"   # Apple silicon runs nothing witho
 cp "$root"/core/{domains.txt,gitleaks.toml} "$root/macos/ai-dlp.pf" "$app/share/"
 cp "$root/core/gitleaks/LICENSE" "$app/share/LICENSE.gitleaks"
 cp "$root/macos/uninstall.sh" "$app/"
-cp "$root"/macos/dev.ai-dlp.{proxy,firewall}.plist "$files/Library/LaunchDaemons/"
+cp "$root"/macos/dev.ai-dlp.{proxy,firewall,harvest}.plist "$files/Library/LaunchDaemons/"
 cp "$root/macos/dev.ai-dlp.environment.plist" "$files/Library/LaunchAgents/"
 plutil -lint "$files"/Library/Launch*/*.plist
 find "$files" -type d -exec chmod 755 {} +; find "$files" -type f -exec chmod 644 {} +

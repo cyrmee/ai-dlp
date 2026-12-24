@@ -77,6 +77,10 @@ fn run_elevated(
 /// The program that elevates: sudo when `tty` and sudo is on `path`, else pkexec (an error
 /// when it is not on `path` either).
 fn elevator(tty: bool, path: Option<OsString>) -> io::Result<PathBuf> {
+    // macOS has sudo alone, always there.
+    if cfg!(target_os = "macos") {
+        return Ok(PathBuf::from("/usr/bin/sudo"));
+    }
     if tty && let Some(sudo) = crate::run::which("sudo", path.clone()) {
         return Ok(sudo);
     }
@@ -115,6 +119,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn sudo_only_with_a_terminal_and_sudo_on_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = Some(dir.path().as_os_str().to_os_string());

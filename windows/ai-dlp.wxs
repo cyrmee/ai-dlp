@@ -14,7 +14,8 @@
     <Property Id="ARPCOMMENTS" Value="Turn it on in a new terminal, opened as administrator: ai-dlp on" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPNOREPAIR" Value="1" />
-    <Launch Condition="VersionNT64 &gt;= 1000 OR Installed" Message="ai-dlp needs 64-bit Windows 10 or later." />
+    <!-- MSI tells every Windows since 8.1 apart no further than 603. -->
+    <Launch Condition="VersionNT64 &gt;= 603 OR Installed" Message="ai-dlp needs 64-bit Windows 10 or later." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ai-dlp" />

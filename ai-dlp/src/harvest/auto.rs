@@ -367,7 +367,7 @@ mod tests {
 
     /// `base64` of the CA module's, which is this crate's.
     fn aidlp_scan_base64(text: &str) -> String {
-        crate::net::base64(text.as_bytes())
+        crate::ca::base64(text.as_bytes())
     }
 
     #[test]

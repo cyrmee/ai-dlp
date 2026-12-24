@@ -29,6 +29,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
+      # The commands of macOS are its own (ai-dlp/src/macos.rs), tried with the package: of the
+      # Linux program's tests, those of what both share.
+      ONLY: ${{ matrix.crate == 'ai-dlp' && '--lib --test toml --test stats --test domains' || '' }}
       FEATURES: ${{ matrix.crate != 'scan' && '--features test-harness' || '' }}
     defaults:
       run:
@@ -59,7 +62,7 @@ jobs:
         timeout-minutes: 15
         run: |
           set -o pipefail
-          cargo test --locked --no-fail-fast $FEATURES 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          cargo test --locked --no-fail-fast $FEATURES $ONLY 2>&1 | tee "$RUNNER_TEMP/tests.log"
       - name: their log
         if: always()
         uses: actions/upload-artifact@v4

@@ -137,7 +137,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             "off" => return macos::off_command(),
             "status" | "doctor" => return macos::status_command(&paths),
             "log" => return macos::log_command(&rest),
-            "containers" | "harvest" | "widget" => {
+            "containers" | "widget" => {
                 eprintln!("ai-dlp: `{command}` is not on macOS yet");
                 return 2;
             }

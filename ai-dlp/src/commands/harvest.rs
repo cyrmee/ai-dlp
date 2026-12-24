@@ -20,7 +20,9 @@ const HEADER: &str =
     "# Folders ai-dlp scans for secret values (.env files, configs), one per line.\n";
 
 /// The unit that scans, and its journal.
+#[cfg(not(target_os = "macos"))]
 const SERVICE: &str = "ai-dlp-harvest.service";
+#[cfg(not(target_os = "macos"))]
 const JOURNAL: &str = "ai-dlp-harvest";
 
 /// How many of its last lines are read: one run prints up to five, and systemd its own (0.6.0
@@ -264,6 +266,15 @@ fn readlink_f(path: &Path, links: usize) -> Option<PathBuf> {
 
 /// Starts the scan as root and prints the end of its journal. As in the wrapper, the exit
 /// code is that of the journal's lines, whether the scan could be started or not.
+#[cfg(target_os = "macos")]
+fn scan_now() -> i32 {
+    // The helper says itself how it went.
+    let argv = elevate::admin_argv("harvest", &[]);
+    let argv: Vec<_> = argv.iter().map(OsString::as_os_str).collect();
+    elevate::exit_code(elevate::elevate(&argv, None, Tty::Stdin))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn scan_now() -> i32 {
     let start = ["systemctl", "start", SERVICE].map(OsStr::new);
     let started = elevate::elevate(&start, None, Tty::Stdin);
@@ -320,8 +331,19 @@ fn show_folders(conf: &Path) -> i32 {
     out.exit_code(code)
 }
 
+/// The last lines of the log its service writes (macos/dev.ai-dlp.harvest.plist).
+#[cfg(target_os = "macos")]
+fn journal(_: &[&str], _: bool) -> (Vec<Vec<u8>>, i32) {
+    let log = std::fs::read("/var/log/ai-dlp-harvest.log").unwrap_or_default();
+    let lines: Vec<Vec<u8>> = file_lines(&log).map(<[u8]>::to_vec).collect();
+    let last = lines[lines.len().saturating_sub(5)..].to_vec();
+    let code = i32::from(last.is_empty());
+    (last, code)
+}
+
 /// `journalctl -u ai-dlp-harvest ARGS | grep -E 'harvest|list'`: the lines, and the exit
 /// code bash gives under `pipefail`: grep's 1 when no line matched, else journalctl's.
+#[cfg(not(target_os = "macos"))]
 fn journal(args: &[&str], errors: bool) -> (Vec<Vec<u8>>, i32) {
     let mut cmd = Command::new("journalctl");
     cmd.args(["-u", JOURNAL]).args(args).stdin(Stdio::null());

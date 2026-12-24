@@ -228,6 +228,13 @@ fn nothing_to_do(admin: &AdminPaths) -> Result<(), (i32, String)> {
     write_status(&lock, admin, &status)
 }
 
+/// What runs a program as another account, with the same arguments on both systems.
+const AS_USER: &str = if cfg!(target_os = "macos") {
+    "sudo"
+} else {
+    "runuser"
+};
+
 /// Runs `harvest-values` as `owner`.
 fn scan_as(
     owner: &str,
@@ -238,7 +245,7 @@ fn scan_as(
     let tool = |name: &str| super::system_tool(name).ok_or(format!("{name} is not installed"));
     let mut home_is = OsString::from("HOME=");
     home_is.push(home_dir);
-    let mut cmd = Command::new(tool("runuser")?);
+    let mut cmd = Command::new(tool(AS_USER)?);
     cmd.env_clear().current_dir("/");
     // `env -i`: not what runuser and PAM add either.
     cmd.args(["-u", owner, "--"])
@@ -250,7 +257,7 @@ fn scan_as(
         .args(["harvest-values", NEED_LIST])
         .arg(conf);
     capture_apart(&mut cmd, time_limit(), INPUT_LIMIT as usize)
-        .map_err(|e| format!("cannot run runuser: {e}"))
+        .map_err(|e| format!("cannot run {AS_USER}: {e}"))
 }
 
 /// `harvest: N value(s) from M file(s)`, and nothing else.

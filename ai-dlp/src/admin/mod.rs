@@ -196,7 +196,7 @@ fn helper(args: &[OsString]) -> i32 {
         "firewall-up" => return crate::macos::firewall_up(),
         "firewall-down" => return crate::macos::turn_off(),
         "turn-on" => return crate::macos::turn_on(),
-        "harvest" | "renew-ca" => {
+        "renew-ca" => {
             eprintln!("ai-dlp: `admin {name}` is not on macOS yet");
             return 2;
         }

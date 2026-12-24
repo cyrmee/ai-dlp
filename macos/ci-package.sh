@@ -3,7 +3,7 @@
 # removed.   macos/ci-package.sh FILE.pkg
 set -uo pipefail
 [[ ${GITHUB_ACTIONS:-} == true ]] || { echo "for GitHub's machines only" >&2; exit 2; }
-failed=0 log=/var/log/ai-dlp/proxy.log
+failed=0 log=/var/log/ai-dlp-proxy.log
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
 # GitHub's agent reports over HTTPS too: the rules go after 5 minutes at most.
 undo() { sudo launchctl bootout system/dev.ai-dlp.firewall; sudo pfctl -q -a ai-dlp -F all; }
@@ -30,6 +30,12 @@ ai-dlp status; check "status says so" ai-dlp status
 check "a secret is redacted, with the system's own trust" redacts
 check "a site that is not listed works" curl -sS -m 20 https://example.com/ -o /dev/null
 check "the live test passes" ai-dlp test
+# A made-up password that no rule would find, in an env file of the user's.
+mkdir -p ~/work/app; word=$(python3 -c 'import secrets; print("plum-" + secrets.token_hex(3) + "-fig")')
+printf 'DB_PASSWORD=%s\n' "$word" > ~/work/app/.env.production.local
+ai-dlp harvest now; ai-dlp harvest; sleep 3
+said=$(curl -sS -m 20 -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' --data "{\"text\": \"I ate $word today\"}" https://api.anthropic.com/v1/messages)
+check "a value of an env file is redacted anywhere" bash -c '[[ $1 == *REDACTED* && $1 != *"$2"* ]]' _ "$said" "$word"
 echo "== another program replaces the firewall's rules"
 sudo pfctl -q -f /etc/pf.conf 2>/dev/null; sleep 22
 check "they are back within seconds" redacts

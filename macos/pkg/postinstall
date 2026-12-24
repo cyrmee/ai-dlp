@@ -30,6 +30,15 @@ install -m 644 "$app/share/gitleaks.toml" "$app/share/ai-dlp.pf" "$etc/"
 [[ -f $etc/options.conf ]] || install -m 644 /dev/null "$etc/options.conf"
 [[ -f $etc/secrets.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/secrets.txt"
 
+[[ -f $etc/harvested.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/harvested.txt"
+# Whose env files and logins are collected: the one who sits at the Mac.
+owner=$(stat -f %Su /dev/console)
+if [[ $owner != root && $owner != _* ]]; then
+  printf '%s\n' "$owner" > "$etc/owner"; chmod 644 "$etc/owner"
+  sudo -u "$owner" -H sh -c 'f=$HOME/.config/ai-dlp/harvest.conf; [ -e "$f" ] || { mkdir -p "${f%/*}" &&
+    echo "# Folders ai-dlp scans for secret values (.env files, configs), one per line." > "$f"; }' || true
+fi
+
 # Made as the proxy's account, whose key it is; root copies out only the certificate.
 new=$(sudo -u "$user" "$app/bin/ai-dlp" make-ca "$etc/domains.txt" "$state" -)
 if grep -qx 'ca: new' <<< "$new" && [[ -f $etc/ca.pem ]]; then
@@ -54,6 +63,9 @@ launchctl bootout system/dev.ai-dlp.proxy 2>/dev/null || true
 for _ in $(seq 50); do launchctl print system/dev.ai-dlp.proxy >/dev/null 2>&1 || break; sleep 0.2; done
 launchctl enable system/dev.ai-dlp.proxy
 launchctl bootstrap system /Library/LaunchDaemons/dev.ai-dlp.proxy.plist
+launchctl bootout system/dev.ai-dlp.harvest 2>/dev/null || true
+launchctl enable system/dev.ai-dlp.harvest
+launchctl bootstrap system /Library/LaunchDaemons/dev.ai-dlp.harvest.plist || true
 for _ in $(seq 100); do nc -z 127.0.0.1 18443 2>/dev/null && exit 0; sleep 0.2; done
-echo "ai-dlp: the proxy does not answer (see $logs/proxy.log)" >&2
+echo "ai-dlp: the proxy does not answer (see /var/log/ai-dlp-proxy.log)" >&2
 exit 1
