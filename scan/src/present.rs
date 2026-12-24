@@ -662,7 +662,7 @@ pub fn present_anywhere(
 // --- per piece, cached --------------------------------------------------------------------
 
 /// A set of forms with the find-all matcher of them, built once when first needed.
-struct Forms {
+pub struct Forms {
     set: FormSet,
     matcher: OnceLock<Arc<Matcher>>,
     needles: OnceLock<Needles>,
@@ -731,13 +731,17 @@ pub enum PresenceKind {
     Raw,
     /// Texts the scanner sees, for `present_in_views` ("view").
     View,
+    /// The same texts, checked for what this request's rules found besides the lists.
+    Found,
+    /// Texts decoded from base64, for `encoded_hits`.
+    Decoded,
 }
 
 impl PresenceKind {
     fn mode(self) -> Mode {
         match self {
             PresenceKind::Listed | PresenceKind::Raw => Mode::Bytes,
-            PresenceKind::View => Mode::Text,
+            PresenceKind::View | PresenceKind::Found | PresenceKind::Decoded => Mode::Text,
         }
     }
 }
@@ -820,7 +824,7 @@ fn form_sets() -> &'static Mutex<FormSets> {
 
 /// `_canonical(forms)`: one object per distinct set of forms, while it is kept, so a text
 /// checked for the same forms before is recognised without comparing the sets.
-fn canonical(set: FormSet) -> Arc<Forms> {
+pub fn canonical(set: FormSet) -> Arc<Forms> {
     let mut sets = form_sets().lock().unwrap_or_else(|e| e.into_inner());
     sets.canonical(set)
 }
@@ -834,8 +838,17 @@ pub fn present_each(
     kind: PresenceKind,
     labels: &Labels,
 ) -> Result<Vec<Arc<FormSet>>, ScanError> {
+    present_each_of(texts, &canonical(forms), kind, labels)
+}
+
+/// [`present_each`] for a set the caller keeps.
+pub fn present_each_of(
+    texts: &[&[u8]],
+    forms: &Arc<Forms>,
+    kind: PresenceKind,
+    labels: &Labels,
+) -> Result<Vec<Arc<FormSet>>, ScanError> {
     let mode = kind.mode();
-    let forms = canonical(forms);
     let cache = presence();
     let mut out = Vec::with_capacity(texts.len());
     // The forms checked before (by identity) -> those forms, and the forms still to check.
@@ -847,15 +860,22 @@ pub fn present_each(
             .get(&key)
             .and_then(|h| Some((h.checked.upgrade()?, h.present.clone())));
         let (checked, present) = hit.unwrap_or_else(|| (no_forms(), none_present()));
-        if Arc::ptr_eq(&checked, &forms) {
+        if Arc::ptr_eq(&checked, forms) {
             out.push(present);
             continue;
         }
         let (_, need) = need_from
             .entry(Arc::as_ptr(&checked) as usize)
             .or_insert_with(|| {
-                let need = forms.set.difference(&checked.set).cloned().collect();
-                (checked.clone(), Arc::new(Forms::new(need)))
+                // All of them: the set itself, whose matcher stays from request to request.
+                let need = match checked.set.is_empty() {
+                    true => forms.clone(),
+                    false => {
+                        let need = forms.set.difference(&checked.set).cloned().collect();
+                        Arc::new(Forms::new(need))
+                    }
+                };
+                (checked.clone(), need)
             });
         let mut found: FormSet = present.intersection(&forms.set).cloned().collect();
         found.extend(need.substrings_in(text, mode, labels)?);
@@ -867,7 +887,7 @@ pub fn present_each(
         cache.insert(
             key,
             Arc::new(Seen {
-                checked: Arc::downgrade(&forms),
+                checked: Arc::downgrade(forms),
                 present: found.clone(),
             }),
         );
@@ -933,10 +953,32 @@ pub fn present_in_body<'a>(
     forms: impl IntoIterator<Item = &'a [u8]>,
     labels: &Labels,
 ) -> Result<FormSet, ScanError> {
-    let (quoted, rest): (FormSet, FormSet) = forms
-        .into_iter()
-        .map(|f| f.to_vec())
-        .partition(|f| f.contains(&b'"'));
+    let forms = BodyForms::new(forms.into_iter().map(|f| f.to_vec()));
+    present_in_body_of(body, &forms, labels)
+}
+
+/// The forms of [`present_in_body`], kept from request to request.
+pub struct BodyForms {
+    /// Those that hold a '"'.
+    quoted: FormSet,
+    rest: Arc<Forms>,
+}
+
+impl BodyForms {
+    pub fn new(forms: impl IntoIterator<Item = Vec<u8>>) -> BodyForms {
+        let (quoted, rest) = forms.into_iter().partition(|f| f.contains(&b'"'));
+        BodyForms {
+            quoted,
+            rest: canonical(rest),
+        }
+    }
+}
+
+pub fn present_in_body_of(
+    body: &[u8],
+    forms: &BodyForms,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
     let segs = segments(body)?;
     let pieces: Vec<&[u8]> = match &segs {
         Some(s) => s.iter().map(|&(a, b, _)| &body[a..b]).collect(),
@@ -944,12 +986,13 @@ pub fn present_in_body<'a>(
     };
     let mut found = FormSet::new();
     if !pieces.is_empty() {
-        for set in present_each(&pieces, rest, PresenceKind::Listed, labels)? {
+        for set in present_each_of(&pieces, &forms.rest, PresenceKind::Listed, labels)? {
             found.extend(set.iter().cloned());
         }
     }
     // A form holding '"' may span two pieces: checked on the whole body.
-    found.extend(quoted.into_iter().filter(|f| find_bytes(body, f)));
+    let quoted = forms.quoted.iter().filter(|f| find_bytes(body, f));
+    found.extend(quoted.cloned());
     Ok(found)
 }
 
@@ -962,14 +1005,24 @@ pub fn present_in_views<'a>(
     labels: &Labels,
 ) -> Result<FormSet, ScanError> {
     let values: FormSet = values.into_iter().map(|v| v.to_vec()).collect();
+    present_in_views_of(views, &canonical(values), PresenceKind::View, labels)
+}
+
+/// [`present_in_views`] for a set the caller keeps.
+pub fn present_in_views_of(
+    views: &[impl AsRef<[u8]>],
+    values: &Arc<Forms>,
+    kind: PresenceKind,
+    labels: &Labels,
+) -> Result<FormSet, ScanError> {
     let mut found = FormSet::new();
-    if values.is_empty() {
+    if values.set.is_empty() {
         return Ok(found);
     }
     let views: Vec<&[u8]> = views.iter().map(|v| v.as_ref()).collect();
     for (view, there) in views
         .iter()
-        .zip(present_each(&views, values, PresenceKind::View, labels)?)
+        .zip(present_each_of(&views, values, kind, labels)?)
     {
         let new: Vec<&Vec<u8>> = there.difference(&found).collect();
         if new.is_empty() {

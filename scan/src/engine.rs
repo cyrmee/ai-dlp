@@ -16,7 +16,7 @@ pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
 
 /// The version of the Rust ai-dlp. linux/install.sh reads this line.
-pub const VERSION: &str = "0.7.2";
+pub const VERSION: &str = "0.7.3";
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;
@@ -212,6 +212,7 @@ impl Engine {
             pool::Pool::new(cfg.max_threads, cfg.memory_budget)?.with_idle_exit(cfg.idle_exit);
         Ok(Engine {
             state: Arc::new(redact::EngineState {
+                lists: redact::Lists::default(),
                 key: marker::MarkerKey {
                     key: cfg.marker_key,
                     ids: cfg.marker_ids,
@@ -240,7 +241,7 @@ impl Engine {
             body: Arc::new(input.body.to_vec()),
             content_type: input.content_type.to_vec(),
             known: input.known.to_vec(),
-            learned: input.learned.to_vec(),
+            learned: Arc::new(input.learned.to_vec()),
             allow: input.allow.clone(),
             pii_enabled: input.pii_enabled.to_vec(),
             email_allow: input.email_allow.to_vec(),
@@ -359,6 +360,7 @@ impl Engine {
         extract::clear_caches();
         rules::clear_caches();
         self.state.gitleaks.clear_cache();
+        self.state.lists.clear();
         pyre::drop_match_data();
     }
 

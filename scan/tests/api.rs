@@ -381,3 +381,97 @@ fn a_binary_message_keeps_its_lengths() {
         );
     }
 }
+
+/// An engine keeps the listed and learned values ready from one request to the next. Whatever
+/// changes in between (a value more or less, found again and so moved, marked as not a secret,
+/// another account's list), it answers as one that has seen nothing before.
+#[test]
+fn kept_lists_answer_as_new_ones() {
+    let mut state = 7u64;
+    let mut below = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as usize % n
+    };
+    let key = [7; 32];
+    let digits = |n: usize| (0..12).map(move |i| (b'1' + ((n + i * 5) % 9) as u8) as char);
+    let values: Vec<Vec<u8>> = (0..60)
+        .map(|n| match n % 6 {
+            0 => format!("Zq{n}x"),
+            1 => format!("Kw{n}-Rt7mVb"),
+            // One that holds the one before it, one with a quote, a number.
+            2 => format!("Kw{}-Rt7mVb-more", n - 1),
+            3 => format!("Pa\"ss{n}\\Yy8"),
+            4 => digits(n).collect(),
+            _ => format!("ሰላም{n}ቤት"),
+        })
+        .map(String::into_bytes)
+        .collect();
+    let rules = ["password-like", "token-like", "generic-api-key"];
+    let mut accounts = [Owned::new(), Owned::new()];
+    let kept = engine();
+    let mut redacted = 0;
+    for round in 0..400 {
+        let owned = &mut accounts[usize::from(below(5) == 0)];
+        let value = values[below(values.len())].clone();
+        match below(8) {
+            0 => owned.known.push(value),
+            1 if !owned.known.is_empty() => {
+                owned.known.remove(below(owned.known.len()));
+            }
+            2 if !owned.learned.is_empty() => {
+                owned.learned.remove(below(owned.learned.len()));
+            }
+            3 if !owned.learned.is_empty() => {
+                let pair = owned.learned.remove(below(owned.learned.len()));
+                owned.learned.push(pair);
+            }
+            4 => {
+                let mark = aidlp_scan::marker::fingerprint(&key, &value);
+                if !owned.allow.remove(&mark) {
+                    owned.allow.insert(mark);
+                }
+            }
+            5 | 6 => {
+                let pair = (rules[below(3)].to_string(), value);
+                if !owned.learned.contains(&pair) {
+                    owned.learned.push(pair);
+                }
+            }
+            _ => {}
+        }
+        let mut text = format!("round {} pass{}=Wv{}Hq8z ", below(40), "word", below(4));
+        for _ in 0..below(6) {
+            text += &String::from_utf8_lossy(&values[below(values.len())]);
+            text += [" ", "", ", "][below(3)];
+        }
+        let json = serde_json::json!({ "a": text, "b": [text.len()] }).to_string();
+        let (body, kind): (&str, &[u8]) = match below(4) {
+            0 => (&text, b"text/plain"),
+            _ => (&json, b"application/json"),
+        };
+        let input = owned.input(body.as_bytes(), kind);
+        let (got, want) = (
+            kept.redact(&input).unwrap(),
+            engine().redact(&input).unwrap(),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&got.cleaned),
+            String::from_utf8_lossy(&want.cleaned),
+            "round {round}"
+        );
+        assert_eq!(got.counts, want.counts, "round {round}");
+        assert_eq!(got.found, want.found, "round {round}");
+        assert_eq!(got.notes, want.notes, "round {round}");
+        for value in &owned.known {
+            // A short one, or a number, counts only where it stands alone.
+            let short = String::from_utf8_lossy(value).chars().count() < 8;
+            let anywhere = !short && !value.iter().all(u8::is_ascii_digit);
+            let there = contains(&got.cleaned, value);
+            assert!(!(anywhere && there), "round {round}");
+        }
+        redacted += usize::from(!got.counts.is_empty());
+    }
+    assert!(redacted > 200, "{redacted} of 400 had something in them");
+}

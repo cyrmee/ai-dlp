@@ -43,7 +43,20 @@ const MAY_DIFFER: &[&str] = &[
 fn same_lines(text: &str) -> String {
     text.split_inclusive('\n')
         .filter(|line| !MAY_DIFFER.iter().any(|start| line.starts_with(start)))
+        .map(without_far_days)
         .collect()
+}
+
+/// A CA of `ai_dlp_ca` ends on a fixed day in 4096, so the days it has left are fewer each day
+/// than when 0.6.0's answer was recorded. (Those of `ca_for` are counted from now: they stay.)
+fn without_far_days(line: &str) -> String {
+    let days = |rest: &str| rest.split(' ').next().and_then(|n| n.parse::<u64>().ok());
+    match line.split_once(" valid for ") {
+        Some((ca, rest)) if days(rest).is_some_and(|n| n > 700_000) => {
+            format!("{ca} valid until 4096\n")
+        }
+        _ => line.to_string(),
+    }
 }
 
 /// `ai-dlp doctor <args>` and 0.6.0's, as linux/ai-dlp runs it (with `args` too), with the

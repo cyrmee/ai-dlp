@@ -1,7 +1,7 @@
-//! What the proxy holds under load and at rest. Two minutes, and only a measurement when run by
+//! What the proxy holds under load and at rest, and what a request costs. Only measurements, run by
 //! hand: `cargo test --release --test memory -- --ignored --nocapture`.
 
-use aidlp_e2e::client::Req;
+use aidlp_e2e::client::{Req, Version};
 use aidlp_e2e::gen::Gen;
 use aidlp_e2e::world::{World, WorldConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -69,4 +69,58 @@ fn memory_comes_back_after_load() {
         println!("rest: {last} MiB");
     }
     assert!(last < AT_REST_MIB, "{last} MiB at rest");
+}
+
+/// The CPU time of the proxy so far, in milliseconds.
+fn cpu_ms(pid: u32) -> u64 {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the proxy runs");
+    let of = |dir: std::fs::DirEntry| {
+        let text = std::fs::read_to_string(dir.path().join("schedstat")).unwrap_or_default();
+        let nanos = text.split_whitespace().next().map(str::parse::<u64>);
+        nanos.and_then(Result::ok).unwrap_or(0)
+    };
+    threads.flatten().map(of).sum::<u64>() / 1_000_000
+}
+
+/// What the requests that are most of them cost, when thousands of values were learned.
+#[test]
+#[ignore = "a measurement"]
+fn cpu_of_small_requests() {
+    let world = World::start(WorldConfig::default());
+    let pid = world.proxy_pid();
+    let nowhere = "127.0.0.1:9".parse().unwrap();
+    // On one connection, as apps keep theirs.
+    let send = |bodies: Vec<String>| {
+        let req = |body: String| {
+            let req = Req::post_json(HOST, "/v1/messages", body.into_bytes());
+            req.with_version(Version::HTTP_2)
+                .with_header("x-ai-dlp-echo", "1")
+        };
+        let reqs = bodies.into_iter().map(req).collect();
+        for resp in world.client().send_h2_streams(Some(HOST), nowhere, reqs) {
+            assert_eq!(resp.status, 200);
+        }
+    };
+    let mut gen = Gen::new(9);
+    for learned in [0, 1000, 5000] {
+        if learned > 0 {
+            for _ in 0..learned / 1000 {
+                let keys: Vec<String> = (0..1000).map(|_| gen.aws_key()).collect();
+                send(vec![serde_json::json!({"keys": keys}).to_string()]);
+            }
+        }
+        let mut line = format!("{learned} learned:");
+        for (what, body) in [("no body", ""), ("small", r#"{"n": N}"#)] {
+            send(vec![body.replace('N', "0")]);
+            let before = cpu_ms(pid);
+            send(
+                (1..=200)
+                    .map(|n| body.replace('N', &n.to_string()))
+                    .collect(),
+            );
+            let each = (cpu_ms(pid) - before) as f64 / 200.0;
+            line += &format!(" {what} {each:.2} ms;");
+        }
+        println!("{line}");
+    }
 }

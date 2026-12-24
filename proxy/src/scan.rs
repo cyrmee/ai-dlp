@@ -498,6 +498,16 @@ impl Drop for Inspecting<'_> {
     }
 }
 
+/// Most requests have no body: there is nothing to scan in them, and nothing to guard. (A test's
+/// fault needs its scan.)
+fn no_body(req: &Inspected) -> bool {
+    #[cfg(feature = "test-harness")]
+    if req.fault.is_some() {
+        return false;
+    }
+    req.raw.is_empty()
+}
+
 impl Scanner {
     /// The engine, with the marker key from the state folder and the limits options.conf
     /// sets (as 0.6.0's `RustEngine`), and the crash guard's file in the state folder.
@@ -635,16 +645,15 @@ impl Scanner {
     /// value until LEARN_TTL whatever the setting; here an options change reaches every
     /// body (KNOWN_0_6_0_BUGS, `options_change_applies_to_a_repeated_body`), the way 0.6.0
     /// applies the allow list to learned values. The values stay learned.
-    fn learned_for(&self, uid: Option<u32>, enabled: &[String]) -> Vec<learned::Pair> {
-        self.learned
-            .current(uid)
-            .iter()
-            .filter(|(rule, _)| {
-                !aidlp_scan::pypatterns::PII_RULES.contains(&rule.as_str())
-                    || enabled.contains(rule)
-            })
-            .cloned()
-            .collect()
+    fn learned_for(&self, uid: Option<u32>, enabled: &[String]) -> Arc<Vec<learned::Pair>> {
+        let on = |(rule, _): &&learned::Pair| {
+            !aidlp_scan::pypatterns::PII_RULES.contains(&rule.as_str()) || enabled.contains(rule)
+        };
+        let all = self.learned.current(uid);
+        match all.iter().all(|pair| on(&pair)) {
+            true => all,
+            false => Arc::new(all.iter().filter(on).cloned().collect()),
+        }
     }
 
     /// 0.6.0's `_remember(uid, found)`: the rule findings that are learnable become the
@@ -1026,6 +1035,9 @@ impl Scanner {
         let Some(engine) = &self.engine else {
             return (Found::Nothing, None);
         };
+        if no_body(req) {
+            return (Found::Nothing, None);
+        }
         let fingerprint = self.guard.fingerprint(&req.raw);
         if !matches!(self.guard.status(&fingerprint), Status::Fresh) {
             return (Found::Nothing, None);
@@ -1288,6 +1300,9 @@ impl Scanner {
         ocr: Arc<OcrRead>,
         entry: Option<Entry>,
     ) -> Outcome {
+        if no_body(req) {
+            return self.scan_blocking(req, &Route::Engine(None, ocr), claim);
+        }
         let fingerprint = self.guard.fingerprint(&req.raw);
         match self.guard.status(&fingerprint) {
             Status::Doomed => self.doomed(req, claim),
@@ -1806,7 +1821,7 @@ impl Scanner {
         let listed: std::collections::HashSet<&[u8]> = known.iter().map(Vec::as_slice).collect();
         let learned: Vec<learned::Pair> = self
             .learned_for(req.uid, &input.pii_enabled)
-            .into_iter()
+            .iter()
             .filter(|(_, v)| {
                 !listed.contains(v.as_slice())
                     && !aidlp_scan::rules::API_WORDS
@@ -1816,6 +1831,7 @@ impl Scanner {
                         .allow
                         .contains(&aidlp_scan::marker::fingerprint(&key.key, v))
             })
+            .cloned()
             .collect();
         let labels = Labels::new(self.inputs.labels());
         let done = catch_unwind(AssertUnwindSafe(|| {
@@ -1985,6 +2001,9 @@ impl Scanner {
     ) -> Result<Redacted, ScanError> {
         #[cfg(feature = "test-harness")]
         act_out(req.fault)?;
+        if no_body(req) {
+            return Ok(Redacted::default());
+        }
         let engine = self
             .engine
             .as_ref()
