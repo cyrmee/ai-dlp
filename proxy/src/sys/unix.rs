@@ -211,6 +211,27 @@ pub(crate) fn on_stop(jobs: Vec<(&'static str, StopJob)>) -> bool {
     spawned.is_ok()
 }
 
+/// What macOS allows one process, whatever its hard limit says (`kern.maxfilesperproc`).
+#[cfg(target_os = "macos")]
+fn open_files_of_a_process() -> u64 {
+    let (mut most, mut size) = (0 as libc::c_int, size_of::<libc::c_int>());
+    // SAFETY: the kernel writes one int into `most`, and its size into `size`.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut most).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // OPEN_MAX, which every version takes.
+    match failed {
+        0 if most > 0 => most as u64,
+        _ => 10_240,
+    }
+}
+
 /// The open-file limit, raised as far as it goes; None when there is none.
 pub(crate) fn raise_open_files() -> Option<u64> {
     let mut lim = libc::rlimit {
@@ -224,7 +245,7 @@ pub(crate) fn raise_open_files() -> Option<u64> {
     let mut now = lim.rlim_cur;
     // macOS has a limit of its own for each process, whatever the hard one says.
     #[cfg(target_os = "macos")]
-    let most = lim.rlim_max.min(10_240);
+    let most = lim.rlim_max.min(open_files_of_a_process());
     #[cfg(not(target_os = "macos"))]
     let most = lim.rlim_max;
     if lim.rlim_cur < most {

@@ -27,7 +27,7 @@ sudo chmod 700 $state; sudo chmod -R a+rX $etc
 
 sudo "$program" proxy --confdir=$state --user=_ai-dlp > $log 2>&1 &
 for _ in $(seq 50); do nc -z 127.0.0.1 18443 2>/dev/null && break; sleep 0.2; done
-echo "== the proxy runs as: $(ps -axo user,args | grep '[a]i-dlp proxy --confdir' | grep -v sudo | awk '{print $1}')"
+echo "== the proxy runs as: $(ps -axo user,args | grep '[a]i-dlp proxy --confdir' | grep -v sudo | awk '{print $1}' | tr '\n' ' ')"
 check "the proxy gave up root" bash -c "ps -axo user,args | grep '[a]i-dlp proxy --confdir' | grep -v sudo | grep -q '^_ai-dlp'"
 
 # The system's own rules, with ai-dlp's anchor after them.
