@@ -76,4 +76,12 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
       - run: cd ai-dlp && cargo build --locked --release
-      - run: macos/ci-capture.sh ai-dlp/target/release/ai-dlp
+      - timeout-minutes: 6
+        run: |
+          set -o pipefail
+          macos/ci-capture.sh ai-dlp/target/release/ai-dlp 2>&1 | tee "$RUNNER_TEMP/capture.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capture-${{ matrix.os }}
+          path: ${{ runner.temp }}/capture.log

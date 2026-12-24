@@ -7,6 +7,11 @@ set -euo pipefail
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 here=$(cd "$(dirname "$0")" && pwd)
 state=/var/lib/ai-dlp etc=/etc/ai-dlp log=/tmp/ai-dlp-proxy.log failed=0
+# GitHub's agent reports over HTTPS too: whatever happens, the rules go, after 3 minutes at most.
+undo() { sudo pfctl -q -a ai-dlp -F all 2>/dev/null || true; sudo pkill -f 'ai-dlp proxy --confdir' || true; }
+trap 'undo; tail -40 "$log" || true' EXIT
+trap 'echo "stopped at line $LINENO"' ERR
+( sleep 180; undo ) > /dev/null 2>&1 &
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
 
 sudo dscl . -create /Groups/_ai-dlp PrimaryGroupID 487
@@ -29,7 +34,7 @@ check "the proxy gave up root" bash -c "ps -axo user,args | grep '[a]i-dlp proxy
 awk '/^rdr-anchor/ {print; print "rdr-anchor \"ai-dlp\""; next} {print} END {print "anchor \"ai-dlp\""}' \
   /etc/pf.conf > /tmp/pf.conf
 sudo pfctl -q -f /tmp/pf.conf; sudo pfctl -q -a ai-dlp -f "$here/ai-dlp.pf"; sudo pfctl -E 2>&1 | tail -1
-sudo pfctl -a ai-dlp -s nat -s rules 2>/dev/null
+sudo pfctl -a ai-dlp -s nat 2>/dev/null; sudo pfctl -a ai-dlp -s rules 2>/dev/null
 
 key="AKIA$(LC_ALL=C tr -dc 'A-Z2-7' < /dev/urandom | head -c 16 || true)"
 said=$(curl -sS -m 20 --cacert $etc/ca.pem -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' \
@@ -46,5 +51,4 @@ sudo pkill -f 'ai-dlp proxy --confdir' || true; sleep 7
 check "with the proxy stopped, HTTPS is blocked, not let out" bash -c '! curl -sS -m 8 https://example.com/ -o /dev/null 2>/dev/null'
 sudo pfctl -q -a ai-dlp -F all
 check "with the rules gone, HTTPS works again" curl -sS -m 20 https://example.com/ -o /dev/null
-echo "== the proxy's log"; tail -25 $log
 exit $failed
