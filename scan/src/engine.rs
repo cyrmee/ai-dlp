@@ -16,7 +16,7 @@ pub use crate::redact::{Body, Job};
 pub use crate::replace::Counts;
 
 /// The version of the Rust ai-dlp. linux/install.sh reads this line.
-pub const VERSION: &str = "0.7.5";
+pub const VERSION: &str = "0.7.6";
 
 /// `GITLEAKS_TIMEOUT` in ai_dlp.py, seconds.
 pub const GITLEAKS_TIMEOUT: f64 = 120.0;

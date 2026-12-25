@@ -496,8 +496,11 @@ async fn declined_redacts_at_least_what_python_did() {
             .unwrap();
         assert_eq!(status, 200, "{}: {}", case.name, child.log());
         let events = events_for(&w, &path);
+        // As many values as these no longer make the engine decline (0.7.6); what Python redacted
+        // must be redacted all the same.
+        let declined = events[0].contains("Rust scan engine declined (");
         assert!(
-            events[0].contains("Rust scan engine declined ("),
+            declined || case.name.starts_with("matcher-cap"),
             "{}: not declined by the engine: {}",
             case.name,
             events[0]
@@ -505,8 +508,9 @@ async fn declined_redacts_at_least_what_python_did() {
         // In place, as Python redacted them: neither the removal note nor the declined
         // path's removal wording.
         assert!(
-            events[0].contains("\"notes\": [\"Rust scan engine declined (")
-                && events[0].contains("); scanned in every readable form with all rules\"]"),
+            !declined
+                || events[0].contains("\"notes\": [\"Rust scan engine declined (")
+                    && events[0].contains("); scanned in every readable form with all rules\"]"),
             "{}: not redacted in place: {}",
             case.name,
             events[0]

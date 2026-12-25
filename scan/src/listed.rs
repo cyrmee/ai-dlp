@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::present::{
-    MATCHER_CACHE_BYTES, MATCHER_MAX_WEIGHT, MATCHER_WEIGHT_PER_BYTE, MAX_NESTING,
+    MATCHER_CACHE_BYTES, MATCHER_MAX_WEIGHT, MATCHER_WEIGHT_PER_BYTE, MAX_NESTING, SEARCH_PREFIX,
 };
 use crate::replace::encodings;
 
@@ -20,6 +20,12 @@ const _: () = assert!(LISTED_MAX_WEIGHT < MATCHER_MAX_WEIGHT);
 /// The most the harvested values may weigh together ([`weight`]): three quarters of that, so
 /// secrets.txt and the learned values have the rest.
 pub const HARVESTED_MAX_WEIGHT: usize = LISTED_MAX_WEIGHT / 4 * 3;
+
+/// However long the learned values are, and in all five forms, they and the harvested ones leave
+/// room: the engine never declines for them.
+const LEARNED_MAX_WEIGHT: usize =
+    crate::pypatterns::LEARN_MAX as usize * 5 * (SEARCH_PREFIX + 8) * MATCHER_WEIGHT_PER_BYTE;
+const _: () = assert!(HARVESTED_MAX_WEIGHT + LEARNED_MAX_WEIGHT < MATCHER_MAX_WEIGHT / 5 * 4);
 
 /// The deepest a harvested value's branch may nest ([`Nesting`]): half of what the engine
 /// takes.

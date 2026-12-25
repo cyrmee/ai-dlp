@@ -662,10 +662,22 @@ pub fn present_anywhere(
 
 // --- per piece, cached --------------------------------------------------------------------
 
+/// How much of a form the searcher looks for; the rest is compared where that much is found. A
+/// value may be thousands of bytes long (an encoded file that held a secret), and its length must
+/// not count: past [`MATCHER_MAX_WEIGHT`] the engine declines every request.
+pub(crate) const SEARCH_PREFIX: usize = 32;
+
+/// A searcher for the starts of a set's forms.
+struct Search {
+    starts: AhoCorasick,
+    /// Of each start, where its forms are in the set's order: they stand side by side in it.
+    forms: Vec<std::ops::Range<usize>>,
+}
+
 /// A set of forms, with a searcher for all of them at once, built when first needed.
 pub struct Forms {
     set: FormSet,
-    search: OnceLock<AhoCorasick>,
+    search: OnceLock<Search>,
 }
 
 impl Forms {
@@ -676,26 +688,38 @@ impl Forms {
         }
     }
 
-    /// The searcher; its patterns are the forms in the set's order. (Python has one regular
-    /// expression for them all, [`Matcher`], which takes far longer to make and to run.)
-    fn search(&self) -> Result<&AhoCorasick, ScanError> {
+    /// The searcher. (Python has one regular expression for them all, [`Matcher`], which takes far
+    /// longer to make and to run.)
+    fn search(&self) -> Result<&Search, ScanError> {
         if let Some(search) = self.search.get() {
             return Ok(search);
         }
-        // As much as the regular expression took: past it the searcher would take hundreds of
-        // megabytes, and the proxy looks for the values in batches.
-        let bytes: usize = self.set.iter().map(|form| form.len() + 8).sum();
+        let mut starts: Vec<&[u8]> = Vec::new();
+        let mut forms: Vec<std::ops::Range<usize>> = Vec::new();
+        for (n, form) in self.set.iter().enumerate() {
+            let start = &form[..form.len().min(SEARCH_PREFIX)];
+            match forms.last_mut() {
+                Some(last) if starts.last() == Some(&start) => last.end = n + 1,
+                _ => {
+                    starts.push(start);
+                    forms.push(n..n + 1);
+                }
+            }
+        }
+        // Past this the searcher would take hundreds of megabytes: the proxy looks for the values
+        // in batches. The learned and the harvested values together never come near (listed.rs).
+        let bytes: usize = starts.iter().map(|start| start.len() + 8).sum();
         let weight = bytes * MATCHER_WEIGHT_PER_BYTE + 65_536;
         if weight > MATCHER_MAX_WEIGHT {
             return Err(ScanError::refused(format!(
                 "value matcher too large to cache ({weight} bytes, at most {MATCHER_MAX_WEIGHT})"
             )));
         }
-        let made = AhoCorasickBuilder::new()
+        let starts = AhoCorasickBuilder::new()
             .kind(Some(AhoCorasickKind::ContiguousNFA))
-            .build(&self.set)
+            .build(&starts)
             .map_err(|e| ScanError::refused(format!("too many values to look for: {e}")))?;
-        Ok(self.search.get_or_init(|| made))
+        Ok(self.search.get_or_init(|| Search { starts, forms }))
     }
 
     /// `_substrings_in(text, forms)`. On texts in surrogatepass form, as on bytes, a substring
@@ -705,15 +729,22 @@ impl Forms {
             let there = self.set.iter().filter(|f| find_bytes(text, f));
             return Ok(there.cloned().collect());
         }
+        let search = self.search()?;
+        // The set's forms by their place, made when a start is found.
+        let mut all: Vec<&Vec<u8>> = Vec::new();
         let mut there: BTreeSet<usize> = BTreeSet::new();
-        for found in self.search()?.find_overlapping_iter(text) {
-            there.insert(found.pattern().as_usize());
+        for found in search.starts.find_overlapping_iter(text) {
+            if all.is_empty() {
+                all.extend(&self.set);
+            }
+            let from_here = &text[found.start()..];
+            for n in search.forms[found.pattern().as_usize()].clone() {
+                if !there.contains(&n) && from_here.starts_with(all[n]) {
+                    there.insert(n);
+                }
+            }
         }
-        if there.is_empty() {
-            return Ok(FormSet::new());
-        }
-        let nth = |(n, form): (usize, &Vec<u8>)| there.contains(&n).then(|| form.clone());
-        Ok(self.set.iter().enumerate().filter_map(nth).collect())
+        Ok(there.into_iter().map(|n| all[n].clone()).collect())
     }
 }
 
@@ -1304,6 +1335,52 @@ mod tests {
         // As the regular expression of them all finds them.
         assert_eq!(got, present_anywhere(&text, &set, &labels).unwrap());
         assert!(got.contains(&values[1234]) && got.contains(&values[4321]));
+    }
+
+    /// Forms longer than what is looked for, with the same start, one the start of another, cut
+    /// off at the text's end: found as each one alone is.
+    #[test]
+    fn long_forms_are_found_whole() {
+        let start = "s".repeat(SEARCH_PREFIX - 2);
+        let mut set: FormSet = (0..300)
+            .map(|n| format!("{start}{}{}-end", ["ab", "a", "abc"][n % 3], n / 3).into_bytes())
+            .collect();
+        for n in [
+            SEARCH_PREFIX - 1,
+            SEARCH_PREFIX,
+            SEARCH_PREFIX + 1,
+            90,
+            5000,
+        ] {
+            set.insert(vec![b's'; n]);
+            set.insert([vec![b't'; n], b"!".to_vec()].concat());
+        }
+        let forms: Vec<Vec<u8>> = set.iter().cloned().collect();
+        let mut state = 3u64;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(11);
+            (state >> 33) as usize % n
+        };
+        for round in 0..300 {
+            let mut text = Vec::new();
+            for _ in 0..next(6) {
+                let form = &forms[next(forms.len())];
+                // Whole, or cut short.
+                let end = if next(2) == 0 {
+                    form.len()
+                } else {
+                    next(form.len())
+                };
+                text.extend_from_slice(&form[..end]);
+                text.extend_from_slice([&b""[..], b" ", b"s"][next(3)]);
+            }
+            let want: FormSet = set
+                .iter()
+                .filter(|f| find_bytes(&text, f))
+                .cloned()
+                .collect();
+            assert_eq!(substrings_in(&text, set.clone()).unwrap(), want, "{round}");
+        }
     }
 
     #[test]

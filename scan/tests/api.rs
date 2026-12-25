@@ -515,3 +515,26 @@ fn a_long_list_that_changes_answers_as_a_new_one() {
         assert_eq!(got.found, want.found, "round {round}");
     }
 }
+
+/// As many learned values as there may be, all of them long (encoded files that held a secret):
+/// the engine scans, and hides those that are there. It once declined every request then.
+#[test]
+fn a_full_list_of_long_values_is_no_reason_to_decline() {
+    let long = |n: usize| format!("{n:05}").repeat(400).into_bytes();
+    let mut owned = Owned::new();
+    owned.learned = (0..5000)
+        .map(|n| ("token-like".to_string(), long(n)))
+        .collect();
+    let there = String::from_utf8(long(4321)).unwrap();
+    let body = serde_json::json!({"messages": [{"role": "user", "content": format!("see {there} and more")}]});
+    let body = body.to_string();
+    let out = engine()
+        .redact(&owned.input(body.as_bytes(), b"application/json"))
+        .expect("scanned");
+    assert!(!contains(&out.cleaned, there.as_bytes()));
+    let text = String::from_utf8(out.cleaned).unwrap();
+    assert!(
+        text.contains("see [") && text.contains("] and more"),
+        "{text}"
+    );
+}

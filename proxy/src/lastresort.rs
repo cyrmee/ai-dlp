@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn many_listed_values_are_replaced_in_batches() {
         // More values than one matcher takes (the engine refuses them all at once).
-        let values: Vec<Vec<u8>> = (0..60_000u32)
+        let values: Vec<Vec<u8>> = (0..120_000u32)
             .map(|i| format!("v{i:07}x{:032x}", u128::from(i) * 0x9e37_79b9_7f4a_7c15).into_bytes())
             .collect();
         let body = [b"take ".as_slice(), &values[17], b" and ", &values[59_000]].concat();
