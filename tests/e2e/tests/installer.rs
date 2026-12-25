@@ -1098,6 +1098,49 @@ chmod 755 /home/alice/.cargo/bin/cargo"#,
         assert_eq!(root_ok(saved), copy, "0.6.0's saved files changed");
         assert_rust_only();
     }
+
+    /// The detection rules are ai-dlp's, and an update brings the new ones, until they are changed
+    /// in the desktop app (`admin configure`): then an update and an uninstall leave them.
+    #[test]
+    #[ignore = "installer: tests/e2e/container/run-arch.sh"]
+    fn rules_changed_in_the_app_stay() {
+        container_or_skip!();
+        const RULES: &str = "/etc/ai-dlp/gitleaks.toml";
+        const OWN: &str = "/etc/ai-dlp/gitleaks.own";
+        let read = || std::fs::read_to_string(RULES).unwrap();
+        assert_eq!(install_rust(&[]).code, 0);
+        let shipped = read();
+        root_ok(&format!("echo '# by hand' >> {RULES}"));
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(read(), shipped, "an update brings its rules");
+
+        let mine = format!("{shipped}\n[[rules]]\nid = \"mine\"\nregex = '''mine-[0-9]{{8}}'''\n");
+        let changes = format!("rules {}\n{mine}\n", mine.len());
+        std::fs::write("/tmp/changes", changes).unwrap();
+        root_ok("/usr/bin/ai-dlp admin configure < /tmp/changes");
+        assert_eq!(read(), mine);
+        let out = install_rust(&[]);
+        assert_eq!(out.code, 0);
+        assert!(out.stdout.contains("Your own detection rules are kept"));
+        assert_eq!(read(), mine);
+        wait_ready(READY_TIMEOUT);
+        root_ok("/usr/bin/ai-dlp admin turn-on");
+        let answer = send(INSTALLER, "a number mine-12345678 here", true).unwrap();
+        assert!(!answer.contains("mine-12345678"), "{answer}");
+
+        let uninstall = |args: &str| {
+            let script = format!("/home/{INSTALLER}/ai-dlp/linux/uninstall.sh {args}");
+            root_ok(&format!("SUDO_USER={INSTALLER} {script}"))
+        };
+        assert!(uninstall("").contains(RULES), "it is not named");
+        assert_eq!(read(), mine);
+        assert!(std::path::Path::new(OWN).exists());
+        // An install after it still goes by them; a purge does not.
+        assert_eq!(install_rust(&[]).code, 0);
+        assert_eq!(read(), mine);
+        uninstall("--purge");
+        assert!(!std::path::Path::new("/etc/ai-dlp").exists());
+    }
 }
 
 /// Certificates OpenSSL cannot read, which p11-kit takes and which then make OpenSSL refuse

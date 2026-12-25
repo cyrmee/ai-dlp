@@ -71,6 +71,18 @@ fn both(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> (Ran, Ran) {
     theirs.envs(env.iter().copied());
     let mut theirs = common::run(theirs, None);
     let ours = common::run(ours, None);
+    // 0.6.0 cuts an error at 100 characters, and the recorded one had a shorter path in it.
+    let text = theirs.stdout();
+    let lines = text
+        .lines()
+        .map(|line| match line.split_once(" unreadable: ") {
+            Some((ca, why)) => {
+                let why: String = why.chars().take(100).collect();
+                format!("{ca} unreadable: {why}\n")
+            }
+            None => format!("{line}\n"),
+        });
+    theirs.stdout = lines.collect::<String>().into_bytes();
     if ours.stdout().lines().any(|line| line == BUILT_IN) {
         let text = theirs.stdout();
         let lines = text.lines().map(|line| match line {

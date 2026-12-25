@@ -357,12 +357,12 @@ fn low_open_file_limit_lowers_the_cap() {
         "log:\n{}",
         lines.join("\n")
     );
-    // A roomy limit says nothing.
+    // A roomy limit says nothing. (Not above what a machine lets a user have: 65,536 on GitHub's.)
     let dir = scratch("nofile-roomy");
     let (_daemon, _addr) = spawn_daemon(
         &dir,
         &[("AI_DLP_MAX_CONNECTIONS", "100")],
-        &["prlimit", "--nofile=100000:100000"],
+        &["prlimit", "--nofile=40000:40000"],
     );
     assert!(
         !log_lines(&dir)
