@@ -1,8 +1,9 @@
 //! Whether ai-dlp is on, and what it did.
 
 use super::look::Colors;
-use super::{App, Loaded, Week, kit};
-use crate::model::{Detail, Live, Request};
+use super::viewer::{Ask, Viewer};
+use super::{App, Week, kit};
+use crate::model::{Detail, Live, Request, Whole};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{self, Align, Layout, RichText, TextFormat, Ui};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,17 +12,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct State {
     flagged_only: bool,
     search: String,
-    /// The request that is open, and what was redacted in it once that is read.
-    open: Option<Loaded>,
+    /// The request that is open.
+    pub open: Option<Viewer>,
     pub history: Week,
 }
 
 impl State {
     pub fn loaded(&mut self, id: String, detail: Detail) {
-        if let Some((open, shown)) = &mut self.open
-            && *open == id
-        {
-            *shown = Some(detail);
+        if let Some(open) = self.open.as_mut().filter(|open| open.request.id == id) {
+            open.detail = Some(detail);
+        }
+    }
+
+    pub fn read(&mut self, id: String, whole: Whole) {
+        if let Some(open) = self.open.as_mut().filter(|open| open.request.id == id) {
+            open.whole = Some(whole);
         }
     }
 }
@@ -142,8 +147,6 @@ impl App {
 
     fn request(&mut self, ui: &mut Ui, request: &Request) {
         let c = kit::ink(ui);
-        let open = matches!(&self.activity.open, Some((id, _)) if *id == request.id)
-            && !request.id.is_empty();
         let name = format!("{} {}", request.app, request.host);
         let id = ui
             .scope_id()
@@ -172,79 +175,27 @@ impl App {
             cell(ui, ui.available_width(), summary(request, &c));
         });
         if click.clicked() {
-            self.activity.open = match open || request.id.is_empty() {
-                true => None,
-                false => {
-                    self.runner.load_detail(&request.id);
-                    Some((request.id.clone(), None))
-                }
-            };
-        }
-        if open {
-            self.detail(ui, request);
+            if !request.id.is_empty() {
+                self.runner.load_detail(&request.id);
+                self.runner.load_whole(&request.id);
+            }
+            self.activity.open = Some(Viewer::new(request.clone()));
         }
     }
 
-    /// What was redacted in the open request, each with the text around it.
-    fn detail(&mut self, ui: &mut Ui, request: &Request) {
-        let Some((id, detail)) = self.activity.open.clone() else {
+    /// The open request, over the whole window.
+    pub(super) fn request_page(&mut self, ui: &mut Ui) {
+        let free = self.busy.is_none();
+        let Some(viewer) = &mut self.activity.open else {
             return;
         };
-        let c = kit::ink(ui);
-        let mut allow = None;
-        let frame = egui::Frame::new().inner_margin(egui::Margin {
-            left: 44,
-            right: 0,
-            top: 6,
-            bottom: 12,
-        });
-        let shown = frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            kit::note(ui, format!("{}{}", request.host, request.path));
-            for line in request.notes.iter().chain([&request.reason]) {
-                if !line.is_empty() {
-                    kit::alert(ui, c.warn, line);
-                }
+        match viewer.show(ui, free) {
+            Some(Ask::Close) => self.activity.open = None,
+            Some(Ask::NotSecret(marker)) => {
+                let id = viewer.request.id.clone();
+                self.command("Mark as not secret", &["widget", "allow", &id, &marker]);
             }
-            let Some(detail) = &detail else {
-                ui.spinner();
-                return;
-            };
-            if !detail.error.is_empty() {
-                kit::note(ui, &detail.error);
-            } else if detail.changes.is_empty() {
-                kit::note(ui, "Nothing was redacted in it.");
-            }
-            for change in &detail.changes {
-                ui.horizontal(|ui| {
-                    let room = ui.available_width() - 150.0;
-                    ui.vertical(|ui| {
-                        ui.set_width(room);
-                        let rule = match change.count {
-                            0 | 1 => change.rule.clone(),
-                            n => format!("{} \u{d7}{n}", change.rule),
-                        };
-                        let text = kit::blocked(&c, &change.before, &rule, &change.after);
-                        ui.add(egui::Label::new(text).selectable(true).wrap());
-                    });
-                    if change.allowable {
-                        let button = egui::Button::new("Not a secret");
-                        if ui.add_enabled(self.busy.is_none(), button).clicked() {
-                            allow = Some(change.marker.clone());
-                        }
-                    }
-                });
-            }
-        });
-        let at = shown.response.rect;
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(at.left() + 30.0, at.top() + 6.0),
-            egui::pos2(at.left() + 32.0, at.bottom() - 12.0),
-        );
-        ui.painter().rect_filled(bar, 0.0, c.line);
-        if let Some(marker) = allow {
-            self.command("Mark as not secret", &["widget", "allow", &id, &marker]);
+            None => {}
         }
     }
 

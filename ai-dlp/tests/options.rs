@@ -18,13 +18,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-/// The usage 0.6.0's set-option prints for anything it refuses.
+/// The usage 0.6.0's set-option prints for anything it refuses, and `keep-requests`.
 const SET_OPTION_USAGE: &str = "\
 usage: set-option reveal|containers|pii-<category> on|off
        set-option email-allow DOMAIN[,DOMAIN...]   (empty to clear)
        set-option scan-workers auto|0-16
        set-option scan-engine auto|rust|python
        set-option scan-memory auto|64M-16384M|1G-16G
+       set-option keep-requests 0-1000
 ";
 
 /// A fake systemctl by whose word routing is off (it says nothing to 0.6.0's restart).
@@ -81,10 +82,11 @@ fn options_state(sandbox: &Sandbox) -> Option<(Vec<u8>, u32)> {
     ))
 }
 
-/// Checks two runs printed the same and ended the same.
+/// Checks two runs printed the same and ended the same, but for the option 0.6.0 has not.
 fn same(what: &str, got: &Ran, want: &Ran) {
+    const NEW: &str = "       set-option keep-requests 0-1000\n";
     assert_eq!(got.stdout(), want.stdout(), "{what}");
-    assert_eq!(got.stderr(), want.stderr(), "{what}");
+    assert_eq!(got.stderr().replace(NEW, ""), want.stderr(), "{what}");
     assert_eq!(got.code, want.code, "{what}");
 }
 

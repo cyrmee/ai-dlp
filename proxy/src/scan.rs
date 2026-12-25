@@ -1404,6 +1404,9 @@ impl Scanner {
     /// 0.6.0's `after_scan` (the copy is of what left; the log needs the copy's id). The
     /// copy's id, if it was stored.
     fn keep_copy(&self, req: &Inspected, kept: &Kept, outcome: &Outcome) -> Option<String> {
+        let options = self.inputs.options();
+        let keep = options.get("keep-requests").map(String::as_str);
+        self.requests.set_keep(keep);
         let headers = copy_headers(req, outcome);
         let known = self.inputs.known();
         let id = self.requests.store(&Copy {

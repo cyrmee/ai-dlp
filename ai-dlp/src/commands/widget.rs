@@ -6,6 +6,7 @@
 //!   bar widget's;
 //! - `status [PLUGIN_DIR]`: the state once;
 //! - `detail ID`: what was redacted in one stored request;
+//! - `request ID`: the whole stored request: headers, and the body as it left, redacted;
 //! - `history`: the last 7 days per day, and the rules and services most counted;
 //! - `allowfp ID MARKER`: marks the value behind a marker as not secret;
 //! - `allow ID MARKER`: the same, with the helper's own words and exit code, for the desktop app;
@@ -80,13 +81,14 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
             feed.state()
         }
         ["detail", id] => detail(paths, id),
+        ["request", id] => request(paths, id),
         ["history"] => history(paths),
         ["allow", id, marker] => return allow_with_code(paths, id, marker),
         ["allowfp", id, marker] => allow_marker(paths, id, marker),
         ["sync-logs"] => object([("copied", number(sync_loose_log(paths) as i64))]),
         _ => {
             eprintln!(
-                "usage: ai-dlp widget watch|status [PLUGIN_DIR] | feed | detail ID | history | \
+                "usage: ai-dlp widget watch|status [PLUGIN_DIR] | feed | detail ID | request ID | history | \
                  allowfp ID MARKER | sync-logs"
             );
             return 2;
@@ -657,6 +659,18 @@ fn detail(paths: &UserPaths, id: &str) -> Node {
         ("distinct", number(distinct)),
         ("file", text(file.display().to_string())),
     ])
+}
+
+/// A stored request as it is kept: nothing in it is a value that was redacted.
+fn request(paths: &UserPaths, id: &str) -> Node {
+    let record = match read_record(paths, id) {
+        Ok(Node::Object(record)) => record,
+        Ok(_) => return object([("error", text("could not read the stored request"))]),
+        Err(why) => return object([("error", text(why))]),
+    };
+    let shown = ["method", "host", "path", "headers", "body", "truncated"];
+    let keep = |key: &[u8]| shown.iter().any(|s| s.as_bytes() == key);
+    Node::Object(record.into_iter().filter(|(k, _)| keep(k)).collect())
 }
 
 fn strings(node: &Node, out: &mut Vec<String>) {

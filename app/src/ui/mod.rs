@@ -8,10 +8,11 @@ pub mod look;
 mod secrets;
 mod services;
 mod system;
+mod viewer;
 
-use crate::model::{Changes, Detail, Draft, History, Live, Settings};
+use crate::model::{Changes, Draft, History, Live, Settings};
 use crate::program::{Answer, Done, Pick, Program, Runner};
-use eframe::egui::{self, Key, Label, Margin, Modifiers, RichText, Role, Sense, Ui, WidgetInfo};
+use eframe::egui::{self, Key, Label, Margin, Modifiers, RichText, Ui};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,6 +100,7 @@ impl App {
                 Answer::Live(live) => self.live = Some(*live),
                 Answer::FeedEnded => self.runner.follow(Duration::from_secs(5)),
                 Answer::Detail(id, detail) => self.activity.loaded(id, detail),
+                Answer::Whole(id, whole) => self.activity.read(id, *whole),
                 Answer::History(history) => self.activity.history = Some(history),
                 Answer::Picked(pick, paths) => self.picked(pick, paths),
                 Answer::Done(done) => self.finished(done),
@@ -197,6 +199,14 @@ impl App {
                 ..Margin::symmetric(16, 0)
             }))
             .show(ui, |ui| {
+                if self.reading().is_some() {
+                    let margin = Margin {
+                        right: 12,
+                        ..Margin::ZERO
+                    };
+                    let frame = egui::Frame::new().inner_margin(margin);
+                    return frame.show(ui, |ui| self.request_page(ui)).inner;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page as u8)
                     .auto_shrink(false)
@@ -208,6 +218,12 @@ impl App {
             });
     }
 
+    /// The request that is open.
+    fn reading(&self) -> Option<&viewer::Viewer> {
+        let open = self.activity.open.as_ref();
+        open.filter(|_| self.page == Page::Activity)
+    }
+
     /// The keys that work everywhere, but while text is typed.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
@@ -216,7 +232,9 @@ impl App {
                 self.save(SAVE, changes);
             }
         }
-        kit::walk(ctx);
+        if self.reading().is_none_or(|viewer| !viewer.scrolls()) {
+            kit::walk(ctx);
+        }
         if ctx.text_edit_focused() {
             return;
         }
@@ -224,40 +242,20 @@ impl App {
         for (key, page) in digits.into_iter().zip(PAGES) {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
                 self.page = page;
+                self.activity.open = None;
             }
         }
     }
 
     /// The pages, and whether ai-dlp is on.
     fn top(&mut self, ui: &mut Ui) {
-        let c = kit::ink(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (n, page) in PAGES.into_iter().enumerate() {
-                let here = page == self.page;
-                let name = format!("{page:?}");
-                let mut job = egui::text::LayoutJob::default();
-                let ink = |color| egui::TextFormat::simple(kit::font(), color);
-                let (number, text) = match here {
-                    true => (c.background, c.background),
-                    false => (c.accent, c.text),
-                };
-                job.append(&format!("{} ", n + 1), 0.0, ink(number));
-                job.append(&name.to_lowercase(), 0.0, ink(text));
-                let galley = ui.painter().layout_job(job);
-                let size = galley.size() + egui::vec2(16.0, 8.0);
-                let (rect, tab) = ui.allocate_exact_size(size, Sense::click());
-                tab.widget_info(|| WidgetInfo::selected(Role::Tab, true, here, &name));
-                let fill = match (here, tab.hovered() || tab.has_focus()) {
-                    (true, _) => c.accent,
-                    (_, true) => c.selection,
-                    _ => c.background,
-                };
-                ui.painter().rect_filled(rect, 0.0, fill);
-                let at = rect.min + egui::vec2(8.0, 4.0);
-                ui.painter().galley(at, galley, c.text);
-                if tab.clicked() {
+                let (name, number) = (format!("{page:?}"), (n + 1).to_string());
+                if kit::tab(ui, page == self.page, &name, &number).clicked() {
                     self.page = page;
+                    self.activity.open = None;
                 }
             }
             kit::right(ui, |ui| self.power(ui));
@@ -297,7 +295,19 @@ impl App {
                 ("tab", "fields too"),
             ],
         };
-        if self.page == Page::Activity && !typing {
+        if let Some(viewer) = self.reading().filter(|_| !typing) {
+            all = vec![("esc", "back"), ("h l", "views")];
+            match viewer.scrolls() {
+                true => all.extend([
+                    ("j k", "scroll"),
+                    ("space", "page"),
+                    ("g G", "top, end"),
+                    ("/", "find"),
+                    ("n N", "next, last"),
+                ]),
+                false => all.extend([("j k", "move"), ("enter", "press")]),
+            }
+        } else if self.page == Page::Activity && !typing {
             all.extend([("/", "search"), ("f", "flagged only")]);
         }
         if self.changes().count() > 0 {
@@ -455,5 +465,4 @@ impl App {
     }
 }
 
-type Loaded = (String, Option<Detail>);
 type Week = Option<History>;

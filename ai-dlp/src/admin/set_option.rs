@@ -26,6 +26,7 @@ usage: set-option reveal|containers|pii-<category> on|off
        set-option scan-workers auto|0-16
        set-option scan-engine auto|rust|python
        set-option scan-memory auto|64M-16384M|1G-16G
+       set-option keep-requests 0-1000
 ";
 
 /// The option and its value as they are written (email-allow in lower case, a scan-memory
@@ -39,6 +40,7 @@ pub fn validate(key: &str, value: &str) -> Option<(String, String)> {
         _ if on_off => is_on_off(value).then(|| value.to_string()),
         "scan-workers" => is_workers(value).then(|| value.to_string()),
         "scan-engine" => is_engine(value).then(|| value.to_string()),
+        "keep-requests" => proxy::inputs::is_keep(value).then(|| value.to_string()),
         "scan-memory" if value == "auto" => Some(value.to_string()),
         "scan-memory" => memory_size(value).and_then(|(n, unit)| {
             let fits = match unit {
@@ -214,6 +216,9 @@ mod tests {
         assert_eq!(written("email-allow", "").as_deref(), Some(""));
         assert_eq!(written("pii-tin", "off").as_deref(), Some("off"));
         for (k, v) in [
+            ("keep-requests", "1001"),
+            ("keep-requests", "+5"),
+            ("keep-requests", "auto"),
             ("scan-memory", "m"),
             ("scan-memory", ""),
             ("scan-memory", "\u{e9}M"),

@@ -35,7 +35,7 @@ impl Fake {
             .collect();
         fake.settings(&serde_json::json!({
             "version": "0.7.7", "reveal": false, "containersSupported": true, "containers": false,
-            "containersInspected": false, "workers": "auto", "scanMemory": "auto",
+            "containersInspected": false, "workers": "auto", "scanMemory": "auto", "keepRequests": "50",
             "pii": pii, "emailAllow": ["corp.example"], "domains": DOMAINS,
             "uncovered": [], "rules": "[extend]\nuseDefault = true\n",
             "allow": [{"fingerprint": "ab".repeat(32), "note": "2026-12-03"}],
@@ -62,6 +62,29 @@ impl Fake {
             ],
         }).to_string());
         fake.write("detail", r#"{"changes":[{"rule":"password-assignment","marker":"[marker]","before":"DB_PASSWORD=","after":" DB_HOST=db.internal","count":2,"allowable":true}]}"#);
+        let marker = ["[REDACTED", ":password-assignment:3f9a]"].concat();
+        let talk: Vec<_> = (0..40)
+            .map(|n| serde_json::json!({"role": "user", "content": format!("question {n}")}))
+            .chain([serde_json::json!({"role": "assistant", "content": [
+                {"type": "text", "text": "I will look at the settings."},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "cat .env", "timeout": 5}},
+            ]}), serde_json::json!({"role": "user", "content": [
+                {"type": "tool_result", "content": format!("DB_HOST=db.internal\nDB_PASSWORD={marker}\nDB_NAME=app")},
+            ]})])
+            .collect();
+        let body = serde_json::json!({
+            "model": "claude-opus-5-6", "max_tokens": 32000, "stream": true,
+            "system": "You are a careful assistant.", "messages": talk,
+        });
+        fake.write(
+            "request",
+            &serde_json::json!({
+                "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+                "headers": [["content-type", "application/json"], ["authorization", "[hidden]"]],
+                "body": serde_json::to_string_pretty(&body).unwrap(), "truncated": false,
+            })
+            .to_string(),
+        );
         fake.write("history", r#"{"days":[{"date":"2026-12-25","allowed":412,"redacted":9}],"rules":[{"name":"password-assignment","count":7}],"hosts":[]}"#);
         // Each run that changes something: its arguments, then its stdin.
         fake.script(
@@ -70,6 +93,7 @@ impl Fake {
   "settings ") cat "$D/settings"; exit;;
   "widget feed") cat "$D/live"; echo; exec sleep 60;;
   "widget detail") cat "$D/detail"; exit;;
+  "widget request") cat "$D/request"; exit;;
   "widget history") cat "$D/history"; exit;;
 esac
 { echo "$*"; cat; } >> "$D/calls"
@@ -243,6 +267,59 @@ fn a_redaction_is_opened_and_marked() {
     click(&mut window, "Turn off");
     finish(&mut window);
     assert_eq!(fake.calls(), "off\n");
+}
+
+/// The whole request, by the keys: its views, the search, and back.
+#[test]
+fn a_whole_request_is_read() {
+    use eframe::egui::{Key, Modifiers};
+    let fake = Fake::new();
+    let mut window = open(fake.program(), Theme::Dark);
+    window.set_size(vec2(980.0, 500.0));
+    click(&mut window, "Claude Code api.anthropic.com");
+    let shows = |window: &Harness<'_, App>, text: &str| {
+        window.query_all_by_label_contains(text).next().is_some()
+    };
+    let wait = |window: &mut Harness<'_, App>, text: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !shows(window, text) {
+            assert!(Instant::now() < end, "{text} is not shown");
+            std::thread::sleep(Duration::from_millis(5));
+            window.step();
+        }
+    };
+    wait(&mut window, "Conversation");
+    window.run_steps(3);
+    let press = |window: &mut Harness<'_, App>, key| {
+        window.key_press(key);
+        window.run_steps(4);
+    };
+    press(&mut window, Key::L);
+    // The newest message first, and the oldest at the other end.
+    wait(&mut window, "calls Bash");
+    wait(&mut window, "password-assignment:3f9a");
+    assert!(!shows(&window, "question 1"));
+    press(&mut window, Key::G);
+    wait(&mut window, "You are a careful assistant.");
+    press(&mut window, Key::Slash);
+    window.get_by_role(Role::TextInput).type_text("QUESTION 25");
+    window.run_steps(4);
+    wait(&mut window, "1 of 1");
+    wait(&mut window, "question 25");
+    press(&mut window, Key::Escape);
+    press(&mut window, Key::L);
+    press(&mut window, Key::G);
+    wait(&mut window, "max_tokens: 32000,");
+    press(&mut window, Key::L);
+    wait(&mut window, "authorization: hidden");
+    press(&mut window, Key::Escape);
+    wait(&mut window, "Flagged only");
+    window.key_press_modifiers(Modifiers::NONE, Key::Num5);
+    window.run_steps(4);
+    click(&mut window, "Keep the last: more");
+    click(&mut window, "Save");
+    finish(&mut window);
+    assert_eq!(fake.calls(), "configure\noption keep-requests 100\n");
 }
 
 /// Everything by the keys alone.
@@ -436,6 +513,15 @@ fn pictures() {
             window.run_steps(8);
             let picture = window.render().expect("a picture");
             picture.save(to.join(format!("{name}-{page}.png"))).unwrap();
+            if page == "Activity" {
+                for view in ["Conversation", "Body"] {
+                    click(&mut window, view);
+                    window.remove_cursor();
+                    window.run_steps(4);
+                    let picture = window.render().expect("a picture");
+                    picture.save(to.join(format!("{name}-{view}.png"))).unwrap();
+                }
+            }
         }
     }
 }

@@ -21,7 +21,8 @@
 //!   `truncated` and `redactions` (`rule`, `marker`, `fp` of each finding but the listed
 //!   values, at most 200: lets the widget mark a value as not secret).
 //! - **Bounds.** The body is cut at REQUEST_MAX_BYTES, headers at their per-field cut, and
-//!   only KEEP_REQUESTS files stay. All of it runs on the blocking thread of the scan, never
+//!   only KEEP_REQUESTS files stay (or the option `keep-requests`), of
+//!   ALL_MAX_BYTES together. All of it runs on the blocking thread of the scan, never
 //!   on the runtime.
 //!
 //! Differences from 0.6.0, listed in tests/e2e/README.md: a header's name is as hyper holds
@@ -40,10 +41,18 @@ use aidlp_scan::text::py_len;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The longest body kept in a copy.
-const REQUEST_MAX_BYTES: usize = pp::REQUEST_MAX_BYTES as usize;
+/// The longest body kept in a copy: the largest request the AI services take. (0.6.0 cut at
+/// 1,000,000 bytes, and a long conversation's newest message is at its end.)
+const REQUEST_MAX_BYTES: usize = 32 << 20;
+
+/// The most that all copies take on the disk; the oldest go first.
+const ALL_MAX_BYTES: u64 = 512 << 20;
+
+/// The most copies `keep-requests` may ask for.
+pub(crate) const KEEP_MAX: usize = 10 * 100;
 
 /// A string longer than this that is base64 is shown as its size.
 const BASE64_SHOWN: usize = 1000;
@@ -69,7 +78,9 @@ pub(crate) struct Copy<'a> {
 /// The folder of stored copies and the loose-hits log (`REQUESTS_DIR`).
 pub(crate) struct Requests {
     dir: PathBuf,
-    keep: usize,
+    /// `AI_DLP_KEEP_REQUESTS`, unless the option `keep-requests` says otherwise.
+    default_keep: usize,
+    keep: AtomicUsize,
     key: MarkerKey,
     /// `_last_request_ms`, and the lock that makes a store one step: ids stay in order and
     /// the retention pass never races another store's.
@@ -78,11 +89,26 @@ pub(crate) struct Requests {
 
 impl Requests {
     pub(crate) fn new(dir: PathBuf, keep: u64, key: MarkerKey) -> Requests {
+        let keep = usize::try_from(keep).unwrap_or(usize::MAX);
         Requests {
             dir,
-            keep: usize::try_from(keep).unwrap_or(usize::MAX),
+            default_keep: keep,
+            keep: AtomicUsize::new(keep),
             key,
             state: Mutex::new(0),
+        }
+    }
+
+    /// Takes over the option `keep-requests`, as it is now (None: not set). With 0 the copies
+    /// there are go too.
+    pub(crate) fn set_keep(&self, option: Option<&str>) {
+        let asked = option
+            .and_then(|n| n.parse().ok())
+            .filter(|n| *n <= KEEP_MAX);
+        let keep = asked.unwrap_or(self.default_keep);
+        if self.keep.swap(keep, Ordering::Relaxed) != keep && keep == 0 {
+            let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.remove_old();
         }
     }
 
@@ -97,7 +123,7 @@ impl Requests {
     /// Stores one copy; its id, or None when copies are off or it could not be written
     /// (logged). Blocking: the caller is on the scan's thread.
     pub(crate) fn store(&self, copy: &Copy) -> Option<String> {
-        if self.keep == 0 {
+        if self.keep.load(Ordering::Relaxed) == 0 {
             return None;
         }
         let (text, truncated) = match displayable_body(copy.body, copy.content_type) {
@@ -181,6 +207,12 @@ impl Requests {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        self.remove_old();
+        Ok(())
+    }
+
+    /// The retention pass: the oldest copies past the number and the size kept go.
+    fn remove_old(&self) {
         // `*.json`, oldest first: the names start with the time.
         let mut stored: Vec<std::ffi::OsString> = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries
@@ -192,11 +224,23 @@ impl Requests {
                 log::line(format_args!(
                     "ai-dlp: could not list the stored requests: {e}"
                 ));
-                return Ok(());
+                return;
             }
         };
         stored.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
-        let excess = stored.len().saturating_sub(self.keep);
+        let mut excess = stored
+            .len()
+            .saturating_sub(self.keep.load(Ordering::Relaxed));
+        // The newest stays, whatever its size.
+        let mut room = ALL_MAX_BYTES;
+        for (n, name) in stored.iter().enumerate().skip(excess).rev() {
+            let size = std::fs::metadata(self.dir.join(name)).map_or(0, |m| m.len());
+            if size > room && n + 1 < stored.len() {
+                excess = n + 1;
+                break;
+            }
+            room = room.saturating_sub(size);
+        }
         for old in &stored[..excess] {
             match std::fs::remove_file(self.dir.join(old)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -207,7 +251,6 @@ impl Requests {
                 _ => {}
             }
         }
-        Ok(())
     }
 }
 
@@ -538,6 +581,29 @@ mod tests {
                 ids[4]
             )
         );
+    }
+
+    /// The option `keep-requests` counts from the next request on; 0 takes away what is there.
+    #[test]
+    fn the_option_says_how_many_remain() {
+        let base = dir("option");
+        let store = requests(&base, 3);
+        let count = || {
+            let all = std::fs::read_dir(base.join("requests"));
+            all.unwrap().count()
+        };
+        let mut add = |option: Option<&str>| {
+            store.set_keep(option);
+            store.store(&copy(&[], &[])).is_some()
+        };
+        for _ in 0..6 {
+            assert!(add(Some("5")));
+        }
+        assert_eq!(count(), 5);
+        assert!(add(None) && count() == 3);
+        assert!(add(Some("9999")) && count() == 3, "not a number it takes");
+        assert!(!add(Some("0")) && count() == 0);
+        assert!(add(Some("1")) && count() == 1);
     }
 
     #[test]

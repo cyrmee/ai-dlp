@@ -427,6 +427,7 @@ fn known_option(key: &str) -> Option<&'static str> {
         "scan-workers" => Some("auto, or a number of worker processes from 0 to 16"),
         "scan-engine" => Some("auto, rust or python"),
         "scan-memory" => Some("auto, or a size from 64M to 16G"),
+        "keep-requests" => Some("a number of requests from 0 to 1000"),
         _ => None,
     }
 }
@@ -460,6 +461,7 @@ pub fn option_problems(values: &[(String, String)]) -> Vec<String> {
                 }
                 "scan-engine" => !matches!(v, "auto" | "rust" | "python"),
                 "scan-memory" => v != "auto" && parse_size(v).is_none(),
+                "keep-requests" => !is_keep(v),
                 _ => false,
             };
             bad.then(|| format!("expected {want}"))
@@ -469,6 +471,16 @@ pub fn option_problems(values: &[(String, String)]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `value` is a number of stored requests: 0 to 1000, in digits.
+pub fn is_keep(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value
+            .parse()
+            .is_ok_and(|n: usize| n <= crate::store::KEEP_MAX)
 }
 
 /// `pii_settings(options)`: (the personal-data rules on, sorted; the email domains not

@@ -152,6 +152,7 @@ fn settings_are_shown_without_a_secret() {
         "\"reveal\": false",
         "\"containers\": false",
         "\"workers\": \"auto\"",
+        "\"keepRequests\": \"50\"",
         "\"name\": \"phone\", \"what\": \"Ethiopian mobile numbers (09.., 07.., +251)\", \"on\": false",
         "\"domains\": \"anthropic.com\\n\"",
         "\"note\": \"2026-12-01\"",

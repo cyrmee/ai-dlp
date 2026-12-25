@@ -20,7 +20,8 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 # The desktop's own file chooser, asked over D-Bus.
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# In the order they were sent.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # Through OpenGL on Linux, which is small and everywhere there. macOS gives it up, and a Windows
 # without a graphics driver has none: Metal and Direct3D there.

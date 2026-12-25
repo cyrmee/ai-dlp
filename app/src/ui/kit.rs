@@ -82,6 +82,47 @@ fn mark(ui: &Ui, response: &Response, under: egui::layers::ShapeIdx) {
     }
 }
 
+/// The width of a letter, and the height of a line, of the one font.
+pub fn letter_width(ui: &Ui) -> f32 {
+    ui.painter()
+        .layout_no_wrap("0".repeat(100), font(), Color32::WHITE)
+        .size()
+        .x
+        / 100.0
+}
+
+pub fn row_height(ui: &Ui) -> f32 {
+    ui.painter()
+        .layout_no_wrap("0".into(), font(), Color32::WHITE)
+        .size()
+        .y
+        .ceil()
+}
+
+/// One of several views: `number name`, the other way round when it is the one shown.
+pub fn tab(ui: &mut Ui, here: bool, name: &str, number: &str) -> Response {
+    let c = ink(ui);
+    let mut job = LayoutJob::default();
+    let ink = |color| TextFormat::simple(font(), if here { c.background } else { color });
+    if !number.is_empty() {
+        job.append(&format!("{number} "), 0.0, ink(c.accent));
+    }
+    job.append(&name.to_lowercase(), 0.0, ink(c.text));
+    let galley = ui.painter().layout_job(job);
+    let size = galley.size() + vec2(16.0, 8.0);
+    let (rect, tab) = ui.allocate_exact_size(size, Sense::click());
+    tab.widget_info(|| WidgetInfo::selected(Role::Tab, true, here, name));
+    let fill = match (here, tab.hovered() || tab.has_focus()) {
+        (true, _) => c.accent,
+        (_, true) => c.selection,
+        _ => c.background,
+    };
+    ui.painter().rect_filled(rect, 0.0, fill);
+    ui.painter()
+        .galley(rect.min + vec2(8.0, 4.0), galley, c.text);
+    tab
+}
+
 /// A row to press, with what `add` draws.
 pub fn row(ui: &mut Ui, id: egui::Id, name: &str, add: impl FnOnce(&mut Ui)) -> Response {
     let under = ui.painter().add(egui::Shape::Noop);

@@ -2,7 +2,7 @@
 //! to the window as [`Answer`]s. A value typed in the window goes to a command on its stdin
 //! only, never in an argument.
 
-use crate::model::{Changes, Detail, History, Live, Settings};
+use crate::model::{Changes, Detail, History, Live, Settings, Whole};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The most of a command's output that is kept.
-const OUTPUT_LIMIT: u64 = 32 << 20;
+const OUTPUT_LIMIT: u64 = 256 << 20;
 
 /// The programs to run.
 #[derive(Clone, Debug)]
@@ -42,6 +42,7 @@ pub enum Answer {
     /// The feed ended; it is started again.
     FeedEnded,
     Detail(String, Detail),
+    Whole(String, Box<Whole>),
     History(History),
     /// A command of [`Runner::run`] or [`Runner::save`] ended.
     Done(Done),
@@ -118,6 +119,21 @@ impl Runner {
                 ..Default::default()
             });
             Answer::Detail(id, detail)
+        });
+    }
+
+    pub fn load_whole(&self, id: &str) {
+        let id = id.to_string();
+        self.spawn(move |program| {
+            let ran = run(
+                command(&program.ai_dlp).args(["widget", "request", &id]),
+                None,
+            );
+            let whole = serde_json::from_str(&ran.stdout).unwrap_or_else(|_| Whole {
+                error: "The installed ai-dlp is too old to show whole requests: update it.".into(),
+                ..Whole::default()
+            });
+            Answer::Whole(id, Box::new(whole.laid_out()))
         });
     }
 

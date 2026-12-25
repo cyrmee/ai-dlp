@@ -106,6 +106,23 @@ fn the_state() {
     assert_eq!(at(&state, &["proxy"]), "\"missing\"");
 }
 
+/// The whole stored request, but not the fingerprints beside it.
+#[test]
+fn a_whole_request() {
+    let sandbox = sandbox("widget-request");
+    let kept = r#""method": "POST", "host": "h", "path": "/p", "headers": [["a", "b"]], "body": "{\n}", "truncated": false"#;
+    sandbox.write(
+        &format!("log/requests/{ID}.json"),
+        format!(r#"{{"id": "{ID}", {kept}, "redactions": [{{"fp": "x"}}]}}"#),
+    );
+    let got = ask(&sandbox, &["request", ID]);
+    assert_eq!(at(&got, &[]), format!("{{{kept}}}"));
+    for id in ["../../etc/passwd", "1796000000000-00000000"] {
+        let got = ask(&sandbox, &["request", id]);
+        assert!(at(&got, &["error"]).len() > 2, "{id}");
+    }
+}
+
 #[test]
 fn one_request_and_not_a_secret() {
     let sandbox = sandbox("widget-detail");
@@ -227,7 +244,12 @@ fn watch_says_what_changes_and_ends_with_its_reader() {
 #[test]
 fn other_words_are_an_error() {
     let sandbox = sandbox("widget-usage");
-    for args in [&["widget"][..], &["widget", "x"], &["widget", "detail"]] {
+    for args in [
+        &["widget"][..],
+        &["widget", "x"],
+        &["widget", "detail"],
+        &["widget", "request"],
+    ] {
         let got = sandbox.run(args);
         assert_eq!((got.code, got.stdout().as_str()), (2, ""));
         assert!(got.stderr().starts_with("usage: ai-dlp widget "));

@@ -1,5 +1,6 @@
 //! What `ai-dlp settings` and `ai-dlp widget ...` answer, and the changes a save sends.
 
+use crate::body::{self, Line};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -16,6 +17,8 @@ pub struct Settings {
     pub containers_inspected: bool,
     pub workers: String,
     pub scan_memory: String,
+    /// How many requests are kept to look at; empty from an ai-dlp that cannot be told.
+    pub keep_requests: String,
     pub pii: Vec<Category>,
     pub email_allow: Vec<String>,
     /// domains.txt.
@@ -87,6 +90,9 @@ impl Draft {
         }
         if new.scan_memory.trim() != saved.scan_memory {
             options.push(("scan-memory".into(), new.scan_memory.trim().to_string()));
+        }
+        if new.keep_requests != saved.keep_requests {
+            options.push(("keep-requests".into(), new.keep_requests.clone()));
         }
         for category in &new.pii {
             let before = saved.pii.iter().find(|c| c.name == category.name);
@@ -237,6 +243,7 @@ pub struct Request {
     /// Milliseconds since 1970.
     pub time: i64,
     pub action: String,
+    pub method: String,
     pub host: String,
     pub path: String,
     pub app: String,
@@ -271,6 +278,32 @@ pub struct Redaction {
     pub after: String,
     pub count: i64,
     pub allowable: bool,
+}
+
+/// `ai-dlp widget request ID`, and its lines, made off the window's thread.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Whole {
+    pub error: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub truncated: bool,
+    #[serde(skip)]
+    pub lines: Vec<Line>,
+    #[serde(skip)]
+    pub conversation: Option<Vec<Line>>,
+    #[serde(skip)]
+    pub header_lines: Vec<Line>,
+}
+
+impl Whole {
+    pub fn laid_out(mut self) -> Whole {
+        let json: Option<serde_json::Value> = serde_json::from_str(&self.body).ok();
+        self.lines = body::formatted(&self.body, json.as_ref());
+        self.conversation = json.as_ref().and_then(body::conversation);
+        self.header_lines = body::headers(&self.headers);
+        self
+    }
 }
 
 /// `ai-dlp widget history`: the last 7 days.

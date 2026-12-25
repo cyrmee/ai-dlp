@@ -52,6 +52,14 @@ fn in_effect(paths: &UserPaths) -> Node {
         ),
         ("workers", text(value_in_effect(paths, "scan-workers"))),
         ("scanMemory", text(value_in_effect(paths, "scan-memory"))),
+        (
+            "keepRequests",
+            // What the services are installed with, when it is not set.
+            text(match value_in_effect(paths, "keep-requests") {
+                auto if auto == "auto" => "50".to_string(),
+                number => number,
+            }),
+        ),
         ("pii", Node::Array(pii.collect())),
         ("emailAllow", texts(email_allow)),
         ("domains", text(file_text(&paths.domains))),

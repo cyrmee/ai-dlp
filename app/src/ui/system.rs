@@ -65,6 +65,23 @@ impl App {
                 ui.add(kit::field(&mut new.scan_memory, "auto").desired_width(88.0));
             });
         });
+        if !new.keep_requests.is_empty() {
+            kit::pane(ui, "Stored requests", "", |ui| {
+                let mut all: Vec<String> = [0, 10, 50, 100, 200, 500, 10 * 100]
+                    .map(|n: u32| n.to_string())
+                    .into();
+                if !all.contains(&new.keep_requests) {
+                    all.push(new.keep_requests.clone());
+                    all.sort_by_key(|n| n.parse::<u32>().unwrap_or(0));
+                }
+                let about = "Redacted copies of your latest requests with the whole body, to open \
+                             under Activity. At most 512 MB. 0 keeps none, and deletes those there \
+                             are.";
+                kit::setting(ui, "Keep the last", about, |ui| {
+                    kit::choose(ui, "Keep the last", &mut new.keep_requests, &all);
+                });
+            });
+        }
         let mut start = None;
         kit::pane(ui, "Checks", "", |ui| {
             ui.horizontal_wrapped(|ui| {
