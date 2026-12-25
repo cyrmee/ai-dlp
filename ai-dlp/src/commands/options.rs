@@ -14,6 +14,7 @@
 //! `containers` alone would match half the program.
 
 use super::config::options_in_effect;
+#[cfg(unix)]
 use crate::admin::firewall_up::{REFUSED, containers_on, has_rules};
 use crate::admin::set_option::{
     is_domain_list, is_engine, is_on_off, is_pii_category, is_workers, memory_size,
@@ -23,7 +24,6 @@ use crate::out::Out;
 use crate::paths::UserPaths;
 use proxy::inputs::option_problems;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
 
 /// `args[i]`: `""` when there is none (bash's `${1:-}`), None when it is not UTF-8 (which no
 /// pattern here matches).
@@ -94,7 +94,7 @@ pub fn containers_command(paths: &UserPaths, args: &[OsString]) -> i32 {
             paths.container_rules.display()
         ),
     });
-    let ca = paths.ca.as_os_str().as_bytes();
+    let ca = paths.ca.as_os_str().as_encoded_bytes();
     // The text with the CA's path in its two places.
     let [before, between, after] = CONTAINERS_HELP;
     out.write(
@@ -121,7 +121,14 @@ pub enum Containers {
     Refused,
 }
 
+/// Linux has them alone.
+#[cfg(windows)]
+pub fn container_routing(_: &UserPaths) -> Containers {
+    Containers::Off
+}
+
 /// What `admin firewall-up` does about containers with these files.
+#[cfg(unix)]
 pub fn container_routing(paths: &UserPaths) -> Containers {
     if !std::fs::read(&paths.options).is_ok_and(|text| containers_on(&text)) {
         return Containers::Off;

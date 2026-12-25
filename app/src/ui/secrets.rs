@@ -56,12 +56,20 @@ impl App {
         theme::group(ui, "Many values");
         theme::note(
             ui,
-            "From .env files, the PostgreSQL password file (~/.pgpass), or the pass store.",
+            match cfg!(windows) {
+                true => "From .env files.",
+                false => {
+                    "From .env files, the PostgreSQL password file (~/.pgpass), or the pass store."
+                }
+            },
         );
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(free, |ui| {
                 if ui.button("From files\u{2026}").clicked() {
                     self.runner.pick(Pick::SecretFiles);
+                }
+                if cfg!(windows) {
+                    return;
                 }
                 if ui.button("From .pgpass").clicked() {
                     self.command("Add secrets", &["add-secrets", "--pgpass"]);

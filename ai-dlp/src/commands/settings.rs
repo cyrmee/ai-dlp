@@ -44,6 +44,7 @@ fn in_effect(paths: &UserPaths) -> Node {
     object([
         ("version", text(aidlp_scan::VERSION)),
         ("reveal", Node::Bool(reveal_is_on(paths))),
+        ("containersSupported", Node::Bool(cfg!(target_os = "linux"))),
         ("containers", Node::Bool(containers != Containers::Off)),
         (
             "containersInspected",

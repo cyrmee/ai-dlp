@@ -50,8 +50,24 @@ x509-parser = { version = "0.18", features = ["verify-aws"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 
 [target.'cfg(windows)'.dependencies]
-# The service (src/windows/main.rs); already built for the proxy.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Services"] }
+# The service, the administrator's prompt, the scan as the user (src/windows/); already built
+# for the proxy.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.

@@ -67,6 +67,55 @@ Stop-Process -Name ai-dlp -Force; Start-Sleep 6
 Check 'it is running again' { Redacts }
 Write-Host '== the same MSI again'
 Add-Content "$Conf\options.conf" 'pii-email = off'
+# The commands of the desktop app.
+function Configure([string]$Text) {
+    $file = Join-Path $env:RUNNER_TEMP 'changes.txt'
+    [IO.File]::WriteAllText($file, $Text)
+    $said = (Get-Content -Raw $file | & $Exe configure 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Write-Host "  configure ($LASTEXITCODE): $said"
+    $said
+}
+function Settings { (& $Exe settings) -join '' | ConvertFrom-Json }
+Check 'the settings can be read' { (Settings).pii.Count -eq 8 }
+Check 'settings are saved' { (Configure "option pii-iban off`noption scan-memory 512M`n") -match 'saved' }
+Check 'they are in effect' { $now = Settings; $now.scanMemory -eq '512M' -and -not ($now.pii | Where-Object name -eq 'iban').on }
+Check 'a wrong setting is refused' { (Configure "option pii-iban maybe`n") -match 'nothing was written' }
+Check 'an updated secret list stays closed' {
+    'my-made-up-value-1' | & $Exe add-secrets | Out-Host
+    ((icacls "$Conf\secrets.txt") -join ' ') -notmatch 'BUILTIN.Users' -and ((Get-Content "$Conf\secrets.txt") -contains 'my-made-up-value-1')
+}
+Check 'a new domain gets a certificate that covers it' {
+    $said = Configure ("domains {0}`n{1}`n" -f 50, "anthropic.com`nclaude.ai`nexample.org`n".PadRight(50, "`n"))
+    $said -match 'ca: new' -and (Settings).uncovered.Count -eq 0 -and (Settings).domains -match 'example.org'
+}
+Start-Sleep 3
+Check 'a secret is redacted with the new certificate' { Redacts }
+Check 'the feed says that it is on' {
+    $start = New-Object Diagnostics.ProcessStartInfo $Exe, 'widget feed'
+    $start.RedirectStandardOutput = $true; $start.UseShellExecute = $false
+    $feed = [Diagnostics.Process]::Start($start)
+    do { $line = $feed.StandardOutput.ReadLine() } while ($line -eq '')
+    $feed.Kill(); $live = $line | ConvertFrom-Json
+    Write-Host "  proxy $($live.proxy), routing $($live.firewall), trusted $($live.caTrusted), apps $(($live.recent | Select-Object -First 5).app)"
+    $live.proxy -eq 'active' -and $live.firewall -eq 'active' -and $live.caTrusted -and $live.recent.Count -gt 0
+}
+& $Exe test | Out-Host; Check 'the live test passes' { $LASTEXITCODE -eq 0 }
+# A made-up password that no rule would find, in an env file of the user's.
+$word = 'plum-' + (Get-Random -Minimum 100000 -Maximum 999999) + '-fig'
+New-Item -ItemType Directory -Force "$HOME\work\app", "$HOME\.config\ai-dlp" | Out-Null
+"DB_PASSWORD=$word" | Set-Content "$HOME\work\app\.env.production.local"
+query.exe session | Out-Host
+& $Exe harvest now | Out-Host; Check 'the scan runs as the user' { $LASTEXITCODE -eq 0 }
+Check 'it found the value of the env file' { (Get-Content "$Conf\harvested.txt") -contains $word }
+Check 'the app opens and stays open' {
+    $app = Start-Process 'C:\Program Files\ai-dlp\ai-dlp-app.exe' -PassThru
+    Start-Sleep 8
+    $open = -not $app.HasExited
+    if ($open) { Write-Host "  window: $((Get-Process -Id $app.Id).MainWindowTitle)"; Stop-Process -Id $app.Id -Force } else { Write-Host "  it ended with $($app.ExitCode)" }
+    $open
+}
+Check 'it is in the Start menu' { Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\ai-dlp.lnk" }
+
 Check 'an upgrade installs' { Msi '/i', "`"$Msi`"" }
 Check 'it keeps the settings' { (Get-Content "$Conf\options.conf") -contains 'pii-email = off' }
 Start-Sleep 3

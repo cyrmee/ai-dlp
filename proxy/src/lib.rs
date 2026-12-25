@@ -8,6 +8,8 @@
 //! It runs on tokio's multi-thread runtime ([`run_blocking`]), with the system allocator.
 
 mod account;
+#[cfg(windows)]
+pub use account::{number_of_text, program_at};
 mod addresses;
 mod admission;
 mod attachments;

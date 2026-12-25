@@ -6,7 +6,7 @@
 //! - [`ui`]: the window.
 //!
 //! The app runs as the user. It reads no file of ai-dlp's and writes none: whatever needs
-//! root goes through pkexec, which asks for the password, to ai-dlp's own root helpers.
+//! root goes through `ai-dlp`, which asks for the password, to ai-dlp's own root helpers.
 
 pub mod domains;
 pub mod model;

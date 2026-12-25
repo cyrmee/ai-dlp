@@ -8,6 +8,7 @@
 //! - `detail ID`: what was redacted in one stored request;
 //! - `history`: the last 7 days per day, and the rules and services most counted;
 //! - `allowfp ID MARKER`: marks the value behind a marker as not secret;
+//! - `allow ID MARKER`: the same, with the helper's own words and exit code, for the desktop app;
 //! - `sync-logs`: copies new lines of the proxy's loose-pattern log to ~/ai-dlp-logs (`watch`
 //!   does it every few seconds).
 //!
@@ -26,7 +27,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -81,6 +81,7 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
         }
         ["detail", id] => detail(paths, id),
         ["history"] => history(paths),
+        ["allow", id, marker] => return allow_with_code(paths, id, marker),
         ["allowfp", id, marker] => allow_marker(paths, id, marker),
         ["sync-logs"] => object([("copied", number(sync_loose_log(paths) as i64))]),
         _ => {
@@ -292,14 +293,15 @@ impl Log {
         self.rest.clear();
         self.open = File::open(&self.path)
             .ok()
-            .and_then(|f| f.metadata().ok().map(|m| (f, m.ino())));
+            .and_then(|f| f.metadata().ok().map(|m| (f, crate::os::file_id(&m))));
     }
 
     fn new_events(&mut self) -> Vec<Event> {
         let now = std::fs::metadata(&self.path).ok();
         let same = match (&mut self.open, &now) {
             (Some((file, ino)), Some(now)) => {
-                *ino == now.ino() && file.stream_position().is_ok_and(|at| at <= now.len())
+                *ino == crate::os::file_id(now)
+                    && file.stream_position().is_ok_and(|at| at <= now.len())
             }
             (open, now) => open.is_none() && now.is_none(),
         };
@@ -322,43 +324,18 @@ impl Log {
 
 // ---- which app sent a request ----
 
-/// The inode of this account's TCP socket whose local port is `port`.
-fn socket_inode(port: u16) -> Option<String> {
-    // SAFETY: getuid has no arguments and cannot fail.
-    let me = unsafe { libc::getuid() }.to_string();
-    let end = format!(":{port:04X}");
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .find_map(|table| {
-            let table = std::fs::read_to_string(table).ok()?;
-            table.lines().skip(1).find_map(|line| {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                (f.len() > 9 && f[1].ends_with(&end) && f[7] == me && f[9] != "0")
-                    .then(|| f[9].to_string())
-            })
-        })
-}
+#[cfg(target_os = "linux")]
+#[path = "app_linux.rs"]
+mod app;
+#[cfg(target_os = "macos")]
+use crate::macos as app;
+#[cfg(windows)]
+use crate::windows as app;
 
 /// The name of this account's process at the other end of the connection. (Other accounts'
 /// processes cannot be seen, by design.)
 fn app_at(port: u16) -> Option<String> {
-    let target = PathBuf::from(format!("socket:[{}]", socket_inode(port)?));
-    for process in std::fs::read_dir("/proc").ok()?.flatten() {
-        let name = process.file_name();
-        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-            continue;
-        }
-        let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if std::fs::read_link(fd.path()).is_ok_and(|to| to == target) {
-                let comm = std::fs::read_to_string(process.path().join("comm")).ok()?;
-                return Some(app_name(comm.trim()));
-            }
-        }
-    }
-    None
+    app::program_at(port).map(|name| app_name(name.trim()))
 }
 
 fn app_name(comm: &str) -> String {
@@ -379,7 +356,7 @@ fn cache_dir() -> PathBuf {
 }
 
 fn home() -> PathBuf {
-    crate::env::var("HOME")
+    crate::os::home_variable()
         .map(PathBuf::from)
         .unwrap_or_default()
 }
@@ -509,20 +486,17 @@ impl<'a> Feed<'a> {
     }
 
     fn poll_status(&mut self) -> bool {
-        let unit = Path::new("/etc/systemd/system/ai-dlp-proxy.service");
-        let unit = self.paths.fixed(&unit.display().to_string());
-        let now = if unit.exists() {
-            let proxy = services::shown_state("ai-dlp-proxy");
-            let log = self.paths.events.parent().is_some_and(Path::exists);
-            let error = if log || proxy != "active" {
-                ""
-            } else {
-                "event log missing"
-            };
-            let routing = services::shown_state("ai-dlp-firewall");
-            [proxy, routing, error.to_string()]
-        } else {
-            ["missing".into(), "missing".into(), String::new()]
+        let log = self.paths.events.parent().is_some_and(Path::exists);
+        let now = match services::states(self.paths) {
+            Some([proxy, routing]) => {
+                let error = if log || proxy != "active" {
+                    ""
+                } else {
+                    "event log missing"
+                };
+                [proxy, routing, error.to_string()]
+            }
+            None => ["missing".into(), "missing".into(), String::new()],
         };
         let changed = now != self.status;
         self.status = now;
@@ -607,7 +581,7 @@ fn watch_requests(paths: &UserPaths, plugin: Option<&str>, sync_logs: bool, mut 
             out.line(json::dumps(&state));
         }
         // The shell that reads this has gone (it may be long before there is more to say).
-        if out.closed() || reader_gone() {
+        if out.closed() || crate::os::reader_gone() {
             return out.exit_code(0);
         }
         std::thread::sleep(POLL);
@@ -624,18 +598,6 @@ fn watch_requests(paths: &UserPaths, plugin: Option<&str>, sync_logs: bool, mut 
             changed |= feed.poll_health();
         }
     }
-}
-
-/// Whether stdout is a pipe nobody reads any more.
-fn reader_gone() -> bool {
-    let mut fd = libc::pollfd {
-        fd: 1,
-        events: 0,
-        revents: 0,
-    };
-    // SAFETY: one pollfd of ours, and no waiting.
-    let n = unsafe { libc::poll(&mut fd, 1, 0) };
-    n > 0 && fd.revents & libc::POLLERR != 0
 }
 
 // ---- one request ----
@@ -788,21 +750,39 @@ fn changes(body: &str, markable: &[(String, String)]) -> (Vec<Node>, i64) {
     (all.collect(), total)
 }
 
-/// The value itself is not needed: the stored request has its fingerprint.
+/// The fingerprint of the value behind `marker` in the stored request `id`. The value itself is
+/// not needed.
+fn fingerprint_behind(paths: &UserPaths, id: &str, marker: &str) -> Result<String, String> {
+    let record = read_record(paths, id)?;
+    let is_fp = |fp: &str| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit());
+    markable(&record)
+        .into_iter()
+        .find(|(m, fp)| m == marker && is_fp(fp))
+        .map(|(_, fp)| fp)
+        .ok_or("this redaction cannot be marked (a listed secret, or an old request)".into())
+}
+
+fn allow_with_code(paths: &UserPaths, id: &str, marker: &str) -> i32 {
+    let fp = match fingerprint_behind(paths, id, marker) {
+        Ok(fp) => fp,
+        Err(why) => {
+            eprintln!("ai-dlp: {why}");
+            return 1;
+        }
+    };
+    let argv = elevate::admin_argv("allow-values", &["--fp".into(), fp.into()]);
+    let argv: Vec<_> = argv.iter().map(OsString::as_os_str).collect();
+    elevate::exit_code(elevate::elevate(&argv, Some(b""), elevate::Tty::Stdout))
+}
+
 fn allow_marker(paths: &UserPaths, id: &str, marker: &str) -> Node {
     let answer = |ok: bool, message: String| {
         let message: String = message.chars().take(200).collect();
         object([("ok", Node::Bool(ok)), ("message", text(message))])
     };
-    let record = match read_record(paths, id) {
-        Ok(record) => record,
+    let fp = match fingerprint_behind(paths, id, marker) {
+        Ok(fp) => fp,
         Err(why) => return answer(false, why),
-    };
-    let is_fp = |fp: &str| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit());
-    let known = markable(&record);
-    let Some((_, fp)) = known.iter().find(|(m, fp)| m == marker && is_fp(fp)) else {
-        let why = "this redaction cannot be marked (a listed secret, or an old request)";
-        return answer(false, why.into());
     };
     let argv = elevate::admin_argv("allow-values", &["--fp".into(), fp.into()]);
     let Some(pkexec) = which_on_path("pkexec") else {
@@ -890,14 +870,13 @@ fn sync_loose_log(paths: &UserPaths) -> usize {
 }
 
 fn copy_loose_log(log: &Path, to: &Path) -> std::io::Result<usize> {
-    use std::os::unix::fs::DirBuilderExt;
     let mut file = File::open(log)?;
     let now = file.metadata()?;
     let mark = to.join(".loose-offset");
     let read = std::fs::read_to_string(&mark).unwrap_or_default();
     let read: Vec<u64> = read.split(' ').flat_map(|n| n.trim().parse()).collect();
     let at = match read[..] {
-        [ino, at] if ino == now.ino() && at <= now.len() => at,
+        [ino, at] if ino == crate::os::file_id(&now) && at <= now.len() => at,
         _ => 0, // another file (rotated), or none read before
     };
     if at == now.len() {
@@ -911,19 +890,13 @@ fn copy_loose_log(log: &Path, to: &Path) -> std::io::Result<usize> {
     if chunk.is_empty() {
         return Ok(0);
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(to)?;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
+    crate::os::private_folder(to)?;
+    crate::os::private(std::fs::OpenOptions::new().append(true).create(true))
         .open(to.join("loose-hits.jsonl"))?
         .write_all(&chunk)?;
     save(
         &mark,
-        format!("{} {}\n", now.ino(), at + whole as u64).as_bytes(),
+        format!("{} {}\n", crate::os::file_id(&now), at + whole as u64).as_bytes(),
     );
     Ok(chunk.iter().filter(|b| **b == b'\n').count())
 }
@@ -950,7 +923,11 @@ mod tests {
         let copied = home.join("loose-hits.jsonl");
         let want = "{\"n\": 1}\n{\"n\": 2}\n{\"n\": 3}\n{\"n\": 4}\n";
         assert_eq!(std::fs::read_to_string(&copied).unwrap(), want);
-        assert_eq!(std::fs::metadata(&copied).unwrap().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&copied).unwrap().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

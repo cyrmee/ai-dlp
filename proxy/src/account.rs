@@ -17,6 +17,8 @@ mod table;
 pub(crate) use table::connection_pid;
 #[cfg(windows)]
 pub use table::own_account;
+#[cfg(windows)]
+pub use table::{number_of_text, program_at};
 
 use crate::http::Conn;
 use crate::listen::Destination;

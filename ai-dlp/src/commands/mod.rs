@@ -11,6 +11,7 @@ pub mod log;
 pub mod make_ca;
 pub mod options;
 pub mod proxy;
+pub mod save_settings;
 pub mod selftest;
 pub mod services;
 pub mod settings;

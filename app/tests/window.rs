@@ -1,5 +1,6 @@
 //! The window, clicked through without a display. `ai-dlp` is a script that answers as the
 //! real one does and keeps what it was given; `end_to_end` uses the real one.
+#![cfg(unix)]
 
 use aidlp_app::program::Program;
 use aidlp_app::ui::App;
@@ -33,7 +34,7 @@ impl Fake {
             .map(|(name, what, on)| serde_json::json!({"name": name, "what": what, "on": on}))
             .collect();
         fake.settings(&serde_json::json!({
-            "version": "0.7.7", "reveal": false, "containers": false,
+            "version": "0.7.7", "reveal": false, "containersSupported": true, "containers": false,
             "containersInspected": false, "workers": "auto", "scanMemory": "auto",
             "pii": pii, "emailAllow": ["corp.example"], "domains": DOMAINS,
             "uncovered": [], "rules": "[extend]\nuseDefault = true\n",
@@ -74,7 +75,6 @@ esac
 { echo "$*"; cat; } >> "$D/calls"
 echo "said something"; exit "$(cat "$D/code" 2>/dev/null || echo 0)""#,
         );
-        fake.script("elevate", "exec \"$@\"");
         fake
     }
 
@@ -101,7 +101,6 @@ echo "said something"; exit "$(cat "$D/code" 2>/dev/null || echo 0)""#,
     fn program(&self) -> Program {
         Program {
             ai_dlp: self.path("ai-dlp"),
-            elevate: self.path("elevate"),
         }
     }
 
@@ -162,7 +161,7 @@ fn several_settings_are_saved_at_once() {
     assert_eq!(
         fake.calls(),
         format!(
-            "admin configure\noption reveal on\noption pii-phone off\ndomains {}\n{domains}\n",
+            "configure\noption reveal on\noption pii-phone off\ndomains {}\n{domains}\n",
             domains.len()
         )
     );
@@ -209,10 +208,7 @@ fn a_secret_goes_on_stdin_only() {
     for (button, call) in [
         ("Always redact", "add-secrets\nmy-value-1\n"),
         ("Not a secret", "allow\nmy-value-1\n"),
-        (
-            "Take off my list",
-            "admin configure\nforget 10\nmy-value-1\n",
-        ),
+        ("Take off my list", "configure\nforget 10\nmy-value-1\n"),
     ] {
         let _ = std::fs::remove_file(fake.path("calls"));
         let field = window.get_by_role(Role::PasswordInput);
@@ -238,7 +234,7 @@ fn a_redaction_is_opened_and_marked() {
     window.run_steps(6);
     click(&mut window, "Not a secret");
     finish(&mut window);
-    assert_eq!(fake.calls(), "widget allowfp one [marker]\n");
+    assert_eq!(fake.calls(), "widget allow one [marker]\n");
     let _ = std::fs::remove_file(fake.path("calls"));
     click(&mut window, "ai-dlp on");
     finish(&mut window);
@@ -291,14 +287,18 @@ fn end_to_end() {
     fake.script(
         "real",
         &format!(
-            "exec env -i PATH=/usr/bin HOME='{0}/home' AIDLP_TEST_ROOT='{0}' '{1}' \"$@\"",
+            "exec env -i PATH='{0}/bin':/usr/bin HOME='{0}/home' AIDLP_TEST_ROOT='{0}' '{1}' \"$@\"",
             root.display(),
             bin.display()
         ),
     );
+    // The one that would ask for the password.
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    fake.script("root/bin/pkexec", "exec \"$@\"");
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::os::unix::fs::symlink(&bin, root.join("usr/bin/ai-dlp")).unwrap();
     let program = Program {
         ai_dlp: fake.path("real"),
-        elevate: fake.path("elevate"),
     };
     let mut window = open(program, Theme::Dark);
     click(&mut window, "Detection");

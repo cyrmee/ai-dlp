@@ -14,8 +14,6 @@ use aidlp_scan::text::{decode_surrogateescape, py_len};
 use proxy::pytext::{py_splitlines, py_splitlines_str};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -67,10 +65,21 @@ const LOGINS: &[&str] = &[
     ".zprofile",
     ".zshenv",
     ".zshrc",
+    // Windows' places for the same.
+    #[cfg(windows)]
+    "AppData/Roaming/postgresql/pgpass.conf",
+    #[cfg(windows)]
+    "AppData/Roaming/GitHub CLI/hosts.yml",
+    #[cfg(windows)]
+    "AppData/Roaming/gcloud/application_default_credentials.json",
+    #[cfg(windows)]
+    "AppData/Roaming/rclone/rclone.conf",
+    #[cfg(windows)]
+    "AppData/Roaming/pip/pip.ini",
 ];
 
 /// Other people's code, besides [`SKIP_DIRS`].
-const NOT_MINE: &[&str] = &["Sdk", "snap", "miniconda3", "anaconda3"];
+const NOT_MINE: &[&str] = &["Sdk", "snap", "miniconda3", "anaconda3", "AppData"];
 
 struct AutoPatterns {
     files: Rx,
@@ -106,7 +115,8 @@ pub(super) fn closed(path: &Path) -> bool {
 /// Disk Access", and says so with another number: those are not another account's, and what was
 /// found there before must not be dropped.
 fn is_anothers(e: &std::io::Error) -> bool {
-    let kept_by_macos = cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EPERM);
+    let kept_by_macos = cfg!(target_os = "macos") && e.raw_os_error() == Some(1) // EPERM
+   ;
     e.kind() == ErrorKind::PermissionDenied && !kept_by_macos
 }
 
@@ -143,7 +153,7 @@ pub(super) fn files(
         Err(e) => failed(&e, Gap::Folder, &environment, gaps),
     }
     let disk = match std::fs::metadata(home) {
-        Ok(meta) => meta.dev(),
+        Ok(meta) => crate::os::disk(&meta),
         Err(_) => {
             gaps.at(Gap::Folder, home);
             return out;
@@ -174,14 +184,17 @@ pub(super) fn files(
             };
             let name = entry.file_name();
             if kind.is_dir() {
-                let skip = name.as_bytes().starts_with(b".")
+                let skip = name.as_encoded_bytes().starts_with(b".")
                     || SKIP_DIRS.iter().chain(NOT_MINE).any(|skip| name == *skip)
                     || (name == "mod" && dir.ends_with("pkg"));
-                if depth < MAX_DEPTH && !skip && entry.metadata().is_ok_and(|m| m.dev() == disk) {
+                if depth < MAX_DEPTH
+                    && !skip
+                    && entry.metadata().is_ok_and(|m| crate::os::disk(&m) == disk)
+                {
                     todo.push_back((entry.path(), depth + 1));
                 }
             } else if kind.is_file() {
-                let name = decode_surrogateescape(name.as_bytes());
+                let name = decode_surrogateescape(name.as_encoded_bytes());
                 if found_in(&AUTO.files, &name) && !found_in(&PATTERNS.skip_files, &name) {
                     out.push((entry.path(), None));
                 }
@@ -200,7 +213,10 @@ fn failed(e: &std::io::Error, gap: Gap, path: &Path, gaps: &mut Gaps) {
 
 /// The values in a file's text. `login`: its name in [`LOGINS`]; `name`: its own.
 pub(super) fn values(login: Option<&str>, name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
-    let known_as = login.map(|l| l.rsplit('/').next().unwrap_or(l).as_bytes());
+    let known_as = login.map(|l| match l.rsplit('/').next().unwrap_or(l) {
+        "pgpass.conf" => b".pgpass",
+        name => name.as_bytes(),
+    });
     let mut values = super::harvest_text(known_as.unwrap_or(name), text);
     let mut own = Found::default();
     let decoded = decode_surrogateescape(text);
@@ -384,6 +400,7 @@ mod tests {
         assert!(super::super::listed_folders(OFF_LINE).unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     /// A linked login file is read in its own format, one of a listed folder too; a file over the
     /// size limit and a walk cut short are gaps.
     #[test]
@@ -411,6 +428,7 @@ mod tests {
         assert!(gaps.kinds.contains(&Gap::Walk));
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_cannot_be_read_is_no_gap() {
         use std::os::unix::fs::PermissionsExt;

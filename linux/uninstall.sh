@@ -22,6 +22,8 @@ CA_LABEL="ai-dlp local inspection CA (listed AI domains only)"
 BUNDLES=(/etc/ca-certificates/extracted/tls-ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
   /etc/ssl/certs/ca-certificates.crt)
 YOURS=(allow.txt domains.txt options.conf secrets.txt)   # in $ETC
+# The detection rules, once they were changed in the desktop app.
+if [[ -e $ETC/gitleaks.own ]]; then YOURS+=(gitleaks.toml gitleaks.own); fi
 purge=0 user="" home=""
 left=()    # what could not be removed, or not be checked, and what to do
 notes=()   # other programs' files that name ai-dlp's settings

@@ -153,9 +153,15 @@ units() {
   local file
   mv -fT "$NEW" "$RUST"
   systemctl stop ai-dlp-harvest.timer ai-dlp-harvest.service 2>/dev/null || true
-  for file in gitleaks.toml ai-dlp.nft ai-dlp-guard.nft ai-dlp-containers.nft; do
+  for file in ai-dlp.nft ai-dlp-guard.nft ai-dlp-containers.nft; do
     put 644 root:root "$STAGE/new/$file" "$ETC/$file"
   done
+  # The user's own once they were changed in the desktop app (ai-dlp/src/admin/configure.rs).
+  if [[ -e $ETC/gitleaks.own && -e $ETC/gitleaks.toml ]]; then
+    say "Your own detection rules are kept ($ETC/gitleaks.toml)"
+  else
+    put 644 root:root "$STAGE/new/gitleaks.toml" "$ETC/gitleaks.toml"
+  fi
   request_folders
   # On disk before the units that name them.
   flush

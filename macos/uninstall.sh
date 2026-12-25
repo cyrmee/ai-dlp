@@ -32,5 +32,6 @@ if (( purge )); then rm -rf /etc/ai-dlp /var/log/ai-dlp /var/log/ai-dlp-{proxy,f
 else echo "Kept: your settings and lists in /etc/ai-dlp, the logs in /var/log/ai-dlp (--purge deletes them)."; fi
 dscl . -delete /Users/_ai-dlp 2>/dev/null; dscl . -delete /Groups/_ai-dlp 2>/dev/null
 pkgutil --forget dev.ai-dlp.pkg >/dev/null 2>&1
-rm -rf /Library/ai-dlp
+pkill -x ai-dlp-app 2>/dev/null
+rm -rf /Library/ai-dlp /Applications/ai-dlp.app
 echo "ai-dlp is removed. Restart AI apps that are open."

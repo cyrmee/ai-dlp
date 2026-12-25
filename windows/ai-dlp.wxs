@@ -1,5 +1,5 @@
 <!--
-  The ai-dlp MSI (WiX 5; windows/build-msi.ps1 gives Version and Files). It lays the files down,
+  The ai-dlp MSI (WiX 5; windows/build-msi.ps1 gives Version, Files and Icon). It lays the files down,
   then runs install.ps1 as SYSTEM; on removal uninstall.ps1. An upgrade runs only install.ps1: the
   settings, the lists and the CA stay, and ai-dlp stays on or off.
 -->
@@ -11,7 +11,7 @@
                   DowngradeErrorMessage="A newer version of ai-dlp is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/cyrmee/ai-dlp" />
-    <Property Id="ARPCOMMENTS" Value="Turn it on in a new terminal, opened as administrator: ai-dlp on" />
+    <Property Id="ARPCOMMENTS" Value="Open ai-dlp from the Start menu and turn it on" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPNOREPAIR" Value="1" />
     <!-- MSI tells every Windows since 8.1 apart no further than 603. -->
@@ -20,7 +20,16 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ai-dlp" />
     </StandardDirectory>
-    <Feature Id="Main"><ComponentGroupRef Id="Payload" /></Feature>
+    <Icon Id="App.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="App.ico" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="5B0C5B0E-6B0F-4B8E-9A53-0E1B6F0C7D21">
+        <Shortcut Id="AppShortcut" Name="ai-dlp" Target="[INSTALLFOLDER]ai-dlp-app.exe" Icon="App.ico"
+                  Description="Secrets taken out of what your apps send to AI services" />
+        <RegistryValue Root="HKLM" Key="Software\ai-dlp" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Main"><ComponentGroupRef Id="Payload" /><ComponentRef Id="StartMenu" /></Feature>
     <ComponentGroup Id="Payload" Directory="INSTALLFOLDER">
       <Files Include="$(Files)\**" />
     </ComponentGroup>
@@ -38,7 +47,12 @@
     <SetProperty Id="StopDriver" Sequence="execute" Before="StopDriver" Value="&quot;[System64Folder]net.exe&quot; stop WinDivert" />
     <CustomAction Id="StopDriver" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
 
+    <!-- The app, if it is open: its file could not be replaced. -->
+    <SetProperty Id="StopApp" Sequence="execute" Before="StopApp" Value="&quot;[System64Folder]taskkill.exe&quot; /f /t /im ai-dlp-app.exe" />
+    <CustomAction Id="StopApp" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
     <InstallExecuteSequence>
+      <Custom Action="StopApp" Before="StopService" Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
       <Custom Action="StopDriver" Before="RemoveExistingProducts" Condition="WIX_UPGRADE_DETECTED" />
       <Custom Action="StopService" Before="StopDriver" Condition="WIX_UPGRADE_DETECTED" />
       <Custom Action="Setup" After="InstallFiles" Condition="NOT REMOVE" />

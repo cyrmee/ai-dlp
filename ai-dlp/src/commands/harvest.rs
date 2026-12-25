@@ -9,12 +9,10 @@ use crate::{harvest, py};
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
 /// The first line of a new harvest.conf.
@@ -22,9 +20,9 @@ const HEADER: &str =
     "# Folders ai-dlp scans for secret values (.env files, configs), one per line.\n";
 
 /// The unit that scans, and its journal.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const SERVICE: &str = "ai-dlp-harvest.service";
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const JOURNAL: &str = "ai-dlp-harvest";
 
 /// How many of its last lines are read: one run prints up to five, and systemd its own (0.6.0
@@ -49,7 +47,7 @@ pub fn harvest_command(conf: &Path, args: &[OsString]) -> i32 {
         return failed("write", conf, &e);
     }
     let arg = |n: usize| args.get(n).map(OsString::as_os_str).unwrap_or_default();
-    match arg(0).as_bytes() {
+    match arg(0).as_encoded_bytes() {
         b"add" => add_folder(conf, arg(1)),
         b"remove" => remove_folder(conf, arg(1)),
         b"now" => scan_now(),
@@ -94,11 +92,11 @@ fn add_folder(conf: &Path, dir: &OsStr) -> i32 {
         2
     };
     if !Path::new(dir).is_dir() {
-        return stderr([b"not a folder: ", dir.as_bytes(), b"\n"]);
+        return stderr([b"not a folder: ", dir.as_encoded_bytes(), b"\n"]);
     }
-    let dir = match std::fs::canonicalize(dir) {
+    let dir = match crate::os::resolved(dir.as_ref()) {
         Ok(dir) => dir,
-        Err(_) => return stderr([b"not a folder: ", dir.as_bytes(), b"\n"]),
+        Err(_) => return stderr([b"not a folder: ", dir.as_encoded_bytes(), b"\n"]),
     };
     // The line must name this folder when it is read back.
     let listed = dir
@@ -109,7 +107,7 @@ fn add_folder(conf: &Path, dir: &OsStr) -> i32 {
         let why = b" (its path has a #, a line break, a space at its end, or is not UTF-8)\n";
         return stderr([b"ai-dlp: cannot list this folder: ", shown.as_bytes(), why]);
     }
-    let dir = dir.as_os_str().as_bytes();
+    let dir = dir.as_os_str().as_encoded_bytes();
     let text = match std::fs::read(conf) {
         Ok(text) => text,
         Err(e) => return failed("read", conf, &e),
@@ -137,7 +135,7 @@ fn add_folder(conf: &Path, dir: &OsStr) -> i32 {
 
 /// `harvest auto on|off`: whether env files and tools' logins are collected by themselves.
 fn set_auto(conf: &Path, to: &OsStr) -> i32 {
-    let on = match to.as_bytes() {
+    let on = match to.as_encoded_bytes() {
         b"on" => true,
         b"off" => false,
         _ => {
@@ -188,13 +186,13 @@ fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
     let resolved = readlink_f(given, 40);
     let names = |line: &[u8]| {
         let same = |path: &Path| path == given || resolved.as_deref() == Some(path);
-        same(Path::new(OsStr::from_bytes(line)))
+        same(Path::new(&crate::os::from_bytes(line.to_vec())))
             || std::str::from_utf8(line)
                 .ok()
                 .and_then(|line| harvest::listed_folders(line).ok())
                 .is_some_and(|listed| {
                     listed.iter().any(|path| {
-                        same(path) || std::fs::canonicalize(path).is_ok_and(|path| same(&path))
+                        same(path) || crate::os::resolved(path).is_ok_and(|path| same(&path))
                     })
                 })
     };
@@ -208,7 +206,11 @@ fn remove_folder(conf: &Path, dir: &OsStr) -> i32 {
         kept.extend_from_slice(line);
         kept.push(b'\n');
     }
-    let shown = resolved.as_deref().unwrap_or(given).as_os_str().as_bytes();
+    let shown = resolved
+        .as_deref()
+        .unwrap_or(given)
+        .as_os_str()
+        .as_encoded_bytes();
     if !found {
         let line = [b"not in the list: ", shown, b"\n"].concat();
         let _ = io::stderr().write_all(&line);
@@ -246,7 +248,7 @@ fn replace_list(conf: &Path, text: &[u8]) -> io::Result<()> {
 
 /// `readlink -f`: the path with every link resolved; its last part need not exist.
 fn readlink_f(path: &Path, links: usize) -> Option<PathBuf> {
-    if let Ok(path) = std::fs::canonicalize(path) {
+    if let Ok(path) = crate::os::resolved(path) {
         return Some(path);
     }
     let name = path.file_name()?;
@@ -268,15 +270,20 @@ fn readlink_f(path: &Path, links: usize) -> Option<PathBuf> {
 
 /// Starts the scan as root and prints the end of its journal. As in the wrapper, the exit
 /// code is that of the journal's lines, whether the scan could be started or not.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn scan_now() -> i32 {
     // The helper says itself how it went.
-    let argv = elevate::admin_argv("harvest", &[]);
+    let helper = if cfg!(windows) {
+        "harvest-now"
+    } else {
+        "harvest"
+    };
+    let argv = elevate::admin_argv(helper, &[]);
     let argv: Vec<_> = argv.iter().map(OsString::as_os_str).collect();
     elevate::exit_code(elevate::elevate(&argv, None, Tty::Stdin))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn scan_now() -> i32 {
     let start = ["systemctl", "start", SERVICE].map(OsStr::new);
     let started = elevate::elevate(&start, None, Tty::Stdin);
@@ -295,7 +302,7 @@ fn show_folders(conf: &Path) -> i32 {
         Err(e) => return failed("read", conf, &e),
     };
     let mut out = Out::stdout();
-    let conf = conf.as_os_str().as_bytes();
+    let conf = conf.as_os_str().as_encoded_bytes();
     out.line([b"Folders scanned every 15 minutes (", conf, b"):"].concat());
     let mut none = true;
     for line in file_lines(&text) {
@@ -334,9 +341,14 @@ fn show_folders(conf: &Path) -> i32 {
 }
 
 /// The last lines of the log its service writes (macos/dev.ai-dlp.harvest.plist).
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn journal(_: &[&str], _: bool) -> (Vec<Vec<u8>>, i32) {
-    let log = std::fs::read("/var/log/ai-dlp-harvest.log").unwrap_or_default();
+    let log = std::fs::read(if cfg!(windows) {
+        r"C:\ProgramData\ai-dlp\logs\harvest.log"
+    } else {
+        "/var/log/ai-dlp-harvest.log"
+    })
+    .unwrap_or_default();
     let lines: Vec<Vec<u8>> = file_lines(&log).map(<[u8]>::to_vec).collect();
     let last = lines[lines.len().saturating_sub(5)..].to_vec();
     let code = i32::from(last.is_empty());
@@ -345,7 +357,7 @@ fn journal(_: &[&str], _: bool) -> (Vec<Vec<u8>>, i32) {
 
 /// `journalctl -u ai-dlp-harvest ARGS | grep -E 'harvest|list'`: the lines, and the exit
 /// code bash gives under `pipefail`: grep's 1 when no line matched, else journalctl's.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn journal(args: &[&str], errors: bool) -> (Vec<Vec<u8>>, i32) {
     let mut cmd = Command::new("journalctl");
     cmd.args(["-u", JOURNAL]).args(args).stdin(Stdio::null());
@@ -386,8 +398,7 @@ pub fn harvest_values(args: &[OsString]) -> i32 {
             return 2;
         }
     };
-    // SAFETY: isatty only looks at descriptor 1.
-    if unsafe { libc::isatty(1) } == 1 {
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         eprintln!("Refusing to print secret values to a terminal; pipe into write-list.");
         return 2;
     }
@@ -457,16 +468,14 @@ enum NoFolders {
 /// The folders the file `list` names, and whether it leaves `harvest auto` on.
 fn read_folder_list(list: &Path) -> Result<(Vec<PathBuf>, bool), NoFolders> {
     let unreadable = |e: io::Error| match e.raw_os_error() {
-        Some(libc::ENOENT | libc::ENOTDIR | libc::ENXIO) => NoFolders::NoList,
+        _ if crate::os::no_file(&e) => NoFolders::NoList,
         _ => NoFolders::Unreadable(py::strerror(e.raw_os_error().unwrap_or(libc::EIO))),
     };
     // A link is fine here (a dotfiles folder); a FIFO is not opened, nor waited for.
     if !std::fs::metadata(list).map_err(unreadable)?.is_file() {
         return Err(NoFolders::NoList);
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+    let file = crate::os::reading(&mut OpenOptions::new(), true)
         .open(list)
         .map_err(unreadable)?;
     let mut text = Vec::new();

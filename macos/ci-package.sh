@@ -37,6 +37,22 @@ ai-dlp harvest now; ai-dlp harvest; sleep 3
 said=$(curl -sS -m 20 -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' --data "{\"text\": \"I ate $word today\"}" https://api.anthropic.com/v1/messages)
 echo "== came back: ${said//$word/THE-WORD-ITSELF}"
 check "a value of an env file is redacted anywhere" bash -c '[[ $1 == *REDACTED* && $1 != *"$2"* ]]' _ "$said" "$word"
+# The commands of the desktop app.
+setting() { ai-dlp settings | python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+check "settings are saved" bash -c 'printf "option pii-iban off\noption scan-memory 512M\n" | sudo ai-dlp configure'
+check "they are in effect" [ "$(setting 'd["scanMemory"], [c["on"] for c in d["pii"] if c["name"] == "iban"]')" = "('512M', [False])" ]
+check "a wrong setting is refused" bash -c '! printf "option pii-iban maybe\n" | sudo ai-dlp configure'
+printf 'domains 36\nanthropic.com\nclaude.ai\nexample.org\n\n' | sudo ai-dlp configure
+check "a new domain gets a certificate that covers it" [ "$(setting 'len(d["uncovered"]), "example.org" in d["domains"]')" = "(0, True)" ]
+sleep 3; check "a secret is redacted with the new certificate" redacts
+ai-dlp widget feed > /tmp/feed & sleep 4; kill $!
+check "the feed says that it is on" python3 -c "
+import json; d = json.loads(open('/tmp/feed').readline()); print('  ', d['proxy'], d['firewall'], d['caTrusted'], [r['app'] for r in d['recent']][:5])
+assert d['proxy'] == d['firewall'] == 'active' and d['caTrusted'] and d['recent']"
+check "a stored request can be read" bash -c 'cat /var/log/ai-dlp/requests/*.json >/dev/null'
+open /Applications/ai-dlp.app; sleep 8
+check "the app opens and stays open" pgrep -x ai-dlp-app
+pkill -x ai-dlp-app
 echo "== another program replaces the firewall's rules"
 sudo pfctl -q -f /etc/pf.conf 2>/dev/null; sleep 22
 check "they are back within seconds" redacts
@@ -59,7 +75,7 @@ check "status says that it is off" bash -c '! ai-dlp status'
 ai-dlp on >/dev/null; check "on again" redacts
 echo "== the log"; sudo tail -30 $log | cut -c1-300
 sudo /Library/ai-dlp/uninstall.sh --purge
-check "nothing is left" bash -c '! ls -d /Library/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /var/log/ai-dlp /usr/local/bin/ai-dlp /Library/Launch*/dev.ai-dlp* 2>/dev/null'
+check "nothing is left" bash -c '! ls -d /Applications/ai-dlp.app /Library/ai-dlp /etc/ai-dlp /var/lib/ai-dlp /var/log/ai-dlp /usr/local/bin/ai-dlp /Library/Launch*/dev.ai-dlp* 2>/dev/null'
 check "its certificate is gone" bash -c '! security find-certificate -a -c "ai-dlp" /Library/Keychains/System.keychain | grep -q alis'
 check "HTTPS works as before" direct
 exit $failed

@@ -5,6 +5,7 @@
 //! that is not UTF-8 as the surrogate surrogateescape decodes it to (U+DC80..U+DCFF). A
 //! `&str` is such a text too.
 
+use crate::os::home_of;
 use aidlp_scan::text::{decode_surrogateescape, py_chars, py_len};
 use std::path::{Path, PathBuf};
 
@@ -139,8 +140,7 @@ pub(crate) fn code_points(raw: &[u8]) -> Vec<u32> {
 /// `str(e)` of the `OSError` Python raises for `path`: `[Errno N] <strerror>: '<path>'`,
 /// the path as `repr` shows it.
 pub fn os_error(e: &std::io::Error, path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let shown = repr(decode_surrogateescape(path.as_os_str().as_bytes()));
+    let shown = repr(decode_surrogateescape(path.as_os_str().as_encoded_bytes()));
     match e.raw_os_error() {
         Some(errno) => format!("[Errno {errno}] {}: {shown}", strerror(errno)),
         None => format!("{e}: {shown}"),
@@ -149,39 +149,14 @@ pub fn os_error(e: &std::io::Error, path: &Path) -> String {
 
 /// The C library's message for `errno`, as Python's `os.strerror`.
 pub fn strerror(errno: i32) -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: strerror_r (XSI; the libc crate links glibc's __xpg_strerror_r) writes a
-    // NUL-terminated message of at most buf.len() bytes into buf.
-    let rc = unsafe { libc::strerror_r(errno, buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return format!("Unknown error {errno}");
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    crate::os::strerror(errno)
 }
 
 /// `Path(p)`: the path as Python's pathlib keeps it, with repeated slashes and `.` parts
 /// dropped (`/etc//ai-dlp/./x/` is `/etc/ai-dlp/x`; two leading slashes stay, as POSIX
 /// allows), and `.` for an empty path.
 pub fn pathlib(p: &Path) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let raw = p.as_os_str().as_bytes();
-    let root: &[u8] = if raw.starts_with(b"//") && !raw.starts_with(b"///") {
-        b"//"
-    } else if raw.starts_with(b"/") {
-        b"/"
-    } else {
-        b""
-    };
-    let parts: Vec<&[u8]> = raw
-        .split(|&b| b == b'/')
-        .filter(|part| !part.is_empty() && *part != b".")
-        .collect();
-    if root.is_empty() && parts.is_empty() {
-        return PathBuf::from(".");
-    }
-    let out = [root, &parts.join(&b'/')].concat();
-    PathBuf::from(std::ffi::OsString::from_vec(out))
+    crate::os::pathlib(p.as_os_str())
 }
 
 /// `str(Path(p))` ([`pathlib`]). Bytes that are not UTF-8 are shown replaced.
@@ -198,12 +173,12 @@ pub fn expanduser(p: &str) -> Result<String, String> {
     let Some(rest) = shown.strip_prefix('~') else {
         return Ok(shown);
     };
-    let (name, tail) = match rest.find('/') {
+    let (name, tail) = match rest.find(std::path::is_separator) {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
     };
     let home = if name.is_empty() {
-        match crate::env::var("HOME") {
+        match crate::os::home_variable() {
             Some(home) => Some(home.to_string_lossy().into_owned()),
             None => home_of(None),
         }
@@ -215,53 +190,12 @@ pub fn expanduser(p: &str) -> Result<String, String> {
     };
     // os.path.expanduser: the home folder without its trailing slashes, then the rest;
     // "/" when that leaves nothing.
-    let joined = format!("{}{tail}", home.trim_end_matches('/'));
+    let joined = format!("{}{tail}", home.trim_end_matches(std::path::is_separator));
     Ok(if joined.is_empty() {
         "/".to_string()
     } else {
         joined
     })
-}
-
-/// The home folder of account `name` (None: this process's account) from the password
-/// database (`pwd.getpwnam`, `pwd.getpwuid(os.getuid())`).
-fn home_of(name: Option<&str>) -> Option<String> {
-    let name = match name {
-        Some(n) => Some(std::ffi::CString::new(n).ok()?),
-        None => None,
-    };
-    let mut buf = vec![0u8; 16 << 10];
-    // SAFETY: getpwnam_r/getpwuid_r write the entry into `pwd` and its strings into `buf`
-    // (its length given); `found` points at `pwd` on success. pw_dir is read before `buf`
-    // goes out of scope.
-    unsafe {
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut found: *mut libc::passwd = std::ptr::null_mut();
-        let rc = match &name {
-            Some(n) => libc::getpwnam_r(
-                n.as_ptr(),
-                &mut pwd,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut found,
-            ),
-            None => libc::getpwuid_r(
-                libc::getuid(),
-                &mut pwd,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                &mut found,
-            ),
-        };
-        if rc != 0 || found.is_null() || pwd.pw_dir.is_null() {
-            return None;
-        }
-        Some(
-            std::ffi::CStr::from_ptr(pwd.pw_dir)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
 }
 
 #[cfg(test)]

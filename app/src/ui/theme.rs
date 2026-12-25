@@ -7,12 +7,14 @@ use eframe::egui::{
 use std::sync::Arc;
 
 /// The system's interface fonts, the first that is there; else egui's own.
-const FONTS: [&str; 5] = [
+const FONTS: [&str; 7] = [
     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
     "/usr/share/fonts/inter/InterVariable.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
 ];
 
 pub struct Colors {

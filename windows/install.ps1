@@ -3,7 +3,9 @@
   Sets ai-dlp up once its files are in Program Files\ai-dlp. The MSI runs it (as SYSTEM); run it
   again after editing domains.txt. Settings, secrets and the CA of an installed ai-dlp are kept.
   Nothing is inspected until `ai-dlp on`.
+  -CertificateOnly: only makes the certificate for domains.txt and has Windows trust it.
 #>
+param([switch]$CertificateOnly)
 $ErrorActionPreference = 'Stop'
 $App   = $PSScriptRoot
 $Exe   = Join-Path $App 'ai-dlp.exe'
@@ -36,6 +38,19 @@ function Assert-Trusted {
         }
     }
 }
+# The CA: only for the listed domains, kept while it covers them.
+function Update-Certificate {
+    $ca = Join-Path $Conf 'ca.pem'
+    $old = if (Test-Path $ca) { (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint }
+    Invoke-Program $Exe make-ca (Join-Path $Conf 'domains.txt') $State $ca | Out-Null
+    Invoke-Program $Exe make-ca --verify $ca (Join-Path $Conf 'domains.txt') | Out-Null
+    $new = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint
+    Invoke-Program certutil.exe -f -addstore Root $ca | Out-Null
+    if ($old -and $old -ne $new) { Remove-Item "Cert:\LocalMachine\Root\$old" -ErrorAction SilentlyContinue }
+    if ($old -eq $new) { 'ca: kept' } else { 'ca: new' }
+}
+if ($CertificateOnly) { Update-Certificate; exit 0 }
+
 New-Item -ItemType Directory -Force -Path $Conf | Out-Null
 Assert-Trusted
 Invoke-Program icacls.exe $Conf /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" "${Users}:(OI)(CI)RX" | Out-Null
@@ -45,22 +60,27 @@ foreach ($dir in $State, $Logs) {   # the CA's key and the learned secrets; the 
     Invoke-Program icacls.exe $dir /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
 }
 Invoke-Program icacls.exe $Logs /grant "${Users}:(OI)(CI)RX" | Out-Null
-Copy-Item -Force (Join-Path $App 'gitleaks.toml') $Conf
+# The user's own once they were changed in the desktop app.
+if (-not ((Test-Path (Join-Path $Conf 'gitleaks.own')) -and (Test-Path (Join-Path $Conf 'gitleaks.toml')))) {
+    Copy-Item -Force (Join-Path $App 'gitleaks.toml') $Conf
+}
 if (-not (Test-Path (Join-Path $Conf 'domains.txt'))) { Copy-Item (Join-Path $App 'domains.txt') $Conf }
-foreach ($name in 'options.conf', 'secrets.txt') {
+foreach ($name in 'options.conf', 'allow.txt', 'secrets.txt', 'harvested.txt') {
     $file = Join-Path $Conf $name
     if (-not (Test-Path $file)) { New-Item -ItemType File -Path $file | Out-Null }
 }
-Invoke-Program icacls.exe (Join-Path $Conf 'secrets.txt') /inheritance:r /grant:r "${System}:F" "${Admins}:F" | Out-Null
+foreach ($name in 'secrets.txt', 'harvested.txt') {   # an update of a file keeps these rights
+    Invoke-Program icacls.exe (Join-Path $Conf $name) /inheritance:r /grant:r "${System}:F" "${Admins}:F" | Out-Null
+}
+# The last requests, redacted: for ai-dlp's user alone, whom the first scan writes to `owner`.
+$requests = Join-Path $Logs 'requests'
+if (-not (Test-Path $requests)) {
+    New-Item -ItemType Directory -Path $requests | Out-Null
+    Invoke-Program icacls.exe $requests /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
+}
 
-# The CA: only for the listed domains, kept while it covers them.
+Update-Certificate | Out-Null
 $ca = Join-Path $Conf 'ca.pem'
-$old = if (Test-Path $ca) { (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint }
-Invoke-Program $Exe make-ca (Join-Path $Conf 'domains.txt') $State $ca | Out-Null
-Invoke-Program $Exe make-ca --verify $ca (Join-Path $Conf 'domains.txt') | Out-Null
-$new = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint
-if ($old -and $old -ne $new) { Remove-Item "Cert:\LocalMachine\Root\$old" -ErrorAction SilentlyContinue }
-Invoke-Program certutil.exe -f -addstore Root $ca | Out-Null
 
 # Node programs (Claude Code) trust only the certificates this names besides their own.
 $node = [Environment]::GetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'Machine')
@@ -103,4 +123,11 @@ if ($service) { if ($service.Status -ne 'Stopped') { Stop-Service ai-dlp -Force 
 else { New-Service -Name ai-dlp -DisplayName 'ai-dlp' -Description 'Redacts secrets from traffic to AI services' -BinaryPathName "`"$Exe`" service" -StartupType Disabled | Out-Null }
 Invoke-Program sc.exe failure ai-dlp reset= 60 actions= restart/1000/restart/1000/restart/1000 | Out-Null
 if ($on) { Start-Service ai-dlp }
+
+# Env files and tools' logins, every 15 minutes: SYSTEM starts the scan, as the user who is logged in.
+$action = New-ScheduledTaskAction -Execute $Exe -Argument 'harvest-task'
+$often = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+$as = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName 'ai-dlp harvest' -Action $action -Trigger $often -Settings $settings -Principal $as -Force | Out-Null
 Write-Host 'ai-dlp is installed. Turn it on in a new terminal, opened as administrator: ai-dlp on'

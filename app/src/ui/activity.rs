@@ -93,7 +93,7 @@ impl App {
         let (title, about, color) = match (live.installed, live.routing(), up) {
             (false, ..) => (
                 "Not installed",
-                "Install ai-dlp first: sudo ./linux/install.sh",
+                "Install ai-dlp first, then open this app again.",
                 colors.bad,
             ),
             (_, true, true) => (
@@ -253,7 +253,7 @@ impl App {
                 }
             });
         if let Some(marker) = allow {
-            self.command("Mark as not secret", &["widget", "allowfp", &id, &marker]);
+            self.command("Mark as not secret", &["widget", "allow", &id, &marker]);
         }
     }
 

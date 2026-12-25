@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub struct Settings {
     pub version: String,
     pub reveal: bool,
+    /// Whether this system has them to inspect: Linux.
+    pub containers_supported: bool,
     pub containers: bool,
     /// Whether the container rules are really loaded, when `containers` is on.
     pub containers_inspected: bool,

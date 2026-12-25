@@ -18,6 +18,9 @@
 //! - [`pytoml`]: TOML as Python's `tomllib` reads it.
 //! - [`net`]: the commands' own HTTPS requests; [`x509name`]: who issued a certificate.
 
+// Windows shares the modules, not every function in them.
+#![cfg_attr(windows, allow(dead_code))]
+
 #[cfg(unix)]
 pub mod admin;
 #[cfg(windows)]
@@ -31,39 +34,40 @@ pub mod commands;
 pub mod commands;
 #[cfg(unix)]
 pub mod elevate;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "windows/elevate.rs"]
+pub mod elevate;
 pub mod env;
-#[cfg(unix)]
 pub mod events;
-#[cfg(unix)]
 pub mod harvest;
 // Compiled for the tests everywhere: how pf.conf is changed is tested on any system.
 #[cfg(any(target_os = "macos", all(unix, test)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod macos;
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macos_password;
 pub mod net;
+#[cfg(unix)]
+pub mod os;
+#[cfg(windows)]
+#[path = "windows/os.rs"]
+pub mod os;
 pub mod out;
-#[cfg(unix)]
 pub mod paths;
-#[cfg(unix)]
 pub mod py;
-#[cfg(unix)]
 pub mod pytoml;
 #[cfg(unix)]
 pub mod run;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "windows/run.rs"]
+pub mod run;
 pub mod time;
-#[cfg(unix)]
-pub mod x509name;
-
 #[cfg(windows)]
 #[path = "windows/main.rs"]
 mod windows;
-#[cfg(windows)]
-pub use windows::run;
+pub mod x509name;
 
-#[cfg(unix)]
 use std::ffi::OsString;
 
 /// 0.6.0's usage text (linux/ai-dlp's `usage`), printed for no subcommand or an unknown
@@ -71,8 +75,7 @@ use std::ffi::OsString;
 /// are gone with the feature: everything is local to this machine. `engine` is not listed:
 /// there is one engine, and `engine` answers only so that old scripts and options.conf files
 /// keep working. The internal subcommands (`proxy`, and the ones later tasks add:
-/// `admin`, `make-ca`, `harvest-values`, `settings`, `widget`) are not listed.
-#[cfg(unix)]
+/// `admin`, `configure`, `make-ca`, `harvest-values`, `settings`, `widget`) are not listed.
 pub const USAGE: &str = "\
 ai-dlp: redact secrets from everything sent to AI services
 
@@ -111,7 +114,6 @@ ai-dlp: redact secrets from everything sent to AI services
 
 /// Runs the command line `args` (the arguments after the program's name) and returns the
 /// exit code.
-#[cfg(unix)]
 pub fn run(args: Vec<OsString>) -> i32 {
     let mut args = args.into_iter();
     let command = args.next();
@@ -129,15 +131,20 @@ pub fn run(args: Vec<OsString>) -> i32 {
         eprintln!("{why}");
         return 2;
     }
+    #[cfg(windows)]
+    if let Some(code) = command.and_then(|command| windows::run(command, &rest)) {
+        return code;
+    }
     #[cfg(target_os = "macos")]
     if let Some(command) = command {
         let paths = paths::UserPaths::from_process_env();
         match command {
             "on" => return macos::on_command(&paths),
             "off" => return macos::off_command(),
-            "status" | "doctor" => return macos::status_command(&paths),
+            "status" => return macos::status_command(&paths),
+            "doctor" => return macos::doctor_command(&paths),
             "log" => return macos::log_command(&rest),
-            "containers" | "widget" => {
+            "containers" => {
                 eprintln!("ai-dlp: `{command}` is not on macOS yet");
                 return 2;
             }
@@ -158,6 +165,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         }
         Some("pii") => commands::options::pii_command(&rest),
         Some("reveal") => commands::options::reveal_command(&rest),
+        #[cfg(unix)]
         Some("containers") => {
             commands::options::containers_command(&paths::UserPaths::from_process_env(), &rest)
         }
@@ -170,11 +178,16 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("scan-memory") => {
             commands::options::scan_memory_command(&paths::UserPaths::from_process_env(), &rest)
         }
+        #[cfg(unix)]
         Some("status") => commands::services::status_command(&paths::UserPaths::from_process_env()),
         Some("version" | "--version") => commands::services::version_command(),
+        #[cfg(unix)]
         Some("on") => commands::services::on_command(&paths::UserPaths::from_process_env()),
+        #[cfg(unix)]
         Some("off") => commands::services::off_command(&paths::UserPaths::from_process_env()),
+        #[cfg(unix)]
         Some("log") => commands::log::log_command(&rest),
+        #[cfg(unix)]
         Some("doctor") => commands::doctor::run(&paths::UserPaths::from_process_env(), &rest),
         Some("stats") => commands::stats::run(&paths::UserPaths::from_process_env(), &rest),
         Some("add-secrets") => commands::add_secrets::run(&rest),
@@ -186,6 +199,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("harvest-values") => commands::harvest::harvest_values(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("make-ca") => commands::make_ca::run(&rest),
+        Some("configure") => commands::save_settings::run(),
         Some("settings") => commands::settings::run(&paths::UserPaths::from_process_env()),
         Some("widget") => commands::widget::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.

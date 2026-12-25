@@ -3,6 +3,7 @@
 $ErrorActionPreference = 'Continue'
 $App  = $PSScriptRoot
 $Conf = Join-Path $env:ProgramData 'ai-dlp'
+Unregister-ScheduledTask -TaskName 'ai-dlp harvest' -Confirm:$false -ErrorAction SilentlyContinue
 Stop-Service ai-dlp -Force -ErrorAction SilentlyContinue
 & sc.exe delete ai-dlp | Out-Null
 & sc.exe stop WinDivert 2>$null | Out-Null

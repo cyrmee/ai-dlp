@@ -12,6 +12,8 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 Arch Linux and distributions based on it, such as [Omarchy](https://omarchy.org). Routing comes from nftables, services from systemd. ai-dlp is one Rust program; it needs no Python and no mitmproxy.
 
+macOS 12 or later and 64-bit Windows 10 or later have a version of their own, which is new: it is tested on GitHub's machines, and not yet on anybody's own computer. Build it on such a machine with `macos/build-pkg.sh` or `windows/build-msi.ps1`. The packages are not signed, so both systems warn about them. Containers are inspected on Linux only, and images are read only where `tesseract` is installed.
+
 ## How it works
 
 1. **Capture.** Every outgoing HTTPS connection from your apps is sent to the local ai-dlp proxy by an nftables redirect. It covers user programs; root, local and private addresses are exempt.
@@ -160,7 +162,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 ./app/install.sh            # for you alone, in ~/.local; --remove takes it away
 ```
 
-It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). Turning a service on or off makes a new certificate: restart your browser and AI apps afterwards.
+It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). On macOS and Windows it comes with the package. Turning a service on or off makes a new certificate: restart your browser and AI apps afterwards.
 
 ## Omarchy bar widget
 

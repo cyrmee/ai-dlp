@@ -15,12 +15,20 @@ path = "src/main.rs"
 
 # It links nothing of ai-dlp: it runs the installed program (src/program.rs).
 [dependencies]
-# The window. Drawn in Rust through OpenGL: no GTK, no Qt, no web view.
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+# The window. Drawn in Rust: no GTK, no Qt, no web view.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts"] }
 # The desktop's own file chooser, asked over D-Bus.
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Through OpenGL on Linux, which is small and everywhere there. macOS gives it up, and a Windows
+# without a graphics driver has none: Metal and Direct3D there.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
 
 [dev-dependencies]
 # Clicks through the window without a display; wgpu draws the pictures of tests/window.rs.

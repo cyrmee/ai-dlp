@@ -19,8 +19,10 @@
 //!   CA, as `renew-ca` does, whether or not the list differs: so it also finishes a renewal
 //!   that failed.
 
+#[cfg(target_os = "linux")]
+use super::renew_ca;
 use super::set_option::{apply, reload_routing, validate};
-use super::{AdminPaths, INPUT_LIMIT, Lock, Owner, fail, renew_ca};
+use super::{AdminPaths, INPUT_LIMIT, Lock, Owner, fail};
 use crate::commands::config::{Level, rules_problems};
 use crate::out::Out;
 use proxy::domains::Lists;
@@ -83,7 +85,12 @@ pub fn run(paths: &AdminPaths) -> i32 {
         };
     }
     if changes.domains.is_some() {
+        #[cfg(target_os = "macos")]
+        let renewed = crate::macos::renew_ca();
+        #[cfg(target_os = "linux")]
         let renewed = renew_ca::run();
+        #[cfg(windows)]
+        let renewed = crate::windows::renew_ca();
         if renewed != 0 {
             eprintln!(
                 "ai-dlp: the domain list was saved, but the certificate was not renewed for it"
@@ -172,6 +179,13 @@ fn check(changes: &Changes, paths: &AdminPaths) -> Result<(), String> {
 
 const RULES: &str = "gitleaks.toml";
 
+/// Beside the rules once the user has changed them: the installers then leave them as they are.
+const OWN_RULES: &str = "gitleaks.own";
+
+const OWN_RULES_TEXT: &[u8] =
+    b"gitleaks.toml was changed in the desktop app: an update of ai-dlp keeps it.\n\
+      Delete this file to get the rules of the next version again.\n";
+
 /// Writes every file that changes; or says why not, and gives the exit code.
 fn write(changes: &Changes, paths: &AdminPaths) -> Result<(), i32> {
     let lock = &super::lock()?;
@@ -206,6 +220,8 @@ fn write(changes: &Changes, paths: &AdminPaths) -> Result<(), i32> {
     }
     if let Some(rules) = &changes.rules {
         let file = paths.config_dir.join(RULES);
+        let own = paths.config_dir.join(OWN_RULES);
+        replace(lock, &own, 0o644, Owner::Root, |_| OWN_RULES_TEXT.to_vec())?;
         replace(lock, &file, 0o644, Owner::Root, |_| rules.clone())?;
     }
     Ok(())

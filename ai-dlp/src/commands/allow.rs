@@ -14,8 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 
 pub fn run(args: &[OsString]) -> i32 {
-    // SAFETY: isatty only looks at descriptor 0.
-    if unsafe { libc::isatty(0) } == 1 {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         eprintln!("Pipe the values in, one per line: ... | ai-dlp allow");
         return 2;
     }

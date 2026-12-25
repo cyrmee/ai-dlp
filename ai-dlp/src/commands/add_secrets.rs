@@ -25,8 +25,6 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -112,8 +110,7 @@ fn gather(args: &[OsString]) -> Result<Option<Vec<Vec<u8>>>, String> {
         }
         sources += 1;
     }
-    // SAFETY: isatty only looks at descriptor 0.
-    if unsafe { libc::isatty(0) } != 1 {
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let text = read_bounded(io::stdin().lock(), INPUT_LIMIT).map_err(|e| e.to_string())?;
         values.extend(py_splitlines(&text).into_iter().map(<[u8]>::to_vec));
         sources += 1;
@@ -129,12 +126,9 @@ fn hand_over(data: &[u8]) -> Result<(), String> {
     if status.success() {
         return Ok(());
     }
-    Err(match (status.code(), status.signal()) {
+    Err(match (status.code(), crate::os::signal(&status)) {
         (Some(code), _) => format!("the root helper ended with exit code {code}"),
-        (None, signal) => format!(
-            "the root helper was ended by signal {}",
-            signal.unwrap_or(0)
-        ),
+        (None, signal) => format!("the root helper was ended by signal {}", signal),
     })
 }
 
@@ -203,7 +197,7 @@ fn pass_values(values: &mut Vec<Vec<u8>>) -> Result<(), String> {
     for name in entries {
         let shown = Command::new(&pass)
             .arg("show")
-            .arg(OsStr::from_bytes(&name))
+            .arg(crate::os::from_bytes(name.clone()))
             .stdin(Stdio::inherit())
             .output()
             .map_err(|e| not_run(&e))?;
@@ -235,7 +229,7 @@ fn store_entries(store: &Path) -> Vec<Vec<u8>> {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 folders.push(path.clone());
             }
-            let path = path.into_os_string().into_vec();
+            let path = path.into_os_string().into_encoded_bytes();
             if path.ends_with(b".gpg") {
                 found.push(path);
             }
@@ -260,14 +254,14 @@ fn home() -> Result<PathBuf, String> {
 /// `Path(arg).expanduser()`, whatever bytes follow the `~name`.
 fn user_path(arg: &OsStr) -> Result<PathBuf, String> {
     let path = py::pathlib(Path::new(arg));
-    let raw = path.as_os_str().as_bytes();
+    let raw = path.as_os_str().as_encoded_bytes();
     if !raw.starts_with(b"~") {
         return Ok(path);
     }
     let end = raw.iter().position(|&b| b == b'/').unwrap_or(raw.len());
     let home = PathBuf::from(py::expanduser(&String::from_utf8_lossy(&raw[..end]))?);
     Ok(match raw.get(end + 1..) {
-        Some(rest) => home.join(OsStr::from_bytes(rest)),
+        Some(rest) => home.join(crate::os::from_bytes(rest.to_vec())),
         None => home,
     })
 }

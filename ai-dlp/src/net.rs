@@ -25,7 +25,6 @@ use rustls::{ClientConfig, RootCertStore};
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -286,6 +285,12 @@ impl Roots {
                         .map_err(|e| Error::Other(format!("not a CA certificate: {e}")))?;
                 }
             }
+            #[cfg(windows)]
+            Roots::System => {
+                let _ = env;
+                store.add_parsable_certificates(crate::windows::trusted_roots());
+            }
+            #[cfg(unix)]
             Roots::System => {
                 let (file, dirs) = system_paths(env, crate::paths::test_root().as_deref());
                 // A file that cannot be read or parsed is skipped, as OpenSSL does.
@@ -320,10 +325,10 @@ fn system_paths(env: &Environment, root: Option<&Path>) -> (Option<PathBuf>, Vec
     };
     let dirs = match &env.cert_dir {
         Some(dirs) => dirs
-            .as_bytes()
+            .as_encoded_bytes()
             .split(|&b| b == b':')
             .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(OsStr::from_bytes(dir)))
+            .map(|dir| PathBuf::from(crate::os::from_bytes(dir.to_vec())))
             .collect(),
         None => system(CA_DIRS),
     };
@@ -334,7 +339,7 @@ fn system_paths(env: &Environment, root: Option<&Path>) -> (Option<PathBuf>, Vec
 /// a dot and a number (`0a1b2c3d.0`). Any other file there is not a CA the system trusts:
 /// RHEL's servers keep their own certificates in /etc/pki/tls/certs.
 fn is_hashed(name: &OsStr) -> bool {
-    match name.as_bytes().split_at_checked(8) {
+    match name.as_encoded_bytes().split_at_checked(8) {
         Some((hash, [b'.', number @ ..])) => {
             hash.iter().all(|b| b"0123456789abcdef".contains(b))
                 && !number.is_empty()
@@ -886,6 +891,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// A listener that takes no connection: its queue (of one) is full, so Linux drops
     /// every further SYN, as a network that swallows them does.
     fn dead() -> (std::net::TcpListener, Vec<std::net::TcpStream>, SocketAddr) {
@@ -904,6 +910,7 @@ mod tests {
         (listener, queued, address)
     }
 
+    #[cfg(unix)]
     /// An address that never answers does not use up the time of the ones after it, and all
     /// of them together stay within the deadline.
     #[test]

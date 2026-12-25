@@ -5,7 +5,7 @@
 use crate::model::{Changes, Detail, History, Live, Settings};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -18,15 +18,20 @@ const OUTPUT_LIMIT: u64 = 32 << 20;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub ai_dlp: PathBuf,
-    /// Runs a command as root, asking for the password in a window.
-    pub elevate: PathBuf,
 }
 
 impl Program {
     pub fn installed() -> Program {
+        // By its full path: nothing else of that name is run.
+        let ai_dlp = if cfg!(target_os = "macos") {
+            "/Library/ai-dlp/bin/ai-dlp"
+        } else if cfg!(windows) {
+            r"C:\Program Files\ai-dlp\ai-dlp.exe"
+        } else {
+            "/usr/bin/ai-dlp"
+        };
         Program {
-            ai_dlp: "/usr/bin/ai-dlp".into(),
-            elevate: "/usr/bin/pkexec".into(),
+            ai_dlp: ai_dlp.into(),
         }
     }
 }
@@ -105,7 +110,7 @@ impl Runner {
         let id = id.to_string();
         self.spawn(move |program| {
             let ran = run(
-                Command::new(&program.ai_dlp).args(["widget", "detail", &id]),
+                command(&program.ai_dlp).args(["widget", "detail", &id]),
                 None,
             );
             let detail = serde_json::from_str(&ran.stdout).unwrap_or_else(|_| Detail {
@@ -118,10 +123,7 @@ impl Runner {
 
     pub fn load_history(&self) {
         self.spawn(|program| {
-            let ran = run(
-                Command::new(&program.ai_dlp).args(["widget", "history"]),
-                None,
-            );
+            let ran = run(command(&program.ai_dlp).args(["widget", "history"]), None);
             Answer::History(serde_json::from_str(&ran.stdout).unwrap_or_default())
         });
     }
@@ -129,7 +131,7 @@ impl Runner {
     /// `ai-dlp ARGS`, with `input` on its stdin.
     pub fn run(&self, what: &'static str, args: Vec<OsString>, input: Option<String>) {
         self.spawn(move |program| {
-            let ran = run(Command::new(&program.ai_dlp).args(args), input);
+            let ran = run(command(&program.ai_dlp).args(args), input);
             Answer::Done(ran.done(what))
         });
     }
@@ -158,9 +160,9 @@ impl Runner {
                     }
                 }
             }
-            let mut cmd = Command::new(&program.elevate);
-            cmd.arg(&program.ai_dlp).args(["admin", "configure"]);
-            Answer::Done(run(&mut cmd, Some(changes.text())).done(what))
+            // It asks for the password, as each system does (ai-dlp/src/elevate.rs).
+            let mut cmd = command(&program.ai_dlp);
+            Answer::Done(run(cmd.arg("configure"), Some(changes.text())).done(what))
         });
     }
 
@@ -187,7 +189,7 @@ impl Runner {
                 if feed.closed {
                     return;
                 }
-                let started = Command::new(&program.ai_dlp)
+                let started = command(&program.ai_dlp)
                     .args(["widget", "feed"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -227,14 +229,24 @@ impl Drop for Runner {
 }
 
 fn settings(program: &Program) -> Result<Settings, String> {
-    let ran = run(Command::new(&program.ai_dlp).arg("settings"), None);
+    let ran = run(command(&program.ai_dlp).arg("settings"), None);
     // An older ai-dlp prints its usage for a command it does not know.
     serde_json::from_str(&ran.stdout).map_err(|_| match ran.code {
         None => ran.said(),
-        _ => "The installed ai-dlp is too old for this app. Update it with: sudo \
-              ./linux/install.sh"
-            .into(),
+        _ => "The installed ai-dlp is too old for this app: update ai-dlp.".into(),
     })
+}
+
+/// `program`, which gets no console window of its own on Windows.
+fn command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 struct Ran {
@@ -254,7 +266,7 @@ impl Ran {
     fn done(self, what: &'static str) -> Done {
         let ok = self.code == Some(0);
         let output = match (self.code, self.said()) {
-            // pkexec: its window was closed, or the password was wrong.
+            // The password window was closed, or the password was wrong.
             (Some(126 | 127), said)
                 if said.is_empty()
                     || ["Not authorized", "Request dismissed"]

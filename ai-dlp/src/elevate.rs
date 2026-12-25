@@ -45,6 +45,10 @@ pub fn elevate(args: &[&OsStr], input: Option<&[u8]>, sudo_if: Tty) -> io::Resul
     };
     // SAFETY: isatty only looks at the descriptor.
     let tty = unsafe { libc::isatty(fd) } == 1;
+    #[cfg(target_os = "macos")]
+    if !tty {
+        return crate::macos_password::elevate(args, input);
+    }
     let program = elevator(tty, crate::env::var("PATH"))?;
     run_elevated(&program, args, input)
 }

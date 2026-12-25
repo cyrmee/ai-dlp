@@ -15,6 +15,9 @@ $env:RUSTFLAGS = '-C target-feature=+crt-static'
 Push-Location (Join-Path $Root 'ai-dlp')
 cargo build --locked --release --target x86_64-pc-windows-msvc; Assert-Ok 'cargo build'
 Pop-Location
+Push-Location (Join-Path $Root 'app')
+cargo build --locked --release --target x86_64-pc-windows-msvc; Assert-Ok 'cargo build (the app)'
+Pop-Location
 
 $Work = Join-Path $env:TEMP "ai-dlp-msi-$([guid]::NewGuid())"
 $Files = Join-Path $Work 'files'
@@ -31,7 +34,7 @@ try {
     if ($signed.Status -ne 'Valid') { throw "the WinDivert driver's signature: $($signed.Status)" }
     Copy-Item (Join-Path $divert 'LICENSE') (Join-Path $Files 'LICENSE.WinDivert.txt')
     Copy-Item (Join-Path $Root 'core\gitleaks\LICENSE') (Join-Path $Files 'LICENSE.gitleaks.txt')
-    Copy-Item (Join-Path $Root 'ai-dlp\target\x86_64-pc-windows-msvc\release\ai-dlp.exe'), (Join-Path $Root 'core\domains.txt'),
+    Copy-Item (Join-Path $Root 'ai-dlp\target\x86_64-pc-windows-msvc\release\ai-dlp.exe'), (Join-Path $Root 'app\target\x86_64-pc-windows-msvc\release\ai-dlp-app.exe'), (Join-Path $Root 'core\domains.txt'),
         (Join-Path $Root 'core\gitleaks.toml'), (Join-Path $PSScriptRoot 'install.ps1'), (Join-Path $PSScriptRoot 'uninstall.ps1') $Files
 
     $tool = Join-Path $Work 'wix'
@@ -39,7 +42,7 @@ try {
     Push-Location $Work
     & "$tool\wix.exe" extension add "WixToolset.Util.wixext/$($Pins.WIX_VERSION)"; Assert-Ok 'its extension'
     $out = Join-Path $Dist "ai-dlp-$Version-windows-x64.msi"
-    & "$tool\wix.exe" build -arch x64 -ext WixToolset.Util.wixext -d "Version=$Version" -d "Files=$Files" -pdbtype none -o $out (Join-Path $PSScriptRoot 'ai-dlp.wxs')
+    & "$tool\wix.exe" build -arch x64 -ext WixToolset.Util.wixext -d "Version=$Version" -d "Files=$Files" -d "Icon=$(Join-Path $Root 'app\icon.ico')" -pdbtype none -o $out (Join-Path $PSScriptRoot 'ai-dlp.wxs')
     Assert-Ok 'wix build'
     Pop-Location
     Get-FileHash $out | Format-List

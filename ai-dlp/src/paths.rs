@@ -73,7 +73,7 @@ impl UserPaths {
         let config_home = match var("XDG_CONFIG_HOME") {
             Some(v) if !v.is_empty() => PathBuf::from(v),
             _ => {
-                let mut home = var("HOME").unwrap_or_default();
+                let mut home = crate::os::home_from(var).unwrap_or_default();
                 home.push("/.config");
                 PathBuf::from(home)
             }

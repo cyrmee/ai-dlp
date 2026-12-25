@@ -9,7 +9,8 @@
 //! The rules themselves are in pf's anchor `ai-dlp`; the main ruleset is /etc/pf.conf's with two
 //! lines more that name the anchor. /etc/pf.conf is only read.
 
-use crate::admin::AdminPaths;
+use crate::admin::{self, AdminPaths, Owner};
+use crate::ca;
 use crate::elevate::{self, Tty};
 use crate::out::Out;
 use crate::paths::UserPaths;
@@ -260,25 +261,7 @@ pub fn turn_on() -> i32 {
     let paths = AdminPaths::get();
     let turned = || -> Result<(), String> {
         if !trusted(&paths.ca) {
-            // macOS asks for the user's password in a window here.
-            let ca = paths.ca.to_string_lossy();
-            let args = [
-                "add-trusted-cert",
-                "-d",
-                "-r",
-                "trustRoot",
-                "-k",
-                KEYCHAIN,
-                &ca,
-            ];
-            let (ok, why) = ask("/usr/bin/security", &args, None);
-            if !ok || !trusted(&paths.ca) {
-                return Err(format!(
-                    "the certificate {ca} is not trusted, and without that no listed site \
-                     would connect: {}",
-                    why.trim()
-                ));
-            }
+            trust(&paths.ca)?;
         }
         start(PROXY)?;
         let since = Instant::now();
@@ -349,6 +332,132 @@ pub fn off_command() -> i32 {
     code
 }
 
+/// The states of the proxy and of the routing, in systemd's words; None when not installed.
+pub fn states(_: &UserPaths) -> Option<[String; 2]> {
+    if !Path::new(DAEMONS).join(format!("{PROXY}.plist")).exists() {
+        return None;
+    }
+    let word = |on: bool| if on { "active" } else { "inactive" }.to_string();
+    let routing = launchctl(&["print", &format!("system/{FIREWALL}")]).0;
+    Some([word(proxy_answers()), word(routing)])
+}
+
+pub fn ca_is_trusted(paths: &UserPaths) -> bool {
+    trusted(&paths.ca)
+}
+
+/// The name of this account's program whose connection has the local port `port`.
+pub fn program_at(port: u16) -> Option<String> {
+    let at = format!("-iTCP:{port}");
+    let (_, text) = ask("/usr/sbin/lsof", &["-nP", &at, "-Fcn"], None);
+    program_in(&text, port)
+}
+
+/// The program in lsof's fields whose connection starts at `port`: `cNAME`, then its
+/// connections, `nHERE:PORT->THERE:443`.
+fn program_in(fields: &str, port: u16) -> Option<String> {
+    let mut name = None;
+    for line in fields.lines() {
+        if let Some(program) = line.strip_prefix('c') {
+            // lsof writes a space as \x20.
+            name = Some(program.replace("\\x20", " "));
+        } else if let Some((here, _)) = line.strip_prefix('n').and_then(|n| n.split_once("->"))
+            && here.ends_with(&format!(":{port}"))
+        {
+            return name;
+        }
+    }
+    None
+}
+
+/// `admin renew-ca`: the CA for the listed domains. It is made as the proxy's account, whose key
+/// it is; root takes the certificate alone, and checks it. One that was trusted is replaced in the
+/// keychain; before the first `ai-dlp on` there is none.
+pub fn renew_ca() -> i32 {
+    match renewed(&AdminPaths::get()) {
+        Ok(lines) => {
+            print!("{lines}");
+            0
+        }
+        Err(why) => {
+            eprintln!("ai-dlp: {why}");
+            1
+        }
+    }
+}
+
+fn renewed(p: &AdminPaths) -> Result<String, String> {
+    let lock = admin::lock().map_err(|_| "try again in a moment".to_string())?;
+    let domains = ca::listed_domains(&p.domains)?;
+    if domains.is_empty() {
+        return Err(ca::no_domains(&p.domains));
+    }
+    let mut cmd = Command::new("/usr/bin/sudo");
+    cmd.env_clear().args(["-u", admin::ACCOUNT, "--"]);
+    cmd.arg(&p.admin_exe).arg("make-ca");
+    cmd.args([&p.domains, &p.state_dir]).arg("-");
+    let limit = Duration::from_secs(60);
+    let made = crate::run::capture_apart(&mut cmd, limit, crate::run::CAPTURE_LIMIT)
+        .map_err(|e| format!("cannot run sudo: {e}"))?;
+    if made.code() != Some(0) {
+        return Err(format!(
+            "the certificate could not be made: {}",
+            String::from_utf8_lossy(&made.stderr).trim().escape_debug()
+        ));
+    }
+    let cert = ca::checked(&made.stdout, &domains).map_err(|problems| problems.join("; "))?;
+    let before = std::fs::read(&p.ca).unwrap_or_default();
+    let old = ca::ours(&before);
+    let was_trusted = trusted(&p.ca);
+    let new = old.as_ref() != Some(&cert);
+    admin::write_atomic(
+        &lock,
+        &p.ca,
+        ca::to_pem(&cert).as_bytes(),
+        0o644,
+        Owner::Root,
+    )
+    .map_err(|e| format!("cannot write {}: {e}", p.ca.display()))?;
+    if new && was_trusted {
+        trust(&p.ca)?;
+        // The old one goes last: a failure above leaves both.
+        if let Some(old) = old {
+            let digest = aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                old.as_ref(),
+            );
+            let print: String = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
+            let args = ["delete-certificate", "-Z", &print, KEYCHAIN];
+            ask("/usr/bin/security", &args, None);
+        }
+    }
+    let word = if new { "new" } else { "kept" };
+    Ok(format!("domains: {}\nca: {word}\n", domains.join(" ")))
+}
+
+/// Has the system trust the CA in `ca`. macOS asks for the user's password in a window here.
+fn trust(ca: &Path) -> Result<(), String> {
+    let file = ca.to_string_lossy();
+    let args = [
+        "add-trusted-cert",
+        "-d",
+        "-r",
+        "trustRoot",
+        "-k",
+        KEYCHAIN,
+        &file,
+    ];
+    let (ok, why) = ask("/usr/bin/security", &args, None);
+    match ok && trusted(ca) {
+        true => Ok(()),
+        false => Err(format!(
+            "the certificate {file} is not trusted, and without that no listed site would \
+             connect: {}. In a terminal macOS can ask you: sudo ai-dlp on",
+            why.trim()
+        )),
+    }
+}
+
 /// `status` and `doctor`. Whether the rules are loaded only root can see; without asking for a
 /// password, the service that loads them is looked at.
 pub fn status_command(paths: &UserPaths) -> i32 {
@@ -373,6 +482,16 @@ pub fn status_command(paths: &UserPaths) -> i32 {
     out.exit_code(i32::from(!(proxy && routing && trusts)))
 }
 
+/// `doctor`: the state, the settings, and a live test.
+pub fn doctor_command(paths: &UserPaths) -> i32 {
+    let parts = [
+        status_command(paths),
+        crate::commands::config::check_config(paths),
+        crate::commands::selftest::run(paths, &[]),
+    ];
+    i32::from(parts.iter().any(|code| *code != 0))
+}
+
 pub fn log_command(args: &[OsString]) -> i32 {
     let follow = args.iter().any(|a| a == "-f");
     let mut cmd = Command::new("/usr/bin/tail");
@@ -391,7 +510,7 @@ pub fn log_command(args: &[OsString]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{listens, with_anchors};
+    use super::{listens, program_in, with_anchors};
 
     const APPLE: &str = "# comment\nscrub-anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\nrdr-anchor \"com.apple/*\"\ndummynet-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\nload anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"\n";
 
@@ -401,6 +520,15 @@ mod tests {
         assert!(listens(&line("127.0.0.1.18443", "LISTEN")));
         assert!(!listens(&line("127.0.0.1.18443", "TIME_WAIT")));
         assert!(!listens(&line("127.0.0.1.184431", "LISTEN")));
+    }
+
+    #[test]
+    fn the_program_in_lsofs_fields() {
+        let text = "p71\ncGoogle\\x20Chrome\nf21\nn192.168.1.5:50123->160.79.104.10:443\n\
+                    p99\ncnode\nf3\nn[::1]:50124->[::1]:443\n";
+        assert_eq!(program_in(text, 50123).as_deref(), Some("Google Chrome"));
+        assert_eq!(program_in(text, 50124).as_deref(), Some("node"));
+        assert_eq!(program_in(text, 443), None);
     }
 
     #[test]

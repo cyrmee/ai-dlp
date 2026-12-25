@@ -45,16 +45,18 @@ impl App {
                 theme::switch(ui, &mut new.reveal, "Reveal in tool calls");
             },
         );
-        let about = match saved.containers && !saved.containers_inspected {
-            true => "On, but the rules for it are not loaded: run the installer again.",
-            false => {
-                "Inspects Docker and Podman networks too. A container must trust \
-                 /etc/ai-dlp/ca.pem to reach the listed services."
-            }
-        };
-        theme::setting(ui, "Containers", about, |ui| {
-            theme::switch(ui, &mut new.containers, "Containers");
-        });
+        if new.containers_supported {
+            let about = match saved.containers && !saved.containers_inspected {
+                true => "On, but the rules for it are not loaded: run the installer again.",
+                false => {
+                    "Inspects Docker and Podman networks too. A container must trust \
+                     /etc/ai-dlp/ca.pem to reach the listed services."
+                }
+            };
+            theme::setting(ui, "Containers", about, |ui| {
+                theme::switch(ui, &mut new.containers, "Containers");
+            });
+        }
 
         theme::group(ui, "Scanning");
         theme::setting(

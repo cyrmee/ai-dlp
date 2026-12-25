@@ -24,8 +24,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -539,7 +537,7 @@ pub fn harvest_text(name: &[u8], text: &[u8]) -> Vec<Vec<u8>> {
     } else {
         if name == b".pgpass" {
             harvest_pgpass(text, &mut out);
-        } else if name == b".netrc" {
+        } else if name == b".netrc" || name == b"_netrc" {
             out.extend(groups(&PATTERNS.netrc, text).map(<[u8]>::to_vec));
         }
         harvest_settings(text, &mut out);
@@ -620,6 +618,8 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest 
     for name in [".pgpass", ".netrc"] {
         walk.files.push(home.join(name));
     }
+    #[cfg(windows)]
+    walk.files.push(home.join("_netrc"));
     // Where each listed folder's files start.
     let mut starts = Vec::with_capacity(folders.len());
     for top in folders {
@@ -659,7 +659,7 @@ pub fn harvest_folders(folders: &[PathBuf], home: &Path, auto: bool) -> Harvest 
         };
         files += 1;
         let name = path.file_name().unwrap_or_default();
-        let name = decode_surrogateescape(name.as_bytes());
+        let name = decode_surrogateescape(name.as_encoded_bytes());
         let mut values = match by_itself {
             true => auto::values(logins[n - listed].as_deref(), &name, &text),
             false => harvest_text(&name, &text),
@@ -763,18 +763,15 @@ impl Walk {
 
 /// Whether `e` says there is nothing (of that kind) at the path.
 fn gone(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-    )
+    crate::os::gone(e)
 }
 
 fn skipped_folder(name: &OsStr) -> bool {
-    name.as_bytes().starts_with(b".") || SKIP_DIRS.iter().any(|skip| name == *skip)
+    name.as_encoded_bytes().starts_with(b".") || SKIP_DIRS.iter().any(|skip| name == *skip)
 }
 
 fn wanted_file(name: &OsStr) -> bool {
-    let name = decode_surrogateescape(name.as_bytes());
+    let name = decode_surrogateescape(name.as_encoded_bytes());
     found(&PATTERNS.files, &name) && !found(&PATTERNS.skip_files, &name)
 }
 
@@ -784,14 +781,12 @@ fn wanted_file(name: &OsStr) -> bool {
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Gap> {
     let missing = |e: std::io::Error| if gone(&e) { Ok(None) } else { Err(Gap::File) };
     match std::fs::symlink_metadata(path) {
+        Ok(meta) if crate::os::is_elsewhere(&meta) => return Ok(None),
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Ok(None),
         Err(e) => return missing(e),
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path);
+    let file = crate::os::reading(&mut OpenOptions::new(), false).open(path);
     let file = match file {
         Ok(file) => file,
         Err(e) => return missing(e),

@@ -26,7 +26,9 @@ mkdir -p /var/lib "$etc" "$state" "$logs"
 chown root:wheel "$etc"; chmod 755 "$etc"
 chown "$user:$user" "$state" "$logs"; chmod 700 "$state"; chmod 755 "$logs"
 [[ -f $etc/domains.txt ]] || install -m 644 "$app/share/domains.txt" "$etc/domains.txt"
-install -m 644 "$app/share/gitleaks.toml" "$app/share/ai-dlp.pf" "$etc/"
+install -m 644 "$app/share/ai-dlp.pf" "$etc/"
+# The user's own once they were changed in the desktop app.
+[[ -e $etc/gitleaks.own && -e $etc/gitleaks.toml ]] || install -m 644 "$app/share/gitleaks.toml" "$etc/"
 [[ -f $etc/options.conf ]] || install -m 644 /dev/null "$etc/options.conf"
 [[ -f $etc/secrets.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/secrets.txt"
 
@@ -39,6 +41,18 @@ if [[ $owner != root && $owner != _* ]] && id "$owner" >/dev/null 2>&1; then
   sudo -u "$owner" -H sh -c 'f=$HOME/.config/ai-dlp/harvest.conf; [ -e "$f" ] || { mkdir -p "${f%/*}" &&
     echo "# Folders ai-dlp scans for secret values (.env files, configs), one per line." > "$f"; }' || true
 fi
+
+# The last requests, redacted, are kept for the owner alone: the desktop app shows them.
+plist=/Library/LaunchDaemons/dev.ai-dlp.proxy.plist
+if [[ -s $etc/owner ]] && uid=$(id -u "$(head -n 1 "$etc/owner")" 2>/dev/null); then
+  if [[ ! -d $logs/requests ]]; then
+    mkdir "$logs/requests"; chown "$user:$user" "$logs/requests"; chmod 750 "$logs/requests"
+    chmod +a "$(head -n 1 "$etc/owner") allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$logs/requests"
+  fi
+  plutil -replace EnvironmentVariables.AI_DLP_KEEP_REQUESTS -string 50 "$plist"
+  plutil -replace EnvironmentVariables.AI_DLP_REQUESTS_UID -string "$uid" "$plist"
+fi
+[[ -f $etc/allow.txt ]] || install -m 644 /dev/null "$etc/allow.txt"
 
 # Made as the proxy's account, whose key it is; root copies out only the certificate.
 new=$(sudo -u "$user" "$app/bin/ai-dlp" make-ca "$etc/domains.txt" "$state" -)

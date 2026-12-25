@@ -9,7 +9,9 @@
 //! - Prints `KEY = VALUE`. `containers` lives in the firewall rules, so while routing is on
 //!   they are loaded again; nft's exit code is then the helper's.
 
-use super::{AdminPaths, INPUT_LIMIT, Owner, firewall_up};
+#[cfg(unix)]
+use super::firewall_up;
+use super::{AdminPaths, INPUT_LIMIT, Owner};
 use crate::out::Out;
 use aidlp_scan::pypatterns::PII_CATEGORIES;
 use proxy::inputs::parse_options_ordered;
@@ -32,6 +34,8 @@ pub fn validate(key: &str, value: &str) -> Option<(String, String)> {
     let on_off = matches!(key, "reveal" | "containers")
         || key.strip_prefix("pii-").is_some_and(is_pii_category);
     let value = match key {
+        // Its rules are nftables'.
+        "containers" if !cfg!(target_os = "linux") => None,
         _ if on_off => is_on_off(value).then(|| value.to_string()),
         "scan-workers" => is_workers(value).then(|| value.to_string()),
         "scan-engine" => is_engine(value).then(|| value.to_string()),
@@ -176,9 +180,16 @@ pub fn run(args: &[OsString]) -> i32 {
     out.exit_code(code)
 }
 
+/// Never asked for: `containers` is refused ([`validate`]).
+#[cfg(windows)]
+pub(super) fn reload_routing(_: &AdminPaths) -> i32 {
+    1
+}
+
 /// Loads the rules again ([`firewall_up`]: one transaction, no moment without rules) when
 /// ai-dlp-firewall.service is active; does nothing when it is not. 0.6.0 restarted the unit,
 /// which removed the rules first.
+#[cfg(unix)]
 pub(super) fn reload_routing(paths: &AdminPaths) -> i32 {
     let why = match super::unit_state("ai-dlp-firewall.service") {
         Ok(state) if state == "active" => return firewall_up::run(paths),

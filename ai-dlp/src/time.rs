@@ -1,10 +1,5 @@
 //! Local dates, as Python's `time.localtime` and `time.strftime` give them: in the
-//! process's time zone (`TZ`, else the system's), through the C library's `localtime_r`.
-
-unsafe extern "C" {
-    /// POSIX `tzset` (the libc crate does not declare it).
-    fn tzset();
-}
+//! process's time zone (`TZ`, else the system's), through the C library (`crate::os`).
 
 /// A local date and time (Python's `struct_time`, the parts the commands show).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,23 +21,13 @@ pub fn now_ms() -> i64 {
 
 /// `time.localtime(seconds)`; None past the C library's year range, where Python raises.
 pub fn local_seconds(seconds: i64) -> Option<Tm> {
-    let t = seconds as libc::time_t;
-    // SAFETY: tzset reads the time zone settings into the C library's own state, as Python's
-    // time module does at import; localtime_r writes only into `tm`, a zeroed struct of ours.
-    let tm = unsafe {
-        tzset();
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return None;
-        }
-        tm
-    };
+    let (year, [month, day, hour, minute]) = crate::os::local_time(seconds)?;
     Some(Tm {
-        year: i64::from(tm.tm_year) + 1900,
-        month: tm.tm_mon + 1,
-        day: tm.tm_mday,
-        hour: tm.tm_hour,
-        minute: tm.tm_min,
+        year,
+        month,
+        day,
+        hour,
+        minute,
     })
 }
 

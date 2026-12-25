@@ -37,6 +37,31 @@ fn configure(sandbox: &Sandbox, changes: &str) -> Ran {
     )
 }
 
+/// `ai-dlp configure` hands its stdin to the helper, through the program that asks for the
+/// password, and ends as the helper does.
+#[test]
+fn the_users_command_hands_the_changes_over() {
+    let sandbox = sandbox("configure-user");
+    sandbox.fake("pkexec", "exec \"$@\"");
+    let ran = sandbox.run_with_stdin(&["configure"], b"option reveal on\n");
+    assert_eq!(
+        (ran.code, ran.stdout().as_str()),
+        (0, "saved\n"),
+        "{}",
+        ran.stderr()
+    );
+    assert!(read(&sandbox, "etc/options.conf").contains("reveal = on\n"));
+    let ran = sandbox.run_with_stdin(&["configure"], b"option reveal maybe\n");
+    assert_eq!(ran.code, 2);
+    sandbox.fake("pkexec", "exit 126");
+    assert_eq!(
+        sandbox
+            .run_with_stdin(&["configure"], b"option reveal off\n")
+            .code,
+        126
+    );
+}
+
 fn read(sandbox: &Sandbox, file: &str) -> String {
     std::fs::read_to_string(sandbox.path(file)).unwrap()
 }
@@ -73,6 +98,8 @@ fn several_changes_are_written_at_once() {
         "first-value\nthird-value\n"
     );
     assert_eq!(read(&sandbox, "etc/gitleaks.toml"), rules);
+    // An update then keeps them.
+    assert!(sandbox.path("etc/gitleaks.own").exists());
     assert_eq!(read(&sandbox, "etc/domains.txt"), "anthropic.com\n");
 }
 

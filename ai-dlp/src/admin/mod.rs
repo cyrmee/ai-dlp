@@ -198,10 +198,7 @@ fn helper(args: &[OsString]) -> i32 {
         "firewall-up" => return crate::macos::firewall_up(),
         "firewall-down" => return crate::macos::turn_off(),
         "turn-on" => return crate::macos::turn_on(),
-        "renew-ca" => {
-            eprintln!("ai-dlp: `admin {name}` is not on macOS yet");
-            return 2;
-        }
+        "renew-ca" => return crate::macos::renew_ca(),
         _ => {}
     }
     match name {
@@ -548,8 +545,7 @@ pub fn read_private(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 /// All of stdin, or None when stdin is a terminal (0.6.0 reads stdin only when it is not
 /// one). More than [`INPUT_LIMIT`] bytes is an error.
 pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
-    // SAFETY: isatty only looks at descriptor 0.
-    if unsafe { libc::isatty(0) } == 1 {
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return Ok(None);
     }
     read_bounded(io::stdin().lock(), INPUT_LIMIT).map(Some)

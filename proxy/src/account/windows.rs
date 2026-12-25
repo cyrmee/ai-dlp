@@ -14,6 +14,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 
 type End = (IpAddr, u16);
@@ -60,6 +61,50 @@ pub(super) fn uid_of(local: End, remote: End) -> Option<u32> {
 pub fn own_account() -> Option<u32> {
     // SAFETY: it only names the process itself.
     account_of(unsafe { GetCurrentProcess() })
+}
+
+/// The program of the connection whose local port is `port`, when there is one this account may
+/// ask about.
+pub fn program_at(port_here: u16) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let v4 = |row: &MIB_TCPROW_OWNER_PID| {
+        (port(row.dwLocalPort) == port_here && row.dwRemotePort != 0).then_some(row.dwOwningPid)
+    };
+    let v6 = |row: &MIB_TCP6ROW_OWNER_PID| {
+        (port(row.dwLocalPort) == port_here && row.dwRemotePort != 0).then_some(row.dwOwningPid)
+    };
+    let pid = table(AF_INET)
+        .and_then(|t| find(&t, v4))
+        .or_else(|| find(&table(AF_INET6)?, v6))?;
+    let mut name = [0u16; 1024];
+    let mut size = name.len() as u32;
+    // SAFETY: the handle, when there is one, is new and owned from here on; the buffer has as
+    // many characters as said.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if process.is_null() {
+            return None;
+        }
+        let process = OwnedHandle::from_raw_handle(process);
+        let handle = process.as_raw_handle();
+        if QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) == FALSE {
+            return None;
+        }
+    }
+    let name = name.get(..size as usize)?;
+    Some(std::ffi::OsString::from_wide(name).into())
+}
+
+/// The number of the account whose identifier is `sid`, as text (`S-1-5-21-...`).
+pub fn number_of_text(sid: &str) -> Option<u32> {
+    let mut parts = sid.strip_prefix("S-")?.split('-');
+    let revision: u8 = parts.next()?.parse().ok()?;
+    let authority: u64 = parts.next()?.parse().ok()?;
+    let rest: Vec<u32> = parts.map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let mut bytes = vec![revision, u8::try_from(rest.len()).ok()?];
+    bytes.extend_from_slice(&authority.to_be_bytes()[2..]);
+    rest.iter().for_each(|n| bytes.extend(n.to_le_bytes()));
+    Some(number_of(&bytes))
 }
 
 /// A port as the table has it: in network order, in the low half.
@@ -145,6 +190,13 @@ fn number_of(sid: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn an_accounts_number_from_its_text() {
+        let sid = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        assert_eq!(number_of_text("S-1-5-32-544"), Some(number_of(&sid)));
+        assert_eq!(number_of_text("me"), None);
+    }
 
     /// This test's own connections, found in the system's table.
     #[test]

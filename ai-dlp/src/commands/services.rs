@@ -12,17 +12,21 @@
 //! - When the state is not the one asked for, the exit code is not 0.
 
 use super::config::options_in_effect;
+#[cfg(target_os = "linux")]
 use super::doctor::{BUNDLES, in_bundles};
+#[cfg(unix)]
 use crate::admin::firewall_down::{COMES_BACK, OFF, STILL_ON};
+#[cfg(unix)]
 use crate::admin::turn_on::{BLOCKED, NOT_ON, ON, STAYS_ON, TAKEN, UNCHANGED};
+#[cfg(unix)]
 use crate::elevate::{self, Tty};
 use crate::net::{Client, Environment, Roots};
 use crate::out::Out;
 use crate::paths::UserPaths;
 use crate::run::{capture, which_on_path};
 use aidlp_scan::VERSION;
+#[cfg(unix)]
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::Command;
 use std::time::Duration;
 
@@ -39,19 +43,21 @@ const RELEASES: &str = "https://github.com/cyrmee/ai-dlp/releases/latest";
 const RELEASES_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// `ai-dlp status`: always exit 0.
+#[cfg(unix)]
 pub fn status_command(paths: &UserPaths) -> i32 {
     let mut out = Out::stdout();
     print_status(paths, &shown_state(PROXY), &shown_state(ROUTING), &mut out);
     out.exit_code(0)
 }
 
+#[cfg(unix)]
 fn print_status(paths: &UserPaths, proxy: &str, routing: &str, out: &mut Out) {
     out.line(format!("proxy:    {proxy}"));
     out.line(format!("routing:  {routing}"));
     out.line(match ca_is_trusted(paths) {
         true => [
             b"CA:       trusted (",
-            paths.ca.as_os_str().as_bytes(),
+            paths.ca.as_os_str().as_encoded_bytes(),
             b")",
         ]
         .concat(),
@@ -62,11 +68,25 @@ fn print_status(paths: &UserPaths, proxy: &str, routing: &str, out: &mut Out) {
     out.line(format!("reveal:   {reveal}"));
     let node = crate::env::var("NODE_EXTRA_CA_CERTS")
         .filter(|v| !v.is_empty())
-        .map_or(b"<not set>".to_vec(), OsString::into_vec);
+        .map_or(b"<not set>".to_vec(), OsString::into_encoded_bytes);
     out.line([b"NODE_EXTRA_CA_CERTS in this shell: ", &node[..]].concat());
 }
 
+/// The states of the proxy and of the routing, as `systemctl is-active` names them; None when
+/// ai-dlp is not installed.
+#[cfg(target_os = "linux")]
+pub(crate) fn states(paths: &UserPaths) -> Option<[String; 2]> {
+    let unit = paths.fixed("/etc/systemd/system/ai-dlp-proxy.service");
+    unit.exists().then(|| [PROXY, ROUTING].map(shown_state))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use crate::macos::{ca_is_trusted, states};
+#[cfg(windows)]
+pub(crate) use crate::windows::{ca_is_trusted, states};
+
 /// Whether the system trusts ai-dlp's CA.
+#[cfg(target_os = "linux")]
 pub(crate) fn ca_is_trusted(paths: &UserPaths) -> bool {
     let bundles = BUNDLES.map(|bundle| paths.fixed(bundle));
     std::fs::read(&paths.ca).is_ok_and(|pem| in_bundles(&pem, &bundles))
@@ -99,28 +119,34 @@ pub(crate) fn shown_state(unit: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+#[cfg(unix)]
 const IS_OFF: &str = "Routing is off: AI traffic goes out unscanned.";
 
+#[cfg(unix)]
 const STILL_ON_LINE: &str = "Routing may still be on: its rules could not be removed.";
 
+#[cfg(unix)]
 const COMES_BACK_LINE: &str = "Routing is off now, but it comes back at the next start: \
                                ai-dlp-firewall could not be disabled (sudo systemctl disable \
                                ai-dlp-firewall).";
 
 /// What is known when the root part did not run: the unit's state, which does not say whether
 /// nft has the rules (only root can look).
+#[cfg(unix)]
 fn unchecked_line() -> String {
     let state = shown_state(ROUTING);
     format!("{ROUTING} is {state}; whether its rules are loaded was not checked.")
 }
 
 /// Elevates `argv`; its exit code (elevate's own when it could not be run).
+#[cfg(unix)]
 fn elevate_for_code(argv: &[OsString]) -> i32 {
     let argv: Vec<_> = argv.iter().map(OsString::as_os_str).collect();
     elevate::exit_code(elevate::elevate(&argv, None, Tty::Stdin))
 }
 
 /// `ai-dlp off`: exit 0 only when routing is off, and stays off.
+#[cfg(unix)]
 pub fn off_command(paths: &UserPaths) -> i32 {
     let mut out = Out::stdout();
     let code = elevate_for_code(&elevate::admin_argv("firewall-down", &[]));
@@ -149,6 +175,7 @@ pub fn off_command(paths: &UserPaths) -> i32 {
 }
 
 /// `ai-dlp on`: exit 0 only when routing is on and the proxy answers.
+#[cfg(unix)]
 pub fn on_command(paths: &UserPaths) -> i32 {
     let mut out = Out::stdout();
     let code = elevate_for_code(&elevate::admin_argv("turn-on", &[]));
