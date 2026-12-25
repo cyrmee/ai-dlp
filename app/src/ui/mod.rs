@@ -456,6 +456,13 @@ impl App {
         self.saved.is_some() && self.live.is_some()
     }
 
+    /// What it waits for, or what went wrong.
+    pub fn waits(&self) -> String {
+        let (saved, live) = (self.saved.is_some(), self.live.is_some());
+        let (unread, busy) = (&self.unread, &self.busy);
+        format!("settings read: {saved}, feed: {live}, {unread:?}, at work: {busy:?}")
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy.is_some()
     }

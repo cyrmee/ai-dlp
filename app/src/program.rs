@@ -4,7 +4,7 @@
 
 use crate::model::{Changes, Detail, History, Live, Settings, Whole};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -205,12 +205,13 @@ impl Runner {
                 if feed.closed {
                     return;
                 }
-                let started = command(&program.ai_dlp)
-                    .args(["widget", "feed"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn();
+                let started = spawn(
+                    command(&program.ai_dlp)
+                        .args(["widget", "feed"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null()),
+                );
                 feed.child = started.ok();
                 feed.child.as_mut().and_then(|child| child.stdout.take())
             };
@@ -307,7 +308,7 @@ fn run(cmd: &mut Command, input: Option<String>) -> Ran {
         Some(_) => Stdio::piped(),
         None => Stdio::null(),
     });
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn(cmd) {
         Ok(child) => child,
         Err(e) => {
             let program = cmd.get_program().display();
@@ -333,6 +334,19 @@ fn run(cmd: &mut Command, input: Option<String>) -> Ran {
         stdout,
         stderr,
     }
+}
+
+/// Starts `cmd`, a little later when the program is just being replaced: ai-dlp's update.
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..40 {
+        match cmd.spawn() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+    cmd.spawn()
 }
 
 /// All of `pipe`; the part past the limit is read and dropped.

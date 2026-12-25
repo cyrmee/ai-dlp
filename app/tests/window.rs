@@ -150,7 +150,8 @@ fn open_as(program: Program, theme: Theme, look: Option<PathBuf>) -> Harness<'st
 fn until(window: &mut Harness<'_, App>, ready: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !ready(window.state()) {
-        assert!(Instant::now() < end, "no answer");
+        let state = window.state().waits();
+        assert!(Instant::now() < end, "no answer: {state}");
         std::thread::sleep(Duration::from_millis(10));
         window.step();
     }

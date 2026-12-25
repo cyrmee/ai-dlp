@@ -38,7 +38,7 @@ said=$(curl -sS -m 20 -H 'x-ai-dlp-echo: 1' -H 'content-type: application/json' 
 echo "== came back: ${said//$word/THE-WORD-ITSELF}"
 check "a value of an env file is redacted anywhere" bash -c '[[ $1 == *REDACTED* && $1 != *"$2"* ]]' _ "$said" "$word"
 # The commands of the desktop app.
-setting() { ai-dlp settings | python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+setting() { ai-dlp settings | python3 -c "import json,sys; d=json.load(sys.stdin); print(($1))"; }
 check "settings are saved" bash -c 'printf "option pii-iban off\noption scan-memory 512M\n" | sudo ai-dlp configure'
 check "they are in effect" [ "$(setting 'd["scanMemory"], [c["on"] for c in d["pii"] if c["name"] == "iban"]')" = "('512M', [False])" ]
 check "a wrong setting is refused" bash -c '! printf "option pii-iban maybe\n" | sudo ai-dlp configure'
