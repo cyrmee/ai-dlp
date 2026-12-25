@@ -3,7 +3,7 @@
 //! windows/install.ps1), and never looks in the user's folders itself: a link or a network path
 //! there would be followed with SYSTEM's rights. It starts the scan with the user's own.
 
-use crate::admin::{AdminPaths, INPUT_LIMIT, Owner, harvest::Scanned};
+use crate::admin::{AdminPaths, INPUT_LIMIT, harvest::Scanned};
 use crate::commands::harvest::NEED_LIST;
 use crate::elevate::{command_line, wide};
 use crate::run::{Captured, read_some};
@@ -100,8 +100,8 @@ fn profile(token: &OwnedHandle) -> io::Result<PathBuf> {
     Ok(OsString::from_wide(&buffer[..end]).into())
 }
 
-/// Runs the scan as the owner, who is the first one it ever ran for: another's scan would take
-/// the owner's values off the list.
+/// Runs the scan as the owner, whom the installer wrote down (windows/install.ps1). Nobody else is
+/// ever taken for the owner, who may read the stored requests.
 pub fn scan(admin: &AdminPaths, limit: Duration) -> Result<Scanned, (i32, String)> {
     let fail = |why: String| (1, why);
     let owner = match crate::admin::read_private(&admin.owner, 4 << 10) {
@@ -109,23 +109,19 @@ pub fn scan(admin: &AdminPaths, limit: Duration) -> Result<Scanned, (i32, String
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(fail(crate::admin::error_text(&e, &admin.owner))),
     };
-    let user = logged_in().into_iter().find_map(|token| {
-        let sid = account(&token)?;
-        (owner.is_empty() || owner == sid).then_some((token, sid))
-    });
-    let Some((token, sid)) = user else {
+    if owner.is_empty() {
+        return Ok(Scanned::NoOwner);
+    }
+    let user = logged_in()
+        .into_iter()
+        .find_map(|token| (account(&token)? == owner).then_some(token));
+    let Some(token) = user else {
         // Nothing is known about the list then: it stays.
         return Err((
             0,
             "ai-dlp's user is not logged in; nothing was scanned".into(),
         ));
     };
-    if owner.is_empty() {
-        let lock = crate::admin::lock().map_err(|code| (code, String::new()))?;
-        crate::admin::write_atomic(&lock, &admin.owner, sid.as_bytes(), 0o644, Owner::Root)
-            .map_err(|e| fail(crate::admin::error_text(&e, &admin.owner)))?;
-        super::share_requests_with(&sid);
-    }
     let home = profile(&token).map_err(|e| fail(format!("no home folder: {e}")))?;
     let conf = home.join(".config").join("ai-dlp").join("harvest.conf");
     let args = [

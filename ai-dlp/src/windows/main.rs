@@ -266,14 +266,6 @@ pub fn renew_ca() -> i32 {
     i32::from(!ok)
 }
 
-/// Lets the account `sid` read the stored requests, which are its own (windows/install.ps1 makes
-/// the folder, for administrators alone).
-pub fn share_requests_with(sid: &str) {
-    let folder = Path::new(DEFAULT_LOG_DIR).join("requests");
-    let grant = format!("*{sid}:(OI)(CI)RX");
-    system("icacls.exe", &[&folder.to_string_lossy(), "/grant", &grant]);
-}
-
 /// The scan's own log: a scheduled task has nobody to tell.
 fn harvest_log() -> PathBuf {
     Path::new(DEFAULT_LOG_DIR).join("harvest.log")
@@ -423,7 +415,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 }
 
 /// Keeps the last requests of ai-dlp's user (redacted), for the desktop app to show: the account in
-/// the file `owner`, which the first scan or the installer wrote.
+/// the file `owner`, which the installer wrote.
 fn keep_requests() {
     let owner = std::fs::read_to_string(Path::new(DEFAULT_CONFIG_DIR).join("owner"));
     let number = owner.ok().and_then(|sid| proxy::number_of_text(sid.trim()));

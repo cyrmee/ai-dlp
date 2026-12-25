@@ -8,6 +8,10 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+};
 use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 
 #[path = "../admin/allow_values.rs"]
@@ -136,12 +140,13 @@ pub fn lock() -> Result<Lock, i32> {
 
 /// Replaces `path` with `data`. The new text is written in the state folder first, which only
 /// administrators can read, then takes the place of the old file and its rights; a file that is
-/// new gets those of its folder.
+/// new gets those of its folder. A file with a `mode` that others may not read is for SYSTEM and
+/// administrators alone, whatever the old one's rights were: it is closed before it is in place.
 pub fn write_atomic(
     _lock: &Lock,
     path: &Path,
     data: &[u8],
-    _mode: u32,
+    mode: u32,
     _owner: Owner,
 ) -> io::Result<()> {
     if data.len() as u64 > INPUT_LIMIT {
@@ -151,6 +156,9 @@ pub fn write_atomic(
     let tmp = write_temp(&AdminPaths::get().state_dir.join(name), data, 0, None)?;
     let done = match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => Err(not_regular(path)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        // A rename takes the file's own rights along.
+        _ if mode & 0o007 == 0 => close_to_others(&tmp).and_then(|()| fs::rename(&tmp, path)),
         Ok(_) => {
             let (old, new) = (crate::elevate::wide(path), crate::elevate::wide(&tmp));
             // SAFETY: both names end with a NUL.
@@ -175,6 +183,20 @@ pub fn write_atomic(
     };
     let _ = fs::remove_file(&tmp);
     done
+}
+
+/// Leaves `path` to SYSTEM and administrators, and takes nothing over from its folder.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    let descriptor = crate::elevate::descriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    let name = crate::elevate::wide(path);
+    let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    // SAFETY: the name ends with a NUL; the descriptor is Windows' own, freed after its use.
+    unsafe {
+        let done = SetFileSecurityW(name.as_ptr(), what, descriptor);
+        let error = io::Error::last_os_error();
+        LocalFree(descriptor);
+        if done == 0 { Err(error) } else { Ok(()) }
+    }
 }
 
 fn not_regular(path: &Path) -> io::Error {

@@ -4,8 +4,10 @@
   again after editing domains.txt. Settings, secrets and the CA of an installed ai-dlp are kept.
   Nothing is inspected until `ai-dlp on`.
   -CertificateOnly: only makes the certificate for domains.txt and has Windows trust it.
+  -UserSid: whose env files are scanned, and who sees the stored requests: the one who installs.
+  The MSI names them; without it, the administrator who runs this. Written down once.
 #>
-param([switch]$CertificateOnly)
+param([switch]$CertificateOnly, [string]$UserSid)
 $ErrorActionPreference = 'Stop'
 $App   = $PSScriptRoot
 $Exe   = Join-Path $App 'ai-dlp.exe'
@@ -72,11 +74,19 @@ foreach ($name in 'options.conf', 'allow.txt', 'secrets.txt', 'harvested.txt') {
 foreach ($name in 'secrets.txt', 'harvested.txt') {   # an update of a file keeps these rights
     Invoke-Program icacls.exe (Join-Path $Conf $name) /inheritance:r /grant:r "${System}:F" "${Admins}:F" | Out-Null
 }
-# The last requests, redacted: for ai-dlp's user alone, whom the first scan writes to `owner`.
+$owner = Join-Path $Conf 'owner'
+if (-not (Test-Path $owner)) {
+    if (-not $UserSid) { $UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    # A person's account, of this machine or its domain, or of Entra: never SYSTEM.
+    if ($UserSid -match '^S-1-(5-21|12-1)(-\d+){4}$') { [IO.File]::WriteAllText($owner, $UserSid) }
+    else { Write-Warning 'It is not known who installs ai-dlp: env files are not scanned, and requests are not kept.' }
+}
+# The last requests, redacted: for ai-dlp's user alone.
 $requests = Join-Path $Logs 'requests'
 if (-not (Test-Path $requests)) {
     New-Item -ItemType Directory -Path $requests | Out-Null
     Invoke-Program icacls.exe $requests /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
+    if (Test-Path $owner) { Invoke-Program icacls.exe $requests /grant "*$([IO.File]::ReadAllText($owner)):(OI)(CI)RX" | Out-Null }
 }
 
 Update-Certificate | Out-Null

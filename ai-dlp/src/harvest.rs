@@ -781,7 +781,8 @@ fn wanted_file(name: &OsStr) -> bool {
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Gap> {
     let missing = |e: std::io::Error| if gone(&e) { Ok(None) } else { Err(Gap::File) };
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if crate::os::is_elsewhere(&meta) => return Ok(None),
+        // Not read, so what it gave before must stay on the list.
+        Ok(meta) if crate::os::is_elsewhere(&meta) => return Err(Gap::File),
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Ok(None),
         Err(e) => return missing(e),

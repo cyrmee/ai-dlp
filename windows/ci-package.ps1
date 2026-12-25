@@ -80,6 +80,13 @@ Check 'the settings can be read' { (Settings).pii.Count -eq 8 }
 Check 'settings are saved' { (Configure "option pii-iban off`noption scan-memory 512M`n") -match 'saved' }
 Check 'they are in effect' { $now = Settings; $now.scanMemory -eq '512M' -and -not ($now.pii | Where-Object name -eq 'iban').on }
 Check 'a wrong setting is refused' { (Configure "option pii-iban maybe`n") -match 'nothing was written' }
+Check 'the owner is the one who installed' { (Get-Content -Raw "$Conf\owner") -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+Check 'a secret list made anew is closed' {
+    Remove-Item "$Conf\secrets.txt"
+    'my-made-up-value-0' | & $Exe add-secrets | Out-Host
+    $rights = (icacls "$Conf\secrets.txt") -join ' '
+    Write-Host "  $rights"; $rights -match 'SYSTEM' -and $rights -notmatch 'BUILTIN.Users'
+}
 Check 'an updated secret list stays closed' {
     'my-made-up-value-1' | & $Exe add-secrets | Out-Host
     ((icacls "$Conf\secrets.txt") -join ' ') -notmatch 'BUILTIN.Users' -and ((Get-Content "$Conf\secrets.txt") -contains 'my-made-up-value-1')

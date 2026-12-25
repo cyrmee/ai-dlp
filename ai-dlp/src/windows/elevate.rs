@@ -22,7 +22,8 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
@@ -147,24 +148,33 @@ fn random_id() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The pipe's end that stays here.
-fn make_pipe(id: &str) -> io::Result<File> {
-    // SYSTEM, administrators, and who owns the pipe: nobody else.
-    let who = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)");
-    let name = wide(pipe_name(id));
-    // SAFETY: both texts end with a NUL. The descriptor is Windows' to free, after its last use;
-    // the pipe's handle is new and owned from here on.
-    unsafe {
-        let mut descriptor = std::ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            who.as_ptr(),
+/// Who may do what, from its text (SDDL). The caller frees it (`LocalFree`).
+pub fn descriptor(text: &str) -> io::Result<PSECURITY_DESCRIPTOR> {
+    let text = wide(text);
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the text ends with a NUL; Windows writes a pointer to a new descriptor.
+    let done = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             std::ptr::null_mut(),
-        ) == FALSE
-        {
-            return Err(io::Error::last_os_error());
-        }
+        )
+    };
+    match done {
+        FALSE => Err(io::Error::last_os_error()),
+        _ => Ok(descriptor),
+    }
+}
+
+/// The pipe's end that stays here.
+fn make_pipe(id: &str) -> io::Result<File> {
+    // SYSTEM, administrators, and who owns the pipe: nobody else.
+    let descriptor = descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)")?;
+    let name = wide(pipe_name(id));
+    // SAFETY: the name ends with a NUL. The descriptor is freed after its last use; the pipe's
+    // handle is new and owned from here on.
+    unsafe {
         let security = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor,

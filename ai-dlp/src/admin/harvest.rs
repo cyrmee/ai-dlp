@@ -127,7 +127,6 @@ pub(crate) enum Scanned {
         scan: Captured,
     },
     /// Nobody is known whose folders are scanned.
-    #[cfg(unix)]
     NoOwner,
 }
 
@@ -142,7 +141,6 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
     let fail = |why: String| (1, why);
     let (owner, conf, scan) = match whose::scan(admin, time_limit())? {
         Scanned::Ran { owner, conf, scan } => (owner, conf, scan),
-        #[cfg(unix)]
         Scanned::NoOwner => {
             nothing_to_do(admin)?;
             return Ok("harvest: no owner recorded (re-run the installer)".to_string());
