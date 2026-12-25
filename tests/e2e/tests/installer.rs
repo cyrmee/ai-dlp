@@ -510,7 +510,7 @@ mod install {
             "755 root:root\n/usr/bin/ai-dlp\nallow-values\n/etc/ai-dlp/ai_dlp.py\n"
         );
         let stub = std::fs::read_to_string("/etc/ai-dlp/ai_dlp.py").unwrap();
-        assert!(stub.contains("\nVERSION = \"0.7.6\"\n"), "{stub}");
+        assert!(stub.contains("\nVERSION = \"0.7.7\"\n"), "{stub}");
         assert_ne!(root("/usr/bin/python3 -I /etc/ai-dlp/ai_dlp.py").code, 0);
         // The widget's call reaches the helper, which takes 64 digits only.
         let fp = root("/usr/local/lib/ai-dlp/allow-values --fp 0123");
@@ -3738,7 +3738,7 @@ RULE
             ("installed", serde_json::json!(true)),
             ("proxy", "active".into()),
             ("firewall", "active".into()),
-            ("version", "0.7.6".into()),
+            ("version", "0.7.7".into()),
             ("caTrusted", true.into()),
             ("reveal", false.into()),
             ("error", "".into()),

@@ -672,6 +672,47 @@ struct Search {
     starts: AhoCorasick,
     /// Of each start, where its forms are in the set's order: they stand side by side in it.
     forms: Vec<std::ops::Range<usize>>,
+    /// Of each form, the longest other one with the same start that it begins with.
+    within: Vec<Option<usize>>,
+}
+
+/// How many bytes `a` and `b` have in common from `from` on, and before it (known to be the same).
+fn common(a: &[u8], b: &[u8], from: usize) -> usize {
+    let mut n = from;
+    let same = |(x, y): &(&[u8; 64], &[u8; 64])| x == y;
+    n += 64
+        * a[n..]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(b[n..].as_chunks::<64>().0)
+            .take_while(same)
+            .count();
+    n + a[n..]
+        .iter()
+        .zip(&b[n..])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// The last of `forms` (in order, all with the same first [`SEARCH_PREFIX`] bytes) that is not
+/// after `text`, and how much of it `text` begins with. Any form that `text` begins with is that
+/// one, or one it begins with. A value in thousands with the same start (JSON web tokens have one)
+/// costs a few steps, and what two steps have compared is not compared again.
+fn last_not_after(forms: &[&Vec<u8>], text: &[u8]) -> Option<(usize, usize)> {
+    let (mut low, mut high) = (0, forms.len());
+    let (mut low_common, mut high_common) = (0, 0);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let form = forms[mid];
+        let n = common(form, text, low_common.min(high_common));
+        if n == form.len() || (n < text.len() && form[n] < text[n]) {
+            (low, low_common) = (mid + 1, n);
+        } else {
+            (high, high_common) = (mid, n);
+        }
+    }
+    low.checked_sub(1).map(|n| (n, low_common))
 }
 
 /// A set of forms, with a searcher for all of them at once, built when first needed.
@@ -696,6 +737,9 @@ impl Forms {
         }
         let mut starts: Vec<&[u8]> = Vec::new();
         let mut forms: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut within: Vec<Option<usize>> = Vec::with_capacity(self.set.len());
+        // The form before, the longest it begins with, and so on.
+        let mut open: Vec<(usize, &Vec<u8>)> = Vec::new();
         for (n, form) in self.set.iter().enumerate() {
             let start = &form[..form.len().min(SEARCH_PREFIX)];
             match forms.last_mut() {
@@ -703,8 +747,14 @@ impl Forms {
                 _ => {
                     starts.push(start);
                     forms.push(n..n + 1);
+                    open.clear();
                 }
             }
+            while open.last().is_some_and(|(_, o)| !form.starts_with(o)) {
+                open.pop();
+            }
+            within.push(open.last().map(|(o, _)| *o));
+            open.push((n, form));
         }
         // Past this the searcher would take hundreds of megabytes: the proxy looks for the values
         // in batches. The learned and the harvested values together never come near (listed.rs).
@@ -719,7 +769,11 @@ impl Forms {
             .kind(Some(AhoCorasickKind::ContiguousNFA))
             .build(&starts)
             .map_err(|e| ScanError::refused(format!("too many values to look for: {e}")))?;
-        Ok(self.search.get_or_init(|| Search { starts, forms }))
+        Ok(self.search.get_or_init(|| Search {
+            starts,
+            forms,
+            within,
+        }))
     }
 
     /// `_substrings_in(text, forms)`. On texts in surrogatepass form, as on bytes, a substring
@@ -737,11 +791,18 @@ impl Forms {
             if all.is_empty() {
                 all.extend(&self.set);
             }
-            let from_here = &text[found.start()..];
-            for n in search.forms[found.pattern().as_usize()].clone() {
-                if !there.contains(&n) && from_here.starts_with(all[n]) {
-                    there.insert(n);
+            let forms = search.forms[found.pattern().as_usize()].clone();
+            let first = forms.start;
+            let Some((n, same)) = last_not_after(&all[forms], &text[found.start()..]) else {
+                continue;
+            };
+            let mut form = Some(first + n);
+            while let Some(n) = form {
+                // Those within one that was found before were found with it.
+                if all[n].len() <= same && !there.insert(n) {
+                    break;
                 }
+                form = search.within[n];
             }
         }
         Ok(there.into_iter().map(|n| all[n].clone()).collect())
@@ -1335,6 +1396,27 @@ mod tests {
         // As the regular expression of them all finds them.
         assert_eq!(got, present_anywhere(&text, &set, &labels).unwrap());
         assert!(got.contains(&values[1234]) && got.contains(&values[4321]));
+    }
+
+    /// Thousands of forms with the same start, in a text full of it, take no time to speak of: they
+    /// were once compared one by one at each place, some 30 s for the second text here.
+    #[test]
+    fn many_forms_with_the_same_start_are_fast() {
+        let start = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.";
+        let token = |n: usize| format!("{start}{:032x}", (n as u128 + 1) * 0x9e37_79b9_7f4a_7c15);
+        let tokens: FormSet = (0..5000).map(|n| token(n).into_bytes()).collect();
+        let text: String = (2500..30_000).map(|n| token(n) + " ").collect();
+        let round = "abcdefgh1";
+        let long = |n: usize| format!("{}-{n:05}", round.repeat(100)).into_bytes();
+        let longs: FormSet = (0..5000).map(long).collect();
+        let mut rounds = round.repeat(200_000).into_bytes();
+        rounds.extend(long(77));
+        let began = std::time::Instant::now();
+        assert_eq!(substrings_in(text.as_bytes(), tokens).unwrap().len(), 2500);
+        let there = substrings_in(&rounds, longs).unwrap();
+        assert_eq!(there.into_iter().collect::<Vec<_>>(), [long(77)]);
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// Forms longer than what is looked for, with the same start, one the start of another, cut
