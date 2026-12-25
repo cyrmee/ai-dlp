@@ -156,7 +156,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 
 ## Desktop app
 
-`app/` is a small desktop app, written in Rust like the rest: what ai-dlp is doing, the on/off switch, and every setting in one window. Several changes are saved together and ask for your password once. It runs as you, reads no secret value, and only runs `ai-dlp` commands.
+`app/` is a small desktop app, written in Rust like the rest, that looks and works like a terminal program: what ai-dlp is doing, the on/off switch, and every setting in one window. On Omarchy it takes the colors of your theme and your terminal font, and changes with them. Its keys are along the bottom: `1`-`5` for the pages, `j` and `k` to move, `space` to press, `/` to search, `ctrl+s` to save. Several changes are saved together and ask for your password once. It runs as you, reads no secret value, and only runs `ai-dlp` commands.
 
 ```sh
 ./app/install.sh            # for you alone, in ~/.local; --remove takes it away

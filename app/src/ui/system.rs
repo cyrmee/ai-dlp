@@ -1,6 +1,6 @@
 //! How ai-dlp runs, and its checks.
 
-use super::{App, theme};
+use super::{App, kit};
 use crate::program::Done;
 use eframe::egui::{self, Ui};
 
@@ -30,83 +30,60 @@ impl App {
     pub(super) fn system_page(&mut self, ui: &mut Ui) {
         let saved = self.saved.clone().unwrap_or_default();
         for problem in &saved.problems {
-            ui.add(
-                egui::Label::new(egui::RichText::new(problem).color(theme::colors(ui).warn)).wrap(),
-            );
+            ui.add_space(6.0);
+            kit::alert(ui, kit::ink(ui).warn, problem);
         }
         let new = &mut self.draft.settings;
-        theme::group(ui, "Behaviour");
-        theme::setting(
-            ui,
-            "Reveal in tool calls",
-            "Fills redacted values back into the tool calls a model writes, on this machine. A \
-             model that is tricked can then use the real values.",
-            |ui| {
-                theme::switch(ui, &mut new.reveal, "Reveal in tool calls");
-            },
-        );
-        if new.containers_supported {
-            let about = match saved.containers && !saved.containers_inspected {
-                true => "On, but the rules for it are not loaded: run the installer again.",
-                false => {
-                    "Inspects Docker and Podman networks too. A container must trust \
-                     /etc/ai-dlp/ca.pem to reach the listed services."
-                }
-            };
-            theme::setting(ui, "Containers", about, |ui| {
-                theme::switch(ui, &mut new.containers, "Containers");
-            });
-        }
-
-        theme::group(ui, "Scanning");
-        theme::setting(
-            ui,
-            "Parallel scans",
-            "Auto is one for each processor core, at most 16.",
-            |ui| {
-                egui::ComboBox::from_id_salt("workers")
-                    .selected_text(new.workers.clone())
-                    .show_ui(ui, |ui| {
-                        let all = std::iter::once("auto".into());
-                        for n in all.chain((0..=16).map(|n: u8| n.to_string())) {
-                            ui.selectable_value(&mut new.workers, n.clone(), n);
-                        }
-                    });
-            },
-        );
-        theme::setting(
-            ui,
-            "Memory for scans",
-            "Auto is an eighth of the memory, from 256M to 1G. Or a size from 64M to 16G.",
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut new.scan_memory)
-                        .margin(egui::Margin::symmetric(10, 6))
-                        .desired_width(76.0),
-                );
-            },
-        );
-
-        theme::group(ui, "Checks");
-        let mut start = None;
-        ui.horizontal_wrapped(|ui| {
-            for (name, args) in CHECKS.into_iter().zip(COMMANDS) {
-                if ui
-                    .add_enabled(self.busy.is_none(), egui::Button::new(name))
-                    .clicked()
-                {
-                    start = Some((name, args));
-                }
+        kit::pane(ui, "Behaviour", "", |ui| {
+            kit::check(
+                ui,
+                &mut new.reveal,
+                "Reveal in tool calls",
+                "Fills redacted values back into the tool calls a model writes, on this machine. \
+                 A model that is tricked can then use the real values.",
+            );
+            if new.containers_supported {
+                let about = match saved.containers && !saved.containers_inspected {
+                    true => "On, but the rules for it are not loaded: run the installer again.",
+                    false => {
+                        "Inspects Docker and Podman networks too. A container must trust \
+                         /etc/ai-dlp/ca.pem to reach the listed services."
+                    }
+                };
+                kit::check(ui, &mut new.containers, "Containers", about);
             }
+        });
+        kit::pane(ui, "Scanning", "", |ui| {
+            let about = "Auto is one for each processor core, at most 16.";
+            kit::setting(ui, "Parallel scans", about, |ui| {
+                let all = std::iter::once("auto".into());
+                let all: Vec<String> = all.chain((0..=16).map(|n: u8| n.to_string())).collect();
+                kit::choose(ui, "Parallel scans", &mut new.workers, &all);
+            });
+            let about = "Auto is an eighth of the memory, 256M to 1G. Or 64M to 16G.";
+            kit::setting(ui, "Scan memory", about, |ui| {
+                ui.add(kit::field(&mut new.scan_memory, "auto").desired_width(88.0));
+            });
+        });
+        let mut start = None;
+        kit::pane(ui, "Checks", "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (name, args) in CHECKS.into_iter().zip(COMMANDS) {
+                    let button = egui::Button::new(name);
+                    if ui.add_enabled(self.busy.is_none(), button).clicked() {
+                        start = Some((name, args));
+                    }
+                }
+            });
         });
         if let Some((name, args)) = start {
             self.system.result = None;
             self.command(name, args);
         }
         if let Some(result) = &self.system.result {
-            ui.add_space(6.0);
-            ui.label(result.what);
-            theme::output(ui, &result.output);
+            kit::pane(ui, result.what, "", |ui| {
+                ui.add(egui::Label::new(&result.output).selectable(true).wrap());
+            });
         }
     }
 }

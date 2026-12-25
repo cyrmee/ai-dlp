@@ -1,7 +1,8 @@
 // No console window behind it on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use aidlp_app::{program::Program, ui::App};
+use aidlp_app::program::Program;
+use aidlp_app::ui::{App, look};
 use eframe::egui::ViewportBuilder;
 
 /// For the title bar and the taskbar; Linux takes it from the app's desktop entry.
@@ -15,7 +16,7 @@ fn main() -> eframe::Result {
         viewport: ViewportBuilder::default()
             .with_title("ai-dlp")
             .with_app_id("ai-dlp-app")
-            .with_inner_size([860.0, 640.0])
+            .with_inner_size([980.0, 700.0])
             .with_min_inner_size([640.0, 420.0])
             .with_icon(icon()),
         ..Default::default()
@@ -23,6 +24,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "ai-dlp",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, Program::installed())))),
+        Box::new(|cc| {
+            Ok(Box::new(App::new(
+                &cc.egui_ctx,
+                Program::installed(),
+                look::omarchy(),
+            )))
+        }),
     )
 }

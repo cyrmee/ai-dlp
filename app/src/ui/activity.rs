@@ -1,8 +1,10 @@
 //! Whether ai-dlp is on, and what it did.
 
-use super::{App, Loaded, Week, theme};
+use super::look::Colors;
+use super::{App, Loaded, Week, kit};
 use crate::model::{Detail, Live, Request};
-use eframe::egui::{self, Align, Layout, RichText, Sense, Ui};
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{self, Align, Layout, RichText, TextFormat, Ui};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
@@ -27,47 +29,33 @@ impl State {
 impl App {
     pub(super) fn activity_page(&mut self, ui: &mut Ui) {
         let Some(live) = self.live.clone() else {
-            ui.heading("ai-dlp");
             if !self.unread_line(ui) {
                 ui.spinner();
             }
             return;
         };
-        self.state_line(ui, &live);
+        self.trouble(ui, &live);
         if !live.installed {
             return;
         }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            for (name, n) in [
-                ("requests today", total(&live)),
-                ("redacted", live.count("redacted")),
-                ("blocked", live.count("refused") + live.count("rejected")),
-                ("images and PDFs", live.count("attachments")),
-            ] {
-                ui.vertical(|ui| {
-                    ui.set_min_width(110.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new(n.to_string()).size(21.0));
-                    theme::note(ui, name);
-                });
-            }
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            for (flagged, name) in [(false, "All"), (true, "Flagged")] {
-                let on = self.activity.flagged_only == flagged;
-                if ui.selectable_label(on, name).clicked() {
-                    self.activity.flagged_only = flagged;
+        let c = kit::ink(ui);
+        kit::pane(ui, "Today", "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let blocked = live.count("refused") + live.count("rejected");
+                for (n, name, color) in [
+                    (total(&live), "requests", c.bright),
+                    (live.count("redacted"), "redacted", c.accent),
+                    (
+                        blocked,
+                        "blocked",
+                        if blocked > 0 { c.bad } else { c.bright },
+                    ),
+                    (live.count("attachments"), "images and PDFs", c.bright),
+                ] {
+                    ui.label(RichText::new(n.to_string()).color(color));
+                    ui.label(RichText::new(name).weak());
+                    ui.add_space(20.0);
                 }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.activity.search)
-                        .hint_text("Search")
-                        .margin(egui::Margin::symmetric(10, 6))
-                        .desired_width(180.0),
-                );
             });
         });
         let wanted = self.activity.search.trim().to_lowercase();
@@ -77,119 +65,112 @@ impl App {
             .filter(|r| !self.activity.flagged_only || r.flagged())
             .filter(|r| wanted.is_empty() || matches(r, &wanted))
             .collect();
-        if shown.is_empty() {
-            ui.add_space(12.0);
-            theme::note(ui, "No requests to show.");
-        }
-        for request in shown.into_iter().take(100) {
-            self.request(ui, request);
-        }
-        self.week(ui);
-    }
-
-    fn state_line(&mut self, ui: &mut Ui, live: &Live) {
-        let colors = theme::colors(ui);
-        let up = live.proxy == "active";
-        let (title, about, color) = match (live.installed, live.routing(), up) {
-            (false, ..) => (
-                "Not installed",
-                "Install ai-dlp first, then open this app again.",
-                colors.bad,
-            ),
-            (_, true, true) => (
-                "On",
-                "Secrets are taken out of what your apps send to AI services.",
-                colors.accent,
-            ),
-            (_, true, false) => (
-                "HTTPS is blocked",
-                "Routing is on but the proxy is down. Turn ai-dlp off to let your apps connect.",
-                colors.bad,
-            ),
-            (_, false, _) => (
-                "Off",
-                "What your apps send to AI services is not scanned.",
-                colors.warn,
-            ),
-        };
-        let mut on = live.routing();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width() - 50.0);
-                ui.label(RichText::new(title).heading().color(color));
-                ui.add(egui::Label::new(RichText::new(about).weak()).wrap());
-            });
-            if live.installed {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(self.busy.is_none(), |ui| {
-                        theme::switch(ui, &mut on, "ai-dlp on")
-                    });
-                });
+        let count = format!("{} of {}", shown.len(), live.recent.len());
+        kit::pane(ui, "Requests", &count, |ui| {
+            self.filters(ui);
+            if shown.is_empty() {
+                kit::note(
+                    ui,
+                    "None to show. Requests to AI services appear here as they are sent.",
+                );
+            }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for request in shown.into_iter().take(100) {
+                self.request(ui, request);
             }
         });
-        if on != live.routing() {
-            match on {
-                true => self.command("Turn on", &["on"]),
-                false => self.command("Turn off", &["off"]),
+        kit::pane(ui, "Last 7 days", "", |ui| self.week(ui));
+    }
+
+    /// What is wrong with ai-dlp itself; nothing when all is well.
+    fn trouble(&self, ui: &mut Ui, live: &Live) {
+        let c = kit::ink(ui);
+        let up = live.proxy == "active";
+        let mut say = |color, text: &str| {
+            ui.add_space(6.0);
+            kit::alert(ui, color, text);
+        };
+        match (live.installed, live.routing(), up) {
+            (false, ..) => {
+                return say(
+                    c.bad,
+                    "ai-dlp is not installed. Install it, then open this app again.",
+                );
             }
+            (_, true, false) => say(
+                c.bad,
+                "HTTPS is blocked: ai-dlp is on, but its proxy is down. Turn it off to let your \
+                 apps connect without it.",
+            ),
+            (_, false, _) => say(
+                c.warn,
+                "ai-dlp is off. What your apps send to AI services is not scanned.",
+            ),
+            _ => {}
         }
-        if live.installed && !live.ca_trusted {
-            ui.colored_label(
-                colors.bad,
+        if !live.ca_trusted {
+            say(
+                c.bad,
                 "The system does not trust ai-dlp's certificate. Run the installer again.",
             );
         }
         if !live.error.is_empty() {
-            ui.colored_label(colors.bad, &live.error);
+            say(c.bad, &live.error);
         }
     }
 
+    fn filters(&mut self, ui: &mut Ui) {
+        let typed = ui.ctx().text_edit_focused();
+        let key = |key| !typed && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let (flag, find) = (key(egui::Key::F), key(egui::Key::Slash));
+        if flag {
+            self.activity.flagged_only = !self.activity.flagged_only;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("/").color(kit::ink(ui).accent));
+            let hint = "Search by app, site or rule";
+            let field = ui.add(kit::field(&mut self.activity.search, hint).desired_width(300.0));
+            if find {
+                field.request_focus();
+            }
+            ui.add_space(8.0);
+            let on = &mut self.activity.flagged_only;
+            kit::tick(ui, on, "Flagged only", "", 140.0);
+        });
+        ui.add_space(4.0);
+    }
+
     fn request(&mut self, ui: &mut Ui, request: &Request) {
-        let colors = theme::colors(ui);
+        let c = kit::ink(ui);
         let open = matches!(&self.activity.open, Some((id, _)) if *id == request.id)
             && !request.id.is_empty();
-        let row = egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(0, 5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
-                    let (what, color) = summary(request, &colors);
-                    let app = match request.app.is_empty() {
-                        true => "Unknown app",
-                        false => &request.app,
-                    };
-                    let cell = |ui: &mut Ui, width: f32, text: RichText| {
-                        let size = egui::vec2(width, 20.0);
-                        ui.allocate_ui_with_layout(
-                            size,
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_width(width);
-                                ui.add(egui::Label::new(text).truncate());
-                            },
-                        );
-                    };
-                    cell(ui, 34.0, RichText::new(ago(request.time)).small().weak());
-                    cell(ui, 100.0, RichText::new(app));
-                    cell(ui, 170.0, RichText::new(&request.host).weak());
-                    cell(ui, ui.available_width(), RichText::new(what).color(color));
-                });
-            });
         let name = format!("{} {}", request.app, request.host);
-        let click = ui.interact(
-            row.response.rect,
-            ui.scope_id().with(("request", &request.id, request.time)),
-            Sense::click(),
-        );
-        click.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.as_str()));
-        if click.hovered() || click.has_focus() {
-            ui.painter().rect_stroke(
-                row.response.rect.expand2(egui::vec2(6.0, 0.0)),
-                6.0,
-                egui::Stroke::new(1.0, ui.visuals().widgets.hovered.bg_fill),
-                egui::StrokeKind::Inside,
-            );
-        }
+        let id = ui
+            .scope_id()
+            .with(("request", &request.id, request.time, &request.host));
+        let click = kit::row(ui, id, &name, |ui| {
+            let app = match request.app.is_empty() {
+                true => "unknown app",
+                false => &request.app,
+            };
+            let cell = |ui: &mut Ui, width: f32, job: LayoutJob| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.add(egui::Label::new(job).truncate());
+                    },
+                );
+            };
+            let plain = |text: &str, color| {
+                LayoutJob::simple_format(text.into(), TextFormat::simple(kit::font(), color))
+            };
+            cell(ui, 36.0, plain(&ago(request.time), c.dim));
+            cell(ui, 120.0, plain(app, c.text));
+            cell(ui, 230.0, plain(&request.host, c.dim));
+            cell(ui, ui.available_width(), summary(request, &c));
+        });
         if click.clicked() {
             self.activity.open = match open || request.id.is_empty() {
                 true => None,
@@ -204,78 +185,88 @@ impl App {
         }
     }
 
+    /// What was redacted in the open request, each with the text around it.
     fn detail(&mut self, ui: &mut Ui, request: &Request) {
         let Some((id, detail)) = self.activity.open.clone() else {
             return;
         };
+        let c = kit::ink(ui);
         let mut allow = None;
-        egui::Frame::new()
-            .fill(theme::colors(ui).raised)
-            .corner_radius(8)
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                theme::note(ui, format!("{}{}", request.host, request.path));
-                for line in request.notes.iter().chain([&request.reason]) {
-                    if !line.is_empty() {
-                        ui.add(egui::Label::new(line).wrap());
-                    }
+        let frame = egui::Frame::new().inner_margin(egui::Margin {
+            left: 44,
+            right: 0,
+            top: 6,
+            bottom: 12,
+        });
+        let shown = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            kit::note(ui, format!("{}{}", request.host, request.path));
+            for line in request.notes.iter().chain([&request.reason]) {
+                if !line.is_empty() {
+                    kit::alert(ui, c.warn, line);
                 }
-                let Some(detail) = &detail else {
-                    ui.spinner();
-                    return;
-                };
-                if !detail.error.is_empty() {
-                    theme::note(ui, &detail.error);
-                } else if detail.changes.is_empty() {
-                    theme::note(ui, "Nothing was redacted in it.");
-                }
-                for change in &detail.changes {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let times = match change.count {
-                            0 | 1 => String::new(),
-                            n => format!("  \u{d7}{n}"),
+            }
+            let Some(detail) = &detail else {
+                ui.spinner();
+                return;
+            };
+            if !detail.error.is_empty() {
+                kit::note(ui, &detail.error);
+            } else if detail.changes.is_empty() {
+                kit::note(ui, "Nothing was redacted in it.");
+            }
+            for change in &detail.changes {
+                ui.horizontal(|ui| {
+                    let room = ui.available_width() - 150.0;
+                    ui.vertical(|ui| {
+                        ui.set_width(room);
+                        let rule = match change.count {
+                            0 | 1 => change.rule.clone(),
+                            n => format!("{} \u{d7}{n}", change.rule),
                         };
-                        ui.label(RichText::new(format!("{}{times}", change.rule)).strong());
-                        if change.allowable {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let button = egui::Button::new("Not a secret");
-                                if ui.add_enabled(self.busy.is_none(), button).clicked() {
-                                    allow = Some(change.marker.clone());
-                                }
-                            });
-                        }
+                        let text = kit::blocked(&c, &change.before, &rule, &change.after);
+                        ui.add(egui::Label::new(text).selectable(true).wrap());
                     });
-                    let around = format!("{}{}{}", change.before, change.marker, change.after);
-                    let around = RichText::new(around).monospace().weak();
-                    ui.add(egui::Label::new(around).selectable(true).wrap());
-                }
-            });
+                    if change.allowable {
+                        let button = egui::Button::new("Not a secret");
+                        if ui.add_enabled(self.busy.is_none(), button).clicked() {
+                            allow = Some(change.marker.clone());
+                        }
+                    }
+                });
+            }
+        });
+        let at = shown.response.rect;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(at.left() + 30.0, at.top() + 6.0),
+            egui::pos2(at.left() + 32.0, at.bottom() - 12.0),
+        );
+        ui.painter().rect_filled(bar, 0.0, c.line);
         if let Some(marker) = allow {
             self.command("Mark as not secret", &["widget", "allow", &id, &marker]);
         }
     }
 
     fn week(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
-        let title = egui::CollapsingHeader::new("Last 7 days").id_salt("week");
-        let shown = title.show(ui, |ui| {
+        let opened = kit::fold(ui, "Show them", |ui| {
             let Some(history) = &self.activity.history else {
                 ui.spinner();
                 return;
             };
-            egui::Grid::new("days")
-                .num_columns(3)
-                .spacing([28.0, 4.0])
-                .show(ui, |ui| {
-                    for day in history.days.iter().rev() {
-                        ui.label(RichText::new(&day.date).weak());
-                        ui.label(format!("{} requests", day.allowed + day.redacted));
-                        ui.label(format!("{} redacted", day.redacted));
-                        ui.end_row();
-                    }
-                });
+            let grid = |name: &str, columns| {
+                egui::Grid::new(name)
+                    .num_columns(columns)
+                    .spacing([28.0, 2.0])
+            };
+            grid("days", 3).show(ui, |ui| {
+                for day in history.days.iter().rev() {
+                    ui.label(RichText::new(&day.date).weak());
+                    ui.label(format!("{} requests", day.allowed + day.redacted));
+                    ui.label(format!("{} redacted", day.redacted));
+                    ui.end_row();
+                }
+            });
             for (title, top) in [
                 ("Most redacted", &history.rules),
                 ("Sent to", &history.hosts),
@@ -283,20 +274,18 @@ impl App {
                 if top.is_empty() {
                     continue;
                 }
-                theme::group(ui, title);
-                egui::Grid::new(title)
-                    .num_columns(2)
-                    .spacing([28.0, 4.0])
-                    .show(ui, |ui| {
-                        for one in top {
-                            ui.label(&one.name);
-                            ui.label(RichText::new(one.count.to_string()).weak());
-                            ui.end_row();
-                        }
-                    });
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).color(kit::ink(ui).accent));
+                grid(title, 2).show(ui, |ui| {
+                    for one in top {
+                        ui.label(&one.name);
+                        ui.label(RichText::new(one.count.to_string()).weak());
+                        ui.end_row();
+                    }
+                });
             }
         });
-        if shown.header_response.clicked() {
+        if opened {
             self.runner.load_history();
         }
     }
@@ -317,29 +306,32 @@ fn matches(request: &Request, wanted: &str) -> bool {
         .any(|text| text.to_lowercase().contains(wanted))
 }
 
-fn summary(request: &Request, colors: &theme::Colors) -> (String, egui::Color32) {
-    let plain = egui::Color32::GRAY;
+/// What became of a request: the rules that fired, each a solid block, or a few words.
+fn summary(request: &Request, c: &Colors) -> LayoutJob {
+    let words = |text: String, color| {
+        LayoutJob::simple_format(text, TextFormat::simple(kit::font(), color))
+    };
     match request.action.as_str() {
+        "redacted" if request.rules.is_empty() => words("redacted".into(), c.accent),
         "redacted" => {
-            let rules: Vec<String> = request
-                .rules
-                .iter()
-                .map(|(rule, n)| match n {
-                    1 => rule.clone(),
-                    n => format!("{rule} \u{d7}{n}"),
-                })
-                .collect();
-            let what = match rules.is_empty() {
-                true => "redacted".into(),
-                false => rules.join(", "),
-            };
-            (what, colors.accent)
+            let mut job = LayoutJob::default();
+            for (n, (rule, count)) in request.rules.iter().enumerate() {
+                let text = match count {
+                    1 => format!(" {rule} "),
+                    count => format!(" {rule} \u{d7}{count} "),
+                };
+                if n > 0 {
+                    job.append(" ", 0.0, TextFormat::simple(kit::font(), c.dim));
+                }
+                job.append(&text, 0.0, kit::block(c));
+            }
+            job
         }
-        "refused" => ("blocked by ai-dlp".into(), colors.bad),
-        "rejected" => ("the app refused the certificate".into(), colors.bad),
-        _ if !request.notes.is_empty() => (request.notes.join(", "), colors.warn),
-        _ if !request.attachments.is_empty() => ("image or PDF".into(), plain),
-        _ => ("unchanged".into(), plain),
+        "refused" => words("blocked by ai-dlp".into(), c.bad),
+        "rejected" => words("the app refused the certificate".into(), c.bad),
+        _ if !request.notes.is_empty() => words(request.notes.join(", "), c.warn),
+        _ if !request.attachments.is_empty() => words("image or PDF".into(), c.dim),
+        _ => words("unchanged".into(), c.dim),
     }
 }
 

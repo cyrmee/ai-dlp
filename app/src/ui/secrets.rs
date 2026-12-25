@@ -1,7 +1,7 @@
 //! The user's own secrets: the values listed by hand, the ones ai-dlp finds, and the values
 //! that are not secret.
 
-use super::{App, theme};
+use super::{App, kit};
 use crate::model::Changes;
 use crate::program::Pick;
 use eframe::egui::{self, RichText, Ui};
@@ -17,82 +17,80 @@ const SHORTEST: usize = 4;
 impl App {
     pub(super) fn secrets_page(&mut self, ui: &mut Ui) {
         let free = self.busy.is_none();
-        theme::note(
+        kit::pane(ui, "One value", "acts at once", |ui| {
+            self.one_value(ui, free)
+        });
+        kit::pane(ui, "Many values", "acts at once", |ui| {
+            kit::note(
+                ui,
+                match cfg!(windows) {
+                    true => "Adds every value in the .env files you choose.",
+                    false => {
+                        "Adds every value in .env files, the PostgreSQL password file (~/.pgpass), \
+                         or the pass store."
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(free, |ui| {
+                    if ui.button("From files\u{2026}").clicked() {
+                        self.runner.pick(Pick::SecretFiles);
+                    }
+                    if cfg!(windows) {
+                        return;
+                    }
+                    if ui.button("From .pgpass").clicked() {
+                        self.command("Add secrets", &["add-secrets", "--pgpass"]);
+                    }
+                    if ui.button("From pass").clicked() {
+                        self.command("Add secrets", &["add-secrets", "--pass"]);
+                    }
+                });
+            });
+        });
+        kit::pane(ui, "Found for you every 15 minutes", "acts at once", |ui| {
+            self.harvest(ui, free);
+        });
+        let count = self.draft.settings.allow.len().to_string();
+        kit::pane(ui, "Marked as not secret", &count, |ui| self.allowed(ui));
+    }
+
+    fn one_value(&mut self, ui: &mut Ui, free: bool) {
+        kit::note(
             ui,
-            "The buttons here act at once, and may ask for your password. ai-dlp never shows a value \
-             it holds.",
+            "ai-dlp never shows a value it holds. This one stays hidden too.",
         );
-        theme::group(ui, "One value");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.secrets.value)
-                .password(true)
-                .hint_text("Paste a password, key or number")
-                .margin(egui::Margin::symmetric(10, 7))
-                .desired_width(f32::INFINITY),
-        );
-        let long = self.secrets.value.chars().count() >= SHORTEST;
+        let field = kit::field(&mut self.secrets.value, "Paste a password, key or number");
+        ui.add(field.password(true).desired_width(f32::INFINITY));
+        let ready = free && self.secrets.value.chars().count() >= SHORTEST;
         ui.horizontal_wrapped(|ui| {
-            let ready = free && long;
-            if theme::primary(ui, ready, "Always redact").clicked() {
+            if kit::primary(ui, ready, "Always redact").clicked() {
                 let value = std::mem::take(&mut self.secrets.value) + "\n";
                 self.start("Add secret", vec!["add-secrets".into()], Some(value));
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Not a secret"))
-                .clicked()
-            {
+            let button = |ui: &mut Ui, text| ui.add_enabled(ready, egui::Button::new(text));
+            if button(ui, "Not a secret").clicked() {
                 let value = std::mem::take(&mut self.secrets.value) + "\n";
                 self.start("Mark as not secret", vec!["allow".into()], Some(value));
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Take off my list"))
-                .clicked()
-            {
+            if button(ui, "Take off my list").clicked() {
                 let value = std::mem::take(&mut self.secrets.value);
                 self.forget(value);
             }
         });
+    }
 
-        theme::group(ui, "Many values");
-        theme::note(
-            ui,
-            match cfg!(windows) {
-                true => "From .env files.",
-                false => {
-                    "From .env files, the PostgreSQL password file (~/.pgpass), or the pass store."
-                }
-            },
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(free, |ui| {
-                if ui.button("From files\u{2026}").clicked() {
-                    self.runner.pick(Pick::SecretFiles);
-                }
-                if cfg!(windows) {
-                    return;
-                }
-                if ui.button("From .pgpass").clicked() {
-                    self.command("Add secrets", &["add-secrets", "--pgpass"]);
-                }
-                if ui.button("From pass").clicked() {
-                    self.command("Add secrets", &["add-secrets", "--pass"]);
-                }
-            });
-        });
-
-        theme::group(ui, "Found for you, every 15 minutes");
+    fn harvest(&mut self, ui: &mut Ui, free: bool) {
         let mut auto = self.draft.settings.harvest_auto;
-        theme::setting(
-            ui,
-            "Env files and logins",
-            "Env files anywhere in your home folder, and the logins of tools such as AWS, GitHub \
-             and Docker.",
-            |ui| {
-                ui.add_enabled_ui(free, |ui| {
-                    theme::switch(ui, &mut auto, "Env files and logins")
-                });
-            },
-        );
+        ui.add_enabled_ui(free, |ui| {
+            kit::check(
+                ui,
+                &mut auto,
+                "Env files and logins",
+                "Env files anywhere in your home folder, and the logins of tools such as AWS, \
+                 GitHub and Docker.",
+            );
+        });
         if auto != self.draft.settings.harvest_auto {
             let to = if auto { "on" } else { "off" };
             self.command("Look for secrets", &["harvest", "auto", to]);
@@ -100,16 +98,10 @@ impl App {
         let mut remove = None;
         for folder in &self.draft.settings.harvest_folders {
             ui.horizontal(|ui| {
-                let width = ui.available_width() - 100.0;
-                ui.allocate_ui(egui::vec2(width, 30.0), |ui| {
-                    ui.set_width(width);
-                    ui.add(egui::Label::new(folder).truncate());
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(free, egui::Button::new("Remove")).clicked() {
-                        remove = Some(folder.clone());
-                    }
-                });
+                if ui.add_enabled(free, egui::Button::new("Remove")).clicked() {
+                    remove = Some(folder.clone());
+                }
+                ui.add(egui::Label::new(folder).truncate());
             });
         }
         if let Some(folder) = remove {
@@ -125,27 +117,21 @@ impl App {
                 }
             });
         });
+    }
 
-        theme::group(ui, "Marked as not secret");
-        let allow = &mut self.draft.settings.allow;
-        if allow.is_empty() {
-            theme::note(ui, "None.");
-            return;
-        }
-        theme::note(
+    fn allowed(&mut self, ui: &mut Ui) {
+        kit::note(
             ui,
-            "Only a fingerprint of each value is kept. A removed one is redacted again once you \
+            "Only a fingerprint of each value is kept. One you remove is redacted again once you \
              save.",
         );
-        allow.retain(|one| {
+        self.draft.settings.allow.retain(|one| {
             let mut keep = true;
             ui.horizontal(|ui| {
+                keep = !ui.button("Remove").clicked();
                 let short: String = one.fingerprint.chars().take(12).collect();
-                ui.label(RichText::new(short).monospace());
+                ui.label(short);
                 ui.label(RichText::new(&one.note).weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    keep = !ui.button("Remove").clicked();
-                });
             });
             keep
         });

@@ -1,15 +1,17 @@
-//! The window: five pages on the left, a page, and the bar that saves.
+//! The window, as a terminal program is laid out: the pages along the top, a page of boxes, what is
+//! not saved yet, and the keys.
 
 mod activity;
 mod detection;
+mod kit;
+pub mod look;
 mod secrets;
 mod services;
 mod system;
-mod theme;
 
 use crate::model::{Changes, Detail, Draft, History, Live, Settings};
 use crate::program::{Answer, Done, Pick, Program, Runner};
-use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, Key, Label, Margin, Modifiers, RichText, Role, Sense, Ui, WidgetInfo};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -51,8 +53,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, program: Program) -> App {
-        theme::apply(ctx);
+    /// `theme`: the colors.toml to keep to ([`look::omarchy`]).
+    pub fn new(ctx: &egui::Context, program: Program, theme: Option<PathBuf>) -> App {
+        look::apply(ctx, theme);
         let wake = ctx.clone();
         let runner = Runner::new(program, move || wake.request_repaint());
         runner.load_settings();
@@ -161,64 +164,163 @@ impl App {
         }
         self.focused = focused;
 
-        let page = ui.visuals().panel_fill;
+        self.shortcuts(ui.ctx());
+        let c = kit::ink(ui);
         let frame = |x: i8, y: i8| {
             egui::Frame::new()
-                .fill(page)
+                .fill(c.background)
                 .inner_margin(Margin::symmetric(x, y))
         };
-        egui::Panel::left("pages")
-            .exact_size(180.0)
+        egui::Panel::top("pages")
             .resizable(false)
             .show_separator_line(false)
-            .frame(frame(14, 18))
-            .show(ui, |ui| self.sidebar(ui));
+            .frame(frame(16, 12))
+            .show(ui, |ui| self.top(ui));
+        egui::Panel::bottom("keys")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(frame(16, 8))
+            .show(ui, |ui| self.keys(ui));
         if self.changes().count() > 0 || self.busy.is_some() || self.done.is_some() {
             egui::Panel::bottom("save")
                 .resizable(false)
-                .show_separator_line(true)
-                .frame(frame(24, 12))
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(c.background).inner_margin(Margin {
+                    top: 8,
+                    ..Margin::symmetric(16, 0)
+                }))
                 .show(ui, |ui| self.bar(ui));
         }
         egui::CentralPanel::default()
-            .frame(frame(24, 18))
+            .frame(egui::Frame::new().fill(c.background).inner_margin(Margin {
+                right: 4,
+                ..Margin::symmetric(16, 0)
+            }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page as u8)
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(680.0) - 8.0);
+                        ui.set_max_width(ui.available_width().min(1200.0) - 12.0);
                         self.page(ui);
-                        ui.add_space(24.0);
+                        ui.add_space(16.0);
                     });
             });
     }
 
-    fn sidebar(&mut self, ui: &mut Ui) {
-        for page in PAGES {
-            let text = RichText::new(format!("{page:?}"));
-            let text = match page == self.page {
-                true => text.strong(),
-                false => text.weak(),
-            };
-            let button = egui::Button::selectable(page == self.page, text)
-                .min_size(egui::vec2(ui.available_width(), 32.0));
-            ui.scope(|ui| {
-                ui.visuals_mut().selection.bg_fill = theme::colors(ui).raised;
-                ui.visuals_mut().selection.stroke.color = ui.visuals().strong_text_color();
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if ui.add(button).clicked() {
+    /// The keys that work everywhere, but while text is typed.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            let changes = self.changes();
+            if changes.count() > 0 && self.busy.is_none() && self.draft.problem().is_none() {
+                self.save(SAVE, changes);
+            }
+        }
+        kit::walk(ctx);
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        for (key, page) in digits.into_iter().zip(PAGES) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                self.page = page;
+            }
+        }
+    }
+
+    /// The pages, and whether ai-dlp is on.
+    fn top(&mut self, ui: &mut Ui) {
+        let c = kit::ink(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (n, page) in PAGES.into_iter().enumerate() {
+                let here = page == self.page;
+                let name = format!("{page:?}");
+                let mut job = egui::text::LayoutJob::default();
+                let ink = |color| egui::TextFormat::simple(kit::font(), color);
+                let (number, text) = match here {
+                    true => (c.background, c.background),
+                    false => (c.accent, c.text),
+                };
+                job.append(&format!("{} ", n + 1), 0.0, ink(number));
+                job.append(&name.to_lowercase(), 0.0, ink(text));
+                let galley = ui.painter().layout_job(job);
+                let size = galley.size() + egui::vec2(16.0, 8.0);
+                let (rect, tab) = ui.allocate_exact_size(size, Sense::click());
+                tab.widget_info(|| WidgetInfo::selected(Role::Tab, true, here, &name));
+                let fill = match (here, tab.hovered() || tab.has_focus()) {
+                    (true, _) => c.accent,
+                    (_, true) => c.selection,
+                    _ => c.background,
+                };
+                ui.painter().rect_filled(rect, 0.0, fill);
+                let at = rect.min + egui::vec2(8.0, 4.0);
+                ui.painter().galley(at, galley, c.text);
+                if tab.clicked() {
                     self.page = page;
                 }
-            });
-        }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if let Some(live) = &self.live {
-                theme::note(ui, format!("Version {}", live.version));
-                if live.is_outdated() {
-                    theme::note(ui, format!("{} is out", live.latest));
-                }
             }
+            kit::right(ui, |ui| self.power(ui));
+        });
+    }
+
+    /// Whether ai-dlp is on, and the button that turns it.
+    fn power(&mut self, ui: &mut Ui) {
+        let c = kit::ink(ui);
+        let Some(live) = self.live.as_ref().filter(|live| live.installed) else {
+            return;
+        };
+        let on = live.routing();
+        let (state, color) = match (on, live.proxy == "active") {
+            (true, true) => ("on", c.good),
+            (true, false) => ("blocked", c.bad),
+            _ => ("off", c.warn),
+        };
+        let what = if on { "Turn off" } else { "Turn on" };
+        let button = ui.add_enabled(self.busy.is_none(), egui::Button::new(what));
+        ui.add_space(6.0);
+        ui.label(RichText::new(state).color(color));
+        ui.label(RichText::new("ai-dlp").weak());
+        if button.clicked() {
+            self.command(what, &[if on { "off" } else { "on" }]);
+        }
+    }
+
+    fn keys(&self, ui: &mut Ui) {
+        let typing = ui.ctx().text_edit_focused();
+        let mut all = match typing {
+            true => vec![("esc", "leave the field"), ("tab", "next")],
+            false => vec![
+                ("1-5", "pages"),
+                ("j k", "move"),
+                ("space", "press"),
+                ("tab", "fields too"),
+            ],
+        };
+        if self.page == Page::Activity && !typing {
+            all.extend([("/", "search"), ("f", "flagged only")]);
+        }
+        if self.changes().count() > 0 {
+            all.push((
+                if cfg!(target_os = "macos") {
+                    "cmd+s"
+                } else {
+                    "ctrl+s"
+                },
+                "save",
+            ));
+        }
+        ui.horizontal(|ui| {
+            kit::keys(ui, &all);
+            kit::right(ui, |ui| {
+                if let Some(live) = &self.live {
+                    let late = match live.is_outdated() {
+                        true => format!(", {} is out", live.latest),
+                        false => String::new(),
+                    };
+                    ui.label(RichText::new(format!("{}{late}", live.version)).weak());
+                }
+            });
         });
     }
 
@@ -226,7 +328,6 @@ impl App {
         if self.page == Page::Activity {
             return self.activity_page(ui);
         }
-        ui.heading(format!("{:?}", self.page));
         self.unread_line(ui);
         if self.saved.is_none() {
             if self.unread.is_none() {
@@ -249,8 +350,7 @@ impl App {
             return false;
         };
         ui.add_space(8.0);
-        let why = RichText::new(why).color(theme::colors(ui).bad);
-        ui.add(egui::Label::new(why).wrap());
+        kit::alert(ui, kit::ink(ui).bad, why);
         if ui.button("Try again").clicked() {
             self.runner.load_settings();
         }
@@ -259,28 +359,17 @@ impl App {
 
     /// What is not saved yet, what is being done, or how it went.
     fn bar(&mut self, ui: &mut Ui) {
-        let changes = self.changes();
-        let count = changes.count();
+        let c = kit::ink(ui);
         if let Some(what) = self.busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("{what}\u{2026}"));
+            kit::pane(ui, what, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("At work. It may ask for your password.");
+                });
             });
             return;
         }
         if let Some(done) = &self.done {
-            let mut close = false;
-            let color = match done.ok {
-                true => theme::colors(ui).accent,
-                false => theme::colors(ui).bad,
-            };
-            ui.horizontal(|ui| {
-                let state = if done.ok { "done" } else { "failed" };
-                ui.colored_label(color, format!("{}: {state}", done.what));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = ui.button("Close").clicked();
-                });
-            });
             let said = match done.what {
                 SAVE | services::RENEW if done.ok => match done.output.contains("ca: new") {
                     true => RESTART,
@@ -289,42 +378,46 @@ impl App {
                 },
                 _ => done.output.as_str(),
             };
-            if !said.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(said).weak())
-                                .selectable(true)
-                                .wrap(),
-                        );
+            let close = kit::pane(ui, done.what, "", |ui| {
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    match done.ok {
+                        true => ui.label(RichText::new("Done").color(c.good)),
+                        false => ui.label(RichText::new("Failed").color(c.bad)),
+                    };
+                    kit::right(ui, |ui| close = ui.button("Close").clicked());
+                });
+                if !said.is_empty() {
+                    let scroll = egui::ScrollArea::vertical().max_height(140.0);
+                    scroll.show(ui, |ui| {
+                        ui.add(Label::new(said).selectable(true).wrap());
                     });
-            }
+                }
+                close
+            });
             if close {
                 self.done = None;
             }
         }
-        if count == 0 {
-            return;
-        }
+        let changes = self.changes();
+        let title = match changes.count() {
+            0 => return,
+            1 => "1 change not saved".to_string(),
+            n => format!("{n} changes not saved"),
+        };
         let problem = self.draft.problem();
         let (mut save, mut discard) = (false, false);
-        ui.horizontal(|ui| {
-            match &problem {
-                Some(why) => ui.colored_label(theme::colors(ui).bad, why),
-                None => ui.label(match count {
-                    1 => "1 change not saved".to_string(),
-                    n => format!("{n} changes not saved"),
-                }),
-            };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                save = theme::primary(ui, problem.is_none(), "Save").clicked();
+        kit::pane(ui, &title, "", |ui| {
+            ui.horizontal(|ui| {
+                save = kit::primary(ui, problem.is_none(), "Save").clicked();
                 discard = ui.button("Discard").clicked();
+                if let Some(why) = &problem {
+                    kit::alert(ui, c.bad, why);
+                } else if changes.domains.is_some() {
+                    kit::note(ui, format!("Saving makes a new certificate. {RESTART}"));
+                }
             });
         });
-        if changes.domains.is_some() {
-            theme::note(ui, format!("Saving makes a new certificate. {RESTART}"));
-        }
         if save {
             self.save(SAVE, changes);
         } else if discard {

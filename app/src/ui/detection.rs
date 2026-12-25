@@ -1,7 +1,7 @@
 //! What is looked for: personal data, and the user's own rules.
 
-use super::{App, theme};
-use eframe::egui::{self, Ui};
+use super::{App, kit};
+use eframe::egui::Ui;
 
 /// The names of the categories that are not just their own.
 fn title(name: &str) -> String {
@@ -20,44 +20,37 @@ fn title(name: &str) -> String {
 
 impl App {
     pub(super) fn detection_page(&mut self, ui: &mut Ui) {
-        theme::note(
-            ui,
-            "API keys, tokens, passwords, Fayda numbers and your own secrets are always redacted.",
-        );
-        theme::group(ui, "Personal data");
-        for category in &mut self.draft.settings.pii {
-            let title = title(&category.name);
-            // Nothing to add when it says the same.
-            let about = match category.what.eq_ignore_ascii_case(&title) {
-                true => "",
-                false => &category.what,
-            };
-            theme::setting(ui, &title, about, |ui| {
-                theme::switch(ui, &mut category.on, &title);
-            });
-        }
-        theme::group(ui, "Email domains never redacted");
-        theme::note(ui, "Your own domains, separated by commas.");
-        let field = egui::TextEdit::singleline(&mut self.draft.email_allow)
-            .hint_text("corp.example, school.example")
-            .margin(egui::Margin::symmetric(10, 7))
-            .desired_width(f32::INFINITY);
-        ui.add(field);
-
-        theme::group(ui, "Custom rules");
-        theme::note(
-            ui,
-            "gitleaks.toml: patterns of your own, and what is let through. A mistake here is \
-             refused when you save.",
-        );
-        egui::CollapsingHeader::new("Edit gitleaks.toml").show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.draft.settings.rules)
-                    .code_editor()
-                    .margin(egui::Margin::same(10))
-                    .desired_rows(18)
-                    .desired_width(f32::INFINITY),
+        kit::pane(ui, "Personal data", "", |ui| {
+            kit::note(
+                ui,
+                "Keys, tokens, passwords, Fayda numbers and your own secrets are always redacted. \
+                 These you can choose:",
             );
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for category in &mut self.draft.settings.pii {
+                let title = title(&category.name);
+                // Nothing to add when it says the same.
+                let about = match category.what.eq_ignore_ascii_case(&title) {
+                    true => "",
+                    false => &category.what,
+                };
+                kit::check(ui, &mut category.on, &title, about);
+            }
+        });
+        kit::pane(ui, "Email domains never redacted", "", |ui| {
+            kit::note(ui, "Your own domains, separated by commas.");
+            let field = kit::field(&mut self.draft.email_allow, "corp.example, school.example");
+            ui.add(field.desired_width(f32::INFINITY));
+        });
+        kit::pane(ui, "Custom rules", "gitleaks.toml", |ui| {
+            kit::note(
+                ui,
+                "Patterns of your own, and what is let through. A mistake is refused when you save.",
+            );
+            kit::fold(ui, "Edit the rules", |ui| {
+                kit::editor(ui, &mut self.draft.settings.rules, 18);
+            });
         });
     }
 }

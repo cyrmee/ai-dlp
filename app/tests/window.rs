@@ -110,10 +110,14 @@ echo "said something"; exit "$(cat "$D/code" 2>/dev/null || echo 0)""#,
 }
 
 fn open(program: Program, theme: Theme) -> Harness<'static, App> {
+    open_as(program, theme, None)
+}
+
+fn open_as(program: Program, theme: Theme, look: Option<PathBuf>) -> Harness<'static, App> {
     let mut window = Harness::builder()
-        .with_size(vec2(860.0, 3000.0))
+        .with_size(vec2(980.0, 3000.0))
         .with_theme(theme)
-        .build_eframe(|cc| App::new(&cc.egui_ctx, program));
+        .build_eframe(|cc| App::new(&cc.egui_ctx, program, look));
     until(&mut window, App::is_loaded);
     window
 }
@@ -236,9 +240,87 @@ fn a_redaction_is_opened_and_marked() {
     finish(&mut window);
     assert_eq!(fake.calls(), "widget allow one [marker]\n");
     let _ = std::fs::remove_file(fake.path("calls"));
-    click(&mut window, "ai-dlp on");
+    click(&mut window, "Turn off");
     finish(&mut window);
     assert_eq!(fake.calls(), "off\n");
+}
+
+/// Everything by the keys alone.
+#[test]
+fn the_keys_reach_everything() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let fake = Fake::new();
+    let mut window = open(fake.program(), Theme::Dark);
+    let press = |window: &mut Harness<'_, App>, key| {
+        window.key_press(key);
+        window.run_steps(3);
+    };
+    press(&mut window, Key::Num5);
+    // The five pages, the power button, then the page's first row.
+    for _ in 0..7 {
+        press(&mut window, Key::J);
+    }
+    press(&mut window, Key::Space);
+    window.get_by_label("Save");
+    window.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    window.run_steps(3);
+    finish(&mut window);
+    assert_eq!(fake.calls(), "configure\noption reveal on\n");
+    // They pass over the field for email domains, and nothing is typed there.
+    press(&mut window, Key::Num2);
+    for _ in 0..12 {
+        // The key and its letter at once, as from a keyboard.
+        let key = |pressed| Event::Key {
+            key: Key::J,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let events = [key(true), Event::Text("j".into()), key(false)];
+        window.input_mut().events.extend(events);
+        window.run_steps(3);
+        assert!(!window.ctx.text_edit_focused());
+    }
+    assert!(window.query_by_label("Discard").is_none());
+    // What is typed is text, not a key.
+    press(&mut window, Key::Num1);
+    press(&mut window, Key::Slash);
+    let field = window.get_by_role(Role::TextInput);
+    assert!(field.is_focused());
+    field.type_text("j2");
+    window.run_steps(3);
+    assert_eq!(
+        window.get_by_role(Role::TextInput).value().as_deref(),
+        Some("j2")
+    );
+}
+
+/// A new Omarchy theme is taken over while the window is open.
+#[test]
+fn a_new_theme_is_followed() {
+    let fake = Fake::new();
+    let theme = |background: &str| {
+        let names = ["selection", "muted", "foreground", "dark_foreground"];
+        let more = ["bright_foreground", "accent", "green", "yellow", "red"];
+        let ink = names
+            .into_iter()
+            .chain(more)
+            .map(|n| format!("{n} = \"#ffffff\"\n"));
+        format!("background = \"{background}\"\n") + &ink.collect::<String>()
+    };
+    fake.write("colors.toml", &theme("#000000"));
+    let look = Some(fake.path("colors.toml"));
+    let mut window = open_as(fake.program(), Theme::Dark, look);
+    let fill = |window: &Harness<'_, App>| window.ctx.global_style().visuals.panel_fill.to_hex();
+    assert_eq!(fill(&window), "#000000ff");
+    fake.write("colors.toml", &theme("#102030"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while fill(&window) != "#102030ff" {
+        assert!(Instant::now() < end, "the old colors stay");
+        std::thread::sleep(Duration::from_millis(50));
+        window.step();
+    }
 }
 
 #[test]
@@ -248,7 +330,7 @@ fn an_older_ai_dlp_is_named() {
     std::fs::remove_file(fake.path("live")).unwrap();
     let mut window = Harness::builder()
         .with_size(vec2(860.0, 900.0))
-        .build_eframe(|cc| App::new(&cc.egui_ctx, fake.program()));
+        .build_eframe(|cc| App::new(&cc.egui_ctx, fake.program(), None));
     for page in ["Activity", "Detection"] {
         window.run_steps(4);
         click(&mut window, page);
@@ -329,9 +411,14 @@ fn pictures() {
     let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pictures");
     std::fs::create_dir_all(&to).unwrap();
     let fake = Fake::new();
-    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
-        let mut window = open(fake.program(), theme);
-        window.set_size(vec2(860.0, 720.0));
+    let own = aidlp_app::ui::look::omarchy().filter(|file| file.exists());
+    for (theme, name, look) in [
+        (Theme::Dark, "dark", None),
+        (Theme::Light, "light", None),
+        (Theme::Dark, "omarchy", own),
+    ] {
+        let mut window = open_as(fake.program(), theme, look);
+        window.set_size(vec2(980.0, 700.0));
         for page in ["Activity", "Detection", "Services", "Secrets", "System"] {
             click(&mut window, page);
             if page == "Activity" {
@@ -340,6 +427,10 @@ fn pictures() {
             }
             if page == "Detection" {
                 click(&mut window, "Names");
+                for _ in 0..2 {
+                    window.key_press(eframe::egui::Key::K);
+                    window.run_steps(3);
+                }
             }
             window.remove_cursor();
             window.run_steps(8);
