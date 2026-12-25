@@ -1,0 +1,42 @@
+[package]
+name = "ai-dlp-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ai-dlp's desktop app: what it does and all its settings, in one window"
+
+[lib]
+name = "aidlp_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-dlp-app"
+path = "src/main.rs"
+
+# It links nothing of ai-dlp: it runs the installed program (src/program.rs).
+[dependencies]
+# The window. Drawn in Rust: no GTK, no Qt, no web view.
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts"] }
+# The desktop's own file chooser, asked over D-Bus.
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+# In the order they were sent.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Through OpenGL on Linux, which is small and everywhere there. macOS gives it up, and a Windows
+# without a graphics driver has none: Metal and Direct3D there.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+
+[dev-dependencies]
+# Clicks through the window without a display; wgpu draws the pictures of tests/window.rs.
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -145,7 +145,7 @@ pub fn entropy(value: &[u8]) -> f64 {
 
 /// `_token_like(value)`: a long random-looking string: mixed case and digits, high entropy,
 /// no structure.
-fn token_like(value: &[u8]) -> Result<bool, ScanError> {
+pub(super) fn token_like(value: &[u8]) -> Result<bool, ScanError> {
     if token_skip().match_at(value, 0)?.is_some() || uuidish().search_at(value, 0)?.is_some() {
         return Ok(false);
     }
@@ -293,6 +293,9 @@ pub fn audit_text(text: &[u8]) -> Result<Vec<Finding>, ScanError> {
         let loose = rstrip(raw, b",;");
         if varref().match_at(loose, 0)?.is_some() || template().match_at(loose, 0)?.is_some() {
             continue; // ${DB_SECRET}, {self.token}, {{ .Values.key }}: the brace is part of it
+        }
+        if super::shapes::is_line_number(key, value)? {
+            continue; // password.rs:12:… in the output of grep
         }
         if py_len(value) >= 6 && key_skip().search_at(key, 0)?.is_none() && audit_value_ok(value)? {
             out.push(finding(
@@ -460,6 +463,106 @@ fn group_of<'a>(s: &'a [u8], m: &crate::pyre::Caps, i: usize) -> &'a [u8] {
     &s[a..b]
 }
 
+// ---------------------------------------------------------------- fields
+
+/// Under these keys a request holds a conversation: messages, and the tool calls in them.
+const CONVERSATION: [&[u8]; 7] = [
+    b"messages",
+    b"contents",
+    b"content",
+    b"parts",
+    b"system",
+    b"tool_calls",
+    b"functionCall",
+];
+/// And under these when the object names a model or a tool, or answers a tool's call.
+const TOOL_INPUT: [&[u8]; 4] = [b"input", b"args", b"arguments", b"parameters"];
+const TOOL_NAMES: [&[u8]; 4] = [b"model", b"name", b"call_id", b"tool_use_id"];
+
+/// The fields of a conversation whose name says that they hold a secret, and whose value looks
+/// like one: `{"type": "tool_use", "input": {"password": "..."}}`. In a text `password: ...` is
+/// found by [`audit_text`]; a field's name and value never stand in one text. Only in a
+/// conversation: a password that a site is sent to log in with is a field of its own, and must
+/// arrive. (`tools`, which describes parameters called `password`, is none either.)
+fn field_findings(node: &Node, inside: bool, out: &mut Vec<Finding>) -> Result<(), ScanError> {
+    match node {
+        Node::Array(items) => items
+            .iter()
+            .try_for_each(|item| field_findings(item, inside, out)),
+        Node::Object(pairs) => {
+            let named = || {
+                pairs
+                    .iter()
+                    .any(|(k, _)| TOOL_NAMES.contains(&k.as_slice()))
+            };
+            for (key, value) in pairs {
+                match value {
+                    Node::Str(value) if inside => {
+                        if let Some(found) = field_finding(key, value)? {
+                            out.push(found);
+                        }
+                    }
+                    _ => {
+                        let key = key.as_slice();
+                        let opens =
+                            CONVERSATION.contains(&key) || (TOOL_INPUT.contains(&key) && named());
+                        field_findings(value, inside || opens, out)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `key` is a name [`assign`] takes for a secret's.
+fn names_a_secret(key: &[u8]) -> Result<bool, ScanError> {
+    if key.len() > 200 || key_skip().search_at(key, 0)?.is_some() {
+        return Ok(false);
+    }
+    // The pattern wants a value: any will do.
+    let probe = cat(&[key, b"=xxxxxx"]);
+    Ok(assign()
+        .captures_iter(&probe)?
+        .iter()
+        .any(|m| m.get(1).is_some_and(|(a, b)| a == 0 && b == key.len())))
+}
+
+fn field_finding(key: &[u8], value: &[u8]) -> Result<Option<Finding>, ScanError> {
+    let value = py_strip(value);
+    let len = py_len(value);
+    if !(6..=200).contains(&len) || !names_a_secret(key)? {
+        return Ok(None);
+    }
+    let spaces = py_chars(value).filter(|(_, c)| c.is_space()).count();
+    let secret = match spaces {
+        0 => varref().match_at(value, 0)?.is_none() && named_value_ok(value)?,
+        // A passphrase, as `password: "..."` in a text; or one with digits in it. Anything else
+        // with spaces is a sentence about the secret.
+        1..=7 => {
+            let quoted = cat(&[key, b": \"", value, b"\""]);
+            let phrase = audit_text(&quoted)?.iter().any(|f| f.value == value);
+            let lowered = py_lower(key);
+            let its_name = [&b"password"[..], b"passwd", b"passphrase", b"pwd"]
+                .iter()
+                .any(|name| lowered.ends_with(name));
+            phrase
+                || (its_name
+                    && !contains(value, b"[REDACTED")
+                    && py_chars(value).any(|(_, c)| c.is_digit()))
+        }
+        _ => false,
+    };
+    Ok(secret.then(|| {
+        finding(
+            PASSWORD_LIKE,
+            value,
+            cat(&[tail(key, 40), " (a field) …".as_bytes()]),
+        )
+    }))
+}
+
 // ---------------------------------------------------------------- audit_texts
 
 /// `audit_strings(obj, out, key)`: the strings of a parsed request worth auditing: not ids,
@@ -497,11 +600,18 @@ fn decode_replace(body: &[u8]) -> Vec<u8> {
 /// Python's `except Exception` around `texts_of` is mirrored: only a `Raises` error is
 /// caught (the plain view follows); a `Refused` one always propagates.
 pub fn audit_texts(body: &[u8], ctype: &[u8]) -> Result<Vec<Vec<u8>>, ScanError> {
+    Ok(audit_views(body, ctype)?.0)
+}
+
+/// [`audit_texts`], and what [`field_findings`] finds in a JSON body.
+fn audit_views(body: &[u8], ctype: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<Finding>), ScanError> {
     match json::parse(body) {
         Ok(doc) => {
+            let mut fields = Vec::new();
+            field_findings(&doc, false, &mut fields)?;
             let mut texts = Vec::new();
             audit_strings(&doc.collapse_dups(), None, &mut texts);
-            return Ok(texts);
+            return Ok((texts, fields));
         }
         Err(JsonError::TooDeep) => {
             return Err(ScanError::refused(
@@ -520,12 +630,12 @@ pub fn audit_texts(body: &[u8], ctype: &[u8]) -> Result<Vec<Vec<u8>>, ScanError>
                 out.push(unquote_plus(&f[i + 1..]));
             }
         }
-        return Ok(out);
+        return Ok((out, Vec::new()));
     }
     let mut multipart_raised = false;
     if lowered.starts_with(b"multipart/") {
         match texts_of(body, ctype, None, &mut Notes::new()) {
-            Ok(texts) => return Ok(texts),
+            Ok(texts) => return Ok((texts, Vec::new())),
             Err(e) if e.is_raise() => multipart_raised = true,
             Err(e) => return Err(e),
         }
@@ -534,11 +644,11 @@ pub fn audit_texts(body: &[u8], ctype: &[u8]) -> Result<Vec<Vec<u8>>, ScanError>
         // binary: the readable views the rules scan as well. A multipart body that raised
         // raises again.
         if multipart_raised {
-            return Ok(vec![decode_replace(body)]);
+            return Ok((vec![decode_replace(body)], Vec::new()));
         }
         return match texts_of(body, ctype, None, &mut Notes::new()) {
-            Ok(texts) => Ok(texts),
-            Err(e) if e.is_raise() => Ok(vec![decode_replace(body)]),
+            Ok(texts) => Ok((texts, Vec::new())),
+            Err(e) if e.is_raise() => Ok((vec![decode_replace(body)], Vec::new())),
             Err(e) => Err(e),
         };
     }
@@ -550,7 +660,7 @@ pub fn audit_texts(body: &[u8], ctype: &[u8]) -> Result<Vec<Vec<u8>>, ScanError>
             views.push(decoded);
         }
     }
-    Ok(views)
+    Ok((views, Vec::new()))
 }
 
 // ---------------------------------------------------------------- audit_hits
@@ -601,13 +711,16 @@ pub fn audit_hits(
 ) -> Result<Vec<((String, Vec<u8>), Vec<u8>)>, ScanError> {
     let mut seen: HashSet<(&'static str, Vec<u8>)> = HashSet::new();
     let mut out = Vec::new();
-    for text in audit_texts(body, ctype)? {
-        for f in audit_cached(&text)?.iter() {
-            if seen.insert((f.rule, f.value.clone())) {
-                out.push(((f.rule.to_string(), f.value.clone()), f.hint.clone()));
-            }
+    let mut take = |f: &Finding| {
+        if seen.insert((f.rule, f.value.clone())) {
+            out.push(((f.rule.to_string(), f.value.clone()), f.hint.clone()));
         }
+    };
+    let (texts, fields) = audit_views(body, ctype)?;
+    for text in texts {
+        audit_cached(&text)?.iter().for_each(&mut take);
     }
+    fields.iter().for_each(&mut take);
     Ok(out)
 }
 
@@ -627,6 +740,72 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// Values made here, so that nothing in this file is one.
+    #[test]
+    fn a_password_in_a_field_of_a_conversation() {
+        let value = ["Tr0ub", "4dor", "9x!q"].concat();
+        let phrase = ["Blue", " horse ", "42 fence"].concat();
+        let p = ["pass", "word"].concat();
+        let found = |doc: serde_json::Value, value: &str| {
+            let hits = hits(&doc.to_string(), "application/json");
+            hits.iter().any(|(_, v, _)| v == value)
+        };
+        let call = |input: serde_json::Value| {
+            serde_json::json!({"model": "m", "messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "login", "input": input}]}]})
+        };
+        for key in [
+            &p[..],
+            "db_password",
+            "apiKey",
+            "client-secret",
+            "access_token",
+        ] {
+            assert!(
+                found(call(serde_json::json!({ key: value })), &value),
+                "{key}"
+            );
+            assert!(
+                found(call(serde_json::json!({"a": [{ key: value }]})), &value),
+                "{key}"
+            );
+        }
+        assert!(found(call(serde_json::json!({ &p[..]: phrase })), &phrase));
+        let quoted = format!("{value}\"'x");
+        assert!(found(call(serde_json::json!({ &p[..]: quoted })), &quoted));
+        // The other services' tool calls, and Claude Code's own events.
+        for doc in [
+            serde_json::json!({"contents": [{"parts": [{"functionCall": {"name": "f", "args": { &p[..]: value }}}]}]}),
+            serde_json::json!({"model": "m", "input": [{"type": "custom", "x": { &p[..]: value }}]}),
+            serde_json::json!({"events": [{"payload": {"message": {"content": [{"input": { &p[..]: value }}]}}}]}),
+        ] {
+            assert!(found(doc.clone(), &value), "{doc}");
+        }
+        // A login, also through GraphQL, and a tool's description: as they are.
+        for doc in [
+            serde_json::json!({"username": "bob", &p[..]: value}),
+            serde_json::json!({"operationName": "Login", "variables": {"input": { &p[..]: value }}}),
+            serde_json::json!({"tools": [{"name": "f", "input_schema": {"properties": {"x": { &p[..]: value }}}}]}),
+        ] {
+            assert!(!found(doc.clone(), &value), "{doc}");
+        }
+        // What is no secret in a text is none in a field.
+        for (key, value) in [
+            (&p[..], "${DB_PASS}"),
+            (&p[..], "changeme"),
+            (&p[..], "getPassword()"),
+            (&p[..], "string"),
+            (&p[..], "Ask the user for it first"),
+            ("password_policy", "min-12-chars"),
+            ("max_tokens", "4096-8192"),
+            ("key", "Control+Shift+7"),
+            ("secret_name", "prod/db-7"),
+        ] {
+            let doc = call(serde_json::json!({ key: value }));
+            assert!(!found(doc, value), "{key}: {value}");
+        }
     }
 
     #[test]

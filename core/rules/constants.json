@@ -1,0 +1,2346 @@
+{
+ "format": 1,
+ "items": [
+  {
+   "name": "GITLEAKS_TIMEOUT",
+   "value": {
+    "int": 120
+   }
+  },
+  {
+   "name": "GITLEAKS_CHUNK",
+   "value": {
+    "int": 400000
+   }
+  },
+  {
+   "name": "GITLEAKS_PARALLEL",
+   "value": {
+    "int": 4
+   }
+  },
+  {
+   "name": "MIN_LEN",
+   "value": {
+    "int": 4
+   }
+  },
+  {
+   "name": "SHORT_LEN",
+   "value": {
+    "int": 8
+   }
+  },
+  {
+   "name": "CACHE_SIZE",
+   "value": {
+    "int": 50000
+   }
+  },
+  {
+   "name": "DEFAULT_DOMAINS",
+   "value": {
+    "tuple": [
+     {
+      "str": "anthropic.com"
+     },
+     {
+      "str": "claude.ai"
+     },
+     {
+      "str": "claude.com"
+     }
+    ]
+   }
+  },
+  {
+   "name": "ECHO_HEADER",
+   "value": {
+    "str": "x-ai-dlp-echo"
+   }
+  },
+  {
+   "name": "EVENTS_MAX_BYTES",
+   "value": {
+    "int": 20000000
+   }
+  },
+  {
+   "name": "MARKER_ID_LEN",
+   "value": {
+    "int": 4
+   }
+  },
+  {
+   "name": "_VERHOEFF_D",
+   "value": {
+    "list": [
+     {
+      "list": [
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 5
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 2
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 6
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 3
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 7
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 4
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 8
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 5
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 1
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 6
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 2
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 7
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 3
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 8
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 9
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 0
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "_VERHOEFF_P",
+   "value": {
+    "list": [
+     {
+      "list": [
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 1
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 4
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 5
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 2
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 8
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 7
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 9
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 0
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 4
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 1
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 2
+       },
+       {
+        "int": 7
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 8
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 5
+       }
+      ]
+     },
+     {
+      "list": [
+       {
+        "int": 7
+       },
+       {
+        "int": 0
+       },
+       {
+        "int": 4
+       },
+       {
+        "int": 6
+       },
+       {
+        "int": 9
+       },
+       {
+        "int": 1
+       },
+       {
+        "int": 3
+       },
+       {
+        "int": 2
+       },
+       {
+        "int": 5
+       },
+       {
+        "int": 8
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "name": "CHECKSUM_RULES",
+   "value": {
+    "tuple": [
+     {
+      "str": "fayda-fin-uin"
+     },
+     {
+      "str": "fayda-fan-vid"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_ON_OFF",
+   "value": {
+    "tuple": [
+     {
+      "str": "on"
+     },
+     {
+      "str": "off"
+     },
+     {
+      "str": "true"
+     },
+     {
+      "str": "false"
+     },
+     {
+      "str": "yes"
+     },
+     {
+      "str": "no"
+     },
+     {
+      "str": "1"
+     },
+     {
+      "str": "0"
+     }
+    ]
+   }
+  },
+  {
+   "name": "SCAN_MEMORY_MIN",
+   "value": {
+    "int": 67108864
+   }
+  },
+  {
+   "name": "SCAN_MEMORY_MAX",
+   "value": {
+    "int": 17179869184
+   }
+  },
+  {
+   "name": "LEARN_TTL",
+   "value": {
+    "int": 604800
+   }
+  },
+  {
+   "name": "LEARN_MAX",
+   "value": {
+    "int": 5000
+   }
+  },
+  {
+   "name": "LEARN_SAVE_EVERY",
+   "value": {
+    "int": 30
+   }
+  },
+  {
+   "name": "GITLEAKS_STRETCH",
+   "value": {
+    "int": 20000
+   }
+  },
+  {
+   "name": "GITLEAKS_WINDOW",
+   "value": {
+    "int": 16000
+   }
+  },
+  {
+   "name": "GITLEAKS_OVERLAP",
+   "value": {
+    "int": 4096
+   }
+  },
+  {
+   "name": "_GITLEAKS_SLACK",
+   "value": {
+    "int": 2000
+   }
+  },
+  {
+   "name": "_SCHEMA_NUMBER_KEYS",
+   "value": {
+    "frozenset": [
+     {
+      "str": "exclusiveMaximum"
+     },
+     {
+      "str": "exclusiveMinimum"
+     },
+     {
+      "str": "maxContains"
+     },
+     {
+      "str": "maxItems"
+     },
+     {
+      "str": "maxLength"
+     },
+     {
+      "str": "maxProperties"
+     },
+     {
+      "str": "maximum"
+     },
+     {
+      "str": "minContains"
+     },
+     {
+      "str": "minItems"
+     },
+     {
+      "str": "minLength"
+     },
+     {
+      "str": "minProperties"
+     },
+     {
+      "str": "minimum"
+     },
+     {
+      "str": "multipleOf"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_MAGIC",
+   "value": {
+    "tuple": [
+     {
+      "bytes": "iVBORw0KGgo="
+     },
+     {
+      "bytes": "/9j/"
+     },
+     {
+      "bytes": "R0lGODdh"
+     },
+     {
+      "bytes": "R0lGODlh"
+     },
+     {
+      "bytes": "JVBERi0="
+     }
+    ]
+   }
+  },
+  {
+   "name": "OCR_MAX_BYTES",
+   "value": {
+    "int": 25000000
+   }
+  },
+  {
+   "name": "OCR_MAX_PAGES",
+   "value": {
+    "int": 20
+   }
+  },
+  {
+   "name": "OCR_MAX_PIXELS",
+   "value": {
+    "int": 40000000
+   }
+  },
+  {
+   "name": "OCR_DPI",
+   "value": {
+    "int": 200
+   }
+  },
+  {
+   "name": "OCR_MAX_PDF_IMAGES",
+   "value": {
+    "int": 50
+   }
+  },
+  {
+   "name": "OCR_TIMEOUT",
+   "value": {
+    "int": 60
+   }
+  },
+  {
+   "name": "OCR_REQUEST_DEADLINE",
+   "value": {
+    "int": 180
+   }
+  },
+  {
+   "name": "OCR_MAX_ITEMS",
+   "value": {
+    "int": 20
+   }
+  },
+  {
+   "name": "OCR_MEMORY",
+   "value": {
+    "int": 2147483648
+   }
+  },
+  {
+   "name": "OCR_FILE_SIZE",
+   "value": {
+    "int": 536870912
+   }
+  },
+  {
+   "name": "OCR_CACHE",
+   "value": {
+    "int": 2000
+   }
+  },
+  {
+   "name": "B64_RUN_MAX",
+   "value": {
+    "int": 100000
+   }
+  },
+  {
+   "name": "B64_RUNS_PER_TEXT",
+   "value": {
+    "int": 200
+   }
+  },
+  {
+   "name": "_ESCAPE_BEFORE",
+   "value": {
+    "bytes": "KD88PVxcW250cmJmLyJcXF0pfCg/PD1cXHVbMC05QS1GYS1mXXs0fSk="
+   }
+  },
+  {
+   "name": "MARKER_LABELS",
+   "value": {
+    "set": [
+     {
+      "str": "bank-account"
+     },
+     {
+      "str": "basic-auth"
+     },
+     {
+      "str": "credit-card"
+     },
+     {
+      "str": "email-address"
+     },
+     {
+      "str": "et-phone"
+     },
+     {
+      "str": "et-tin"
+     },
+     {
+      "str": "iban"
+     },
+     {
+      "str": "known-secret"
+     },
+     {
+      "str": "passport-number"
+     },
+     {
+      "str": "password-assignment"
+     },
+     {
+      "str": "password-like"
+     },
+     {
+      "str": "person-name"
+     },
+     {
+      "str": "possible-password"
+     },
+     {
+      "str": "possible-token"
+     },
+     {
+      "str": "token-like"
+     },
+     {
+      "str": "url-password"
+     }
+    ]
+   }
+  },
+  {
+   "name": "MATCHER_CACHE_SIZE",
+   "value": {
+    "int": 64
+   }
+  },
+  {
+   "name": "_NUM_BEFORE",
+   "value": {
+    "str": "(?<![0-9A-Za-z_.\\-])"
+   }
+  },
+  {
+   "name": "_NUM_AFTER",
+   "value": {
+    "str": "(?![0-9A-Za-z_\\-]|\\.[0-9])"
+   }
+  },
+  {
+   "name": "_WORD_BEFORE_U",
+   "value": {
+    "str": "(?<![^\\W_])"
+   }
+  },
+  {
+   "name": "_WORD_AFTER_U",
+   "value": {
+    "str": "(?![^\\W_])"
+   }
+  },
+  {
+   "name": "_WORD_BEFORE",
+   "value": {
+    "str": "(?<![A-Za-z0-9])"
+   }
+  },
+  {
+   "name": "_WORD_AFTER",
+   "value": {
+    "str": "(?![A-Za-z0-9])"
+   }
+  },
+  {
+   "name": "_ESC_BEFORE",
+   "value": {
+    "str": "(?<=\\\\[ntrbf/\"\\\\])|(?<=\\\\u[0-9A-Fa-f]{4})"
+   }
+  },
+  {
+   "name": "PRESENCE_CACHE_SIZE",
+   "value": {
+    "int": 60000
+   }
+  },
+  {
+   "name": "SEG_CACHE_SIZE",
+   "value": {
+    "int": 50000
+   }
+  },
+  {
+   "name": "SEG_CACHE_BYTES",
+   "value": {
+    "int": 32000000
+   }
+  },
+  {
+   "name": "MAX_REPLACE_PASSES",
+   "value": {
+    "int": 4
+   }
+  },
+  {
+   "name": "PASSWORD_RULES",
+   "value": {
+    "tuple": [
+     {
+      "str": "password-assignment"
+     },
+     {
+      "str": "url-password"
+     }
+    ]
+   }
+  },
+  {
+   "name": "API_WORDS",
+   "value": {
+    "frozenset": [
+     {
+      "str": "any"
+     },
+     {
+      "str": "application/pdf"
+     },
+     {
+      "str": "assistant"
+     },
+     {
+      "str": "auto"
+     },
+     {
+      "str": "base64"
+     },
+     {
+      "str": "developer"
+     },
+     {
+      "str": "document"
+     },
+     {
+      "str": "ephemeral"
+     },
+     {
+      "str": "file"
+     },
+     {
+      "str": "function"
+     },
+     {
+      "str": "function_call"
+     },
+     {
+      "str": "function_call_output"
+     },
+     {
+      "str": "image"
+     },
+     {
+      "str": "image/gif"
+     },
+     {
+      "str": "image/jpeg"
+     },
+     {
+      "str": "image/png"
+     },
+     {
+      "str": "image/webp"
+     },
+     {
+      "str": "image_url"
+     },
+     {
+      "str": "input_file"
+     },
+     {
+      "str": "input_image"
+     },
+     {
+      "str": "input_text"
+     },
+     {
+      "str": "json_object"
+     },
+     {
+      "str": "json_schema"
+     },
+     {
+      "str": "message"
+     },
+     {
+      "str": "none"
+     },
+     {
+      "str": "output_text"
+     },
+     {
+      "str": "redacted_thinking"
+     },
+     {
+      "str": "server_tool_use"
+     },
+     {
+      "str": "system"
+     },
+     {
+      "str": "text"
+     },
+     {
+      "str": "text/plain"
+     },
+     {
+      "str": "thinking"
+     },
+     {
+      "str": "tool"
+     },
+     {
+      "str": "tool_result"
+     },
+     {
+      "str": "tool_use"
+     },
+     {
+      "str": "url"
+     },
+     {
+      "str": "user"
+     },
+     {
+      "str": "web_search_tool_result"
+     }
+    ]
+   }
+  },
+  {
+   "name": "PII_CATEGORIES",
+   "value": {
+    "dict": [
+     [
+      {
+       "str": "phone"
+      },
+      {
+       "tuple": [
+        {
+         "str": "et-phone"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "email"
+      },
+      {
+       "tuple": [
+        {
+         "str": "email-address"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "card"
+      },
+      {
+       "tuple": [
+        {
+         "str": "credit-card"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "iban"
+      },
+      {
+       "tuple": [
+        {
+         "str": "iban"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "tin"
+      },
+      {
+       "tuple": [
+        {
+         "str": "et-tin"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "bank-account"
+      },
+      {
+       "tuple": [
+        {
+         "str": "bank-account"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "passport"
+      },
+      {
+       "tuple": [
+        {
+         "str": "passport-number"
+        },
+        {
+         "bool": true
+        }
+       ]
+      }
+     ],
+     [
+      {
+       "str": "names"
+      },
+      {
+       "tuple": [
+        {
+         "str": "person-name"
+        },
+        {
+         "bool": false
+        }
+       ]
+      }
+     ]
+    ]
+   }
+  },
+  {
+   "name": "PII_RULES",
+   "value": {
+    "frozenset": [
+     {
+      "str": "bank-account"
+     },
+     {
+      "str": "credit-card"
+     },
+     {
+      "str": "email-address"
+     },
+     {
+      "str": "et-phone"
+     },
+     {
+      "str": "et-tin"
+     },
+     {
+      "str": "iban"
+     },
+     {
+      "str": "passport-number"
+     },
+     {
+      "str": "person-name"
+     }
+    ]
+   }
+  },
+  {
+   "name": "PII_DEFAULT",
+   "value": {
+    "frozenset": [
+     {
+      "str": "bank-account"
+     },
+     {
+      "str": "credit-card"
+     },
+     {
+      "str": "email-address"
+     },
+     {
+      "str": "et-phone"
+     },
+     {
+      "str": "et-tin"
+     },
+     {
+      "str": "iban"
+     },
+     {
+      "str": "passport-number"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_PII_BEFORE",
+   "value": {
+    "str": "(?<![0-9A-Za-z_.+\\-])"
+   }
+  },
+  {
+   "name": "_PII_AFTER",
+   "value": {
+    "str": "(?![0-9A-Za-z_\\-]|\\.[0-9])"
+   }
+  },
+  {
+   "name": "_PII_GAP",
+   "value": {
+    "str": "[\\\"']?[^0-9A-Za-z\\n]{0,15}(?:(?:is|was|number|no|num|nr)[^0-9A-Za-z\\n]{1,5})?"
+   }
+  },
+  {
+   "name": "_NAME_NOT",
+   "value": {
+    "frozenset": [
+     {
+      "str": "Any"
+     },
+     {
+      "str": "Char"
+     },
+     {
+      "str": "Column"
+     },
+     {
+      "str": "Example"
+     },
+     {
+      "str": "False"
+     },
+     {
+      "str": "Field"
+     },
+     {
+      "str": "Integer"
+     },
+     {
+      "str": "Jane Doe"
+     },
+     {
+      "str": "John Doe"
+     },
+     {
+      "str": "Mapped"
+     },
+     {
+      "str": "Name"
+     },
+     {
+      "str": "None"
+     },
+     {
+      "str": "Null"
+     },
+     {
+      "str": "Nullable"
+     },
+     {
+      "str": "Number"
+     },
+     {
+      "str": "Object"
+     },
+     {
+      "str": "Optional"
+     },
+     {
+      "str": "Required"
+     },
+     {
+      "str": "Str"
+     },
+     {
+      "str": "String"
+     },
+     {
+      "str": "Text"
+     },
+     {
+      "str": "True"
+     },
+     {
+      "str": "Type"
+     },
+     {
+      "str": "Undefined"
+     },
+     {
+      "str": "Unknown"
+     },
+     {
+      "str": "Value"
+     },
+     {
+      "str": "Varchar"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_EMAIL_SYSTEM_USERS",
+   "value": {
+    "frozenset": [
+     {
+      "str": "centos"
+     },
+     {
+      "str": "debian"
+     },
+     {
+      "str": "ec2-user"
+     },
+     {
+      "str": "fedora"
+     },
+     {
+      "str": "git"
+     },
+     {
+      "str": "mailer-daemon"
+     },
+     {
+      "str": "nobody"
+     },
+     {
+      "str": "postgres"
+     },
+     {
+      "str": "postmaster"
+     },
+     {
+      "str": "root"
+     },
+     {
+      "str": "ubuntu"
+     },
+     {
+      "str": "www-data"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_EMAIL_DOMAINS_EXEMPT",
+   "value": {
+    "tuple": [
+     {
+      "str": "example.com"
+     },
+     {
+      "str": "example.org"
+     },
+     {
+      "str": "example.net"
+     },
+     {
+      "str": "example"
+     },
+     {
+      "str": "test"
+     },
+     {
+      "str": "invalid"
+     },
+     {
+      "str": "localhost"
+     },
+     {
+      "str": "local"
+     },
+     {
+      "str": "users.noreply.github.com"
+     },
+     {
+      "str": "gserviceaccount.com"
+     },
+     {
+      "str": "yourdomain.com"
+     },
+     {
+      "str": "yourcompany.com"
+     },
+     {
+      "str": "domain.com"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_PII_PRIORITY",
+   "value": {
+    "tuple": [
+     {
+      "str": "person-name"
+     },
+     {
+      "str": "passport-number"
+     },
+     {
+      "str": "et-tin"
+     },
+     {
+      "str": "bank-account"
+     },
+     {
+      "str": "iban"
+     },
+     {
+      "str": "credit-card"
+     },
+     {
+      "str": "email-address"
+     },
+     {
+      "str": "et-phone"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_AUDIT_KEY_WORDS",
+   "value": {
+    "str": "pass(?:word|wd|phrase)?|pwd|secret|token|api[_.\\-]?key|access[_.\\-]?key|private[_.\\-]?key|credentials?|auth[_.\\-]?key|client[_.\\-]?secret|signing[_.\\-]?key|encryption[_.\\-]?key|master[_.\\-]?key"
+   }
+  },
+  {
+   "name": "_AUDIT_RUN_END",
+   "value": {
+    "str": " \t\r\n\"'`<>()[]{},;|"
+   }
+  },
+  {
+   "name": "AUDIT_SKIP_KEYS",
+   "value": {
+    "frozenset": [
+     {
+      "str": "additional_metadata"
+     },
+     {
+      "str": "anonymous_id"
+     },
+     {
+      "str": "cache_control"
+     },
+     {
+      "str": "citations"
+     },
+     {
+      "str": "conversation_id"
+     },
+     {
+      "str": "data"
+     },
+     {
+      "str": "device_id"
+     },
+     {
+      "str": "encrypted_content"
+     },
+     {
+      "str": "event_id"
+     },
+     {
+      "str": "file_id"
+     },
+     {
+      "str": "id"
+     },
+     {
+      "str": "media_type"
+     },
+     {
+      "str": "message_id"
+     },
+     {
+      "str": "metadata"
+     },
+     {
+      "str": "model"
+     },
+     {
+      "str": "name"
+     },
+     {
+      "str": "organization_uuid"
+     },
+     {
+      "str": "parent_id"
+     },
+     {
+      "str": "request_id"
+     },
+     {
+      "str": "role"
+     },
+     {
+      "str": "session_id"
+     },
+     {
+      "str": "signature"
+     },
+     {
+      "str": "source"
+     },
+     {
+      "str": "span_id"
+     },
+     {
+      "str": "stop_reason"
+     },
+     {
+      "str": "tool_use_id"
+     },
+     {
+      "str": "trace_id"
+     },
+     {
+      "str": "type"
+     },
+     {
+      "str": "url"
+     },
+     {
+      "str": "user_id"
+     },
+     {
+      "str": "uuid"
+     }
+    ]
+   }
+  },
+  {
+   "name": "AUDIT_CACHE_MAX",
+   "value": {
+    "int": 50000
+   }
+  },
+  {
+   "name": "_NOT_SECRET_ALTS",
+   "value": {
+    "str": "sha-?(?:1|224|256|384|512)|sha3-(?:224|256|384|512)|md5|argon2(?:id|i|d)?|pbkdf2(?:[-_]?(?:hmac[-_]?)?sha\\d+)?|hmac[-_]?sha\\d+|[hrep]s(?:256|384|512)|aes[-_]?(?:128|192|256)(?:[-_](?:gcm|cbc|ctr|ecb))?|rsa[-_]?(?:1024|2048|3072|4096)|ed25519|x25519|secp256[kr]1|base(?:64(?:url)?|32|58)|utf-?(?:8|16)|latin-?1|oauth2|(?:[\\^~]|[<>]=?)?v?\\d+(?:\\.\\d+){1,3}(?:[-+](?:rc|alpha|beta|dev|pre|post|build|snapshot)?\\.?\\d{0,4})?|\\d{4}-\\d{2}-\\d{2}(?:[t_]\\d{2}:\\d{2}(?::\\d{2})?(?:\\.\\d+)?(?:z|[+-]\\d{2}:?\\d{2})?)?|lambda:?|[:@][a-z]+(?:_[a-z]+)*|#\\{[a-z_]+(?:\\.[a-z_]+)*\\}?|[a-z_][a-z0-9_.]*\\("
+   }
+  },
+  {
+   "name": "_SSH_PUBLIC_BLOB",
+   "value": {
+    "tuple": [
+     {
+      "str": "AAAAB3NzaC1"
+     },
+     {
+      "str": "AAAAC3NzaC1"
+     },
+     {
+      "str": "AAAAE2VjZHNh"
+     },
+     {
+      "str": "AAAAGnNrLXNz"
+     },
+     {
+      "str": "AAAAInNrLWVj"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_FINGERPRINT_BEFORE",
+   "value": {
+    "str": "SHA256:"
+   }
+  },
+  {
+   "name": "_PHRASE_EVERYDAY",
+   "value": {
+    "frozenset": [
+     {
+      "str": "a"
+     },
+     {
+      "str": "an"
+     },
+     {
+      "str": "and"
+     },
+     {
+      "str": "are"
+     },
+     {
+      "str": "at"
+     },
+     {
+      "str": "be"
+     },
+     {
+      "str": "been"
+     },
+     {
+      "str": "by"
+     },
+     {
+      "str": "can"
+     },
+     {
+      "str": "changeme"
+     },
+     {
+      "str": "choose"
+     },
+     {
+      "str": "confirm"
+     },
+     {
+      "str": "current"
+     },
+     {
+      "str": "enter"
+     },
+     {
+      "str": "example"
+     },
+     {
+      "str": "for"
+     },
+     {
+      "str": "from"
+     },
+     {
+      "str": "here"
+     },
+     {
+      "str": "in"
+     },
+     {
+      "str": "incorrect"
+     },
+     {
+      "str": "invalid"
+     },
+     {
+      "str": "is"
+     },
+     {
+      "str": "it"
+     },
+     {
+      "str": "its"
+     },
+     {
+      "str": "key"
+     },
+     {
+      "str": "must"
+     },
+     {
+      "str": "my"
+     },
+     {
+      "str": "new"
+     },
+     {
+      "str": "no"
+     },
+     {
+      "str": "none"
+     },
+     {
+      "str": "not"
+     },
+     {
+      "str": "null"
+     },
+     {
+      "str": "of"
+     },
+     {
+      "str": "old"
+     },
+     {
+      "str": "on"
+     },
+     {
+      "str": "or"
+     },
+     {
+      "str": "our"
+     },
+     {
+      "str": "passphrase"
+     },
+     {
+      "str": "password"
+     },
+     {
+      "str": "please"
+     },
+     {
+      "str": "repeat"
+     },
+     {
+      "str": "required"
+     },
+     {
+      "str": "sample"
+     },
+     {
+      "str": "secret"
+     },
+     {
+      "str": "set"
+     },
+     {
+      "str": "should"
+     },
+     {
+      "str": "string"
+     },
+     {
+      "str": "test"
+     },
+     {
+      "str": "text"
+     },
+     {
+      "str": "that"
+     },
+     {
+      "str": "the"
+     },
+     {
+      "str": "their"
+     },
+     {
+      "str": "there"
+     },
+     {
+      "str": "these"
+     },
+     {
+      "str": "this"
+     },
+     {
+      "str": "those"
+     },
+     {
+      "str": "to"
+     },
+     {
+      "str": "token"
+     },
+     {
+      "str": "type"
+     },
+     {
+      "str": "value"
+     },
+     {
+      "str": "was"
+     },
+     {
+      "str": "will"
+     },
+     {
+      "str": "with"
+     },
+     {
+      "str": "wrong"
+     },
+     {
+      "str": "you"
+     },
+     {
+      "str": "your"
+     }
+    ]
+   }
+  },
+  {
+   "name": "_PROSE_DESCRIBES",
+   "value": {
+    "frozenset": [
+     {
+      "str": "backed"
+     },
+     {
+      "str": "based"
+     },
+     {
+      "str": "bit"
+     },
+     {
+      "str": "bits"
+     },
+     {
+      "str": "bound"
+     },
+     {
+      "str": "byte"
+     },
+     {
+      "str": "bytes"
+     },
+     {
+      "str": "character"
+     },
+     {
+      "str": "characters"
+     },
+     {
+      "str": "chars"
+     },
+     {
+      "str": "compatible"
+     },
+     {
+      "str": "compliant"
+     },
+     {
+      "str": "dated"
+     },
+     {
+      "str": "defined"
+     },
+     {
+      "str": "derived"
+     },
+     {
+      "str": "digit"
+     },
+     {
+      "str": "digits"
+     },
+     {
+      "str": "encoded"
+     },
+     {
+      "str": "encrypted"
+     },
+     {
+      "str": "formatted"
+     },
+     {
+      "str": "generated"
+     },
+     {
+      "str": "hashed"
+     },
+     {
+      "str": "issued"
+     },
+     {
+      "str": "lived"
+     },
+     {
+      "str": "maximum"
+     },
+     {
+      "str": "minimum"
+     },
+     {
+      "str": "prefixed"
+     },
+     {
+      "str": "safe"
+     },
+     {
+      "str": "salted"
+     },
+     {
+      "str": "scoped"
+     },
+     {
+      "str": "sensitive"
+     },
+     {
+      "str": "signed"
+     },
+     {
+      "str": "suffixed"
+     },
+     {
+      "str": "tested"
+     }
+    ]
+   }
+  },
+  {
+   "name": "REVEAL_HOLD",
+   "value": {
+    "int": 96
+   }
+  },
+  {
+   "name": "ATTACHMENTS_SEEN_MAX",
+   "value": {
+    "int": 20000
+   }
+  },
+  {
+   "name": "ECH_EXTENSION",
+   "value": {
+    "int": 65037
+   }
+  },
+  {
+   "name": "AI_ADDRESSES_MAX",
+   "value": {
+    "int": 20000
+   }
+  },
+  {
+   "name": "RESOLVE_EVERY",
+   "value": {
+    "int": 600
+   }
+  },
+  {
+   "name": "REQUEST_MAX_BYTES",
+   "value": {
+    "int": 1000000
+   }
+  },
+  {
+   "name": "_SAFE_HEADERS",
+   "value": {
+    "frozenset": [
+     {
+      "str": "accept"
+     },
+     {
+      "str": "accept-encoding"
+     },
+     {
+      "str": "accept-language"
+     },
+     {
+      "str": "anthropic-beta"
+     },
+     {
+      "str": "anthropic-version"
+     },
+     {
+      "str": "cache-control"
+     },
+     {
+      "str": "connection"
+     },
+     {
+      "str": "content-encoding"
+     },
+     {
+      "str": "content-length"
+     },
+     {
+      "str": "content-type"
+     },
+     {
+      "str": "dnt"
+     },
+     {
+      "str": "host"
+     },
+     {
+      "str": "openai-beta"
+     },
+     {
+      "str": "origin"
+     },
+     {
+      "str": "pragma"
+     },
+     {
+      "str": "priority"
+     },
+     {
+      "str": "sec-ch-ua"
+     },
+     {
+      "str": "sec-ch-ua-mobile"
+     },
+     {
+      "str": "sec-ch-ua-platform"
+     },
+     {
+      "str": "sec-fetch-dest"
+     },
+     {
+      "str": "sec-fetch-mode"
+     },
+     {
+      "str": "sec-fetch-site"
+     },
+     {
+      "str": "te"
+     },
+     {
+      "str": "user-agent"
+     },
+     {
+      "str": "x-app"
+     }
+    ]
+   }
+  },
+  {
+   "name": "LOOSE_LOG_MAX_BYTES",
+   "value": {
+    "int": 5000000
+   }
+  },
+  {
+   "name": "LOOSE_CONTEXT",
+   "value": {
+    "int": 80
+   }
+  },
+  {
+   "name": "UNDECODABLE_NOTE",
+   "value": {
+    "str": "undecodable content-encoding: "
+   }
+  },
+  {
+   "name": "SWITCH_INTERVAL",
+   "value": {
+    "float": "0.001"
+   }
+  },
+  {
+   "name": "WORKER_TIMEOUT",
+   "value": {
+    "int": 360
+   }
+  },
+  {
+   "name": "WORKER_MAX_AUTO",
+   "value": {
+    "int": 6
+   }
+  },
+  {
+   "name": "PLACED_MAX",
+   "value": {
+    "int": 10000
+   }
+  },
+  {
+   "name": "SMALL_BODY",
+   "value": {
+    "int": 16384
+   }
+  },
+  {
+   "name": "LOAD_HALF_LIFE",
+   "value": {
+    "int": 600
+   }
+  },
+  {
+   "name": "AFFINITY_SCAN_MAX",
+   "value": {
+    "int": 1000000
+   }
+  },
+  {
+   "name": "MAX_THREADS_CAP",
+   "value": {
+    "int": 16
+   }
+  },
+  {
+   "name": "SCAN_MEMORY_AUTO_MIN",
+   "value": {
+    "int": 268435456
+   }
+  },
+  {
+   "name": "SCAN_MEMORY_AUTO_MAX",
+   "value": {
+    "int": 1073741824
+   }
+  },
+  {
+   "name": "RUST_WAITERS",
+   "value": {
+    "int": 64
+   }
+  },
+  {
+   "name": "RUST_RETRY",
+   "value": {
+    "int": 60
+   }
+  },
+  {
+   "name": "RUST_HUNG_NOTE",
+   "value": {
+    "str": "Rust scan engine failed (TimeoutError); scanned by the Python engine"
+   }
+  },
+  {
+   "name": "RUST_BUSY_NOTE",
+   "value": {
+    "str": "Rust scan engine too busy (TimeoutError); scanned by the Python engine"
+   }
+  },
+  {
+   "name": "FALLBACK_WORKER_IDLE",
+   "value": {
+    "int": 300
+   }
+  },
+  {
+   "name": "MMAP_THRESHOLD",
+   "value": {
+    "int": 1048576
+   }
+  },
+  {
+   "name": "VAULT_MAX",
+   "value": {
+    "int": 2000
+   }
+  },
+  {
+   "name": "REJECTED_EVERY",
+   "value": {
+    "int": 600
+   }
+  },
+  {
+   "name": "HANGUPS_TO_REPORT",
+   "value": {
+    "int": 3
+   }
+  },
+  {
+   "name": "HANGUP_WINDOW",
+   "value": {
+    "int": 120
+   }
+  }
+ ]
+}

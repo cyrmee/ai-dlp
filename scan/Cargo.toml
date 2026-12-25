@@ -3,27 +3,56 @@ name = "aidlp-scan"
 version = "0.5.1"
 edition = "2021"
 publish = false
+# tests/rules.snapshot.rs is data (the rules build.rs writes), not a test: list the tests.
+autotests = false
+
+[[test]]
+name = "rules_codegen"
+path = "tests/rules_codegen.rs"
+
+[[test]]
+name = "tables_pinned"
+path = "tests/tables_pinned.rs"
+
+[[test]]
+name = "api"
+path = "tests/api.rs"
+
+[[test]]
+name = "leaks"
+path = "tests/leaks.rs"
+
+[[test]]
+name = "corpus"
+path = "tests/corpus.rs"
+
+[[test]]
+name = "pcre2_settings"
+path = "tests/pcre2_settings.rs"
 
 [lib]
 name = "aidlp_scan"
-crate-type = ["cdylib", "rlib"]
-
-[features]
-# Test-only entry points (aidlp_scan._parity); never part of a release build.
-parity = []
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py312"] }
 sha2 = "0.10"
 hmac = "0.12"
 pcre2 = "0.2.11"
 quick_cache = "0.8.0"
 tempfile = "3.27.0"
 memchr = "2"
-mimalloc = "0.1"
+# gitleaks' rules (src/leaks): linear-time expressions as Go's, its keywords, its rules files.
+regex = "1"
+aho-corasick = "1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+regex-syntax = "0.8"
+libc = "0.2"
+serde_json = "1"
 
 [build-dependencies]
-pyo3-build-config = "0.30"
+# build.rs reads core/rules/*.json.
+serde_json = "1"
 
 [profile.release]
 panic = "unwind"
@@ -31,3 +60,10 @@ lto = "thin"
 
 [profile.dev]
 panic = "unwind"
+
+# gitleaks' rules (scan/src/leaks) take many times as long in regexes that are not optimized.
+[profile.dev.package]
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }

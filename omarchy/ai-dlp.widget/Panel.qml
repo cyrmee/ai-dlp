@@ -25,7 +25,7 @@ Panel {
   property bool cursorActive: false
   // The version of this file; the shell keeps loaded QML until it restarts, so a newer
   // manifest on disk means the panel is out of date (see the banner).
-  readonly property string builtVersion: "1.3.0"
+  readonly property string builtVersion: "1.4.0"
   // "all", "flagged", "notes", or one category: "allowed", "redacted", "attachments".
   property string filter: dlp.showAllowedSetting ? "all" : "flagged"
   property string query: ""
@@ -107,13 +107,14 @@ Panel {
   }
 
   function toneFor(action) {
-    if (action === "rejected") return root.urgent
+    if (action === "rejected" || action === "refused") return root.urgent
     if (action === "redacted" || action === "attachments") return root.accent
     return root.dim
   }
 
   function actionGlyph(action) {
     if (action === "redacted") return "󰈉"  // eye-off
+    if (action === "refused") return "\uf05e"  // ban: ai-dlp sent nothing
     if (action === "rejected") return "\uf071"  // warning: an app refused the certificate
     return "󰄬"                             // check
   }
@@ -370,8 +371,9 @@ Panel {
             Grid {
               id: stats
               width: parent.width
-              // A fourth tile appears only when an app refused the certificate today.
-              columns: dlp.counts.rejected > 0 ? 4 : 3
+              // Two more tiles appear only when there is something to count: an app refused the
+              // certificate, or ai-dlp blocked a request.
+              columns: 3 + (dlp.counts.rejected > 0 ? 1 : 0) + (dlp.counts.refused > 0 ? 1 : 0)
               spacing: Style.spacing.xs
               readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
 
@@ -379,6 +381,7 @@ Panel {
               StatTile { width: stats.cellWidth; action: "redacted"; value: dlp.counts.redacted }
               StatTile { width: stats.cellWidth; action: "attachments"; value: dlp.counts.attachments }
               StatTile { width: stats.cellWidth; action: "rejected"; value: dlp.counts.rejected; visible: value > 0 }
+              StatTile { width: stats.cellWidth; action: "refused"; value: dlp.counts.refused; visible: value > 0 }
             }
           }
 

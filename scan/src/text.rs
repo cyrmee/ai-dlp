@@ -11,7 +11,7 @@
 //! (`_utf8()` in core/ai_dlp.py: the bytes Python hashes and looks for in a raw body).
 
 use crate::pyre::in_ranges;
-use crate::pytables as t;
+use crate::tables as t;
 
 /// One character of a Python `str`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +165,8 @@ pub fn py_chars(s: &[u8]) -> PyChars<'_> {
 
 /// The text's length in Python characters.
 pub fn py_len(s: &[u8]) -> usize {
-    if std::str::from_utf8(s).is_ok() {
-        return s.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    if let Ok(text) = std::str::from_utf8(s) {
+        return text.chars().count(); // std counts many bytes at once
     }
     py_chars(s).count()
 }

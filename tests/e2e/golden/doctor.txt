@@ -1,0 +1,7 @@
+  PASS  ai-dlp <AIDLP-VERSION> on linux, Python <VER>
+  PASS  CA <WORLD>/etc/ca.pem valid for <N> more day(s)
+  WARN  OCR tools missing (tesseract, pdftotext, pdftoppm): images and PDFs get the readable-text scan only
+  PASS  settings are valid
+  PASS  personal data redacted: phone, email, card, iban, tin, bank-account, passport
+  PASS  scans run in 2 Python worker process(es) (scan-engine = auto)
+  SKIP  no team policy or reports configured (optional: ai-dlp team)

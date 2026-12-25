@@ -1,9 +1,0 @@
-#!/bin/bash
-# Root helper (ai-dlp-firewall.service): load the routing rules, plus the container rules
-# when "containers = on" in /etc/ai-dlp/options.conf, as one nftables transaction.
-set -euo pipefail
-files=(/etc/ai-dlp/ai-dlp.nft)
-if grep -qE '^\s*containers\s*=\s*(on|true|yes|1)\s*(#.*)?$' /etc/ai-dlp/options.conf 2>/dev/null; then
-  files+=(/etc/ai-dlp/ai-dlp-containers.nft)
-fi
-cat "${files[@]}" | /usr/bin/nft -f -

@@ -1,0 +1,14 @@
+ai-dlp, last 7 day(s) (since <DATE> <TIME>)
+  requests inspected      5
+  with redactions         3  (60.0%)
+  redactions made         3  (a value is counted every time it is sent)
+  certificates refused    0
+
+Redactions by rule:
+  aws-access-token                 3
+
+By service (requests, with redactions):
+  api.anthropic.com                             5      3
+
+Per day (inspected, with redactions, certificates refused):
+  <DATE>       5      3     0

@@ -1,322 +1,466 @@
 #!/bin/bash
-# ai-dlp installer for Linux (systemd and nftables). From a checkout it supports
-# Arch-based systems (dependencies from pacman); the .deb and .rpm packages run it for
-# you on Debian, Ubuntu, Fedora and the like, with mitmproxy, Python and gitleaks
-# bundled in /opt/ai-dlp.
-# Run as root:  sudo ./linux/install.sh
-# Installs and starts the proxy. Routing is turned on separately (`ai-dlp on`); if it
-# is already on, re-running this reloads the rules. Safe to run again, for example
-# after editing /etc/ai-dlp/domains.txt.
+# Installs the Rust ai-dlp from this checkout on Arch, or switches an installed 0.6.x to it.
+#   ./linux/install.sh --check        without root: can this machine take it? Changes nothing.
+#   sudo ./linux/install.sh           installs. Run it again after a `git pull`, or after
+#                                     editing /etc/ai-dlp/domains.txt.
+#   sudo ./linux/install.sh --binary FILE   installs a program that is built already.
+# Settings, secrets and logs are kept. Up to the step `units` nothing of a running ai-dlp is
+# changed. After it a failure, Ctrl-C or kill puts back what was installed, until the last
+# check has passed. The output is also in /var/log/ai-dlp-install.log.
+# Routing stays as it was; after a new install turn it on with `ai-dlp on`.
+# The way back to 0.6.0 later: sudo /var/lib/ai-dlp-rollback/rollback
 set -euo pipefail
 
-[[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
 SRC=$(dirname "$(readlink -f "$0")")
 CORE=$(readlink -f "$SRC/../core")
-STATE=/var/lib/ai-dlp
-ETC=/etc/ai-dlp
+# shellcheck source=linux/lib/build.sh
+source "$SRC/lib/build.sh"
+# shellcheck source=linux/lib/check.sh
+source "$SRC/lib/check.sh"
+# shellcheck source=linux/lib/switch.sh
+source "$SRC/lib/switch.sh"
 
-step() { printf '\n==> %s\n' "$*"; }
+usage() { echo "usage: $0 [--check] [--binary FILE]" >&2; exit 2; }
 
-if [[ -f /etc/systemd/system/claude-dlp-proxy.service ]]; then
-  echo "An older install named claude-dlp is present. Remove it first with its uninstall.sh." >&2
-  exit 1
-fi
-
-# Packages (Arch, .deb, .rpm) install the dependencies themselves and run this with
-# AI_DLP_PACKAGED=1: a package manager cannot be called from inside its own transaction.
-# AI_DLP_NO_PACMAN=1 is the older name of the same switch.
-RUNTIME=/opt/ai-dlp
-if [[ ${AI_DLP_PACKAGED:-0} != 1 && ${AI_DLP_NO_PACMAN:-0} != 1 && ! -x $RUNTIME/venv/bin/mitmdump ]] \
-   && command -v pacman >/dev/null; then
-  step "Installing mitmproxy, gitleaks and OCR tools (tesseract, poppler) from the Arch repos"
-  pacman -S --needed --noconfirm mitmproxy gitleaks python-cryptography tesseract tesseract-data-eng poppler
-fi
-
-# The .deb and .rpm bring their own Python, mitmproxy and gitleaks in /opt/ai-dlp (distro
-# versions are too old or missing); Arch uses its own packages.
-if [[ -x $RUNTIME/venv/bin/mitmdump ]]; then
-  # Run as root and by the proxy: every file must be root-owned and not writable by others.
-  bad=$(find "$RUNTIME" ! -type l \( ! -user root -o -perm /022 \) -print -quit)
-  [[ -z $bad ]] || { echo "Refusing: $bad is not root-owned or is writable by group/others." >&2; exit 1; }
-  PY=$RUNTIME/venv/bin/python MITMDUMP=$RUNTIME/venv/bin/mitmdump GITLEAKS=$RUNTIME/bin/gitleaks
-else
-  PY=/usr/bin/python3 MITMDUMP=/usr/bin/mitmdump GITLEAKS=
-fi
-NFT=$(command -v nft || echo /usr/bin/nft)   # /usr/sbin/nft on Debian and Ubuntu
-for tool in "$PY" "$MITMDUMP" "$NFT"; do
-  [[ -x $tool ]] || { echo "$tool not found. On Debian, Ubuntu or Fedora, install the ai-dlp .deb or .rpm from the releases page." >&2; exit 1; }
-done
-
-# Installed copies of the scripts and units name the runtime found above.
-install_with_paths() {   # install_with_paths MODE SRC DEST
-  sed -e "s|/usr/bin/python3|$PY|g" -e "s|/usr/bin/mitmdump|$MITMDUMP|g" -e "s|/usr/bin/nft|$NFT|g" "$2" \
-    | install -Dm"$1" /dev/stdin "$3"
-}
-
-step "Creating system user ai-dlp"
-install -Dm644 "$SRC/ai-dlp.sysusers" /etc/sysusers.d/ai-dlp.conf
-systemd-sysusers /etc/sysusers.d/ai-dlp.conf
-
-step "Installing files"
-install -dm755 "$ETC"
-install -m644 "$CORE/ai_dlp.py" "$CORE/make_ca.py" "$CORE/aidlp_tool.py" "$CORE/aidlp_team.py" "$CORE/gitleaks.toml" "$SRC/ai-dlp.nft" \
-  "$SRC/ai-dlp-guard.nft" "$SRC/ai-dlp-containers.nft" "$ETC/"
-[[ -f $ETC/domains.txt ]] || install -m644 "$CORE/domains.txt" "$ETC/domains.txt"   # keep your edits
-# Upgrade from versions without relay entries: add the new default sections once.
-if ! grep -qE '^\s*relay ' "$ETC/domains.txt"; then
-  echo "Adding the Antigravity hosts and the Google relay list to $ETC/domains.txt"
-  { grep -qxF 'cloudcode-pa.googleapis.com' "$ETC/domains.txt" || printf '\n# Antigravity / Gemini CLI / Gemini Code Assist\ncloudcode-pa.googleapis.com\ndaily-cloudcode-pa.googleapis.com\n'
-    sed -n '/^# --- Relayed, not inspected/,$p' "$CORE/domains.txt"; } >> "$ETC/domains.txt"
-fi
-[[ -f $ETC/secrets.txt ]] || install -m640 -o root -g ai-dlp /dev/null "$ETC/secrets.txt"
-[[ -f $ETC/harvested.txt ]] || install -m640 -o root -g ai-dlp /dev/null "$ETC/harvested.txt"
-[[ -f $ETC/allow.txt ]] || printf '# Fingerprints of values marked as not secret (ai-dlp allow, or the bar widget).\n' \
-  | install -m644 -o root -g root /dev/stdin "$ETC/allow.txt"
-[[ -f $ETC/options.conf ]] || printf '# ai-dlp options. reveal = on fills redacted values back into tool calls\n# the model writes (see the README). Change with: ai-dlp reveal on|off\nreveal = off\n' \
-  | install -m644 -o root -g root /dev/stdin "$ETC/options.conf"
-for helper in merge-secrets harvest allow-values set-option firewall-up renew-ca team-set; do
-  install_with_paths 755 "$SRC/$helper" "/usr/local/lib/ai-dlp/$helper"
-done
-install_with_paths 755 "$SRC/ai-dlp" /usr/local/bin/ai-dlp
-install_with_paths 755 "$SRC/ai-dlp-secrets" /usr/local/bin/ai-dlp-secrets
-for unit in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.service ai-dlp-harvest.timer \
-            ai-dlp-team.service ai-dlp-team.timer; do
-  install_with_paths 644 "$SRC/$unit" "/etc/systemd/system/$unit"
-done
-if [[ -n $GITLEAKS ]]; then
-  install -d -m 755 /etc/systemd/system/ai-dlp-proxy.service.d
-  printf '[Service]\nEnvironment=AI_DLP_GITLEAKS=%s\n' "$GITLEAKS" > /etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf
-else
-  rm -f /etc/systemd/system/ai-dlp-proxy.service.d/runtime.conf
-fi
-
-step "Rust scan engine (/usr/lib/ai-dlp, used when scan-engine = rust)"
-# Packages ship it built (their copy of this script has no scan/ next to it). From a
-# checkout it is built with the Rust of the checkout's owner, as that user (as root only
-# when root owns the checkout), for the Python the proxy runs.
-LIBDIR=/usr/lib/ai-dlp
-SO=$LIBDIR/aidlp_scan.abi3.so
-SCAN=$(readlink -f "$SRC/../scan")
-so_package() {   # the package that owns the installed module, if one does
-  local o
-  [[ -e $SO ]] || return 1
-  if command -v pacman >/dev/null && o=$(pacman -Qoq "$SO" 2>/dev/null); then echo "$o"; return 0; fi
-  if command -v dpkg >/dev/null && o=$(dpkg -S "$SO" 2>/dev/null); then echo "${o%%:*}"; return 0; fi
-  if command -v rpm >/dev/null && o=$(rpm -qf "$SO" 2>/dev/null); then echo "$o"; return 0; fi
-  return 1
-}
-if [[ ${AI_DLP_PACKAGED:-0} == 1 || ${AI_DLP_NO_PACMAN:-0} == 1 || ! -f $SCAN/build.py ]]; then
-  [[ -f $SO ]] && echo "Installed by the package." \
-    || echo "Not in this package: scans run in Python."
-elif pkg=$(so_package); then
-  echo "Not rebuilt: $SO belongs to the package $pkg (remove it to use a build from this checkout)."
-else
-  # Root writes only into a folder that is root's alone (as for /opt/ai-dlp above).
-  if [[ -L $LIBDIR || ( -e $LIBDIR && ! -d $LIBDIR ) ]] \
-     || [[ -d $LIBDIR && -n $(find "$LIBDIR" -maxdepth 0 \( ! -user root -o -perm /022 \) -print) ]]; then
-    echo "Refusing: $LIBDIR is not a root-owned folder, or is writable by group/others." >&2
+check_only() {   # check_only OWNER FILE
+  local binary=$2
+  # shellcheck disable=SC2034  # build_binary reads it
+  BUILD_FETCH=0
+  if [[ -z $binary ]]; then
+    binary=$(build_binary "$1" "$CHECKOUT") || exit 1
+    echo "Built $binary"
+  fi
+  refuse_harness "$binary" || exit 1
+  echo
+  if run_checks "$binary"; then
+    printf '\nNo FAIL: you can run  sudo ./linux/install.sh  now. Only ai-dlp/target/ was written.\n'
+  else
+    printf '\nThe install would stop at the FAIL lines above. Only ai-dlp/target/ was written.\n'
     exit 1
   fi
-  builder=$(stat -c %U "$SCAN" 2>/dev/null || true)
-  bhome=
-  if [[ -n $builder && $builder != UNKNOWN ]]; then
-    bhome=$(getent passwd "$builder" | cut -d: -f6) || bhome=
+}
+
+# ---- the steps ----
+
+new_packages() {   # for a new install: what is missing of it
+  local missing
+  missing=$(pacman -T gitleaks tesseract tesseract-data-eng poppler nftables acl) || true
+  [[ -n $missing ]] || return 0
+  echo "Installing with pacman: ${missing//$'\n'/ }"
+  # shellcheck disable=SC2086  # one word per package
+  pacman -S --needed --noconfirm $missing \
+    || die "pacman could not install them (above). Update the system first (sudo pacman -Syu), then run this again. ai-dlp was not installed."
+}
+
+# The files to install, copied once: they are proved and installed from here, whatever
+# happens to the checkout meanwhile.
+stage_files() {
+  STAGE=$(mktemp -d /run/ai-dlp-install.XXXXXX)
+  chmod 711 "$STAGE"
+  mkdir "$STAGE/new"
+  cp -- "$SRC"/ai-dlp{,-guard,-containers}.nft "$SRC"/ai-dlp-{proxy,firewall,harvest}.service \
+    "$SRC/ai-dlp-harvest.timer" "$SRC/ai-dlp.sysusers" "$SRC/shims/allow-values" \
+    "$SRC/lib/switch.sh" "$SRC/rollback.sh" "$SRC/recover.sh" \
+    "$CORE"/{gitleaks.toml,domains.txt,chrome-policy.json,firefox-policies.json} "$STAGE/new/"
+}
+
+baseline() {
+  local code=0
+  live_test "$ROUTED_USER" /usr/local/bin/ai-dlp || code=$?
+  case $code in
+    0) ;;
+    2) die "This machine cannot find api.anthropic.com, so the switch could not be tested. Connect it to the network and run this again. $NOTHING" ;;
+    *) die "The installed ai-dlp fails its own test (above), so the switch could not be tested. Fix that first, or turn routing off (the second command may say that there is no such table), then run this again:
+  ai-dlp off
+  sudo nft delete table inet ai_dlp
+$NOTHING" ;;
+  esac
+}
+
+save() {
+  local file
+  install -d -m700 -o root -g root "$ROLLBACK"
+  # Whole before `begin_switch`: they do the undo when this script is killed.
+  put 600 root:root "$STAGE/new/switch.sh" "$ROLLBACK/switch.sh"
+  for file in rollback recover; do
+    put 700 root:root "$STAGE/new/$file.sh" "$ROLLBACK/$file"
+  done
+  save_program "$ROLLBACK/undo" "$state" "$ROUTED" || die "Cannot save the installed program in $ROLLBACK. $NOTHING"
+  # Only while the proxy's unit is 0.6.0's: a later install must not replace this copy.
+  if [[ $state == python ]]; then
+    save_program "$ROLLBACK/0.6.0" python "$ROUTED" || die "Cannot save 0.6.0's program in $ROLLBACK. $NOTHING"
   fi
-  as_builder() {   # rustup puts cargo in ~/.cargo/bin, which sudo's PATH leaves out
-    runuser -u "$builder" -- env -i HOME="$bhome" USER="$builder" LANG=C.UTF-8 \
-      PATH="$bhome/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
-  }
-  if [[ -z $bhome ]]; then
-    rm -f "$SO"   # never an older build of another version
-    echo "Rust engine not built (cannot tell who owns $SCAN): scans run in Python"
-  elif ! as_builder sh -c 'command -v cargo' >/dev/null; then
-    rm -f "$SO"
-    echo "Rust engine not built (no cargo): scans run in Python"
+}
+
+copy_binary() {
+  # The builder reads the file and root writes the copy: root opens nothing in the
+  # builder's folder.
+  as_builder cat -- "$BINARY" | put 755 root:root - "$NEW" || die "Cannot copy $BINARY. $NOTHING"
+  refuse_harness "$NEW" || die "$NOTHING"
+}
+
+# The system user, and each settings file that is missing.
+add_missing() {
+  install -d -m755 /etc/sysusers.d
+  put 644 root:root "$STAGE/new/ai-dlp.sysusers" /etc/sysusers.d/ai-dlp.conf
+  systemd-sysusers /etc/sysusers.d/ai-dlp.conf
+  if [[ ! -d $ETC ]]; then install -d -m755 "$ETC"; fi
+  put_missing 644 root:root "$STAGE/new/domains.txt" "$ETC/domains.txt"
+  put_missing 640 root:ai-dlp /dev/null "$ETC/secrets.txt"
+  put_missing 640 root:ai-dlp /dev/null "$ETC/harvested.txt"
+  printf '# Fingerprints of values marked as not secret (ai-dlp allow, or the bar widget).\n' \
+    | put_missing 644 root:root - "$ETC/allow.txt"
+  printf '# ai-dlp options. reveal = on fills redacted values back into tool calls\n# the model writes (see the README). Change with: ai-dlp reveal on|off\nreveal = off\n' \
+    | put_missing 644 root:root - "$ETC/options.conf"
+  printf '%s\n' "$OWNER" | put_missing 644 root:root - "$ETC/owner"
+}
+
+# Runs the new program as the proxy's user, on copies of the CA and the marker key.
+prove() {
+  local dir=$STAGE/prove said
+  trial_folder || die "Cannot copy the certificate authority for the trial. $NOTHING"
+  said=$(as_proxy "$NEW" make-ca "$ETC/domains.txt" "$dir" "$dir/ca.pem") \
+    || die "The new program cannot use the certificate authority. $NOTHING"
+  if [[ $ca_plan == keep && $state == rust ]] && ! as_proxy cmp -s "$dir/ca.pem" "$ETC/ca.pem"; then
+    say "What the proxy signs with is not $ETC/ca.pem: a new certificate authority will be made"
+    ca_plan=renew
+  fi
+  if [[ $ca_plan == keep ]] && ! { grep -qx 'ca: kept' <<< "$said" && as_proxy cmp -s "$dir/ca.pem" "$ETC/ca.pem"; }; then
+    # Its key is missing or another's, so the installed proxy cannot work with it either.
+    die "The certificate authority in $STATE is not the one in $ETC/ca.pem, so it cannot be kept. Run the installed version's own installer again, which makes a new one, then this. $NOTHING"
+  fi
+  cat "$STAGE"/new/ai-dlp{,-containers}.nft | nft -c -f - && nft -c -f "$STAGE/new/ai-dlp-guard.nft" \
+    || die "nft refuses the routing rules (above). $NOTHING"
+  trial_proxy "The new proxy" 10 AI_DLP_GITLEAKS_CONFIG="$STAGE/new/gitleaks.toml" \
+    "$NEW" proxy --confdir="$dir" --listen=127.0.0.1:0 || die "$NOTHING"
+  say "The new proxy starts with your settings"
+}
+
+# The proxy's log folders, and what it needs to keep the owner's requests.
+request_folders() {
+  local requests=$LOGS/requests
+  if [[ ! -d $LOGS ]]; then install -d -m755 -o ai-dlp -g ai-dlp "$LOGS"; fi
+  if ! as_proxy test -d "$requests"; then
+    as_proxy mkdir -m750 "$requests"
+    as_proxy setfacl -m "u:$ROUTED_USER:rx" -d -m "u:$ROUTED_USER:r" "$requests"
+  fi
+  install -d -m755 "$UNITS/ai-dlp-proxy.service.d"
+  printf '[Service]\nEnvironment=AI_DLP_REQUESTS_UID=%s\n' "$(id -u "$ROUTED_USER")" \
+    | put_missing 644 root:root - "$UNITS/ai-dlp-proxy.service.d/requests.conf"
+}
+
+units() {
+  local file
+  mv -fT "$NEW" "$RUST"
+  systemctl stop ai-dlp-harvest.timer ai-dlp-harvest.service 2>/dev/null || true
+  for file in ai-dlp.nft ai-dlp-guard.nft ai-dlp-containers.nft; do
+    put 644 root:root "$STAGE/new/$file" "$ETC/$file"
+  done
+  # The user's own once they were changed in the desktop app (ai-dlp/src/admin/configure.rs).
+  if [[ -e $ETC/gitleaks.own && -e $ETC/gitleaks.toml ]]; then
+    say "Your own detection rules are kept ($ETC/gitleaks.toml)"
   else
-    echo "Building it with $(as_builder cargo --version) as $builder, who owns $SCAN (a few minutes the first time)"
-    # The builder reads the result (cat) and root writes it: root opens nothing in the
-    # builder's folder, where a link could point it anywhere.
-    out=
-    if out=$(as_builder mktemp -d) && as_builder "$PY" -I "$SCAN/build.py" --python "$PY" --out "$out" \
-       && install -d -m 755 -o root -g root "$LIBDIR" \
-       && as_builder cat "$out/aidlp_scan.abi3.so" | install -m 644 -o root -g root /dev/stdin "$SO"; then
-      echo "Installed $SO"
-    else
-      rm -f "$SO"
-      echo "WARNING: the Rust engine did not build (above): scans run in Python." >&2
+    put 644 root:root "$STAGE/new/gitleaks.toml" "$ETC/gitleaks.toml"
+  fi
+  request_folders
+  # On disk before the units that name them.
+  flush
+  # An older install's other gitleaks; Arch has its own.
+  rm -f "$UNITS/ai-dlp-proxy.service.d/runtime.conf"
+  for file in ai-dlp-proxy.service ai-dlp-firewall.service ai-dlp-harvest.service ai-dlp-harvest.timer; do
+    put 644 root:root "$STAGE/new/$file" "$UNITS/$file"
+  done
+  systemctl daemon-reload
+  systemctl enable -q ai-dlp-proxy
+  # Last, right before the restart: the running proxy signs with the old one.
+  if [[ $ca_plan == renew ]]; then renew_ca; fi
+  # So that a later 0.6.0 does not drop the learned values as if they were 0.4.1's.
+  if [[ $state == none ]]; then as_proxy touch "$STATE/.learned-0.4.2"; fi
+  flush
+}
+
+renew_ca() {
+  # Its exit code decides: it prints `ca: new` before its last check, which can undo it.
+  if ! "$RUST" admin renew-ca; then
+    say "The new certificate authority could not be made (above)."
+    return 1
+  fi
+  NEW_CA=1
+}
+
+switch() {
+  restart_proxy
+  if ! proxy_is_rust; then
+    say "The proxy's service runs another program than $RUST: something changes its unit (systemctl cat ai-dlp-proxy)."
+    return 1
+  fi
+}
+
+verify() {
+  if (( ! ROUTED )); then
+    say "Routing is off, as before, so there is no live test"
+    return
+  fi
+  # The rules are replaced in one step, so there is no moment without them; then the program
+  # sees for itself that the proxy answers and the rules are loaded.
+  "$RUST" admin firewall-up
+  turn_on
+  see_it_redact
+}
+
+see_it_redact() {
+  local code=0
+  live_test "$ROUTED_USER" "$RUST" || code=$?
+  if (( code == 2 )); then
+    say "The live test did not run: this machine cannot find api.anthropic.com now. Once it is connected, run: ai-dlp test"
+    return 0
+  fi
+  return "$code"
+}
+
+# The state that stays, after everything has changed that will.
+final_check() {
+  proxy_up >/dev/null && proxy_is_rust || { say "The proxy does not run as it should."; return 1; }
+  if (( ROUTED )); then
+    rules_loaded || { say "The routing rules are gone."; return 1; }
+    see_it_redact
+  fi
+}
+
+# turn-on says on stderr why it fails. 9: something else has the helpers' lock just now.
+turn_on() {
+  local try code=0
+  for try in 1 2 3; do
+    code=0
+    "$RUST" admin turn-on || code=$?
+    if (( code != 9 )); then return "$code"; fi
+    say "Another ai-dlp command is at work; trying again"
+    sleep 2
+  done
+  return "$code"
+}
+
+commands() {
+  install -d -m755 /usr/local/bin /usr/local/lib/ai-dlp
+  # The bar widget calls the first; the second is what it called before 0.7.1.
+  ln -sfn "$RUST" /usr/local/bin/.ai-dlp.new
+  mv -fT /usr/local/bin/.ai-dlp.new /usr/local/bin/ai-dlp
+  put 755 root:root "$STAGE/new/allow-values" /usr/local/lib/ai-dlp/allow-values
+  systemctl enable -q --now ai-dlp-harvest.timer
+}
+
+# What is left of 0.6.0, and the settings of other programs. A file that stays by accident
+# does no harm: it is reported, and running the installer again finishes it.
+cleanup() {
+  local version file ok=1
+  flush   # what replaces these files is on disk first
+  version=$(new_version)
+  put 644 root:root - "$ETC/ai_dlp.py" <<TEXT || ok=0
+# ai-dlp is now /usr/bin/ai-dlp. A bar widget from before 0.7.1 reads the version here.
+VERSION = "$version"
+raise ImportError("ai-dlp is now /usr/bin/ai-dlp; this file only names the version")
+TEXT
+  if [[ -e $UNITS/ai-dlp-team.timer ]]; then
+    systemctl disable -q --now ai-dlp-team.timer || ok=0
+  fi
+  rm -f /etc/ai-dlp/make_ca.py /etc/ai-dlp/aidlp_tool.py /etc/ai-dlp/aidlp_team.py \
+    /usr/local/bin/ai-dlp-secrets /usr/lib/ai-dlp/aidlp_scan.abi3.so \
+    /usr/local/lib/ai-dlp/set-option /usr/local/lib/ai-dlp/merge-secrets /usr/local/lib/ai-dlp/renew-ca \
+    /usr/local/lib/ai-dlp/harvest /usr/local/lib/ai-dlp/firewall-up /usr/local/lib/ai-dlp/team-set \
+    /etc/systemd/system/ai-dlp-team.service /etc/systemd/system/ai-dlp-team.timer || ok=0
+  rm -rf /etc/ai-dlp/rules /etc/ai-dlp/__pycache__ || ok=0
+  rmdir /usr/lib/ai-dlp 2>/dev/null || true
+  systemctl daemon-reload || ok=0
+
+  # Browsers: no QUIC and no Encrypted Client Hello, which would hide the site from the proxy.
+  for file in /etc/opt/chrome /etc/chromium /etc/brave; do
+    install -Dm644 "$STAGE/new/chrome-policy.json" "$file/policies/managed/ai-dlp.json" || ok=0
+  done
+  file=/etc/firefox/policies/policies.json
+  if [[ ! -e $file ]]; then install -Dm644 "$STAGE/new/firefox-policies.json" "$file" || ok=0
+  elif ! cmp -s "$file" "$STAGE/new/firefox-policies.json"; then
+    say "NOTE: $file is not ai-dlp's. Add what $CORE/firefox-policies.json has to it by hand (it turns off ECH)."
+  fi
+  if ! grep -q '^NODE_EXTRA_CA_CERTS=' /etc/environment 2>/dev/null; then
+    # The file may lack its last line's end.
+    { [[ ! -s /etc/environment || -z $(tail -c1 /etc/environment) ]] || echo
+      echo "NODE_EXTRA_CA_CERTS=$ETC/ca.pem"; } >> /etc/environment || ok=0
+  elif ! grep -qx "NODE_EXTRA_CA_CERTS=$ETC/ca.pem" /etc/environment; then
+    say "NOTE: /etc/environment sets another NODE_EXTRA_CA_CERTS; it was left as it is."
+  fi
+  owner_files || ok=0
+  (( ok )) || say "WARNING: ai-dlp works, but some files could not be cleaned up (above). Run this installer again to finish."
+}
+
+owner_files() {   # in the owner's home, as the owner
+  # shellcheck disable=SC2016  # the owner's shell expands them
+  as_user "$ROUTED_USER" sh -c '[ -e "$HOME/.config/ai-dlp/harvest.conf" ] || { mkdir -p "$HOME/.config/ai-dlp" &&
+    printf "%s\n" "# Folders ai-dlp scans for secret values (.env files, configs), one per line." \
+      "# Add with: ai-dlp harvest add ~/source" > "$HOME/.config/ai-dlp/harvest.conf"; }' || return 1
+  # shellcheck disable=SC2016
+  as_user "$ROUTED_USER" sh -c '[ ! -d "$HOME/$1" ] || [ ! -r "$2" ] || { cp -r "$2/." "$HOME/$1/" && rm -f "$HOME/$1/dlpwatch"; }' \
+    sh .config/omarchy/plugins/ai-dlp.widget "$CHECKOUT/omarchy/ai-dlp.widget"
+}
+
+write_build() {   # for reports from the trial
+  local commit changes=unknown lines
+  if commit=$(as_builder git --no-optional-locks -C "$CHECKOUT" rev-parse HEAD 2>/dev/null); then
+    lines=$(as_builder git --no-optional-locks -C "$CHECKOUT" status --porcelain 2>/dev/null) || true
+    changes=no
+    if [[ -n $lines ]]; then changes=yes; fi
+  else
+    commit=unknown
+  fi
+  printf 'commit %s\nuncommitted changes: %s\ninstalled %s\nsha256 %s\n' "$commit" "$changes" \
+    "$(date -Is)" "$(sha256sum < "$RUST" | cut -d' ' -f1)" | put 600 root:root - "$ROLLBACK/build"
+}
+
+closing() {
+  if (( NEW_CA )) && [[ $state != none ]]; then
+    say "" "A new certificate authority was made. Restart your browser and every AI app (Claude Code" \
+      "sessions too): they read the trusted certificates only when they start."
+  fi
+  if [[ $state == none ]]; then
+    cat <<TEXT
+
+Installed. Next:
+  1. Let ai-dlp find the secret values in your projects:   ai-dlp harvest add ~/source
+     or add them by hand:                                  ai-dlp add-secrets path/to/.env
+  2. Claude Code: add  "env": {"NODE_EXTRA_CA_CERTS": "$ETC/ca.pem"}  to ~/.claude/settings.json
+  3. Restart your browser and AI apps, then turn routing on:   ai-dlp on
+  4. Check that it works:                                  ai-dlp test --claude
+Something is wrong? This stops the routing at once:        ai-dlp off
+TEXT
+  else
+    cat <<'TEXT'
+
+Installed: the new ai-dlp runs now, with your settings, secrets and logs as they were.
+Check it:                                              ai-dlp doctor
+Something is wrong? This stops the routing at once:    ai-dlp off
+TEXT
+    if [[ -d $ROLLBACK/0.6.0 ]]; then
+      say "Back to 0.6.0, with your data kept:                    sudo $ROLLBACK/rollback"
     fi
-    [[ -z $out ]] || as_builder rm -rf "$out"
+    if (( ! ROUTED )); then
+      say "" "Routing is OFF, as before: AI traffic is NOT scanned. Turn it on with: ai-dlp on"
+    fi
   fi
-fi
+}
 
-step "Chrome/Chromium: no QUIC and no Encrypted Client Hello (both would hide or skip the proxy)"
-for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
-  install -Dm644 "$CORE/chrome-policy.json" "$dir/ai-dlp.json"
-done
-# Firefox reads a single policies.json: install ours only if there is none (or it is ours).
-ff=/etc/firefox/policies/policies.json
-if [[ ! -e $ff ]] || cmp -s "$ff" "$CORE/firefox-policies.json"; then
-  install -Dm644 "$CORE/firefox-policies.json" "$ff"
-else
-  echo "NOTE: $ff already exists; merge $CORE/firefox-policies.json into it by hand (turns off ECH)." >&2
-fi
-
-step "Certificate authority limited to the listed domains, trusted system-wide"
-# renew-ca makes the CA as the proxy's user, checks it as root, then trusts it
-# (browsers, Electron apps, curl).
-result=$(/usr/local/lib/ai-dlp/renew-ca)
-echo "$result"
-NEW_CA=0
-grep -qx 'ca: new' <<< "$result" && NEW_CA=1
-
-step "Setting NODE_EXTRA_CA_CERTS for Node/Bun apps (/etc/environment)"
-if grep -q '^NODE_EXTRA_CA_CERTS=' /etc/environment; then
-  if ! grep -qx "NODE_EXTRA_CA_CERTS=$ETC/ca.pem" /etc/environment; then
-    echo "WARNING: /etc/environment already sets a different NODE_EXTRA_CA_CERTS; left unchanged." >&2
+# Whatever ends the script. `pending` is there from `units` on, until the last check has
+# passed: what was installed before is put back.
+on_exit() {
+  local code=$?
+  trap '' INT TERM HUP PIPE
+  trap - EXIT
+  set +e
+  stop_trial
+  rm -f "$NEW"
+  if [[ -n $STAGE ]]; then rm -rf -- "${STAGE:?}"; fi
+  if [[ -e $PENDING ]]; then
+    say "" "The install failed in its step \"$STEP\"."
+    if [[ $STEP == switch || $STEP == verify ]]; then
+      say "The new proxy's last log lines:"
+      journalctl -u ai-dlp-proxy -n 40 -o cat --no-pager
+    fi
+    undo
+    code=$?
+  else
+    drop_ca_copy
+    (( code == 0 || code == 3 )) || code=1
   fi
-else
-  echo "NODE_EXTRA_CA_CERTS=$ETC/ca.pem" >> /etc/environment
-fi
+  if [[ -n $RELAY && $code != 3 ]]; then say "" "All of this is in $LOG"; fi
+  end_log
+  exit "$code"
+}
 
-step "Request details for the bar widget (last 50 requests, redacted; readable by you only)"
-# The proxy keeps redacted copies of recent requests so the widget can show headers and
-# payload. The folder is readable only by the proxy and the user who ran this installer.
-owner=${SUDO_USER:-}
-[[ -z $owner && -n ${PKEXEC_UID:-} ]] && owner=$(id -nu "$PKEXEC_UID" 2>/dev/null || true)
-install -d -m 755 -o ai-dlp -g ai-dlp /var/log/ai-dlp
-install -d -m 750 -o ai-dlp -g ai-dlp /var/log/ai-dlp/requests
-if [[ -z $owner && -f $ETC/owner ]]; then
-  owner=$(cat "$ETC/owner")   # e.g. run by pacman: keep the account chosen at first install
-fi
-if [[ -n $owner && $owner != root ]] && command -v setfacl >/dev/null; then
-  setfacl -m "u:$owner:rx" -d -m "u:$owner:r" /var/log/ai-dlp/requests
-  find /var/log/ai-dlp/requests -type f -exec setfacl -m "u:$owner:r" {} +
-  # Only this account's own requests are kept (the proxy sees every user's traffic).
-  install -d -m 755 /etc/systemd/system/ai-dlp-proxy.service.d
-  printf '[Service]\nEnvironment=AI_DLP_REQUESTS_UID=%s\n' "$(id -u "$owner")" \
-    > /etc/systemd/system/ai-dlp-proxy.service.d/requests.conf
-  echo "Keeping request details for $owner only (readable by ai-dlp and $owner)"
-  echo "$owner" > "$ETC/owner"
-  # Harvesting: folders the owner lists are scanned for secret values (as the owner).
-  ohome=$(getent passwd "$owner" | cut -d: -f6)
-  if [[ -n $ohome && ! -e $ohome/.config/ai-dlp/harvest.conf ]]; then
-    runuser -u "$owner" -- mkdir -p "$ohome/.config/ai-dlp"
-    printf '# Folders ai-dlp scans for secret values (.env files, configs), one per line.\n# Add with: ai-dlp harvest add ~/source\n' \
-      | runuser -u "$owner" -- tee "$ohome/.config/ai-dlp/harvest.conf" >/dev/null
+main() {
+  local check=0
+  BINARY=""
+  while (( $# )); do
+    case $1 in
+      --check) check=1 ;;
+      --binary) [[ -n ${2:-} ]] || usage; BINARY=$(readlink -f "$2") || usage; shift ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  if [[ ${AI_DLP_PACKAGED:-0} == 1 || ${AI_DLP_NO_PACMAN:-0} == 1 ]]; then
+    die "This version installs from a checkout only."
   fi
-  # Keep an installed copy of the Omarchy widget up to date (as the owner).
-  widget="$ohome/.config/omarchy/plugins/ai-dlp.widget"
-  if [[ -d $widget && -d $SRC/../omarchy/ai-dlp.widget ]]; then
-    runuser -u "$owner" -- cp -r "$SRC/../omarchy/ai-dlp.widget/." "$widget/"
-    echo "Updated the Omarchy widget in $widget (it asks for a shell restart if needed)."
+  OWNER=$(install_owner)
+  set_builder "$OWNER" || exit 1
+  if (( check )); then check_only "$OWNER" "$BINARY"; return; fi
+  (( EUID == 0 )) || die "Run it with sudo: sudo $0"
+
+  export PATH=$SYSTEM_PATH LC_ALL=C.UTF-8
+  umask 022
+  NEW=/usr/bin/.ai-dlp.new ROUTED=0 NEW_CA=0 NOTHING="Nothing was changed."
+  lock_or_die
+  trap on_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+
+  clean_stale
+  if [[ -e $PENDING ]]; then
+    local code=0
+    start_log "$OWNER"
+    say "The last switch of versions was cut short."
+    undo || code=$?
+    (( code != 3 )) || exit 3
   fi
-else
-  rm -f /etc/systemd/system/ai-dlp-proxy.service.d/requests.conf
-  echo "NOTE: could not tell which user to give access; request details are not kept." >&2
-fi
 
-step "Starting the proxy"
-# 0.4.2: 0.4.0 and 0.4.1 learned pieces of Cloudflare challenge data as token-like
-# values. Forget what the loose patterns learned before then (once); real secrets among
-# them are found again the next time they are sent. Run as ai-dlp, never as root: the
-# folder belongs to the service account, so root must not follow links planted in it.
-learned=/var/lib/ai-dlp/learned.json
-if [[ -f $learned && ! -e /var/lib/ai-dlp/.learned-0.4.2 ]]; then
-  systemctl stop ai-dlp-proxy 2>/dev/null || true
-  runuser -u ai-dlp -- "$PY" -I - "$learned" <<'PY'
-import json, os, sys
-path = sys.argv[1]
-try:
-    data = json.load(open(path, encoding="utf-8", errors="surrogateescape"))
-except (OSError, ValueError):
-    sys.exit(0)
-loose = {"token-like", "password-like", "possible-token", "possible-password"}
-kept = {uid: [i for i in items if not (isinstance(i, list) and i and i[0] in loose)]
-        for uid, items in data.items()} if isinstance(data, dict) else data
-tmp = path + ".tmp"
-try:
-    os.unlink(tmp)
-except FileNotFoundError:
-    pass
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-with open(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
-    json.dump(kept, f)
-os.replace(tmp, path)
-PY
-  runuser -u ai-dlp -- touch /var/lib/ai-dlp/.learned-0.4.2
-  echo "Forgot the values the loose patterns learned before 0.4.2"
-fi
-# 0.4.0: nothing is reported after a request leaves any more; drop the possible-miss
-# reports of 0.3.x from the event log (and from stored requests, which held their values).
-# Run as ai-dlp, which owns these files: root must not follow links planted among them.
-if [[ -f /var/log/ai-dlp/events.jsonl ]] && grep -q '"suspects"' /var/log/ai-dlp/events.jsonl /var/log/ai-dlp/events.jsonl.1 2>/dev/null; then
-  systemctl stop ai-dlp-proxy 2>/dev/null || true
-  runuser -u ai-dlp -- "$PY" -I - <<'PY'
-import json, os, pathlib
-logs = [pathlib.Path("/var/log/ai-dlp/events.jsonl"), pathlib.Path("/var/log/ai-dlp/events.jsonl.1")]
-logs += pathlib.Path("/var/log/ai-dlp/requests").glob("*.json")
-for path in logs:
-    if not path.is_file():
-        continue
-    if path.suffix == ".json":
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            continue
-        if record.pop("suspects", None) is not None:
-            path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-        continue
-    out = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            out.append(line)
-            continue
-        event.pop("suspects", None)
-        out.append(json.dumps(event))
-    path.write_text("".join(x + "\n" for x in out), encoding="utf-8")
-PY
-  echo "Removed the possible-miss reports of earlier versions from the event log"
-fi
-systemctl daemon-reload
-systemctl enable ai-dlp-proxy
-systemctl enable --now ai-dlp-harvest.timer
-# The team policy and reports are checked hourly once `ai-dlp team` configured them.
-if [[ -f $ETC/team.conf ]]; then systemctl enable --now ai-dlp-team.timer; fi
-systemctl restart ai-dlp-proxy   # also picks up an updated addon/unit on re-install
-sleep 2
-if ! systemctl is-active -q ai-dlp-proxy; then
-  journalctl -u ai-dlp-proxy -n 40 --no-pager
-  echo "The proxy failed to start (log above). Routing was NOT enabled." >&2
-  exit 1
-fi
-if systemctl is-active -q ai-dlp-firewall; then
-  systemctl restart ai-dlp-firewall
-  echo "Routing was on: reloaded the routing rules."
-fi
+  mark build "the new program"
+  if [[ -z $BINARY ]]; then BINARY=$(build_binary "$OWNER" "$CHECKOUT") || exit 1; fi
+  refuse_harness "$BINARY" || die "$NOTHING"
+  if [[ -z $RELAY ]]; then start_log "$OWNER"; fi
 
-if (( NEW_CA )); then
-  cat <<EOF
+  mark check "this machine"
+  run_checks "$BINARY" || die "The install stops at the FAIL lines above. $NOTHING"
+  # The account whose requests are kept: as recorded by the first install.
+  ROUTED_USER=$OWNER
+  if [[ -s $ETC/owner ]]; then
+    ROUTED_USER=$(routed_user) || die "$ETC/owner does not name a user of this machine. $NOTHING"
+  fi
+  if [[ $state == none ]]; then new_packages; elif routing_on; then ROUTED=1; fi
+  # Only that user can look into the folder.
+  if [[ $state == python ]] && as_proxy grep -qs '^[[:space:]]*ssl_' "$STATE/config.yaml"; then
+    die "$STATE/config.yaml changes how mitmproxy checks certificates (a company's CA, perhaps). The new ai-dlp does not read that file and trusts public CAs only, so AI services behind such a CA would stop working. If you do not need it, rename the file and run this again. $NOTHING"
+  fi
+  stage_files
 
-NOTE: a new certificate authority was issued. Restart your browser and every AI app
-(Claude Code sessions included): they read trusted certificates at startup.
-EOF
-fi
+  if (( ROUTED )); then
+    mark baseline "the installed ai-dlp's own test, before anything changes"
+    baseline
+  fi
+  mark save "a copy of the installed program, in $ROLLBACK"
+  save
+  mark binary "a copy of the new program"
+  copy_binary
+  mark prove "the new program, on a copy of your certificate authority"
+  if [[ $state == none ]]; then NOTHING="ai-dlp was not installed; its settings folder $ETC was made."; fi
+  add_missing
+  prove
+  # From here on a closed terminal or pipe changes nothing. Ctrl-C and TERM still undo it.
+  trap '' HUP PIPE
+  begin_switch || { end_switch; die "Cannot prepare the switch. $NOTHING"; }
 
-cat <<EOF
-
-Installed. Inspected domains: see \`ai-dlp domains\`.
-
-Next steps:
-  1. Let ai-dlp pick up the secret values in your projects (.env files, configs):
-       ai-dlp harvest add ~/source            # rescanned every 15 minutes
-     or add values by hand:  ai-dlp add-secrets path/to/.env
-  2. Turn routing on:        ai-dlp on
-  3. Check it works:         ai-dlp test --claude
-  4. Claude Code: add  "env": {"NODE_EXTRA_CA_CERTS": "$ETC/ca.pem"}  to ~/.claude/settings.json
-     so every session trusts the CA however it is launched.
-
-To cover another service, add its domain to $ETC/domains.txt and run this installer again.
-Undo everything with: sudo $SRC/uninstall.sh  (or remove the package)
-EOF
+  mark units "the new program and its services"
+  units
+  mark switch "restarting the proxy; HTTPS connections fail for a second or two"
+  switch
+  mark verify "live"
+  verify
+  mark commands "the ai-dlp command"
+  commands
+  mark cleanup "what the old version leaves"
+  cleanup
+  mark final "the installed version, once more"
+  final_check
+  write_build || true
+  end_switch
+  STEP="done"
+  closing || true
+}
+# Read whole before anything runs: the checkout may change meanwhile.
+main "$@"; exit

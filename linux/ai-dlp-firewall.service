@@ -8,8 +8,10 @@ Before=network-pre.target
 Type=oneshot
 RemainAfterExit=yes
 # The routing rules, plus the container rules when "containers = on" (options.conf).
-ExecStart=/usr/local/lib/ai-dlp/firewall-up
-ExecStop=/usr/bin/nft delete table inet ai_dlp
+ExecStart=/usr/bin/ai-dlp admin firewall-up
+# Not while the machine shuts down: a program that is slow to stop would reach AI services
+# unscanned. The rules are gone with the machine. `ai-dlp off` looks at the rules itself.
+ExecStop=/bin/sh -c '[ "$$(systemctl is-system-running)" = stopping ] || exec /usr/bin/nft delete table inet ai_dlp'
 
 [Install]
 WantedBy=multi-user.target

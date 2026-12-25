@@ -15,10 +15,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
 use crate::checks::id_plausible;
+use crate::engine::Redacted;
 use crate::extract::{
     is_image_or_pdf, py_lower, py_prefix, readable_runs, texts_of, Notes, ScanError,
 };
@@ -26,13 +28,17 @@ use crate::gitleaks::{GitleaksError, Runner};
 use crate::json::{self, JsonError, Node};
 use crate::marker::{fingerprint, is_own_marker, without_markers, Labels, MarkerKey};
 use crate::present::find_bytes;
-use crate::present::{contains_secret, present_in_body, present_in_views, FormSet};
+use crate::present::{
+    canonical, contains_secret, forms_of, present_each_of, present_in_body_of, present_in_views_of,
+    BodyForms, FormSet, Forms, PresenceKind,
+};
+use crate::proto;
 use crate::pypatterns as pp;
 use crate::rebuild::{rebuild_form, rebuild_multipart, scrub, JsonRebuild, Removals, Secrets};
-use crate::replace::{encodings, replace_all, Counts};
+use crate::replace::{encodings, is_binary, is_proto, replace_all, replace_fitting, Counts};
 use crate::rules::{
-    audit_hits, basic_auth_hits, by_length, encoded_hits, fallback_scan, password_rules_cached,
-    pii_scan, Hit, API_WORDS,
+    audit_hits, basic_auth_hits, by_length, encoded_hits_among, fallback_scan, is_code,
+    password_rules_cached, pii_scan, Hit, API_WORDS,
 };
 
 /// How every note about removed content starts: the marker prefix with a space after the
@@ -50,7 +56,7 @@ pub struct Job {
     /// The listed values (`known`).
     pub known: Vec<Vec<u8>>,
     /// (rule, value) pairs found in earlier requests.
-    pub learned: Vec<(String, Vec<u8>)>,
+    pub learned: Arc<Vec<(String, Vec<u8>)>>,
     /// Fingerprints of values marked as not secret.
     pub allow: HashSet<String>,
     /// Personal-data rules on, and email domains exempt (`pii`).
@@ -67,30 +73,338 @@ pub struct Job {
     pub labels: Vec<String>,
 }
 
-/// What `redact()` gives back, and what Python learned on the way.
-#[derive(Debug, Default)]
-pub struct Reply {
-    pub cleaned: Vec<u8>,
-    pub counts: Counts,
-    pub notes: Vec<Vec<u8>>,
-    /// (rule, value): what the request held (`found`).
-    pub found: Vec<Hit>,
-    /// (rule, value, hint): what only the loose patterns found (`loose`).
-    pub loose: Vec<(String, Vec<u8>, Vec<u8>)>,
-    /// `MARKER_LABELS` afterwards, sorted.
-    pub labels: Vec<String>,
-    /// The warnings Python logs on the way (`log.warning`), in order.
-    pub log: Vec<String>,
-}
-
 /// What every request shares: the marker key and setting, and the gitleaks runner (its
 /// cache and its limit on parallel runs).
 pub struct EngineState {
     pub key: MarkerKey,
     pub gitleaks: Runner,
+    pub lists: Lists,
 }
 
-fn digest(data: &[u8]) -> [u8; 32] {
+/// Values made ready to look for.
+struct Part {
+    hits: Vec<Hit>,
+    /// Which of `hits` have a value, and which can stand in a body as a form that is not the
+    /// value itself.
+    of_value: HashMap<Vec<u8>, Vec<usize>>,
+    of_form: HashMap<Vec<u8>, Vec<usize>>,
+    /// The values, as `present_in_views_of` looks for them, and every form of them.
+    views: Arc<Forms>,
+    body: BodyForms,
+}
+
+impl Part {
+    /// `lasting`: it stays while the lists change ([`Base`]).
+    fn new(hits: Vec<Hit>, lasting: bool) -> Part {
+        let mut of_value: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut of_form: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut forms = FormSet::new();
+        for (n, (_, value)) in hits.iter().enumerate() {
+            of_value.entry(value.clone()).or_default().push(n);
+            for form in encodings(value) {
+                if form != *value {
+                    of_form.entry(form.clone()).or_default().push(n);
+                }
+                forms.insert(form);
+            }
+        }
+        let values: FormSet = of_value.keys().cloned().collect();
+        let (views, body) = match lasting {
+            true => {
+                let views = forms_of(values);
+                let body = BodyForms::lasting(forms, &views);
+                (views, body)
+            }
+            false => (canonical(values), BodyForms::new(forms)),
+        };
+        Part {
+            hits,
+            of_value,
+            of_form,
+            views,
+            body,
+        }
+    }
+
+    fn with_value(&self, value: &[u8]) -> &[usize] {
+        self.of_value.get(value).map_or(&[], Vec::as_slice)
+    }
+
+    fn place_of(&self, pair: &Hit) -> Option<usize> {
+        let mut same = self.with_value(&pair.1).iter();
+        same.find(|&&n| self.hits[n].0 == pair.0).copied()
+    }
+
+    /// Which of `hits` stand in a body that holds `forms`.
+    fn of_forms<'a>(&'a self, forms: &'a FormSet) -> impl Iterator<Item = usize> + 'a {
+        let other = |f: &Vec<u8>| self.of_form.get(f).map_or(&[][..], Vec::as_slice);
+        let both = move |f: &'a Vec<u8>| self.with_value(f).iter().chain(other(f)).copied();
+        forms.iter().flat_map(both)
+    }
+}
+
+/// The lists as they were when this was made. There may be thousands of values, and they change
+/// by one at a time: the changes are kept apart ([`Listed`]) until there are many.
+struct Base {
+    known: Vec<Vec<u8>>,
+    allow: HashSet<String>,
+    /// The listed values first (`known.len()` of them), then the learned ones.
+    part: Part,
+    /// Learned, but no secret or allowed.
+    skipped: HashSet<Hit>,
+}
+
+/// The most changes kept apart.
+const CHANGES_MAX: usize = 256;
+
+impl Base {
+    fn is_for(&self, job: &Job) -> bool {
+        self.known == job.known && self.allow == job.allow
+    }
+
+    fn new(job: &Job, key: &MarkerKey) -> Result<Base, ScanError> {
+        let listed = |s: &Vec<u8>| ("known-secret".to_string(), s.clone());
+        let mut hits: Vec<Hit> = job.known.iter().map(listed).collect();
+        let known: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
+        let mut skipped = HashSet::new();
+        for pair in job.learned.iter() {
+            match !known.contains(pair.1.as_slice()) && counts_as_secret(pair, job, key)? {
+                true => hits.push(pair.clone()),
+                false => drop(skipped.insert(pair.clone())),
+            }
+        }
+        Ok(Base {
+            known: job.known.clone(),
+            allow: job.allow.clone(),
+            part: Part::new(hits, true),
+            skipped,
+        })
+    }
+
+    /// Whether `other` is this list later on, not another account's: it has half of the learned
+    /// values, at least.
+    fn grew_into(&self, other: &Base) -> bool {
+        let learned = &self.part.hits[self.known.len()..];
+        let there = learned.iter().filter(|p| other.part.place_of(p).is_some());
+        2 * there.count() >= learned.len()
+    }
+
+    /// What of the job's learned values is not here, and which places here are not in the job's.
+    /// None when that is too much.
+    fn changes(&self, job: &Job) -> Option<(Vec<Hit>, HashSet<usize>)> {
+        let listed = self.known.len();
+        let mut there = vec![false; self.part.hits.len()];
+        there[..listed].fill(true);
+        let mut new: Vec<Hit> = Vec::new();
+        for pair in job.learned.iter() {
+            match self.part.place_of(pair) {
+                Some(n) => there[n] = true,
+                None if self.skipped.contains(pair) => {}
+                None if new.len() == CHANGES_MAX => return None,
+                None => new.push(pair.clone()),
+            }
+        }
+        let places = there.iter().enumerate();
+        let gone: HashSet<usize> = places
+            .filter(|(_, there)| !**there)
+            .map(|(n, _)| n)
+            .collect();
+        (gone.len() <= CHANGES_MAX).then_some((new, gone))
+    }
+}
+
+/// A learned value that is a word of the API, or code (which 0.6.0 learned), or allowed, is not a
+/// secret.
+fn counts_as_secret(pair: &Hit, job: &Job, key: &MarkerKey) -> Result<bool, ScanError> {
+    let (rule, value) = pair;
+    Ok(!api_word(value)
+        && !is_code(rule, value)?
+        && !job.allow.contains(&fingerprint(&key.key, value)))
+}
+
+/// The listed and learned values of a request, made ready to look for: once, not for each
+/// request, and a new value without the others being made ready again.
+struct Listed {
+    base: Arc<Base>,
+    /// Learned since: all of them, and those that count.
+    changed: (Vec<Hit>, HashSet<usize>),
+    new: Part,
+}
+
+impl Listed {
+    fn new(
+        base: Arc<Base>,
+        changed: (Vec<Hit>, HashSet<usize>),
+        job: &Job,
+        key: &MarkerKey,
+    ) -> Result<Listed, ScanError> {
+        let mut hits: Vec<Hit> = Vec::new();
+        for pair in &changed.0 {
+            let listed = base.part.with_value(&pair.1).iter();
+            let mut listed = listed.filter(|&&n| n < base.known.len());
+            if listed.next().is_none() && counts_as_secret(pair, job, key)? && !hits.contains(pair)
+            {
+                hits.push(pair.clone());
+            }
+        }
+        Ok(Listed {
+            base,
+            changed,
+            new: Part::new(hits, false),
+        })
+    }
+
+    /// The places in the base of those that are still on the lists.
+    fn still<'a>(
+        &'a self,
+        places: impl Iterator<Item = usize> + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        places.filter(|n| !self.changed.1.contains(n))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.new.hits.is_empty() && self.base.part.hits.len() == self.changed.1.len()
+    }
+
+    /// The values' hits, with the listed ones first.
+    fn with_value<'a>(&'a self, value: &'a [u8]) -> impl Iterator<Item = &'a Hit> + 'a {
+        let base = self.still(self.base.part.with_value(value).iter().copied());
+        let new = self.new.with_value(value).iter();
+        base.map(|n| &self.base.part.hits[n])
+            .chain(new.map(|&n| &self.new.hits[n]))
+    }
+
+    fn has_value(&self, value: &[u8]) -> bool {
+        self.with_value(value).next().is_some()
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Hit> {
+        let base = self.still(0..self.base.part.hits.len());
+        base.map(|n| &self.base.part.hits[n]).chain(&self.new.hits)
+    }
+
+    /// Those that are in the job's `body`, in the job's order.
+    fn present(&self, job: &Job, body: &[u8]) -> Result<Vec<Hit>, ScanError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (base, new) = (&self.base.part, &self.new);
+        let old = present_in_body_of(body, &base.body, PresenceKind::Listed)?;
+        let old: BTreeSet<usize> = self.still(base.of_forms(&old)).collect();
+        let mut there: Vec<Hit> = old.into_iter().map(|n| base.hits[n].clone()).collect();
+        if !new.hits.is_empty() {
+            let kind = PresenceKind::NewListed;
+            let forms = present_in_body_of(body, &new.body, kind)?;
+            let new_ones: BTreeSet<usize> = new.of_forms(&forms).collect();
+            there.extend(new_ones.into_iter().map(|n| new.hits[n].clone()));
+        }
+        if there.len() > 1 {
+            // A listed one has no place there: they stay first, in their order.
+            let found: HashSet<&Hit> = there.iter().collect();
+            let places = job.learned.iter().zip(1usize..);
+            let places: HashMap<Hit, usize> = places
+                .filter(|(pair, _)| found.contains(pair))
+                .map(|(pair, n)| (pair.clone(), n))
+                .collect();
+            there.sort_by_key(|h| places.get(h).copied().unwrap_or(0));
+        }
+        Ok(there)
+    }
+
+    /// The values that are in any of `views` (`base`, `new`: what the answers are kept under).
+    fn in_views(&self, views: &[impl AsRef<[u8]>], labels: &Labels) -> Result<FormSet, ScanError> {
+        let (old, new) = (&self.base.part.views, &self.new.views);
+        let mut there = present_in_views_of(views, old, PresenceKind::View, labels)?;
+        there.extend(present_in_views_of(
+            views,
+            new,
+            PresenceKind::NewView,
+            labels,
+        )?);
+        Ok(there)
+    }
+
+    /// The values that stand in `text`, as they are.
+    fn within(&self, text: &[u8]) -> Result<FormSet, ScanError> {
+        let (old, new) = (&self.base.part.views, &self.new.views);
+        let mut there = FormSet::new();
+        for (forms, kind) in [
+            (old, PresenceKind::Decoded),
+            (new, PresenceKind::NewDecoded),
+        ] {
+            let found = present_each_of(&[text], forms, kind)?;
+            there.extend(found[0].iter().cloned());
+        }
+        Ok(there)
+    }
+}
+
+/// The [`Listed`] of the last requests, the last used at the end: one for each account at work.
+/// Each with the learned list it was last used for.
+#[derive(Default)]
+pub struct Lists(Mutex<Vec<ListedFor>>);
+
+type ListedFor = (Arc<Listed>, Arc<Vec<Hit>>);
+
+impl Lists {
+    const KEPT: usize = 4;
+
+    fn of(&self, job: &Job, key: &MarkerKey) -> Result<Arc<Listed>, ScanError> {
+        let lock = || self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let kept: Vec<ListedFor> = {
+            let mut kept = lock();
+            let same =
+                |(l, last): &ListedFor| Arc::ptr_eq(last, &job.learned) && l.base.is_for(job);
+            if let Some(n) = kept.iter().rposition(same) {
+                kept[n..].rotate_left(1);
+                return Ok(kept.last().expect("just found").0.clone());
+            }
+            kept.iter()
+                .filter(|(l, _)| l.base.is_for(job))
+                .cloned()
+                .collect()
+        };
+        // The one with the fewest changes: another account's has many.
+        let near = kept.iter().rev().filter_map(|(old, _)| {
+            let changed = old.base.changes(job)?;
+            Some((changed.0.len() + changed.1.len(), old, changed))
+        });
+        let (old, listed) = match near.min_by_key(|(n, ..)| *n) {
+            Some((_, old, changed)) if changed == old.changed => (Some(old), old.clone()),
+            Some((_, old, changed)) => {
+                let made = Listed::new(old.base.clone(), changed, job, key)?;
+                (Some(old), Arc::new(made))
+            }
+            None => {
+                let base = Arc::new(Base::new(job, key)?);
+                let made = Listed::new(base, Default::default(), job, key)?;
+                (None, Arc::new(made))
+            }
+        };
+        let mut kept = lock();
+        // In place of the one it was made from: an older state of the same list. A new base is in
+        // place of the ones of older lists.
+        match old {
+            Some(old) => kept.retain(|(l, _)| !Arc::ptr_eq(&l.base, &old.base)),
+            None => {
+                kept.retain(|(l, _)| l.base.is_for(job) && !l.base.grew_into(&listed.base));
+                if kept.len() >= Lists::KEPT {
+                    kept.remove(0);
+                }
+            }
+        }
+        kept.push((listed.clone(), job.learned.clone()));
+        Ok(listed)
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The sha256 digest of an image or PDF: its key in `Job::media_text` (0.6.0's
+/// `hashlib.sha256(raw).digest()`), for a caller that reads their OCR text.
+pub fn digest(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
@@ -138,47 +452,48 @@ fn audit_reads_texts_of(body: &[u8], ctype_lower: &[u8], is_json: bool) -> bool 
 }
 
 /// `redact(body, known, gitleaks, content_type, ocr, notes, learned, allow, found, loose, pii)`.
-pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
+pub fn redact(job: &Job, eng: &EngineState) -> Result<Redacted, ScanError> {
+    let body: &[u8] = (*job.body).as_ref();
+    let ctype = job.content_type.as_slice();
+    // A protobuf message is scanned field by field: its tags and lengths are no part of any
+    // text, and stay as they are.
+    if is_proto(ctype) {
+        if let Some(contents) = proto::contents(body) {
+            let mut done = redact_body(job, eng, &contents)?;
+            if done.cleaned.len() != body.len() {
+                return Ok(done); // removed whole
+            }
+            done.cleaned = proto::restore(body, &contents, done.cleaned);
+            // Never sent: a listed value that lies across fields.
+            let mut left = false;
+            for value in &job.known {
+                left = left || contains_secret(&done.cleaned, value)?;
+            }
+            if !left {
+                return Ok(done);
+            }
+        }
+    }
+    redact_body(job, eng, body)
+}
+
+fn redact_body(job: &Job, eng: &EngineState, original: &[u8]) -> Result<Redacted, ScanError> {
     let key = &eng.key;
-    let original: &[u8] = (*job.body).as_ref();
     let ctype = job.content_type.as_slice();
     let ctype_lower = py_lower(ctype);
+    // A binary message (protobuf, say) keeps its length: masks, not markers.
+    let replace_all = match is_binary(original, &ctype_lower) {
+        true => replace_fitting,
+        false => replace_all,
+    };
     let labels = Labels::new(job.labels.iter().cloned());
     let mut notes = Notes::new();
     let mut log: Vec<String> = Vec::new();
     let mut counts = Counts::new();
 
-    // 1. Listed and learned values. A learned value that is a word of the API is not a secret.
-    let known_set: HashSet<&[u8]> = job.known.iter().map(Vec::as_slice).collect();
-    let mut known_hits: Vec<Hit> = job
-        .known
-        .iter()
-        .map(|s| ("known-secret".to_string(), s.clone()))
-        .collect();
-    for (r, s) in &job.learned {
-        if !known_set.contains(s.as_slice())
-            && !api_word(s)
-            && !job.allow.contains(&fingerprint(&key.key, s))
-        {
-            known_hits.push((r.clone(), s.clone()));
-        }
-    }
-    // Which of them are in the body at all.
-    let mut forms_of: HashMap<&Hit, FormSet> = HashMap::new();
-    for h in &known_hits {
-        forms_of.entry(h).or_insert_with(|| encodings(&h.1));
-    }
-    let all_forms: FormSet = forms_of.values().flatten().cloned().collect();
-    let there = if all_forms.is_empty() {
-        FormSet::new()
-    } else {
-        present_in_body(original, all_forms.iter().map(Vec::as_slice), &labels)?
-    };
-    let present_known: Vec<Hit> = known_hits
-        .iter()
-        .filter(|h| forms_of[h].iter().any(|f| there.contains(f)))
-        .cloned()
-        .collect();
+    // 1. Listed and learned values: which of them are in the body at all.
+    let listed = eng.lists.of(job, key)?;
+    let present_known = listed.present(job, original)?;
     let body: Cow<[u8]> = if present_known.is_empty() {
         Cow::Borrowed(original)
     } else {
@@ -222,25 +537,36 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
     // 4. gitleaks; when it fails (Python's ScanError), the built-in rules.
     let mut hits: BTreeSet<Hit> = BTreeSet::new();
     if !scanned.is_empty() {
+        let mut built_in = None;
         match eng.gitleaks.scan(
             &scanned,
             job.gitleaks_config.as_deref().map(Path::new),
             &job.config_stamp,
             original.len() < crate::SMALL_BODY,
         ) {
-            Ok(found) => hits.extend(found),
-            Err(GitleaksError::Scan(msg)) => {
-                log.push(format!(
-                    "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
-                ));
-                let short = String::from_utf8_lossy(py_prefix(msg.as_bytes(), 80)).into_owned();
-                notes.add(
-                    format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
-                        .as_bytes(),
-                );
-                hits.extend(fallback_scan(&scanned, &[])?);
+            Ok(found) => {
+                hits.extend(found.hits);
+                // A finding that stands nowhere in the texts: what it is about may still be
+                // there, so the built-in rules scan too. All that was found stays.
+                if let Some(rule) = found.lost.first() {
+                    built_in = Some(format!(
+                        "gitleaks finding '{rule}' could not be located (encoded secret?)"
+                    ));
+                }
             }
+            Err(GitleaksError::Scan(msg)) => built_in = Some(msg),
             Err(GitleaksError::Other(msg)) => return Err(ScanError::refused(msg)),
+        }
+        if let Some(msg) = built_in {
+            log.push(format!(
+                "ai-dlp: gitleaks failed ({msg}); using the built-in rules"
+            ));
+            let short = String::from_utf8_lossy(py_prefix(msg.as_bytes(), 80)).into_owned();
+            notes.add(
+                format!("scanned with ai-dlp's built-in rules (gitleaks failed: {short})")
+                    .as_bytes(),
+            );
+            hits.extend(fallback_scan(&scanned, &[])?);
         }
     }
 
@@ -249,7 +575,7 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
     let enabled: Vec<&str> = job.pii_enabled.iter().map(String::as_str).collect();
     let email_allow: Vec<&str> = job.email_allow.iter().map(String::as_str).collect();
     hits.extend(pii_scan(&scanned, &enabled, &email_allow)?);
-    hits.extend(basic_auth_hits(&texts)?);
+    hits.extend(basic_auth_hits(texts)?);
     let mut loose_hints: HashMap<Hit, Vec<u8>> = HashMap::new();
     let is_json = valid_json(original)?;
     {
@@ -258,12 +584,11 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
                 notes.add(n);
             }
         }
-        let mut named: HashSet<&[u8]> = hits.iter().map(|(_, s)| s.as_slice()).collect();
-        named.extend(known_hits.iter().map(|(_, s)| s.as_slice()));
+        let named: HashSet<&[u8]> = hits.iter().map(|(_, s)| s.as_slice()).collect();
         match audit_hits(original, ctype) {
             Ok(found) => {
                 for ((r, v), hint) in found {
-                    if !named.contains(v.as_slice()) {
+                    if !named.contains(v.as_slice()) && !listed.has_value(&v) {
                         loose_hints.entry((r, v)).or_insert(hint);
                     }
                 }
@@ -280,9 +605,16 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
         hits.extend(loose_hints.keys().cloned());
     }
 
-    // 6. Words of the API, ai-dlp's own markers, Fayda check digits, personal data that is
+    // 6. Code and placeholders, words of the API, ai-dlp's own markers, Fayda check digits, personal data that is
     // a Fayda number, allowed values.
     hits.retain(|(_, s)| !api_word(s));
+    let mut kept = BTreeSet::new();
+    for h in hits {
+        if !is_code(&h.0, &h.1)? {
+            kept.insert(h);
+        }
+    }
+    let hits = kept;
     for (r, _) in &hits {
         labels.insert(r);
     }
@@ -316,7 +648,18 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
         })
         .collect();
     let mut hits: Vec<Hit> = by_length(hits);
-    let mut secrets: Vec<Hit> = by_length(known_hits.iter().cloned().chain(hits.iter().cloned()));
+    // Of the lists' values and the found ones, those that are in `there`, by length.
+    let among = |there: &FormSet, hits: &[Hit]| -> Vec<Hit> {
+        let on_lists = there.iter().flat_map(|v| listed.with_value(v)).cloned();
+        let found = hits.iter().filter(|(_, s)| there.contains(s)).cloned();
+        by_length(on_lists.chain(found))
+    };
+    // The values that were only found.
+    let only_found = |hits: &[Hit]| -> FormSet {
+        let values = hits.iter().map(|(_, s)| s);
+        values.filter(|s| !listed.has_value(s)).cloned().collect()
+    };
+    let mut new_ones = only_found(&hits);
 
     // 7. Base64 whose decoded text holds any of these: the encoded run itself. (Not in a
     // multipart body's raw view: a part sent as base64 is replaced whole when rebuilt.)
@@ -324,17 +667,22 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
     let enc_texts: &[Vec<u8>] = if multipart {
         texts.get(1..).unwrap_or(&[])
     } else {
-        &texts
+        texts
     };
     let mut encoded = Vec::new();
-    for h in encoded_hits(enc_texts, &secrets)? {
+    let may_be_in = |decoded: &[u8]| {
+        let mut there = listed.within(decoded)?;
+        there.extend(new_ones.iter().cloned());
+        Ok(among(&there, &hits))
+    };
+    for h in encoded_hits_among(enc_texts, may_be_in)? {
         if !job.allow.contains(&fingerprint(&key.key, &h.1)) {
             encoded.push(h);
         }
     }
     if !encoded.is_empty() {
         hits = by_length(hits.into_iter().chain(encoded.iter().cloned()));
-        secrets = by_length(secrets.into_iter().chain(encoded.iter().cloned()));
+        new_ones = only_found(&hits);
     }
     let found = by_length(hits.iter().cloned().chain(present_known.iter().cloned()));
 
@@ -356,14 +704,12 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
                 .map_or(&b""[..], |(_, t)| t.as_slice()),
         ];
         let mut rules = BTreeSet::new();
-        for (rule, sec) in &secrets {
-            if rules.contains(rule) {
-                continue;
-            }
-            for v in views {
-                if contains_secret(v, sec)? {
-                    rules.insert(rule.clone());
-                    break;
+        for v in views {
+            let mut there = listed.within(v)?;
+            there.extend(new_ones.iter().filter(|s| find_bytes(v, s)).cloned());
+            for (rule, sec) in among(&there, &hits) {
+                if !rules.contains(&rule) && contains_secret(v, &sec)? {
+                    rules.insert(rule);
                 }
             }
         }
@@ -373,20 +719,26 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
         }
     }
 
-    let secret_values: Vec<&[u8]> = secrets.iter().map(|(_, s)| s.as_slice()).collect();
+    let only_found = canonical(new_ones);
     let remaining = |b: &[u8], notes: &mut Notes| -> Result<Vec<String>, ScanError> {
         let mut views = Vec::new();
         for t in texts_of(b, ctype, None, notes)? {
             views.push(without_markers(&t, &labels)?);
         }
-        let there = present_in_views(&views, secret_values.iter().copied(), &labels)?;
-        Ok(secrets
-            .iter()
-            .filter(|(_, s)| there.contains(s))
-            .map(|(r, _)| r.clone())
-            .collect())
+        let mut there = listed.in_views(&views, &labels)?;
+        there.extend(present_in_views_of(
+            &views,
+            &only_found,
+            PresenceKind::Found,
+            &labels,
+        )?);
+        if there.is_empty() {
+            return Ok(Vec::new());
+        }
+        let there = among(&there, &hits).into_iter();
+        Ok(there.map(|(rule, _)| rule).collect())
     };
-    let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Reply {
+    let reply = |cleaned: Vec<u8>, counts: Counts, notes: Notes, log: Vec<String>| Redacted {
         cleaned,
         counts,
         notes: notes.into_items(),
@@ -411,6 +763,7 @@ pub fn redact(job: &Job, eng: &EngineState) -> Result<Reply, ScanError> {
 
     // Otherwise rebuild the request from its decoded form, so nothing is left behind.
     let mut counts = Counts::new();
+    let secrets = by_length(listed.all().chain(&hits).cloned());
     let marked = Secrets::new(&secrets, key)?;
     let mut rebuilt = if let Some(doc) = if is_json { parse_json(original)? } else { None } {
         let doc = JsonRebuild {

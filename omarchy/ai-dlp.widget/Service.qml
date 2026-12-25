@@ -2,8 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// State and actions for the AI DLP widget. The dlpwatch helper beside this
-// file tails the proxy's event log and reports the systemd units; switching
+// State and actions for the AI DLP widget. `ai-dlp widget` follows the
+// proxy's event log and reports the systemd units; switching
 // routing on or off goes through the ai-dlp command (pkexec asks for
 // authentication). No shell command line is ever built from data.
 Item {
@@ -13,7 +13,9 @@ Item {
   property var strings: null
   property bool panelOpen: false
 
-  readonly property string helperPath: decodeURIComponent(String(Qt.resolvedUrl("dlpwatch")).replace(/^file:\/\//, ""))
+  // The files' own folder: the helper reads the version in manifest.json there.
+  readonly property string pluginPath: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, ""))
+  readonly property var helper: ["/usr/bin/ai-dlp", "widget"]
   readonly property string controlPath: "/usr/local/bin/ai-dlp"
   readonly property bool showAllowedSetting: setting("showAllowed", true) !== false
   readonly property bool notifyRedacted: setting("notifyRedacted", true) !== false
@@ -23,7 +25,7 @@ Item {
   property bool installed: true
   property string proxy: "unknown"
   property string firewall: "unknown"
-  property var counts: ({ allowed: 0, redacted: 0, attachments: 0, rejected: 0 })
+  property var counts: ({ allowed: 0, redacted: 0, attachments: 0, rejected: 0, refused: 0 })
   // Health and version: what is installed, the latest release, whether the CA is trusted.
   property string version: ""
   property string latest: ""
@@ -69,7 +71,7 @@ Item {
       return
     }
     detail = null
-    detailProcess.command = [helperPath, "detail", id]
+    detailProcess.command = helper.concat(["detail", id])
     detailProcess.running = true
   }
 
@@ -126,7 +128,7 @@ Item {
     if (actionProcess.running || !/^\d{13}-[0-9a-f]{8}$/.test(String(id || ""))) return
     if (!/^\[REDACTED:[A-Za-z0-9_.\-]{1,64}:[0-9a-f]{4}\]$/.test(String(marker || ""))) return
     actionMessage = ""
-    actionProcess.command = [helperPath, "allowfp", String(id), String(marker)]
+    actionProcess.command = helper.concat(["allowfp", String(id), String(marker)])
     actionProcess.running = true
   }
 
@@ -174,7 +176,7 @@ Item {
       var keys = Object.keys(e.rules).slice(0, 20)
       for (var i = 0; i < keys.length; i++) rules[bounded(keys[i], 64)] = Math.max(0, parseInt(e.rules[keys[i]], 10) || 0)
     }
-    var action = ["allowed", "redacted", "rejected"].indexOf(e.action) >= 0 ? e.action : "allowed"
+    var action = ["allowed", "redacted", "rejected", "refused"].indexOf(e.action) >= 0 ? e.action : "allowed"
     var attachments = Array.isArray(e.attachments) ? e.attachments.slice(0, 20).map(function(a) {
       var kind = ["image", "pdf", "document", "file"].indexOf(a.kind) >= 0 ? a.kind : "file"
       return { kind: kind, media: bounded(a.media, 80), bytes: Math.max(0, Number(a.bytes) || 0),
@@ -214,7 +216,8 @@ Item {
       allowed: Math.max(0, parseInt(c.allowed, 10) || 0),
       redacted: Math.max(0, parseInt(c.redacted, 10) || 0),
       attachments: Math.max(0, parseInt(c.attachments, 10) || 0),
-      rejected: Math.max(0, parseInt(c.rejected, 10) || 0)
+      rejected: Math.max(0, parseInt(c.rejected, 10) || 0),
+      refused: Math.max(0, parseInt(c.refused, 10) || 0)
     }
     version = bounded(parsed.version, 20)
     latest = bounded(parsed.latest, 20)
@@ -287,7 +290,7 @@ Item {
 
   Process {
     id: watchProcess
-    command: root.checkUpdates ? [root.helperPath, "watch"] : ["env", "AI_DLP_CHECK_UPDATES=0", root.helperPath, "watch"]
+    command: (root.checkUpdates ? [] : ["env", "AI_DLP_CHECK_UPDATES=0"]).concat(root.helper, ["watch", root.pluginPath])
     running: true
     stdout: SplitParser { onRead: function(line) { root.apply(line) } }
     // The watcher only stops if something kills it; bring it back.
@@ -302,7 +305,7 @@ Item {
 
   Process {
     id: statusProcess
-    command: [root.helperPath, "status"]
+    command: root.helper.concat(["status", root.pluginPath])
     stdout: StdioCollector { id: statusOut; waitForEnd: true }
     onExited: function(exitCode) { if (exitCode === 0) root.apply(statusOut.text) }
   }
@@ -316,7 +319,7 @@ Item {
 
   Process {
     id: historyProcess
-    command: [root.helperPath, "history"]
+    command: root.helper.concat(["history"])
     stdout: StdioCollector { id: historyOut; waitForEnd: true }
     onExited: function(exitCode) { root.applyHistory(historyOut.text) }
   }

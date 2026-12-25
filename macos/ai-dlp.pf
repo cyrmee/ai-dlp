@@ -1,0 +1,23 @@
+# ai-dlp: send every outgoing HTTPS connection from user programs to the local proxy, which
+# decides by domain name (TLS SNI) what to inspect: domains in /etc/ai-dlp/domains.txt are
+# decrypted and scanned, everything else is passed through untouched.
+#
+# These are the rules of pf's anchor "ai-dlp"; the rest of the firewall stays as it is.
+# Exempt: root (system updates, VPN daemons), the proxy's own account, and local/private
+# destinations.
+
+table <ai_dlp_local> const { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, \
+	172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, ::1/128, fc00::/7, fe80::/10, ff00::/8 }
+
+# pf redirects only what comes in, so what goes out is turned around through lo0 (route-to,
+# below) and redirected there.
+rdr pass on lo0 inet proto tcp from any to ! <ai_dlp_local> port 443 -> 127.0.0.1 port 18443
+
+pass out quick proto { tcp, udp } from any to <ai_dlp_local> port 443
+pass out quick proto { tcp, udp } from any to any port 443 user { root, _ai-dlp }
+pass out quick route-to (lo0 127.0.0.1) inet proto tcp from any to any port 443 keep state
+
+# Paths that would skip the proxy are refused, so clients fall back to the inspected one:
+# QUIC (UDP 443) falls back to TCP, IPv6 HTTPS to IPv4.
+block return out quick proto udp from any to any port 443
+block return out quick inet6 proto tcp from any to any port 443

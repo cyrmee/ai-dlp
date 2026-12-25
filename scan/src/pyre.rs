@@ -5,7 +5,7 @@
 //!
 //! - every character class, `\w`, `\d`, `\s` and their negations becomes an explicit list of
 //!   code-point ranges, built from the tables of the Python the module is built for
-//!   (pytables.rs): `\w` is `str.isalnum()` or `_`, `\d` is `str.isdecimal()`, `\s` is
+//!   (tables.rs): `\w` is `str.isalnum()` or `_`, `\d` is `str.isdecimal()`, `\s` is
 //!   `str.isspace()`; in bytes patterns and under ASCII they have their ASCII meanings;
 //! - IGNORECASE is resolved here, with Python's rules (re's lower and upper case mappings,
 //!   its extra equivalences, and how a class is matched against the lower-cased character),
@@ -31,11 +31,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use pcre2::bytes::{CaptureLocations, Regex, RegexBuilder};
 
-use crate::pytables as tables;
+use crate::tables;
 use crate::text::{py_chars, PyChar};
 
 /// Python's `re` flags.
@@ -199,7 +199,7 @@ pub fn in_ranges(t: &[(u32, u32)], c: u32) -> bool {
 
 // --- Python's case rules ---------------------------------------------------------------
 
-/// re's IGNORECASE data for str patterns (Unicode), built once from pytables.rs.
+/// re's IGNORECASE data for str patterns (Unicode), built once from tables.rs.
 struct Case {
     lower: HashMap<u32, u32>,
     upper: HashMap<u32, u32>,
@@ -1673,9 +1673,46 @@ fn caps_of(locs: &CaptureLocations, groups: usize, sub: &Subject) -> Caps {
     )
 }
 
+/// The match data a program keeps between matches: one for each match that ran at once. Each
+/// has a JIT stack, which stays as large as its largest match made it (up to `JIT_STACK`),
+/// outside malloc.
+type LocsPool = Mutex<Vec<CaptureLocations>>;
+
+/// Every program's match data, for [`drop_match_data`].
+fn locs_pools() -> &'static Mutex<Vec<Weak<LocsPool>>> {
+    static ALL: OnceLock<Mutex<Vec<Weak<LocsPool>>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+}
+
+/// A new program's pool of match data, known to [`drop_match_data`].
+fn locs_pool() -> Arc<LocsPool> {
+    let pool = Arc::new(LocsPool::default());
+    let mut all = locs_pools().lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() == all.capacity() {
+        // Before it grows, those of the programs that are gone (values' matchers) go.
+        all.retain(|p| p.strong_count() > 0);
+    }
+    all.push(Arc::downgrade(&pool));
+    pool
+}
+
+/// Drops the match data kept between matches, with their JIT stacks. The next match of a
+/// pattern makes its own again.
+pub fn drop_match_data() {
+    let mut all = locs_pools().lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|p| match p.upgrade() {
+        Some(pool) => {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            true
+        }
+        None => false,
+    });
+    all.shrink_to_fit();
+}
+
 struct Program {
     regex: Regex,
-    locs: Mutex<Vec<CaptureLocations>>,
+    locs: Arc<LocsPool>,
     /// The same pattern with `JIT_STACK_DEEP`, compiled the first time a match runs out of
     /// `JIT_STACK`.
     deep: OnceLock<Result<Regex, Error>>,
@@ -1961,7 +1998,7 @@ impl Rx {
             .get_or_init(|| {
                 Ok(Program {
                     regex: self.build(v, mapped, JIT_STACK)?,
-                    locs: Mutex::new(Vec::new()),
+                    locs: locs_pool(),
                     deep: OnceLock::new(),
                 })
             })

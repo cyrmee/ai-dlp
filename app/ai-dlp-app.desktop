@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ai-dlp
+Comment=Secrets taken out of what your apps send to AI services
+Exec=ai-dlp-app
+Icon=ai-dlp-app
+Terminal=false
+Categories=Settings;Security;
+Keywords=secrets;privacy;redact;
+StartupWMClass=ai-dlp-app

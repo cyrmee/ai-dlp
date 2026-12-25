@@ -1,0 +1,86 @@
+#!/bin/bash
+# After the package's files are in place (as root): the proxy's account, its folders, the CA, the
+# browsers' policies, the services. Settings, secrets and the CA of an installed ai-dlp are kept.
+# Nothing is routed yet: `ai-dlp on` does that, once the user has agreed to trust the CA.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+app=/Library/ai-dlp etc=/etc/ai-dlp state=/var/lib/ai-dlp logs=/var/log/ai-dlp user=_ai-dlp
+
+if ! dscl . -read "/Users/$user" UniqueID >/dev/null 2>&1; then
+  used=$( (dscl . -list /Users UniqueID; dscl . -list /Groups PrimaryGroupID) | awk '{print $2}')
+  id=''
+  for n in $(seq 400 499); do grep -qx "$n" <<< "$used" || { id=$n; break; }; done
+  [[ -n $id ]] || { echo "ai-dlp: no free account number below 500" >&2; exit 1; }
+  dscl . -create "/Groups/$user"
+  dscl . -create "/Groups/$user" PrimaryGroupID "$id"
+  dscl . -create "/Users/$user"
+  dscl . -create "/Users/$user" UniqueID "$id"
+  dscl . -create "/Users/$user" PrimaryGroupID "$id"
+  dscl . -create "/Users/$user" UserShell /usr/bin/false
+  dscl . -create "/Users/$user" NFSHomeDirectory "$state"
+  dscl . -create "/Users/$user" RealName "ai-dlp proxy"
+  dscl . -create "/Users/$user" IsHidden 1
+fi
+
+mkdir -p /var/lib "$etc" "$state" "$logs"
+chown root:wheel "$etc"; chmod 755 "$etc"
+chown "$user:$user" "$state" "$logs"; chmod 700 "$state"; chmod 755 "$logs"
+[[ -f $etc/domains.txt ]] || install -m 644 "$app/share/domains.txt" "$etc/domains.txt"
+install -m 644 "$app/share/ai-dlp.pf" "$etc/"
+# The user's own once they were changed in the desktop app.
+[[ -e $etc/gitleaks.own && -e $etc/gitleaks.toml ]] || install -m 644 "$app/share/gitleaks.toml" "$etc/"
+[[ -f $etc/options.conf ]] || install -m 644 /dev/null "$etc/options.conf"
+[[ -f $etc/secrets.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/secrets.txt"
+
+[[ -f $etc/harvested.txt ]] || install -m 640 -o root -g "$user" /dev/null "$etc/harvested.txt"
+# Whose env files and logins are collected: the one who sits at the Mac.
+# An upgrade keeps the account: another's scan would take the first one's values off the list.
+if [[ -s $etc/owner ]]; then owner=$(head -n 1 "$etc/owner"); else owner=$(stat -f %Su /dev/console); fi
+if [[ $owner != root && $owner != _* ]] && id "$owner" >/dev/null 2>&1; then
+  [[ -s $etc/owner ]] || { printf '%s\n' "$owner" > "$etc/owner"; chmod 644 "$etc/owner"; }
+  sudo -u "$owner" -H sh -c 'f=$HOME/.config/ai-dlp/harvest.conf; [ -e "$f" ] || { mkdir -p "${f%/*}" &&
+    echo "# Folders ai-dlp scans for secret values (.env files, configs), one per line." > "$f"; }' || true
+fi
+
+# The last requests, redacted, are kept for the owner alone: the desktop app shows them.
+plist=/Library/LaunchDaemons/dev.ai-dlp.proxy.plist
+if [[ -s $etc/owner ]] && uid=$(id -u "$(head -n 1 "$etc/owner")" 2>/dev/null); then
+  if [[ ! -d $logs/requests ]]; then
+    mkdir "$logs/requests"; chown "$user:$user" "$logs/requests"; chmod 750 "$logs/requests"
+    chmod +a "$(head -n 1 "$etc/owner") allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$logs/requests"
+  fi
+  plutil -replace EnvironmentVariables.AI_DLP_KEEP_REQUESTS -string 50 "$plist"
+  plutil -replace EnvironmentVariables.AI_DLP_REQUESTS_UID -string "$uid" "$plist"
+fi
+[[ -f $etc/allow.txt ]] || install -m 644 /dev/null "$etc/allow.txt"
+
+# Made as the proxy's account, whose key it is; root copies out only the certificate.
+new=$(sudo -u "$user" "$app/bin/ai-dlp" make-ca "$etc/domains.txt" "$state" -)
+if grep -qx 'ca: new' <<< "$new" && [[ -f $etc/ca.pem ]]; then
+  security delete-certificate -Z "$(openssl x509 -in "$etc/ca.pem" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" \
+    /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+fi
+sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' <<< "$new" > "$etc/.ca.new"
+"$app/bin/ai-dlp" make-ca --verify "$etc/.ca.new" "$etc/domains.txt"
+chmod 644 "$etc/.ca.new"; mv -f "$etc/.ca.new" "$etc/ca.pem"
+
+# Firefox: the system's certificates, and names in the clear. (Chrome, Edge and Brave take such
+# settings from another folder, which `ai-dlp on` sees to.)
+firefox=/Library/Preferences/org.mozilla.firefox
+defaults write $firefox EnterprisePoliciesEnabled -bool true
+defaults write $firefox Certificates -dict ImportEnterpriseRoots -bool true
+defaults write $firefox DNSOverHTTPS -dict Enabled -bool false Locked -bool true
+
+mkdir -p /usr/local/bin
+ln -sf "$app/bin/ai-dlp" /usr/local/bin/ai-dlp
+# An upgrade: the new program, at once. Routing stays as it was, on or off.
+launchctl bootout system/dev.ai-dlp.proxy 2>/dev/null || true
+for _ in $(seq 50); do launchctl print system/dev.ai-dlp.proxy >/dev/null 2>&1 || break; sleep 0.2; done
+launchctl enable system/dev.ai-dlp.proxy
+launchctl bootstrap system /Library/LaunchDaemons/dev.ai-dlp.proxy.plist
+launchctl bootout system/dev.ai-dlp.harvest 2>/dev/null || true
+launchctl enable system/dev.ai-dlp.harvest
+launchctl bootstrap system /Library/LaunchDaemons/dev.ai-dlp.harvest.plist || true
+for _ in $(seq 100); do nc -z 127.0.0.1 18443 2>/dev/null && exit 0; sleep 0.2; done
+echo "ai-dlp: the proxy does not answer (see /var/log/ai-dlp-proxy.log)" >&2
+exit 1

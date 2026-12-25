@@ -1,6 +1,6 @@
 [env]
 # Build PCRE2 from the sources pcre2-sys ships and link it statically, never the system
-# library: the module must run where no libpcre2 is installed (Debian 12, macOS, Windows),
+# library: the module must run where no libpcre2 is installed,
 # and the translation in src/pyre.rs relies on PCRE2's build defaults (LF newlines).
 PCRE2_SYS_STATIC = "1"
 # The value matcher (src/present.rs) compiles Python's own prefix-tree pattern of
@@ -11,6 +11,8 @@ PCRE2_SYS_STATIC = "1"
 # pcre2-sys builds PCRE2 with the cc crate, which adds HOST_CFLAGS (native builds) or
 # TARGET_CFLAGS (cross builds) to CFLAGS; PCRE2's config.h sets either only when it is not
 # defined. Only pcre2-sys compiles C in this crate. A builder that sets
-# HOST_CFLAGS/TARGET_CFLAGS itself must add these to them; pyre::size_tests fails otherwise.
+# HOST_CFLAGS/TARGET_CFLAGS itself must add these to them. build.rs reads the settings from
+# this file and fails the build without them (codegen/pcre2.rs): cargo reads this file only
+# when it runs in scan/, so a crate that depends on scan needs a byte copy of this [env].
 HOST_CFLAGS = "-DLINK_SIZE=4 -DPARENS_NEST_LIMIT=1000"
 TARGET_CFLAGS = "-DLINK_SIZE=4 -DPARENS_NEST_LIMIT=1000"

@@ -1,238 +1,143 @@
 #Requires -RunAsAdministrator
 <#
-  ai-dlp installer for Windows (EXPERIMENTAL: not yet tested on Windows).
-
-  The MSI runs this for you (with -Bundled), with Python, mitmproxy and gitleaks inside it.
-  From a checkout, the prerequisite is Python 3.12 installed for all users, e.g.
-      winget install -e --id Python.Python.3.12 --scope machine
-  The Rust scan engine comes only with the MSI: from a checkout, scans run in Python.
-  Run from an Administrator PowerShell in the repository folder:
-      powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
-
-  Traffic capture uses mitmproxy's local capture mode (WinDivert). Installs the proxy
-  as a scheduled task running as SYSTEM, but does not start it; turn it on with `ai-dlp on`.
+  Sets ai-dlp up once its files are in Program Files\ai-dlp. The MSI runs it (as SYSTEM); run it
+  again after editing domains.txt. Settings, secrets and the CA of an installed ai-dlp are kept.
+  Nothing is inspected until `ai-dlp on`.
+  -CertificateOnly: only makes the certificate for domains.txt and has Windows trust it.
+  -UserSid: whose env files are scanned, and who sees the stored requests: the one who installs.
+  The MSI names them; without it, the administrator who runs this. Written down once.
 #>
-param(
-    # Use this python.exe instead of `py -3.12` (it must be an all-users install that
-    # ordinary users cannot modify; the installer checks).
-    [string]$Python = '',
-    # Use the Python, mitmproxy and gitleaks the MSI put in Program Files\ai-dlp.
-    [switch]$Bundled
-)
+param([switch]$CertificateOnly, [string]$UserSid)
 $ErrorActionPreference = 'Stop'
-$MitmproxyVersion = '12.2.3'
-$GitleaksVersion  = '8.30.1'
+$App   = $PSScriptRoot
+$Exe   = Join-Path $App 'ai-dlp.exe'
+$Conf  = Join-Path $env:ProgramData 'ai-dlp'
+$State = Join-Path $Conf 'state'
+$Logs  = Join-Path $Conf 'logs'
+$System, $Admins, $Users = '*S-1-5-18', '*S-1-5-32-544', '*S-1-5-32-545'
+if ($Conf -ne 'C:\ProgramData\ai-dlp') { throw "ai-dlp keeps its settings in C:\ProgramData, and this machine's is $env:ProgramData." }
 
-$Src    = $PSScriptRoot
-$Core   = (Resolve-Path (Join-Path $Src '..\core')).Path
-$Prefix = Join-Path $env:ProgramFiles 'ai-dlp'
-$Conf   = Join-Path $env:ProgramData 'ai-dlp'
-$State  = Join-Path $Conf 'state'
-$Logs   = Join-Path $Conf 'logs'
-$Task   = 'ai-dlp proxy'
-$System = '*S-1-5-18'       # LocalSystem
-$Admins = '*S-1-5-32-544'   # BUILTIN\Administrators
-$Users  = '*S-1-5-32-545'   # BUILTIN\Users
-$CodeDir = Join-Path $Prefix 'core'   # code runs as SYSTEM: keep it where only admins can write
+# A program's exit code counts, what it says on stderr does not.
+function Invoke-Program([string]$Program) {
+    $ErrorActionPreference = 'Continue'
+    $said = & $Program @args 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "$Program $args failed ($LASTEXITCODE): $($said -join ' ')" }
+    $said
+}
 
-function Step($Message) { Write-Host "`n==> $Message" -ForegroundColor Cyan }
-
-# The proxy runs as SYSTEM and loads Python's runtime from the base installation, so
-# that installation must be one ordinary users cannot modify: an all-users install
-# (Program Files), not a per-user one under C:\Users.
-function Assert-AdminOnlyWritable([string]$Path) {
-    $full = (Resolve-Path $Path).Path
-    if ($full -like "$env:SystemDrive\Users\*") {
-        throw "Python at $full is a per-user install. Install it for all users: winget install -e --id Python.Python.3.12 --scope machine"
-    }
-    $untrusted = 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-4'   # Everyone, Authenticated Users, Users, Interactive
-    $acl = Get-Acl $full
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne 'Allow') { continue }
-        try { $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { continue }
-        if ($sid -in $untrusted -and $rule.FileSystemRights.ToString() -match 'Write|Modify|FullControl|CreateFiles|AppendData|ChangePermissions|TakeOwnership') {
-            throw "Ordinary users can modify $full ($($rule.IdentityReference): $($rule.FileSystemRights)); refusing to run it as SYSTEM."
+# Any user can make a folder in ProgramData: one that is there already, with a CA key of theirs
+# say, must not be taken over. Looked at, locked, and looked at again.
+function Assert-Trusted {
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    foreach ($item in @(Get-Item -LiteralPath $Conf -Force) + @(Get-ChildItem -LiteralPath $Conf -Force -Recurse)) {
+        $owner = (Get-Acl -LiteralPath $item.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $admin = $trusted -contains $owner
+        if (-not $admin) {
+            $admin = [bool](Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $owner })
+        }
+        if (-not $admin -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "$($item.FullName) is not an administrator's own file. Look at it, remove it, and install again."
         }
     }
 }
-$Py = Join-Path $Prefix 'venv\Scripts\python.exe'
-if ($Bundled) {
-    Step "Using the bundled runtime: $((Get-Content (Join-Path $Prefix 'bundled.txt') -ErrorAction SilentlyContinue) -join ' ')"
-    foreach ($f in $Py, (Join-Path $Prefix 'venv\Scripts\mitmdump.exe'), (Join-Path $Prefix 'gitleaks\gitleaks.exe')) {
-        if (-not (Test-Path $f)) { throw "$f is missing: repair or reinstall the ai-dlp MSI." }
-    }
-    Assert-AdminOnlyWritable $Prefix
-    Assert-AdminOnlyWritable ((& $Py -I -c 'import sys; print(sys.base_prefix)').Trim())
-} else {
-    Step 'Checking for Python 3.12'
-    if ($Python) {
-        $BasePy = @($Python)
-    } else {
-        if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
-            throw 'The Python launcher (py) was not found. Install Python first: winget install -e --id Python.Python.3.12 --scope machine'
-        }
-        $BasePy = @('py', '-3.12')
-    }
-    & $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; assert sys.version_info[:2] == (3, 12)' 2>$null
-    if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 not found. Install it: winget install -e --id Python.Python.3.12 --scope machine' }
-
-    $basePython = (& $BasePy[0] @($BasePy | Select-Object -Skip 1) -c 'import sys; print(sys.base_prefix)').Trim()
-    Assert-AdminOnlyWritable $basePython
-
-    Step "Python environment with mitmproxy $MitmproxyVersion (in $Prefix)"
-    New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
-    if (-not (Test-Path $Py)) { & $BasePy[0] @($BasePy | Select-Object -Skip 1) -m venv (Join-Path $Prefix 'venv') }
-    Assert-AdminOnlyWritable ((& $Py -c 'import sys; print(sys.base_prefix)').Trim())   # an older venv may point elsewhere
-    & $Py -m pip install --quiet --disable-pip-version-check "mitmproxy==$MitmproxyVersion"
-    if ($LASTEXITCODE -ne 0) { throw 'Installing mitmproxy failed.' }
-
-    Step "gitleaks $GitleaksVersion (checksum verified)"
-    $zip  = "gitleaks_${GitleaksVersion}_windows_x64.zip"
-    $base = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion"
-    $tmp  = Join-Path $env:TEMP ("ai-dlp-" + [guid]::NewGuid())
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$zip" -OutFile (Join-Path $tmp $zip)
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/gitleaks_${GitleaksVersion}_checksums.txt" -OutFile (Join-Path $tmp 'sums.txt')
-        $line = Select-String -Path (Join-Path $tmp 'sums.txt') -Pattern ([regex]::Escape($zip)) | Select-Object -First 1
-        if (-not $line) { throw "No checksum listed for $zip" }
-        $want = ($line.Line -split '\s+')[0]
-        $have = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $zip)).Hash
-        if ($have -ne $want) { throw "gitleaks checksum mismatch (expected $want, got $have)" }
-        Expand-Archive -Path (Join-Path $tmp $zip) -DestinationPath (Join-Path $Prefix 'gitleaks') -Force
-    } finally {
-        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-    }
+# The CA: only for the listed domains, kept while it covers them.
+function Update-Certificate {
+    $ca = Join-Path $Conf 'ca.pem'
+    $old = if (Test-Path $ca) { (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint }
+    Invoke-Program $Exe make-ca (Join-Path $Conf 'domains.txt') $State $ca | Out-Null
+    Invoke-Program $Exe make-ca --verify $ca (Join-Path $Conf 'domains.txt') | Out-Null
+    $new = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $ca).Thumbprint
+    Invoke-Program certutil.exe -f -addstore Root $ca | Out-Null
+    if ($old -and $old -ne $new) { Remove-Item "Cert:\LocalMachine\Root\$old" -ErrorAction SilentlyContinue }
+    if ($old -eq $new) { 'ca: kept' } else { 'ca: new' }
 }
+if ($CertificateOnly) { Update-Certificate; exit 0 }
 
-# The Rust scan engine comes only with the MSI (lib\aidlp_scan.pyd). It is never built here:
-# this runs elevated, and cargo would read settings ordinary users can plant (a
-# .cargo\config.toml in any parent folder, C:\ included) and environment variables they can
-# set (RUSTC_WRAPPER, RUSTFLAGS, CC, CL, LINK, ...), running their code as Administrator or
-# linking it into a module SYSTEM loads. A module already in lib\ is left as it is: one of
-# another version is refused when it loads (the VERSION check), and scans run in Python.
-$Pyd = Join-Path $Prefix 'lib\aidlp_scan.pyd'
-Step "Rust scan engine ($Pyd, used when scan-engine = rust)"
-if ($Bundled) {
-    if (Test-Path $Pyd) { Write-Host 'Installed by the package.' } else { Write-Host 'Not in this package: scans run in Python.' }
-} else {
-    Write-Host 'Rust engine not built from a checkout on Windows: install the MSI to get it'
-    if (Test-Path $Pyd) { Write-Host "Left $Pyd as it is (used only if it is this version of ai-dlp)." }
-}
-
-Step 'Installing files'
-# ProgramData lets ordinary users create folders and files. Anything in $Conf that an
-# ordinary user created (a planted CA key, domain list or secret list) must stop the
-# install. Check every item, lock the folder, then check again: whatever slipped in
-# before the lock took effect is caught by the second check.
-function Get-TrustedOwners {
-    $sids = [System.Collections.Generic.HashSet[string]]::new([string[]]@('S-1-5-18', 'S-1-5-32-544'))
-    [void]$sids.Add([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)   # this elevated admin
-    try { Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { [void]$sids.Add($_.SID.Value) } } catch { }
-    $sids
-}
-function Assert-TrustedTree([string]$Path) {
-    $trusted = Get-TrustedOwners
-    $items = @(Get-Item -LiteralPath $Path -Force) + @(Get-ChildItem -LiteralPath $Path -Force -Recurse -ErrorAction Stop)
-    foreach ($item in $items) {
-        $owner = (Get-Acl -LiteralPath $item.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        if (-not $trusted.Contains($owner)) {
-            throw "$($item.FullName) is owned by $owner, which is not SYSTEM or an administrator. Inspect and remove $Path, then run the installer again."
-        }
-    }
-}
 New-Item -ItemType Directory -Force -Path $Conf | Out-Null
-Assert-TrustedTree $Conf
-icacls $Conf /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" "${Users}:(OI)(CI)RX" | Out-Null
-Assert-TrustedTree $Conf
-icacls $Conf /setowner $Admins /T /C | Out-Null   # normalise only after both checks passed
+Assert-Trusted
+Invoke-Program icacls.exe $Conf /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" "${Users}:(OI)(CI)RX" | Out-Null
+Assert-Trusted
 New-Item -ItemType Directory -Force -Path $State, $Logs | Out-Null
-icacls $State /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
-New-Item -ItemType Directory -Force -Path $CodeDir | Out-Null
-foreach ($f in 'ai_dlp.py', 'make_ca.py', 'aidlp_tool.py') { Copy-Item -Force (Join-Path $Core $f) $CodeDir }
-Copy-Item -Force (Join-Path $Core 'gitleaks.toml') $Conf
-if (-not (Test-Path (Join-Path $Conf 'domains.txt'))) { Copy-Item (Join-Path $Core 'domains.txt') $Conf }   # keep your edits
-$secrets = Join-Path $State 'secrets.txt'   # SYSTEM and Administrators only
-if (-not (Test-Path $secrets)) { New-Item -ItemType File -Path $secrets | Out-Null }
-icacls $secrets /inheritance:r /grant:r "${System}:F" "${Admins}:F" | Out-Null
-foreach ($f in 'ai-dlp.ps1', 'ai-dlp.cmd', 'run-proxy.ps1') { Copy-Item -Force (Join-Path $Src $f) $Prefix }
+foreach ($dir in $State, $Logs) {   # the CA's key and the learned secrets; the log
+    Invoke-Program icacls.exe $dir /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
+}
+Invoke-Program icacls.exe $Logs /grant "${Users}:(OI)(CI)RX" | Out-Null
+# The user's own once they were changed in the desktop app.
+if (-not ((Test-Path (Join-Path $Conf 'gitleaks.own')) -and (Test-Path (Join-Path $Conf 'gitleaks.toml')))) {
+    Copy-Item -Force (Join-Path $App 'gitleaks.toml') $Conf
+}
+if (-not (Test-Path (Join-Path $Conf 'domains.txt'))) { Copy-Item (Join-Path $App 'domains.txt') $Conf }
+foreach ($name in 'options.conf', 'allow.txt', 'secrets.txt', 'harvested.txt') {
+    $file = Join-Path $Conf $name
+    if (-not (Test-Path $file)) { New-Item -ItemType File -Path $file | Out-Null }
+}
+foreach ($name in 'secrets.txt', 'harvested.txt') {   # an update of a file keeps these rights
+    Invoke-Program icacls.exe (Join-Path $Conf $name) /inheritance:r /grant:r "${System}:F" "${Admins}:F" | Out-Null
+}
+$owner = Join-Path $Conf 'owner'
+if (-not (Test-Path $owner)) {
+    if (-not $UserSid) { $UserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    # A person's account, of this machine or its domain, or of Entra: never SYSTEM.
+    if ($UserSid -match '^S-1-(5-21|12-1)(-\d+){4}$') { [IO.File]::WriteAllText($owner, $UserSid) }
+    else { Write-Warning 'It is not known who installs ai-dlp: env files are not scanned, and requests are not kept.' }
+}
+# The last requests, redacted: for ai-dlp's user alone.
+$requests = Join-Path $Logs 'requests'
+if (-not (Test-Path $requests)) {
+    New-Item -ItemType Directory -Path $requests | Out-Null
+    Invoke-Program icacls.exe $requests /inheritance:r /grant:r "${System}:(OI)(CI)F" "${Admins}:(OI)(CI)F" | Out-Null
+    if (Test-Path $owner) { Invoke-Program icacls.exe $requests /grant "*$([IO.File]::ReadAllText($owner)):(OI)(CI)RX" | Out-Null }
+}
 
-Step 'Certificate authority limited to the listed domains'
+Update-Certificate | Out-Null
 $ca = Join-Path $Conf 'ca.pem'
-$result = & $Py -I (Join-Path $CodeDir 'make_ca.py') (Join-Path $Conf 'domains.txt') $State $ca
-if ($LASTEXITCODE -ne 0) { throw 'Creating the certificate authority failed.' }
-& $Py -I (Join-Path $CodeDir 'make_ca.py') --verify $ca (Join-Path $Conf 'domains.txt')
-if ($LASTEXITCODE -ne 0) { throw 'Refusing to trust the generated certificate (see above).' }
-$result | ForEach-Object { Write-Host $_ }
-$newCa = $result -contains 'ca: new'
-if ($newCa) {
-    Get-ChildItem Cert:\LocalMachine\Root |
-        Where-Object { $_.Subject -like '*ai-dlp local inspection CA*' } |
-        Remove-Item
+
+# Node programs (Claude Code) trust only the certificates this names besides their own.
+$node = [Environment]::GetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'Machine')
+if (-not $node) { [Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', $ca, 'Machine') }
+elseif ($node -ne $ca) { Write-Warning "NODE_EXTRA_CA_CERTS is $node already: left as it is, Node programs may refuse ai-dlp's certificate." }
+
+# Browsers: no QUIC, and no Encrypted Client Hello, which hides the name of the site.
+foreach ($key in 'Google\Chrome', 'Microsoft\Edge', 'BraveSoftware\Brave') {
+    $path = "HKLM:\SOFTWARE\Policies\$key"
+    if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+    foreach ($name in 'QuicAllowed', 'EncryptedClientHelloEnabled') {
+        New-ItemProperty -Path $path -Name $name -Value 0 -PropertyType DWord -Force | Out-Null
+    }
 }
-
-Step 'Trusting the CA (Local Machine > Trusted Root Certification Authorities)'
-certutil -f -addstore Root $ca | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Adding the CA to the Root store failed.' }
-
-Step 'NODE_EXTRA_CA_CERTS for Node apps (machine environment)'
-$current = [Environment]::GetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'Machine')
-if (-not $current) { [Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', $ca, 'Machine') }
-elseif ($current -ne $ca) { Write-Warning "NODE_EXTRA_CA_CERTS is already set to $current; left unchanged." }
-
-Step 'Browsers (Chrome, Edge, Brave, Firefox): no QUIC/HTTP3 and no Encrypted Client Hello (both would hide or skip the proxy)'
-foreach ($key in 'HKLM:\SOFTWARE\Policies\Google\Chrome', 'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
-                 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave') {
-    if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
-    New-ItemProperty -Path $key -Name QuicAllowed -Value 0 -PropertyType DWord -Force | Out-Null
-    New-ItemProperty -Path $key -Name EncryptedClientHelloEnabled -Value 0 -PropertyType DWord -Force | Out-Null
+$firefox = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
+foreach ($path in "$firefox\DNSOverHTTPS", "$firefox\Certificates") {
+    if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
 }
-# Firefox: no DNS-over-HTTPS, no ECH, no HTTP/3
-$ff = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
-$doh = "$ff\DNSOverHTTPS"
-if (-not (Test-Path $doh)) { New-Item -Path $doh -Force | Out-Null }
-New-ItemProperty -Path $doh -Name Enabled -Value 0 -PropertyType DWord -Force | Out-Null
-New-ItemProperty -Path $doh -Name Locked -Value 1 -PropertyType DWord -Force | Out-Null
-$prefs = '{"network.dns.echconfig.enabled":{"Value":false,"Status":"locked"},"network.dns.http3_echconfig.enabled":{"Value":false,"Status":"locked"},"network.http.http3.enable":{"Value":false,"Status":"locked"}}'
-New-ItemProperty -Path $ff -Name Preferences -Value $prefs -PropertyType String -Force | Out-Null
+New-ItemProperty -Path "$firefox\DNSOverHTTPS" -Name Enabled -Value 0 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path "$firefox\DNSOverHTTPS" -Name Locked -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path "$firefox\Certificates" -Name ImportEnterpriseRoots -Value 1 -PropertyType DWord -Force | Out-Null
 
-Step "Adding $Prefix to the system PATH (for the ai-dlp command)"
 $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-if (($path -split ';') -notcontains $Prefix) {
-    [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Prefix), 'Machine')
+if (($path -split ';') -notcontains $App) {
+    [Environment]::SetEnvironmentVariable('Path', $path.TrimEnd(';') + ';' + $App, 'Machine')
 }
 
-Step "Scheduled task '$Task' (installed, not started)"
-$existing = Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-$wasOn = $existing -and $existing.State -ne 'Disabled'
-$runner = Join-Path $Prefix 'run-proxy.ps1'
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runner`""
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
-Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Principal $principal `
-    -Settings $settings -Force | Out-Null
-if ($wasOn) {
-    & (Join-Path $Prefix 'ai-dlp.ps1') off | Out-Null
-    & (Join-Path $Prefix 'ai-dlp.ps1') on | Out-Null
-    Write-Host 'The proxy was on: restarted it with the new files.'
-} else {
-    Disable-ScheduledTask -TaskName $Task | Out-Null
-}
+# Windows' firewall. Turned packets arrive as if from the network, so the proxy may take them (it
+# refuses a connection that was not turned). The two rules of `ai-dlp on` are off until then.
+$service = Get-Service ai-dlp -ErrorAction SilentlyContinue
+$on = $service -and $service.StartType -eq 'Automatic'
+Get-NetFirewallRule -Group 'ai-dlp' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -Group 'ai-dlp' -DisplayName 'ai-dlp proxy' -Direction Inbound -Action Allow -Program $Exe -Protocol TCP -LocalPort 18443 | Out-Null
+$enabled = if ($on) { 'True' } else { 'False' }
+New-NetFirewallRule -Group 'ai-dlp' -DisplayName 'ai-dlp routing: no QUIC' -Enabled $enabled -Direction Outbound -Action Block -Protocol UDP -RemotePort 443 | Out-Null
+New-NetFirewallRule -Group 'ai-dlp' -DisplayName 'ai-dlp routing: no HTTPS over IPv6' -Enabled $enabled -Direction Outbound -Action Block -Protocol TCP -RemotePort 443 -RemoteAddress '2000::/3' | Out-Null
 
-if ($newCa) { Write-Host "`nNOTE: a new certificate authority was issued. Restart your browser and AI apps." -ForegroundColor Yellow }
+# The service: starts again a second after it dies.
+if ($service) { if ($service.Status -ne 'Stopped') { Stop-Service ai-dlp -Force } }
+else { New-Service -Name ai-dlp -DisplayName 'ai-dlp' -Description 'Redacts secrets from traffic to AI services' -BinaryPathName "`"$Exe`" service" -StartupType Disabled | Out-Null }
+Invoke-Program sc.exe failure ai-dlp reset= 60 actions= restart/1000/restart/1000/restart/1000 | Out-Null
+if ($on) { Start-Service ai-dlp }
 
-Write-Host @"
-
-Installed. Open a NEW terminal (for the updated PATH), then:
-  1. Turn it on:            ai-dlp on
-  2. Check it works:        ai-dlp test --claude
-  3. Add your own secrets:  ai-dlp add-secrets path\to\.env     (from an Administrator terminal)
-  4. Claude Code: add  "env": {"NODE_EXTRA_CA_CERTS": "$($ca -replace '\\','\\')"}  to %USERPROFILE%\.claude\settings.json
-
-Unlike Linux, if the proxy is stopped, traffic flows normally (unscanned): keep it on.
-Undo everything with: powershell -ExecutionPolicy Bypass -File .\windows\uninstall.ps1  (as Administrator),
-or uninstall ai-dlp in Settings > Apps if it was installed from the MSI.
-"@
+# Env files and tools' logins, every 15 minutes: SYSTEM starts the scan, as the user who is logged in.
+$action = New-ScheduledTaskAction -Execute $Exe -Argument 'harvest-task'
+$often = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+$as = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName 'ai-dlp harvest' -Action $action -Trigger $often -Settings $settings -Principal $as -Force | Out-Null
+Write-Host 'ai-dlp is installed. Turn it on in a new terminal, opened as administrator: ai-dlp on'

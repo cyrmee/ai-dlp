@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ai-dlp.widget",
   "name": "AI DLP",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "ai-dlp",
   "license": "MIT",
   "description": "Watch the ai-dlp proxy: requests to AI services as they are allowed or have secrets redacted, images and PDFs, and turn inspection on or off.",

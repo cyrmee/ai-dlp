@@ -1,0 +1,70 @@
+  inspected      anthropic.com
+  inspected      claude.ai
+  inspected      claude.com
+  inspected      openai.com
+  inspected      chatgpt.com
+  inspected      oaiusercontent.com
+  inspected      openai.azure.com
+  inspected      gemini.google.com
+  inspected      aistudio.google.com
+  inspected      generativelanguage.googleapis.com
+  inspected      cloudcode-pa.googleapis.com
+  inspected      daily-cloudcode-pa.googleapis.com
+  inspected      aiplatform.googleapis.com
+  inspected      copilot.microsoft.com
+  inspected      mistral.ai
+  inspected      groq.com
+  inspected      deepseek.com
+  inspected      perplexity.ai
+  inspected      x.ai
+  inspected      grok.com
+  inspected      cohere.com
+  inspected      cohere.ai
+  inspected      openrouter.ai
+  inspected      together.ai
+  inspected      together.xyz
+  inspected      fireworks.ai
+  inspected      meta.ai
+  inspected      router.huggingface.co
+  inspected      api-inference.huggingface.co
+  relayed        google.com  (decrypted, not inspected or logged)
+  relayed        googleapis.com  (decrypted, not inspected or logged)
+  relayed        gstatic.com  (decrypted, not inspected or logged)
+  relayed        gvt1.com  (decrypted, not inspected or logged)
+  relayed        gvt2.com  (decrypted, not inspected or logged)
+  relayed        google-analytics.com  (decrypted, not inspected or logged)
+  relayed        googlecommerce.com  (decrypted, not inspected or logged)
+  relayed        urchin.com  (decrypted, not inspected or logged)
+  relayed        g.co  (decrypted, not inspected or logged)
+  relayed        goo.gl  (decrypted, not inspected or logged)
+  relayed        android.com  (decrypted, not inspected or logged)
+  relayed        ai.android  (decrypted, not inspected or logged)
+  relayed        bdn.dev  (decrypted, not inspected or logged)
+  relayed        youtube.com  (decrypted, not inspected or logged)
+  relayed        youtu.be  (decrypted, not inspected or logged)
+  relayed        yt.be  (decrypted, not inspected or logged)
+  relayed        ytimg.com  (decrypted, not inspected or logged)
+  relayed        youtube-nocookie.com  (decrypted, not inspected or logged)
+  relayed        youtube-3rd-party.com  (decrypted, not inspected or logged)
+  relayed        youtubeeducation.com  (decrypted, not inspected or logged)
+  relayed        youtubekids.com  (decrypted, not inspected or logged)
+  relayed        google.ca  (decrypted, not inspected or logged)
+  relayed        google.cl  (decrypted, not inspected or logged)
+  relayed        google.co.in  (decrypted, not inspected or logged)
+  relayed        google.co.jp  (decrypted, not inspected or logged)
+  relayed        google.co.uk  (decrypted, not inspected or logged)
+  relayed        google.com.ar  (decrypted, not inspected or logged)
+  relayed        google.com.au  (decrypted, not inspected or logged)
+  relayed        google.com.br  (decrypted, not inspected or logged)
+  relayed        google.com.co  (decrypted, not inspected or logged)
+  relayed        google.com.mx  (decrypted, not inspected or logged)
+  relayed        google.com.tr  (decrypted, not inspected or logged)
+  relayed        google.com.vn  (decrypted, not inspected or logged)
+  relayed        google.de  (decrypted, not inspected or logged)
+  relayed        google.es  (decrypted, not inspected or logged)
+  relayed        google.fr  (decrypted, not inspected or logged)
+  relayed        google.hu  (decrypted, not inspected or logged)
+  relayed        google.it  (decrypted, not inspected or logged)
+  relayed        google.nl  (decrypted, not inspected or logged)
+  relayed        google.pl  (decrypted, not inspected or logged)
+  relayed        google.pt  (decrypted, not inspected or logged)

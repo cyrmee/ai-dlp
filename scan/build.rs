@@ -1,81 +1,57 @@
-use std::path::Path;
-use std::process::Command;
+use std::path::PathBuf;
 
-/// Runs `python gen.py out` with the first Python found (`first`, when given, is tried
-/// before the ones on the PATH); false if none works.
-fn generate_with(first: Option<String>, script: &str, out: &Path) -> bool {
-    first
-        .into_iter()
-        .chain(["python3".to_string(), "python".to_string()])
-        .any(|python| {
-            Command::new(python)
-                .arg(script)
-                .arg(out)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        })
-}
-
-fn generate(script: &str, out: &Path) -> bool {
-    generate_with(None, script, out)
-}
-
-/// The interpreter an existing pytables.rs was generated with (its `// python: PATH` line):
-/// the tables, and the Python version the module is for, come from it.
-fn tables_python(tables: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(tables).ok()?;
-    text.lines()
-        .take(5)
-        .find_map(|l| l.strip_prefix("// python: "))
-        .map(str::to_string)
-        .filter(|p| Path::new(p).is_file())
-}
-
-fn modified(p: &Path) -> Option<std::time::SystemTime> {
-    p.metadata().and_then(|m| m.modified()).ok()
-}
+#[path = "codegen/emit.rs"]
+mod emit;
+#[path = "codegen/pcre2.rs"]
+mod pcre2;
+#[path = "codegen/rules.rs"]
+mod rules;
 
 fn main() {
-    pyo3_build_config::add_extension_module_link_args();
+    check_pcre2_settings();
+    write_rules();
+}
 
-    // src/pytables.rs and src/pypatterns.rs are generated from Python (scan/build.py does it
-    // with the interpreter the module is for). When one is missing, as with a plain
-    // `cargo test`, or pypatterns.rs is older than core/ai_dlp.py, generate it here with
-    // whatever Python is on the PATH.
-    println!("cargo:rerun-if-changed=gen_tables.py");
-    println!("cargo:rerun-if-changed=gen_patterns.py");
-    println!("cargo:rerun-if-changed=../core/ai_dlp.py");
-    println!("cargo:rerun-if-changed=src/pytables.rs");
-    println!("cargo:rerun-if-changed=src/pypatterns.rs");
-    let src = Path::new("src");
-    let tables = src.join("pytables.rs");
-    if !tables.exists() {
-        if !generate("gen_tables.py", &tables) {
-            panic!(
-                "src/pytables.rs is missing and `python3 gen_tables.py` failed; run scan/build.py"
-            );
-        }
-    } else if modified(&tables) < modified(Path::new("gen_tables.py")) {
-        // gen_tables.py changed: the same Python as before writes the new tables (not
-        // whichever python3 is on the PATH, which may be another version).
-        if !generate_with(tables_python(&tables), "gen_tables.py", &tables) {
-            println!("cargo:warning=src/pytables.rs is older than gen_tables.py and no Python could regenerate it");
-        }
+/// Fails the build unless PCRE2 is built with the settings scan/.cargo/config.toml's [env]
+/// sets (see codegen/pcre2.rs): a crate that depends on this one does not get them from it.
+fn check_pcre2_settings() {
+    let manifest =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let config = manifest.join(".cargo").join("config.toml");
+    println!("cargo:rerun-if-changed={}", config.display());
+    let text = std::fs::read_to_string(&config)
+        .unwrap_or_else(|e| panic!("{}: cannot be read: {e}", config.display()));
+    let required =
+        pcre2::required_defines(&text).unwrap_or_else(|e| panic!("{}: {e}", config.display()));
+    let target = std::env::var("TARGET").expect("TARGET");
+    let host = std::env::var("HOST").expect("HOST");
+    let vars = pcre2::cflags_vars(&target, &host);
+    for var in vars.iter().map(String::as_str).chain([pcre2::STATIC_VAR]) {
+        println!("cargo:rerun-if-env-changed={var}");
     }
-    let patterns = src.join("pypatterns.rs");
-    let stale = match (
-        modified(&patterns),
-        modified(Path::new("../core/ai_dlp.py")),
-        modified(Path::new("gen_patterns.py")),
-    ) {
-        (Some(out), Some(a), Some(b)) => out < a || out < b,
-        _ => true,
-    };
-    if stale && !generate("gen_patterns.py", &patterns) {
-        if !patterns.exists() {
-            panic!("src/pypatterns.rs is missing and `python3 gen_patterns.py` failed; run scan/build.py");
-        }
-        println!("cargo:warning=src/pypatterns.rs may be older than core/ai_dlp.py and no Python could regenerate it");
+    if let Err(e) = pcre2::check(|v| std::env::var(v).ok(), &target, &host, &required) {
+        panic!("{e}");
+    }
+}
+
+/// OUT_DIR/rules.rs, from core/rules/*.json: see codegen/emit.rs. A rules file that is not
+/// valid fails the build, with the file named.
+fn write_rules() {
+    let manifest =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let rules_dir = manifest.join("../core/rules");
+    println!("cargo:rerun-if-changed={}", rules_dir.display()); // a file added or removed
+    for file in std::fs::read_dir(&rules_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        println!("cargo:rerun-if-changed={}", file.path().display());
+    }
+    let rules = rules::load(&rules_dir).unwrap_or_else(|e| panic!("{e}"));
+    let text = emit::generate(&rules).unwrap_or_else(|e| panic!("{}: {e}", rules_dir.display()));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("rules.rs");
+    if std::fs::read(&out).ok().as_deref() != Some(text.as_bytes()) {
+        std::fs::write(&out, text).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     }
 }

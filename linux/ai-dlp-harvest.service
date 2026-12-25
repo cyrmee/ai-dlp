@@ -4,6 +4,6 @@ After=ai-dlp-proxy.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/ai-dlp/harvest
+ExecStart=/usr/bin/ai-dlp admin harvest
 Nice=10
 IOSchedulingClass=idle

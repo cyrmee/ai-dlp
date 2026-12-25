@@ -18,9 +18,9 @@ A bar widget for [Omarchy](https://omarchy.org) that shows what ai-dlp is doing:
 
 After an update, the shell keeps the old panel loaded until it restarts; the panel then shows a **Restart shell** button. The Linux installer updates an installed copy of the widget for you.
 
-It reads the proxy's event log (`/var/log/ai-dlp/events.jsonl`), which never contains secret values.
+It gets what it shows from `ai-dlp widget`, which reads the proxy's event log (`/var/log/ai-dlp/events.jsonl`), which never contains secret values.
 
-It also copies the proxy's log of what the loose patterns redacted to `~/ai-dlp-logs/loose-hits.jsonl` (readable by you only) every few seconds, for tuning the patterns later. Each line has the rule, the key or flag the value followed, the value's shape (length, character classes, entropy), its keyed fingerprint (the one `allow.txt` uses) and about 80 characters of the redacted text around it. Never the value itself. `dlpwatch sync-logs` copies on demand.
+It also copies the proxy's log of what the loose patterns redacted to `~/ai-dlp-logs/loose-hits.jsonl` (readable by you only) every few seconds, for tuning the patterns later. Each line has the rule, the key or flag the value followed, the value's shape (length, character classes, entropy), its keyed fingerprint (the one `allow.txt` uses) and about 80 characters of the redacted text around it. Never the value itself. `ai-dlp widget sync-logs` copies on demand.
 
 ## Install
 

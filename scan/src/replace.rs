@@ -116,6 +116,70 @@ pub fn replace_all(
     labels: &Labels,
     key: &MarkerKey,
 ) -> Result<Vec<u8>, ScanError> {
+    replace_with(body, hits, counts, labels, key, false)
+}
+
+/// [`replace_all`] for a body that is a binary message ([`is_binary`]; protobuf, say), which
+/// carries the length of each text in front of it: every value gives way to a mask of its own
+/// length ([`mask`]), not to a marker, so the message can still be read where it goes. New;
+/// 0.6.0 writes markers there, and the service then refuses the message.
+pub fn replace_fitting(
+    body: &[u8],
+    hits: &[(String, Vec<u8>)],
+    counts: &mut Counts,
+    labels: &Labels,
+    key: &MarkerKey,
+) -> Result<Vec<u8>, ScanError> {
+    replace_with(body, hits, counts, labels, key, true)
+}
+
+/// `len` bytes that say something was taken out, as far as they fit.
+pub fn mask(len: usize) -> Vec<u8> {
+    const WORD: &[u8] = b"[REDACTED]";
+    let mut out = if len >= WORD.len() {
+        WORD.to_vec()
+    } else {
+        Vec::new()
+    };
+    out.resize(len, b'*');
+    out
+}
+
+/// Whether a body's type says that it is protobuf, alone or in a gRPC or Connect stream.
+pub fn is_proto(content_type: &[u8]) -> bool {
+    let lower = content_type.to_ascii_lowercase();
+    let has = |part: &[u8]| find_bytes(&lower, part);
+    (has(b"proto") || has(b"grpc")) && !has(b"json") && !has(b"text")
+}
+
+/// Whether a body is a binary message rather than a text: by its type (`content_type`, may
+/// be empty), or by bytes no text has. Texts, JSON, forms and multipart bodies never are: they
+/// carry no lengths, and get markers.
+pub fn is_binary(body: &[u8], content_type: &[u8]) -> bool {
+    let lower = content_type.to_ascii_lowercase();
+    let has = |part: &[u8]| find_bytes(&lower, part);
+    if is_proto(content_type) {
+        return true;
+    }
+    if lower.starts_with(b"text/")
+        || lower.starts_with(b"multipart/")
+        || has(b"json")
+        || has(b"x-www-form-urlencoded")
+    {
+        return false;
+    }
+    body.iter().any(|&b| matches!(b, 0..=8 | 14..=26 | 28..=31))
+        || std::str::from_utf8(body).is_err()
+}
+
+fn replace_with(
+    body: &[u8],
+    hits: &[(String, Vec<u8>)],
+    counts: &mut Counts,
+    labels: &Labels,
+    key: &MarkerKey,
+    fitting: bool,
+) -> Result<Vec<u8>, ScanError> {
     if hits.is_empty() {
         return Ok(body.to_vec());
     }
@@ -142,14 +206,22 @@ pub fn replace_all(
             kind,
         });
         for form in forms {
-            marks.entry(form).or_insert_with(|| m.clone());
+            let m = match fitting {
+                false => m.clone(),
+                true => Arc::new(Mark {
+                    rule: rule.clone(),
+                    mark: mask(form.len()),
+                    kind,
+                }),
+            };
+            marks.entry(form).or_insert(m);
         }
     }
     let quoted = |f: &Vec<u8>| f.contains(&b'"');
     if marks.keys().any(|f| quoted(f) && find_bytes(body, f)) {
         // Rare: a value holding '"' can span two pieces, and its neighbours' boundaries
         // depend on it: everything is done on the whole body at once, as one piece.
-        return replace_whole(body, &marks, counts, &labels);
+        return replace_whole(body, &marks, counts, &labels, fitting);
     }
     let segs = present::segments(body)?;
     let pieces: Vec<(usize, usize, Option<bool>)> = match &segs {
@@ -158,7 +230,7 @@ pub fn replace_all(
     };
     let texts: Vec<&[u8]> = pieces.iter().map(|&(a, b, _)| &body[a..b]).collect();
     let forms: FormSet = marks.keys().filter(|f| !quoted(f)).cloned().collect();
-    let present = present::present_each(&texts, forms, PresenceKind::Raw, &labels)?;
+    let present = present::present_each(&texts, forms, PresenceKind::Raw)?;
     // The top-level "tools" range, found only if a bare number needs it.
     let tools: OnceCell<Option<(usize, usize)>> = OnceCell::new();
     let limit_at = |pos: usize| schema_limit(body, pos, *tools.get_or_init(|| tools_span(body)));
@@ -173,7 +245,7 @@ pub fn replace_all(
             marks: &marks,
             labels: &labels,
             label_key: &label_key,
-            bare: lit == Some(false),
+            bare: lit == Some(false) && !fitting,
             limit_at: &|pos| limit_at(a + pos),
         };
         out.extend_from_slice(&ctx.replace(piece, there, counts)?);
@@ -307,11 +379,13 @@ fn replace_whole(
     marks: &Marks,
     counts: &mut Counts,
     labels: &Labels,
+    fitting: bool,
 ) -> Result<Vec<u8>, ScanError> {
     let (numbers, short, long) = by_kind(marks.keys(), marks)?;
     let mut body = body.to_vec();
     for n_pass in 0..MAX_REPLACE_PASSES {
-        let spans = if numbers.is_empty() {
+        // Where a bare JSON number is quoted, which a mask never is (its length counts).
+        let spans = if numbers.is_empty() || fitting {
             None
         } else {
             json_string_spans(&body)
@@ -660,6 +734,63 @@ mod tests {
         )
         .unwrap();
         (String::from_utf8(out).unwrap(), counts)
+    }
+
+    #[test]
+    fn a_fitting_mask_has_the_values_length() {
+        let body = b"\x0a\x1ekey abcdefghijklmnop and short7\x1a\x02ok";
+        let mut counts = Counts::new();
+        let found = hits(&[("long", "abcdefghijklmnop"), ("short", "short7")]);
+        let out = replace_fitting(body, &found, &mut counts, &Labels::default(), &key(true));
+        assert_eq!(
+            out.unwrap(),
+            b"\x0a\x1ekey [REDACTED]****** and ******\x1a\x02ok"
+        );
+        assert_eq!((counts["long"], counts["short"]), (1, 1));
+        // A number between what looks like JSON strings is not quoted.
+        let fin = fin_shaped();
+        for body in [
+            format!("\u{1}{{\"a\": {fin}, \"b\": \"x\"}}"),
+            format!("{{\"a\": {fin}, \"b\": \"x\"}}"),
+        ] {
+            let found = hits(&[("fayda-fin", &fin)]);
+            let labels = Labels::default();
+            let out = replace_fitting(
+                body.as_bytes(),
+                &found,
+                &mut Counts::new(),
+                &labels,
+                &key(true),
+            );
+            let want = body.replace(&fin, "[REDACTED]**");
+            assert_eq!(out.unwrap(), want.as_bytes());
+        }
+        assert_eq!(mask(3), b"***");
+        assert_eq!(mask(10), b"[REDACTED]");
+    }
+
+    #[test]
+    fn binary_or_text() {
+        for (body, ctype) in [
+            (&b"\x0a\x02ok"[..], "application/proto"),
+            (b"plain", "application/connect+proto"),
+            (b"plain", "application/grpc-web"),
+            (b"\x0a\x12\x02ok", ""),
+            (b"\xff\xfe", "application/octet-stream"),
+            (b"a\0b", "audio/x-websocket-binary"),
+        ] {
+            assert!(is_binary(body, ctype.as_bytes()), "{ctype} {body:?}");
+        }
+        for (body, ctype) in [
+            (&b"a\tb\r\nc\x1b[0m"[..], ""),
+            (b"\xff\0", "text/plain; charset=latin-1"),
+            (b"[1]", "application/json+protobuf"),
+            (b"\0", "multipart/form-data; boundary=x"),
+            (b"a=\x01", "application/x-www-form-urlencoded"),
+            ("caf\u{e9}".as_bytes(), "application/octet-stream"),
+        ] {
+            assert!(!is_binary(body, ctype.as_bytes()), "{ctype} {body:?}");
+        }
     }
 
     #[test]

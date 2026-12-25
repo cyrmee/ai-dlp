@@ -1,0 +1,76 @@
+$ ai-dlp status  # as alice
+proxy:    active
+routing:  active
+CA:       trusted (/etc/ai-dlp/ca.pem)
+version:  <AIDLP-VERSION>
+reveal:   off
+NODE_EXTRA_CA_CERTS in this shell: <not set>
+$ ai-dlp off  # as root
+proxy:    active
+routing:  inactive
+CA:       trusted (/etc/ai-dlp/ca.pem)
+version:  <AIDLP-VERSION>
+reveal:   off
+NODE_EXTRA_CA_CERTS in this shell: <not set>
+! Removed /etc/systemd/system/multi-user.target.wants/ai-dlp-firewall.service.
+$ ai-dlp on  # as root
+proxy:    active
+routing:  active
+CA:       trusted (/etc/ai-dlp/ca.pem)
+version:  <AIDLP-VERSION>
+reveal:   off
+NODE_EXTRA_CA_CERTS in this shell: <not set>
+
+All HTTPS from your apps now goes through the proxy; only the listed domains
+(ai-dlp domains) are decrypted and inspected. AI apps started before the
+current certificate was installed cannot connect: restart them.
+! Created symlink /etc/systemd/system/multi-user.target.wants/ai-dlp-firewall.service → /etc/systemd/system/ai-dlp-firewall.service.
+$ ai-dlp pii  # as alice
+  phone         on   Ethiopian mobile numbers (09.., 07.., +251)
+  email         on   email addresses
+  card          on   card numbers (Luhn-checked)
+  iban          on   IBANs (check digits)
+  tin           on   TIN after a TIN label
+  bank-account  on   account numbers after an account label
+  passport      on   passport numbers after a passport label
+  names         off  names after a person-name label (full_name: ...)  (off by default)
+  email addresses never redacted at: (none; ai-dlp pii email-allow DOMAIN,...)
+$ ai-dlp pii email off  # as root
+pii-email = off
+$ ai-dlp pii email on  # as root
+pii-email = on
+$ ai-dlp workers 1  # as root
+scan-workers = 1
+$ ai-dlp workers 2  # as root
+scan-workers = 2
+$ ai-dlp workers  # as alice
+scan-workers = 2  (change with: ai-dlp workers auto|N; takes effect at the next request)
+$ ai-dlp engine rust  # as root
+scan-engine = rust
+$ ai-dlp scan-memory 512M  # as root
+scan-memory = 512M
+$ ai-dlp engine auto  # as root
+scan-engine = auto
+$ ai-dlp add-secrets  # as root
+ai-dlp secret list now holds 1 value(s).
+Added 1 value(s) to the ai-dlp secret list.
+$ ai-dlp allow  # as root
+Marked 1 value(s) as not secret.
+$ ai-dlp reveal on  # as root
+reveal = on
+$ ai-dlp status  # as alice
+proxy:    active
+routing:  active
+CA:       trusted (/etc/ai-dlp/ca.pem)
+version:  <AIDLP-VERSION>
+reveal:   on
+NODE_EXTRA_CA_CERTS in this shell: <not set>
+$ ai-dlp reveal off  # as root
+reveal = off
+$ ai-dlp status  # as alice
+proxy:    active
+routing:  active
+CA:       trusted (/etc/ai-dlp/ca.pem)
+version:  <AIDLP-VERSION>
+reveal:   off
+NODE_EXTRA_CA_CERTS in this shell: <not set>

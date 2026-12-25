@@ -1,0 +1,88 @@
+[package]
+name = "ai-dlp"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The ai-dlp program: the proxy daemon (`ai-dlp proxy`) and the ai-dlp commands"
+
+# The commands live in the library (src/lib.rs, `aidlp_cli::run`); main.rs only calls it,
+# so the tests can call the formatting and path helpers directly.
+[lib]
+name = "aidlp_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-dlp"
+path = "src/main.rs"
+
+[features]
+# The proxy's test-only flags (--connect-listen, --trust-upstream-ca), for the e2e harness,
+# and AIDLP_TEST_ROOT, under which the commands resolve the fixed paths 0.6.0 hard-codes.
+# No package build enables it: without it those flags are unknown arguments, and the
+# variable is never read.
+test-harness = ["aidlp-proxy/test-harness"]
+
+[dependencies]
+aidlp-proxy = { path = "../proxy" }
+aidlp-scan = { path = "../scan", default-features = false }
+# strerror() for Python's OSError text, and process groups for the commands' child
+# programs (already built for the proxy).
+libc = "0.2"
+# gitleaks.toml as 0.6.0's `tomllib` reads it: TOML 1.0 (toml 0.8 is the last release on
+# spec 1.0.0; 0.9 and later parse TOML 1.1, which tomllib refuses).
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+# SHA-256 of the team policy and its signer's key (and, with the CA maker, SHA-1 of a key):
+# the proxy's TLS already builds it.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# The commands' own HTTPS requests (src/net.rs): the proxy's TLS and HTTP crates, same
+# versions and features, so nothing new is built for them.
+tokio = { version = "1.54", features = ["rt", "net", "io-util", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+http-body-util = "0.1.5"
+# Who issued a certificate (src/x509name.rs), and whether one is a CA's (src/net.rs);
+# already built for the proxy.
+# `verify-aws`: checks a signature with aws-lc, as rcgen already has it built.
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+# Makes the CA (src/ca.rs); already built for the proxy.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+
+[target.'cfg(windows)'.dependencies]
+# The service, the administrator's prompt, the scan as the user (src/windows/); already built
+# for the proxy.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.
+tempfile = "3"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+
+[profile.dev]
+panic = "unwind"
+
+# gitleaks' rules (scan/src/leaks) take many times as long in regexes that are not optimized.
+[profile.dev.package]
+regex-automata = { opt-level = 3 }
+regex-syntax = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }

@@ -1,0 +1,62 @@
+<!--
+  The ai-dlp MSI (WiX 5; windows/build-msi.ps1 gives Version, Files and Icon). It lays the files down,
+  then runs install.ps1 as SYSTEM; on removal uninstall.ps1. An upgrade runs only install.ps1: the
+  settings, the lists and the CA stay, and ai-dlp stays on or off.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ai-dlp" Manufacturer="ai-dlp" Version="$(Version)" Compressed="yes"
+           UpgradeCode="A7F1323F-DA66-4F25-9F21-804894C2B253" Scope="perMachine" InstallerVersion="500">
+    <SummaryInformation Description="ai-dlp: redacts secrets and personal IDs from traffic to AI services" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of ai-dlp is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/cyrmee/ai-dlp" />
+    <Property Id="ARPCOMMENTS" Value="Open ai-dlp from the Start menu and turn it on" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <!-- MSI tells every Windows since 8.1 apart no further than 603. -->
+    <Launch Condition="VersionNT64 &gt;= 603 OR Installed" Message="ai-dlp needs 64-bit Windows 10 or later." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ai-dlp" />
+    </StandardDirectory>
+    <Icon Id="App.ico" SourceFile="$(Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="App.ico" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="5B0C5B0E-6B0F-4B8E-9A53-0E1B6F0C7D21">
+        <Shortcut Id="AppShortcut" Name="ai-dlp" Target="[INSTALLFOLDER]ai-dlp-app.exe" Icon="App.ico"
+                  Description="Secrets taken out of what your apps send to AI services" />
+        <RegistryValue Root="HKLM" Key="Software\ai-dlp" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Main"><ComponentGroupRef Id="Payload" /><ComponentRef Id="StartMenu" /></Feature>
+    <ComponentGroup Id="Payload" Directory="INSTALLFOLDER">
+      <Files Include="$(Files)\**" />
+    </ComponentGroup>
+
+    <!-- What they print goes to the MSI's log: msiexec /i ai-dlp.msi /l*v log.txt -->
+    <SetProperty Id="Setup" Sequence="execute" Before="Setup"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]install.ps1&quot; -UserSid [UserSID]" />
+    <CustomAction Id="Setup" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="TakeBack" Sequence="execute" Before="TakeBack"
+      Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLFOLDER]uninstall.ps1&quot;" />
+    <CustomAction Id="TakeBack" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- An upgrade replaces the files: the service (net waits for it) and the driver let go first. -->
+    <SetProperty Id="StopService" Sequence="execute" Before="StopService" Value="&quot;[System64Folder]net.exe&quot; stop ai-dlp" />
+    <CustomAction Id="StopService" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="StopDriver" Sequence="execute" Before="StopDriver" Value="&quot;[System64Folder]net.exe&quot; stop WinDivert" />
+    <CustomAction Id="StopDriver" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <!-- The app, if it is open: its file could not be replaced. -->
+    <SetProperty Id="StopApp" Sequence="execute" Before="StopApp" Value="&quot;[System64Folder]taskkill.exe&quot; /f /t /im ai-dlp-app.exe" />
+    <CustomAction Id="StopApp" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopApp" Before="StopService" Condition="WIX_UPGRADE_DETECTED OR REMOVE=&quot;ALL&quot;" />
+      <Custom Action="StopDriver" Before="RemoveExistingProducts" Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="StopService" Before="StopDriver" Condition="WIX_UPGRADE_DETECTED" />
+      <Custom Action="Setup" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="TakeBack" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

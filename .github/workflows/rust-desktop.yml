@@ -1,0 +1,142 @@
+name: rust-desktop
+
+# The Rust ai-dlp on macOS and Windows, while it is being ported: only on the branch
+# same-starts. No secrets, nothing published. Every step runs whatever the ones before it
+# did, so that one push shows all that is left.
+on:
+  push:
+    branches: [same-starts]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-desktop-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: ${{ matrix.crate }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        crate: [scan, proxy, ai-dlp, app]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # The commands of macOS are its own (ai-dlp/src/macos.rs), tried with the package: of the
+      # Linux program's tests, those of what both share; on Windows, those of the administrator's
+      # prompt. The rest of its commands is tried with the MSI.
+      ONLY: ${{ matrix.crate == 'ai-dlp' && (startsWith(matrix.os, 'windows') && '--lib elevate' || '--lib --test toml --test stats --test domains') || '' }}
+      FEATURES: ${{ contains(fromJSON('["proxy", "ai-dlp"]'), matrix.crate) && '--features test-harness' || '' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    steps:
+      # As in the repository on every system: tests compare files byte by byte.
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . ../packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: the program builds
+        run: cargo build --locked --release
+      - name: the loopback addresses the tests listen at (Linux has all of 127.0.0.0/8)
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: for n in 2 3 4 5 6 7 8 9; do sudo ifconfig lo0 alias 127.0.0.$n; done
+      - name: the tests build
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-run $FEATURES ${{ matrix.crate == 'ai-dlp' && startsWith(matrix.os, 'windows') && '--lib' || '' }}
+      # One that hangs is stopped, and the log says which: nothing here takes 15 minutes.
+      - name: tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast $FEATURES $ONLY 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: their log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.crate }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/tests.log
+          if-no-files-found: ignore
+
+  macos-package:
+    name: the package, and on a Mac (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-macos-${{ matrix.os }}
+          path: dist/*.pkg
+          if-no-files-found: error
+      - name: installed, on, off, upgraded, removed
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          macos/ci-package.sh dist/*.pkg 2>&1 | tee "$RUNNER_TEMP/package.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
+
+  windows-package:
+    name: the package, and on a Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: bash
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add x86_64-pc-windows-msvc
+      - run: windows/build-msi.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-windows
+          path: dist/*.msi
+          if-no-files-found: error
+      - name: installed, on, off, upgraded, removed
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          # What a program says on stderr is no error here.
+          $ErrorActionPreference = 'Continue'
+          $msi = (Get-ChildItem dist\*.msi).FullName
+          $log = "$env:RUNNER_TEMP\package.log"
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\ci-package.ps1 $msi 2>&1 | ForEach-Object { "$_"; Add-Content -Encoding UTF8 $log "$_" }
+          exit $LASTEXITCODE
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-windows
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore

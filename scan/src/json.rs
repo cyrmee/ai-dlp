@@ -245,6 +245,27 @@ fn hex4(s: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+/// How many bytes of `s` come before a quote, a backslash or a control character: eight looked
+/// at in one step (most of a request is strings).
+fn plain_run(s: &[u8]) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // The lowest byte marked is right: only those above one can be marked by a borrow.
+    let below = |x: u64, n: u64| x.wrapping_sub(ONES * n) & !x & HIGH;
+    let is = |x: u64, c: u8| below(x ^ (ONES * u64::from(c)), 1);
+    let mut at = 0;
+    while let Some(eight) = s.get(at..at + 8) {
+        let x = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+        let stops = below(x, 0x20) | is(x, b'"') | is(x, b'\\');
+        if stops != 0 {
+            return at + stops.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    let stop = |c: &u8| *c == b'"' || *c == b'\\' || *c < 0x20;
+    at + s[at..].iter().position(stop).unwrap_or(s.len() - at)
+}
+
 impl Parser<'_> {
     fn ws(&mut self) {
         while matches!(self.s.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
@@ -362,12 +383,7 @@ impl Parser<'_> {
         let mut out = Vec::new();
         loop {
             let run = self.i;
-            while let Some(&c) = self.s.get(self.i) {
-                if c == b'"' || c == b'\\' || c < 0x20 {
-                    break;
-                }
-                self.i += 1;
-            }
+            self.i += plain_run(&self.s[run..]);
             out.extend_from_slice(&self.s[run..self.i]);
             match self.s.get(self.i) {
                 Some(b'"') => {
@@ -565,7 +581,7 @@ fn u_esc(out: &mut Vec<u8>, u: u32) {
 }
 
 /// `json.dumps(s, ensure_ascii=ascii)` of a text, appended to `out`.
-pub(crate) fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
+pub fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
     out.push(b'"');
     if ascii {
         for (_, c) in py_chars(s) {
@@ -605,7 +621,13 @@ pub(crate) fn write_string(out: &mut Vec<u8>, s: &[u8], ascii: bool) {
     out.push(b'"');
 }
 
-fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
+/// The separators between items and between a key and its value.
+type Seps = (&'static [u8], &'static [u8]);
+
+/// `_json_text`'s compact separators.
+const COMPACT: Seps = (b",", b":");
+
+fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool, seps: Seps) {
     match node {
         Node::Null => out.extend_from_slice(b"null"),
         Node::Bool(true) => out.extend_from_slice(b"true"),
@@ -617,9 +639,9 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
             out.push(b'[');
             for (n, v) in a.iter().enumerate() {
                 if n > 0 {
-                    out.push(b',');
+                    out.extend_from_slice(seps.0);
                 }
-                write_node(out, v, ascii);
+                write_node(out, v, ascii, seps);
             }
             out.push(b']');
         }
@@ -627,11 +649,11 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
             out.push(b'{');
             for (n, (k, v)) in p.iter().enumerate() {
                 if n > 0 {
-                    out.push(b',');
+                    out.extend_from_slice(seps.0);
                 }
                 write_string(out, k, ascii);
-                out.push(b':');
-                write_node(out, v, ascii);
+                out.extend_from_slice(seps.1);
+                write_node(out, v, ascii, seps);
             }
             out.push(b'}');
         }
@@ -642,13 +664,101 @@ fn write_node(out: &mut Vec<u8>, node: &Node, ascii: bool) {
 /// a lone surrogate; then every character outside ASCII is a `\uXXXX` escape.
 pub fn write(node: &Node) -> Vec<u8> {
     let mut out = Vec::new();
-    write_node(&mut out, node, holds_surrogate(node));
+    write_node(&mut out, node, holds_surrogate(node), COMPACT);
+    out
+}
+
+/// `json.dumps(obj)` (and `json.dump(obj, f)`) with Python's defaults: every character
+/// outside ASCII a `\uXXXX` escape (`ensure_ascii=True`), separators `", "` and `": "`,
+/// NaN and the infinities spelled as Python spells them. For files 0.6.0 writes this way
+/// (the learned values, `learned.json`).
+pub fn dumps(node: &Node) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_node(&mut out, node, true, (b", ", b": "));
+    out
+}
+
+/// `_json_text(obj)`: `json.dumps(obj, ensure_ascii=False)` with Python's default separators
+/// (`", "` and `": "`), unless some string holds a lone surrogate; then every character
+/// outside ASCII is a `\uXXXX` escape. For the files 0.6.0 writes this way (stored requests,
+/// the loose-hits log).
+pub fn text(node: &Node) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_node(&mut out, node, holds_surrogate(node), (b", ", b": "));
+    out
+}
+
+fn pretty(out: &mut Vec<u8>, node: &Node, ascii: bool, indent: usize, level: usize) {
+    let pad = |out: &mut Vec<u8>, level: usize| {
+        out.push(b'\n');
+        out.resize(out.len() + indent * level, b' ');
+    };
+    match node {
+        Node::Array(a) if !a.is_empty() => {
+            out.push(b'[');
+            for (n, v) in a.iter().enumerate() {
+                if n > 0 {
+                    out.push(b',');
+                }
+                pad(out, level + 1);
+                pretty(out, v, ascii, indent, level + 1);
+            }
+            pad(out, level);
+            out.push(b']');
+        }
+        Node::Object(p) if !p.is_empty() => {
+            out.push(b'{');
+            for (n, (k, v)) in p.iter().enumerate() {
+                if n > 0 {
+                    out.push(b',');
+                }
+                pad(out, level + 1);
+                write_string(out, k, ascii);
+                out.extend_from_slice(b": ");
+                pretty(out, v, ascii, indent, level + 1);
+            }
+            pad(out, level);
+            out.push(b'}');
+        }
+        other => write_node(out, other, ascii, (b", ", b": ")),
+    }
+}
+
+/// `_json_text(obj, indent=n)`: as [`text`], laid out over lines with `indent` spaces per
+/// level (Python's `indent=`: items separated by `","` and a new line, `": "` after a key,
+/// empty arrays and objects as `[]` and `{}`).
+pub fn text_indent(node: &Node, indent: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    pretty(&mut out, node, holds_surrogate(node), indent, 0);
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_run_ends_at_the_first_byte_that_stops_it() {
+        let mut state = 7u32;
+        for n in 0..200_000 {
+            let mut s = [0u8; 21];
+            for b in &mut s {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Mostly the bytes around those that count.
+                let near = [
+                    0x1f, 0x20, 0x21, 0x22, 0x23, 0x5b, 0x5c, 0x5d, 0x80, 0xa2, 0xff, 0,
+                ];
+                *b = match (state >> 24) % 4 {
+                    0 => near[(state >> 16) as usize % near.len()],
+                    _ => b'a',
+                };
+            }
+            let s = &s[..n % 22];
+            let stop = |c: &u8| *c == b'"' || *c == b'\\' || *c < 0x20;
+            let want = s.iter().position(stop).unwrap_or(s.len());
+            assert_eq!(plain_run(s), want, "{s:?}");
+        }
+    }
 
     #[test]
     fn float_repr_pairs() {
@@ -670,6 +780,89 @@ mod tests {
         ] {
             assert_eq!(py_float_repr(f), want);
         }
+    }
+
+    #[test]
+    fn dumps_is_python_json_dumps() {
+        // json.dumps({"1000": [["r", "a\u00e9\U0001f600\udc80\"\n", 1.5, 2, True, None]], "-1": []})
+        let lone = [0xED, 0xB2, 0x80]; // U+DC80, surrogatepass
+        let text = [
+            b"a".as_slice(),
+            "\u{e9}\u{1F600}".as_bytes(),
+            &lone,
+            b"\"\n",
+        ]
+        .concat();
+        let node = Node::Object(vec![
+            (
+                b"1000".to_vec(),
+                Node::Array(vec![Node::Array(vec![
+                    Node::Str(b"r".to_vec()),
+                    Node::Str(text),
+                    Node::Float(1.5),
+                    Node::Int("2".into()),
+                    Node::Bool(true),
+                    Node::Null,
+                ])]),
+            ),
+            (b"-1".to_vec(), Node::Array(vec![])),
+        ]);
+        assert_eq!(
+            String::from_utf8(dumps(&node)).unwrap(),
+            r#"{"1000": [["r", "a\u00e9\ud83d\ude00\udc80\"\n", 1.5, 2, true, null]], "-1": []}"#
+        );
+        assert_eq!(parse(&dumps(&node)), Ok(node));
+    }
+
+    #[test]
+    fn text_and_indent_are_python_json_text() {
+        // _json_text(o) and _json_text(o, indent=2) of this document, from CPython; the
+        // second form is the one a lone surrogate forces to ASCII.
+        let doc = |lone: bool| {
+            let mut pairs = vec![
+                (
+                    b"a".to_vec(),
+                    Node::Array(vec![
+                        Node::Int("1".into()),
+                        Node::Object(vec![
+                            (b"b".to_vec(), Node::Array(vec![])),
+                            (b"c".to_vec(), Node::Object(vec![])),
+                        ]),
+                        Node::Str("\u{e9}\u{2028}".as_bytes().to_vec()),
+                    ]),
+                ),
+                (b"d".to_vec(), Node::Str(b"x\"y".to_vec())),
+                (
+                    b"e".to_vec(),
+                    Node::Array(vec![Node::Array(vec![
+                        Node::Float(1.5),
+                        Node::Null,
+                        Node::Bool(true),
+                    ])]),
+                ),
+            ];
+            if lone {
+                pairs.push((b"f".to_vec(), Node::Str(vec![0xED, 0xB2, 0x80])));
+            }
+            Node::Object(pairs)
+        };
+        let show = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        assert_eq!(
+            show(text(&doc(false))),
+            "{\"a\": [1, {\"b\": [], \"c\": {}}, \"\u{e9}\u{2028}\"], \"d\": \"x\\\"y\", \"e\": [[1.5, null, true]]}"
+        );
+        assert_eq!(
+            show(text_indent(&doc(false), 2)),
+            "{\n  \"a\": [\n    1,\n    {\n      \"b\": [],\n      \"c\": {}\n    },\n    \"\u{e9}\u{2028}\"\n  ],\n  \"d\": \"x\\\"y\",\n  \"e\": [\n    [\n      1.5,\n      null,\n      true\n    ]\n  ]\n}"
+        );
+        assert_eq!(
+            show(text(&doc(true))),
+            r#"{"a": [1, {"b": [], "c": {}}, "\u00e9\u2028"], "d": "x\"y", "e": [[1.5, null, true]], "f": "\udc80"}"#
+        );
+        assert_eq!(
+            show(text_indent(&doc(true), 2)),
+            "{\n  \"a\": [\n    1,\n    {\n      \"b\": [],\n      \"c\": {}\n    },\n    \"\\u00e9\\u2028\"\n  ],\n  \"d\": \"x\\\"y\",\n  \"e\": [\n    [\n      1.5,\n      null,\n      true\n    ]\n  ],\n  \"f\": \"\\udc80\"\n}"
+        );
     }
 
     fn depth(n: usize) -> Vec<u8> {
