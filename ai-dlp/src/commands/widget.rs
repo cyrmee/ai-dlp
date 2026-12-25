@@ -2,6 +2,8 @@
 //! usage text.
 //!
 //! - `watch [PLUGIN_DIR]`: one JSON state per line, whenever something changes;
+//! - `feed`: the same for the desktop app (app/), without the `sync-logs` part, which is the
+//!   bar widget's;
 //! - `status [PLUGIN_DIR]`: the state once;
 //! - `detail ID`: what was redacted in one stored request;
 //! - `history`: the last 7 days per day, and the rules and services most counted;
@@ -69,7 +71,10 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
         .collect();
     let mut out = Out::stdout();
     let answer = match words[..] {
-        ["watch"] | ["watch", _] => return watch_requests(paths, words.get(1).copied(), out),
+        ["watch"] | ["watch", _] => {
+            return watch_requests(paths, words.get(1).copied(), true, out);
+        }
+        ["feed"] => return watch_requests(paths, None, false, out),
         ["status"] | ["status", _] => {
             let mut feed = Feed::new(paths, words.get(1).copied());
             feed.state()
@@ -80,7 +85,7 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
         ["sync-logs"] => object([("copied", number(sync_loose_log(paths) as i64))]),
         _ => {
             eprintln!(
-                "usage: ai-dlp widget watch|status [PLUGIN_DIR] | detail ID | history | \
+                "usage: ai-dlp widget watch|status [PLUGIN_DIR] | feed | detail ID | history | \
                  allowfp ID MARKER | sync-logs"
             );
             return 2;
@@ -92,7 +97,7 @@ pub fn run(paths: &UserPaths, args: &[OsString]) -> i32 {
 
 // ---- JSON ----
 
-fn object<const N: usize>(fields: [(&str, Node); N]) -> Node {
+pub(super) fn object<const N: usize>(fields: [(&str, Node); N]) -> Node {
     Node::Object(
         fields
             .into_iter()
@@ -101,7 +106,7 @@ fn object<const N: usize>(fields: [(&str, Node); N]) -> Node {
     )
 }
 
-fn text(s: impl AsRef<str>) -> Node {
+pub(super) fn text(s: impl AsRef<str>) -> Node {
     Node::Str(s.as_ref().as_bytes().to_vec())
 }
 
@@ -591,7 +596,7 @@ fn latest_version() -> String {
     latest.chars().take(20).collect()
 }
 
-fn watch_requests(paths: &UserPaths, plugin: Option<&str>, mut out: Out) -> i32 {
+fn watch_requests(paths: &UserPaths, plugin: Option<&str>, sync_logs: bool, mut out: Out) -> i32 {
     let mut log = Log::at_end(&paths.events);
     let mut feed = Feed::new(paths, plugin);
     let (mut status, mut health) = (Instant::now(), Instant::now());
@@ -610,7 +615,9 @@ fn watch_requests(paths: &UserPaths, plugin: Option<&str>, mut out: Out) -> i32 
         if status.elapsed() >= STATUS_EVERY {
             status = Instant::now();
             changed |= feed.poll_status();
-            sync_loose_log(paths);
+            if sync_logs {
+                sync_loose_log(paths);
+            }
         }
         if health.elapsed() >= HEALTH_EVERY {
             health = Instant::now();

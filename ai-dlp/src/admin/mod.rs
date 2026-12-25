@@ -24,6 +24,7 @@
 //!   holds.
 
 pub mod allow_values;
+pub mod configure;
 pub mod firewall_down;
 pub mod firewall_up;
 pub mod harvest;
@@ -52,7 +53,7 @@ pub const ADMIN_EXE: &str = "/usr/bin/ai-dlp";
 /// The proxy's account, and its group.
 pub const ACCOUNT: &str = "ai-dlp";
 
-/// The helpers, by 0.6.0's file names (`firewall-down` and `turn-on` are new).
+/// The helpers, by 0.6.0's file names (`firewall-down`, `turn-on` and `configure` are new).
 pub const HELPERS: &[&str] = &[
     "allow-values",
     "set-option",
@@ -62,10 +63,11 @@ pub const HELPERS: &[&str] = &[
     "firewall-up",
     "firewall-down",
     "turn-on",
+    "configure",
 ];
 
 /// The usage line for a name that is not a helper (exit 2).
-pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|merge-secrets|renew-ca|harvest|firewall-up|firewall-down|turn-on ...";
+pub const USAGE: &str = "usage: ai-dlp admin allow-values|set-option|merge-secrets|renew-ca|harvest|firewall-up|firewall-down|turn-on|configure ...";
 
 /// The most a helper reads from stdin, and from a list it rewrites (0.6.0 read without a
 /// bound).
@@ -188,6 +190,7 @@ fn helper(args: &[OsString]) -> i32 {
         "firewall-down" => firewall_down::run(),
         "turn-on" => turn_on::run(&AdminPaths::get()),
         "renew-ca" => renew_ca::run(),
+        "configure" => configure::run(&AdminPaths::get()),
         _ => {
             eprintln!("{USAGE}");
             2

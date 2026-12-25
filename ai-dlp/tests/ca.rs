@@ -592,6 +592,27 @@ mod renew {
         ))
     }
 
+    /// `admin configure` with a new domain list: the list is saved and the CA made for it.
+    #[test]
+    fn configure_renews_for_its_domains() {
+        let sandbox = renewal("configure-domains", true);
+        renew(&sandbox);
+        let list = "anthropic.com\nadded.test\n";
+        let ran = common::run_admin_checking_env(
+            sandbox.ai_dlp(&["admin", "configure"]),
+            Some(format!("domains {}\n{list}\n", list.len()).as_bytes()),
+        );
+        assert_eq!(ran.code, 0, "{}", ran.stderr());
+        assert_eq!(
+            ran.stdout(),
+            "saved\ndomains: anthropic.com added.test\nca: new\n"
+        );
+        assert_eq!(read(&sandbox.path("etc/domains.txt")), list.as_bytes());
+        let shown = sandbox.run(&["settings"]).stdout();
+        assert!(shown.contains("\"uncovered\": []"), "{shown}");
+        assert_eq!(trusted(&sandbox).len(), 1);
+    }
+
     fn ok(sandbox: &Sandbox, ca: &str) {
         let ran = renew(sandbox);
         assert_eq!(ran.code, 0, "{}", ran.stderr());

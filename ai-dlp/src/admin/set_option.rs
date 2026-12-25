@@ -179,7 +179,7 @@ pub fn run(args: &[OsString]) -> i32 {
 /// Loads the rules again ([`firewall_up`]: one transaction, no moment without rules) when
 /// ai-dlp-firewall.service is active; does nothing when it is not. 0.6.0 restarted the unit,
 /// which removed the rules first.
-fn reload_routing(paths: &AdminPaths) -> i32 {
+pub(super) fn reload_routing(paths: &AdminPaths) -> i32 {
     let why = match super::unit_state("ai-dlp-firewall.service") {
         Ok(state) if state == "active" => return firewall_up::run(paths),
         Ok(state) if !state.is_empty() => return 0,

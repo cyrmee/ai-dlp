@@ -41,7 +41,7 @@ use std::ffi::OsString;
 /// are gone with the feature: everything is local to this machine. `engine` is not listed:
 /// there is one engine, and `engine` answers only so that old scripts and options.conf files
 /// keep working. The internal subcommands (`proxy`, and the ones later tasks add:
-/// `admin`, `make-ca`, `harvest-values`, `widget`) are not listed.
+/// `admin`, `make-ca`, `harvest-values`, `settings`, `widget`) are not listed.
 pub const USAGE: &str = "\
 ai-dlp: redact secrets from everything sent to AI services
 
@@ -139,6 +139,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("harvest-values") => commands::harvest::harvest_values(&rest),
         Some("test") => commands::selftest::run(&paths::UserPaths::from_process_env(), &rest),
         Some("make-ca") => commands::make_ca::run(&rest),
+        Some("settings") => commands::settings::run(&paths::UserPaths::from_process_env()),
         Some("widget") => commands::widget::run(&paths::UserPaths::from_process_env(), &rest),
         // linux/ai-dlp: anything else is the usage, exit 0.
         _ => {

@@ -202,15 +202,20 @@ pub fn scan_memory_command(paths: &UserPaths, args: &[OsString]) -> i32 {
 /// `KEY = VALUE  (note)`: the value of `key` in effect, as the proxy reads the options:
 /// `auto` when it is not set or not valid. A size's unit is shown in upper case.
 fn show(paths: &UserPaths, key: &str, note: &str) -> i32 {
+    let value = value_in_effect(paths, key);
+    let mut out = Out::stdout();
+    out.line(format!("{key} = {value}  ({note})"));
+    out.exit_code(0)
+}
+
+/// The value [`show`] prints.
+pub(super) fn value_in_effect(paths: &UserPaths, key: &str) -> String {
     let value = options_in_effect(paths)
         .remove(key)
         .filter(|value| option_problems(&[(key.to_string(), value.clone())]).is_empty())
         .unwrap_or_else(|| "auto".to_string());
-    let value = match memory_size(&value) {
+    match memory_size(&value) {
         Some(_) => value.to_ascii_uppercase(),
         None => value,
-    };
-    let mut out = Out::stdout();
-    out.line(format!("{key} = {value}  ({note})"));
-    out.exit_code(0)
+    }
 }

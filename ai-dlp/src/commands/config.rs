@@ -223,6 +223,15 @@ fn domain_problems(
 /// all is a FAIL that says so. Ids and rules are judged by Python's truthiness and equality
 /// (`1 == 1.0 == true`).
 fn gitleaks_problems(rules: &Path, out: &mut Vec<(Level, String)>) {
+    rules_problems(rules, std::fs::read(rules), out);
+}
+
+/// [`gitleaks_problems`] for what was `read` of the file `rules`, or is to be written there.
+pub(crate) fn rules_problems(
+    rules: &Path,
+    read: std::io::Result<Vec<u8>>,
+    out: &mut Vec<(Level, String)>,
+) {
     let shown = py::path(rules);
     let fail_toml = |why: String| {
         (
@@ -233,7 +242,7 @@ fn gitleaks_problems(rules: &Path, out: &mut Vec<(Level, String)>) {
             ),
         )
     };
-    let raw = match std::fs::read(rules) {
+    let raw = match read {
         Ok(raw) => raw,
         Err(e) => return out.push(fail_toml(py::os_error(&e, rules))),
     };
@@ -305,7 +314,7 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 /// What each personal-data category redacts (aidlp_tool.py `cmd_pii`).
-fn pii_what(category: &str) -> &'static str {
+pub(super) fn pii_what(category: &str) -> &'static str {
     match category {
         "phone" => "Ethiopian mobile numbers (09.., 07.., +251)",
         "email" => "email addresses",

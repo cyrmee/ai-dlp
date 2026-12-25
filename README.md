@@ -152,6 +152,16 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
   - Accepts `.env` files, `--pgpass FILE`, or values piped on stdin.
   - `--pass` also reads your `pass` store.
 
+## Desktop app
+
+`app/` is a small desktop app, written in Rust like the rest: what ai-dlp is doing, the on/off switch, and every setting in one window. Several changes are saved together and ask for your password once. It runs as you, reads no secret value, and only runs `ai-dlp` commands.
+
+```sh
+./app/install.sh            # for you alone, in ~/.local; --remove takes it away
+```
+
+It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). Turning a service on or off makes a new certificate: restart your browser and AI apps afterwards.
+
 ## Omarchy bar widget
 
 `omarchy/ai-dlp.widget` is a bar widget for [Omarchy](https://omarchy.org). Its shield shows the state and lights up on redactions and attachments. The panel has today's counts (click one to filter), a searchable live request list showing which app sent each request, what was redacted in each one, a button to fix a false positive, a 7-day history, version and health warnings, and an on/off switch. See [omarchy/README.md](omarchy/README.md).
@@ -181,12 +191,13 @@ It turns routing off first, works from a half-finished install too, and names an
 
 ## Development
 
-Everything is Rust and bash: `scan/` is the engine, `proxy/` the proxy, `ai-dlp/` the program and its commands, `linux/` the installer, `omarchy/` the bar widget, `core/` the detection rules and default settings.
+Everything is Rust and bash: `scan/` is the engine, `proxy/` the proxy, `ai-dlp/` the program and its commands, `linux/` the installer, `omarchy/` the bar widget, `app/` the desktop app, `core/` the detection rules and default settings.
 
 ```sh
 (cd scan && cargo test)
 (cd proxy && cargo test --features test-harness)
 (cd ai-dlp && cargo test --features test-harness)
+(cd app && cargo test)
 bash tests/test_install_lib.sh
 ```
 

@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [scan, proxy, ai-dlp, tests/e2e]
+        crate: [scan, proxy, ai-dlp, app, tests/e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -63,7 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: |
-          scripts=(linux/*.sh linux/lib/*.sh linux/shims/* tests/*.sh tests/e2e/container/*.sh)
+          scripts=(app/*.sh linux/*.sh linux/lib/*.sh linux/shims/* tests/*.sh tests/e2e/container/*.sh)
           for f in "${scripts[@]}"; do bash -n "$f"; done
           shellcheck -S error "${scripts[@]}"
       # Fake commands and scratch folders only: the runner's own system is not touched.

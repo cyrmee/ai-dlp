@@ -731,7 +731,7 @@ fn admin_names_its_helpers() {
         assert_eq!(got.stdout(), "");
         assert_eq!(
             got.stderr(),
-            "usage: ai-dlp admin allow-values|set-option|merge-secrets|renew-ca|harvest|firewall-up|firewall-down|turn-on ...\n",
+            "usage: ai-dlp admin allow-values|set-option|merge-secrets|renew-ca|harvest|firewall-up|firewall-down|turn-on|configure ...\n",
             "{args:?}"
         );
     }

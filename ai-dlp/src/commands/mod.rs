@@ -13,5 +13,6 @@ pub mod options;
 pub mod proxy;
 pub mod selftest;
 pub mod services;
+pub mod settings;
 pub mod stats;
 pub mod widget;
