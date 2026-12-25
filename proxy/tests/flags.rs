@@ -35,7 +35,9 @@ fn build(folder: &str, extra: &[&str]) -> PathBuf {
         .status()
         .expect("run cargo build in ai-dlp/");
     assert!(status.success(), "cargo build in ai-dlp/ failed: {status}");
-    target.join("debug/ai-dlp")
+    target
+        .join("debug")
+        .join(format!("ai-dlp{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[test]

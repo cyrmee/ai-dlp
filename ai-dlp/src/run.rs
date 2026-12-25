@@ -500,6 +500,7 @@ mod tests {
 
     /// The program ended but a daemon it left holds the pipes: at the deadline it is a
     /// timeout (Python's `run` raises TimeoutExpired), with the output so far.
+    #[cfg_attr(not(target_os = "linux"), ignore = "runs setsid")]
     #[test]
     fn capture_counts_open_pipes_against_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
@@ -613,6 +614,7 @@ mod tests {
     }
 
     /// Its own session, no terminal, and none of this process's descriptors.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc")]
     #[test]
     fn apart_a_program_has_only_its_streams() {
         let file = tempfile::tempfile().unwrap();

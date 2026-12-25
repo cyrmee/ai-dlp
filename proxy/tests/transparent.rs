@@ -37,6 +37,13 @@ fn scratch(what: &str) -> common::Scratch {
 /// are equal modulo 65536 share the addresses (and would also need the same free port to
 /// collide); X in 100..=199 stays apart from `common::dead_addr`'s 200..=255.
 fn free_addr() -> SocketAddr {
+    // Elsewhere only 127.0.0.1 is there.
+    if !cfg!(target_os = "linux") {
+        return TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+    }
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);
     assert!(n < 100, "more listeners than addresses");
@@ -286,6 +293,7 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
 /// a name server could be asked for these names, of the reserved `.invalid`, and for nothing
 /// else: the empty `LOCALDOMAIN` keeps glibc from trying them under resolv.conf's search
 /// domains.
+#[cfg_attr(not(target_os = "linux"), ignore = "uses LD_PRELOAD")]
 #[test]
 fn packaged_proxy_looks_up_the_listed_domains() {
     let dir = scratch("lookup");
@@ -329,6 +337,7 @@ fn packaged_proxy_looks_up_the_listed_domains() {
 /// R-2.23: a hard open-file limit too low for the cap lowers the cap, with one log line.
 /// Each connection counts 3 descriptors, and the idle upstream pool its maximum, 8192
 /// (final review 17).
+#[cfg_attr(not(target_os = "linux"), ignore = "runs util-linux's prlimit")]
 #[test]
 fn low_open_file_limit_lowers_the_cap() {
     let dir = scratch("nofile");
@@ -518,6 +527,10 @@ fn connection_cap_holds_and_frees() {
 /// listener whatever the option says, because the unit's guard table (ai-dlp-guard.nft)
 /// already admits only redirected connections there. The packaged listeners are both, and
 /// the proxy binds every listener it is given, with the option off or on.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "containers are inspected on Linux only"
+)]
 #[test]
 #[allow(clippy::needless_update)] // the test-harness field
 fn the_containers_option_does_not_change_the_listeners() {

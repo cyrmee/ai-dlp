@@ -71,8 +71,11 @@ Add-Content "$Conf\options.conf" 'pii-email = off'
 function Configure([string]$Text) {
     $file = Join-Path $env:RUNNER_TEMP 'changes.txt'
     [IO.File]::WriteAllText($file, $Text)
-    $said = (Get-Content -Raw $file | & $Exe configure 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Write-Host "  configure ($LASTEXITCODE): $said"
+    # As the app hands it over: these bytes, no line end more.
+    $out, $err = "$file.out", "$file.err"
+    $ran = Start-Process $Exe -ArgumentList 'configure' -NoNewWindow -Wait -PassThru -RedirectStandardInput $file -RedirectStandardOutput $out -RedirectStandardError $err
+    $said = (Get-Content -Raw $out, $err) -join "`n"
+    Write-Host "  configure ($($ran.ExitCode)): $said"
     $said
 }
 function Settings { (& $Exe settings) -join '' | ConvertFrom-Json }

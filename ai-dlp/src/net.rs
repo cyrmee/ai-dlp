@@ -913,6 +913,7 @@ mod tests {
     #[cfg(unix)]
     /// An address that never answers does not use up the time of the ones after it, and all
     /// of them together stay within the deadline.
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs Linux's full listen queue")]
     #[test]
     fn one_dead_address_leaves_time_for_the_next() {
         const TIMEOUT: Duration = Duration::from_millis(900);

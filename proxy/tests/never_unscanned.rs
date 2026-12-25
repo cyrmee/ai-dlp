@@ -1295,6 +1295,7 @@ mod paths {
     /// waiting bodies are read under the budget (each frame's bytes are taken from it before
     /// the next is read), so the proxy holds far less than the 384 MB they add up to while
     /// they wait. Then every one is scanned and arrives redacted.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc")]
     #[tokio::test(flavor = "multi_thread")]
     async fn waiting_uploads_are_read_within_the_budget() {
         const N: usize = 24;
@@ -1544,6 +1545,7 @@ mod paths {
     /// A request that waits for admission holds no thread: 600 of them queued behind one
     /// scan that fills the budget (a hang, so it never ends) leave the thread count where
     /// it was.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc")]
     #[tokio::test(flavor = "multi_thread")]
     async fn waiting_requests_hold_no_blocking_thread() {
         let w = World::new("threads", "scan-memory = 64M\nscan-workers = 1\n");
@@ -2027,6 +2029,47 @@ mod account {
             .await
             .unwrap();
         assert!(!events_for(&w, "/three")[0].contains("\"port\""));
+    }
+
+    /// `keep-requests = 0` takes the copies and the loose-pattern log away without another
+    /// request, and the next one writes neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_copies_leaves_nothing_of_a_request() {
+        let w = World::new("acct-none", "");
+        let procdir = proc_net(&w);
+        let kept = w.dir.join("kept");
+        let options = w.dir.join("options-kept.conf");
+        std::fs::write(&options, "").unwrap();
+        let child = w.proxy(&[
+            ("AIDLP_TEST_PROC_NET", procdir.to_str().unwrap()),
+            ("AI_DLP_REQUESTS_UID", "4242"),
+            ("AI_DLP_KEEP_REQUESTS", "50"),
+            ("AI_DLP_REQUESTS_DIR", kept.to_str().unwrap()),
+            ("AI_DLP_OPTIONS", options.to_str().unwrap()),
+        ]);
+        let (sender, _) = w
+            .connect_local(&child, false, |l| set_row(&w, l, Some(4242)))
+            .await
+            .unwrap();
+        let names = || -> Vec<String> {
+            let all = std::fs::read_dir(&kept).unwrap();
+            all.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        // A password only the loose patterns know: a copy, and a line in the log.
+        let body = message_with("the db password: plum-tree-Q7x2-fig ok");
+        sender.send("/kept", &body, &[]).await.unwrap();
+        assert_eq!(names().len(), 2, "{:?}", names());
+        std::fs::write(&options, "keep-requests = 0\n").unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while !names().is_empty() {
+            assert!(std::time::Instant::now() < until, "{:?} stay", names());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (status, _) = sender.send("/gone", &body, &[]).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(events_for(&w, "/gone").len(), 1);
+        assert!(names().is_empty(), "{:?}", names());
     }
 
     /// The table is read as the connection is intercepted, not at its first request: a row

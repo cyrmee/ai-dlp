@@ -1202,6 +1202,7 @@ mod tests {
         assert_eq!(sizes.len(), 2);
     }
 
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[test]
     fn tools_are_found_on_path() {
         let s = Scratch::new("find");
@@ -1224,6 +1225,7 @@ mod tests {
     }
 
     /// An image whose header claims more than `OCR_MAX_PIXELS` is not given to tesseract.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn image_over_the_pixel_limit_is_not_read() {
         let s = Scratch::new("pixels");
@@ -1244,6 +1246,7 @@ mod tests {
     }
 
     /// A tool that hangs is killed at the tool timeout; the request's OCR goes on.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn hanging_tool_is_killed_at_the_timeout() {
         let s = Scratch::new("hang");
@@ -1269,6 +1272,7 @@ mod tests {
     }
 
     /// `OCR_REQUEST_DEADLINE`: what runs then is killed, the rest is not read, one note.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn request_deadline_stops_the_ocr() {
         let s = Scratch::new("deadline");
@@ -1294,6 +1298,7 @@ mod tests {
     }
 
     /// A PDF with more than `OCR_MAX_PAGES` pages to OCR is refused before any rendering.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_with_too_many_pages_is_not_rendered() {
         let s = Scratch::new("pages");
@@ -1322,6 +1327,7 @@ mod tests {
     }
 
     /// A PDF within the limits: the tools 0.6.0 runs, with its arguments, in its order.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn pdf_tools_run_with_0_6_0_arguments() {
         let s = Scratch::new("pdf");
@@ -1359,6 +1365,7 @@ mod tests {
     }
 
     /// `OCR_MAX_ITEMS` new files per request; the rest are noted.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn more_than_max_items_are_noted() {
         let s = Scratch::new("items");
@@ -1379,6 +1386,7 @@ mod tests {
 
     /// Without tesseract nothing is read and nothing noted (0.6.0); without poppler a PDF
     /// is noted.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_tools() {
         let s = Scratch::new("missing");
@@ -1402,6 +1410,7 @@ mod tests {
     }
 
     /// A file read once is not read again; cached files come first.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn cache_hit_runs_no_tool() {
         let s = Scratch::new("cache");
@@ -1421,6 +1430,7 @@ mod tests {
     }
 
     /// A tool that fails: its error output, stripped and cut at 160 characters, in the note.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn failing_tool_is_noted() {
         let s = Scratch::new("fail");
@@ -1443,6 +1453,7 @@ mod tests {
     }
 
     /// Output past the limit: the tool is killed and the file noted.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn huge_output_is_cut_off() {
         let s = Scratch::new("huge");
@@ -1470,6 +1481,7 @@ mod tests {
 
     /// `_limit_resources`: the tool runs with `OCR_MEMORY` of address space and no file
     /// over `OCR_FILE_SIZE`.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc")]
     #[tokio::test(flavor = "multi_thread")]
     async fn tools_run_under_the_resource_limits() {
         let s = Scratch::new("limits");
@@ -1597,6 +1609,7 @@ mod tests {
     /// The request's OCR text is at most its limit: a file whose text would pass it is
     /// noted (its tool stopped at what was left), and tesseract's output alone is at most
     /// 8 MiB.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn requests_text_is_capped() {
         let s = Scratch::new("textcap");
@@ -1624,6 +1637,7 @@ mod tests {
     }
 
     /// pdftotext's output is read up to what is left of the request's limit.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn pdftotext_output_is_capped() {
         let s = Scratch::new("pdfcap");
@@ -1656,6 +1670,7 @@ mod tests {
 
     /// A tool that writes a lot before it reads its input does not deadlock with the
     /// writing of a large image to it.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn no_pipe_deadlock() {
         let s = Scratch::new("pipes");
@@ -1674,6 +1689,7 @@ mod tests {
 
     /// The PDF's folder is removed after the request deadline and after a tool timeout,
     /// even while the tool was writing into it: the tool is stopped and waited for first.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn no_folder_is_left_behind() {
         let s = Scratch::new("folders");

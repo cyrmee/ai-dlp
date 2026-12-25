@@ -369,6 +369,7 @@ mod tests {
         std::env::temp_dir()
     }
 
+    #[cfg_attr(windows, ignore = "paths and modes of Unix")]
     #[test]
     fn defaults_are_0_6_0_linux_paths() {
         let c = Config::from_vars(confdir(), vars(&[])).unwrap();
@@ -396,6 +397,7 @@ mod tests {
         assert_eq!(c.domains_file, PathBuf::from("/y/d.txt"));
     }
 
+    #[cfg_attr(windows, ignore = "paths and modes of Unix")]
     #[test]
     fn scan_inputs_follow_0_6_0() {
         let c = Config::from_vars(confdir(), vars(&[("AI_DLP_CONFIG_DIR", "/x/etc")])).unwrap();
@@ -446,6 +448,7 @@ mod tests {
         assert_eq!(c.events_file, PathBuf::from("/e/ev.jsonl"));
     }
 
+    #[cfg_attr(windows, ignore = "paths and modes of Unix")]
     #[test]
     fn gitleaks_is_looked_up_on_path() {
         let dir = crate::test_support::Scratch::new("aidlp-which");
@@ -463,9 +466,12 @@ mod tests {
     }
 
     /// As `shutil.which`: PATH unset is the system's default path, PATH empty finds nothing.
+    #[cfg_attr(windows, ignore = "paths and modes of Unix")]
     #[test]
     fn which_without_path_is_shutil_which() {
-        assert_eq!(sys::default_path(), OsString::from("/bin:/usr/bin"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(sys::default_path(), OsString::from("/bin:/usr/bin"));
+        }
         let sh = super::which("sh", None).expect("sh in /bin or /usr/bin");
         assert!(sh == std::path::Path::new("/bin/sh") || sh == std::path::Path::new("/usr/bin/sh"));
         assert_eq!(super::which("sh", Some(OsString::new())), None);
@@ -490,6 +496,7 @@ mod tests {
         assert!(err.to_string().contains(&missing.display().to_string()));
     }
 
+    #[cfg_attr(windows, ignore = "paths and modes of Unix")]
     #[test]
     fn requests_dir_follows_the_log_dir_unless_set() {
         let c = Config::from_vars(confdir(), vars(&[])).unwrap();

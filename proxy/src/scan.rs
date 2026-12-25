@@ -1400,13 +1400,21 @@ impl Scanner {
         outcome
     }
 
+    /// Goes by the option `keep-requests` as it is now ([`Requests::set_keep`]). Blocking.
+    pub(crate) fn mind_copies(&self) {
+        let options = self.inputs.options();
+        let keep = options.get("keep-requests").map(String::as_str);
+        self.requests.set_keep(keep);
+    }
+
     /// The stored copy of a request of the installer's account and its loose-log lines:
     /// 0.6.0's `after_scan` (the copy is of what left; the log needs the copy's id). The
     /// copy's id, if it was stored.
     fn keep_copy(&self, req: &Inspected, kept: &Kept, outcome: &Outcome) -> Option<String> {
-        let options = self.inputs.options();
-        let keep = options.get("keep-requests").map(String::as_str);
-        self.requests.set_keep(keep);
+        self.mind_copies();
+        if self.requests.is_off() {
+            return None;
+        }
         let headers = copy_headers(req, outcome);
         let known = self.inputs.known();
         let id = self.requests.store(&Copy {
@@ -2827,6 +2835,7 @@ mod tests {
 
     /// The image's text is read before the scan (`media_text`), and an image whose text
     /// holds a secret is replaced by the removal note.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn image_whose_text_holds_a_secret_is_removed() {
         let value = password(11);
@@ -2850,6 +2859,7 @@ mod tests {
 
     /// A tesseract that hangs is killed at the tool timeout; the request is answered, its
     /// image sent with the readable-text scan only and the note 0.6.0 writes.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn hanging_tesseract_leaves_the_request_answered() {
         let (scanner, dir) = scanner_with_tesseract(
@@ -2880,6 +2890,7 @@ mod tests {
     }
     /// OCR holds no admission: while a PDF's tools run, a text-only request is scanned at
     /// once, though the engine admits one scan at a time.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn slow_ocr_does_not_hold_up_other_requests() {
         let (scanner, _dir) = scanner_with_tools(
@@ -2923,6 +2934,7 @@ mod tests {
 
     /// A body the engine declines (JSON deeper than it reads) is OCR'd all the same: an
     /// image whose text holds a secret is removed from it.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn declined_body_image_with_a_secret_is_removed() {
         let value = password(12);
@@ -2964,6 +2976,7 @@ mod tests {
 
     /// What OCR holds is counted under `scan-memory`: many requests with the same PDF,
     /// each read text of 1 MiB, never hold more than the budget at once, and do hold it.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn ocr_memory_stays_within_the_budget() {
         let (scanner, _dir) = scanner_with_tools(
@@ -3012,6 +3025,7 @@ mod tests {
 
     /// The engine declared hung while a request's OCR runs: the request takes the last
     /// resort with the hung note, as one waiting for its scan does.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn engine_declared_hung_during_ocr_gives_the_last_resort() {
         let (scanner, dir) = scanner_with_tools(
@@ -3245,6 +3259,7 @@ mod tests {
     /// enters, one as it leaves), as without OCR; before, the first pass entered and left
     /// on its own, two more rewrites for every inspected request. A body whose files are
     /// read by OCR still has its first pass guarded on its own.
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_body_without_media_is_listed_once() {
         let (scanner, _dir) = scanner_with_tesseract(
@@ -3266,11 +3281,13 @@ mod tests {
         );
     }
 
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn media_in_hand_while_waiting_for_ocr_room_is_counted() {
         media_in_hand_is_counted(false).await;
     }
 
+    #[cfg_attr(windows, ignore = "its tools are shell scripts")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_declined_bodys_files_and_forms_are_counted() {
         media_in_hand_is_counted(true).await;

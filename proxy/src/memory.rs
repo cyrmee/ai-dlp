@@ -85,6 +85,8 @@ pub(crate) async fn run(scanner: Arc<Scanner>) {
     let mut trimmed = Instant::now();
     loop {
         tokio::time::sleep(TICK).await;
+        let copies = scanner.clone();
+        let _ = tokio::task::spawn_blocking(move || copies.mind_copies()).await;
         let (finished, busy) = (scanner.gate().finished(), scanner.inspecting() > 0);
         let now = Instant::now();
         let mut rest = quiet.check(now, finished, busy);

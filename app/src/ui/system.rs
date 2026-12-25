@@ -76,7 +76,7 @@ impl App {
                 }
                 let about = "Redacted copies of your latest requests with the whole body, to open \
                              under Activity. At most 512 MB. 0 keeps none, and deletes those there \
-                             are.";
+                             are within seconds.";
                 kit::setting(ui, "Keep the last", about, |ui| {
                     kit::choose(ui, "Keep the last", &mut new.keep_requests, &all);
                 });

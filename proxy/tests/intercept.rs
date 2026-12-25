@@ -1925,14 +1925,20 @@ async fn a_listed_host_is_never_passed_through_during_a_ca_swap() {
     let b = TestCa::new(RELOADED_CN, &CA_DOMAINS);
     let w = Reload::start(Some(&a));
     let roots = [a.der(), b.der(), w.upstream_ca.der()];
+    let answers = Arc::new(AtomicUsize::new(0));
     let swapping = {
         let (dir, a_pem, b_pem) = (
             w.dir.path().to_path_buf(),
             [a.pem_with_key(), a.cert.pem()],
             [b.pem_with_key(), b.cert.pem()],
         );
+        let answers = answers.clone();
         std::thread::spawn(move || {
-            for round in 0..20 {
+            for round in 0..1200 {
+                // Twenty swaps, and more on a machine that is slow to answer.
+                if round >= 20 && round % 2 == 0 && answers.load(Ordering::Relaxed) > 5 {
+                    break;
+                }
                 let [key, cert] = if round % 2 == 0 { &b_pem } else { &a_pem };
                 std::fs::write(dir.join("mitmproxy-ca.pem"), key).unwrap();
                 std::thread::sleep(Duration::from_millis(15));
@@ -1950,6 +1956,7 @@ async fn a_listed_host_is_never_passed_through_during_a_ca_swap() {
             );
             seen.insert(got.issuer_cn);
             served += 1;
+            answers.store(served, Ordering::Relaxed);
         }
     }
     swapping.join().unwrap();

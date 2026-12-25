@@ -649,11 +649,11 @@ mod tests {
             p.ca_install,
             Path::new("/usr/local/share/ca-certificates/ai-dlp.crt")
         );
-        assert_eq!(p.admin_exe, Path::new("/usr/bin/ai-dlp"));
+        assert_eq!(p.admin_exe, Path::new(ADMIN_EXE));
         let p = AdminPaths::under(Some(Path::new("/t")));
         assert_eq!(p.allow, Path::new("/t/etc/ai-dlp/allow.txt"));
         assert_eq!(p.log_dir, Path::new("/t/var/log/ai-dlp"));
-        assert_eq!(p.admin_exe, Path::new("/t/usr/bin/ai-dlp"));
+        assert_eq!(p.admin_exe, paths::under(Some(Path::new("/t")), ADMIN_EXE));
     }
 
     #[cfg(not(feature = "test-harness"))]
@@ -692,7 +692,12 @@ mod tests {
     /// The system's group database (NSS), as a packaged build looks groups up.
     #[test]
     fn group_ids_from_the_system_database() {
-        assert_eq!(group_id_nss("root").unwrap(), 0);
+        let root = if cfg!(target_os = "macos") {
+            "wheel"
+        } else {
+            "root"
+        };
+        assert_eq!(group_id_nss(root).unwrap(), 0);
         let e = group_id_nss("no-such-group-q9z").unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(group_id_nss("a\0b").is_err());

@@ -1187,6 +1187,7 @@ mod tests {
         assert_eq!(*learned.current(Some(4)), vec![pair("r", b)]);
     }
 
+    #[cfg_attr(windows, ignore = "closes a folder by its mode")]
     #[test]
     fn a_failed_save_is_tried_again() {
         let dir = scratch("retry");

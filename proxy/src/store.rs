@@ -41,7 +41,7 @@ use aidlp_scan::text::py_len;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The longest body kept in a copy: the largest request the AI services take. (0.6.0 cut at
@@ -81,6 +81,8 @@ pub(crate) struct Requests {
     /// `AI_DLP_KEEP_REQUESTS`, unless the option `keep-requests` says otherwise.
     default_keep: usize,
     keep: AtomicUsize,
+    /// Whether the last removal of everything failed.
+    failing: AtomicBool,
     key: MarkerKey,
     /// `_last_request_ms`, and the lock that makes a store one step: ids stay in order and
     /// the retention pass never races another store's.
@@ -94,21 +96,56 @@ impl Requests {
             dir,
             default_keep: keep,
             keep: AtomicUsize::new(keep),
+            failing: AtomicBool::new(false),
             key,
             state: Mutex::new(0),
         }
     }
 
-    /// Takes over the option `keep-requests`, as it is now (None: not set). With 0 the copies
-    /// there are go too.
+    /// Takes over the option `keep-requests`, as it is now (None: not set). At 0 everything in
+    /// the folder goes, and each call sees to it again: at every request, and every few seconds
+    /// (crate::memory), so that nobody has to wait for a request or a failure to pass.
     pub(crate) fn set_keep(&self, option: Option<&str>) {
         let asked = option
             .and_then(|n| n.parse().ok())
             .filter(|n| *n <= KEEP_MAX);
         let keep = asked.unwrap_or(self.default_keep);
-        if self.keep.swap(keep, Ordering::Relaxed) != keep && keep == 0 {
+        self.keep.store(keep, Ordering::SeqCst);
+        // Asked for, not just a proxy that was started without copies.
+        if asked == Some(0) {
             let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.remove_old();
+            self.remove_all();
+        }
+    }
+
+    /// Whether nothing of a request may be written.
+    pub(crate) fn is_off(&self) -> bool {
+        self.keep.load(Ordering::SeqCst) == 0
+    }
+
+    /// The copies, those half written, and the loose-pattern log.
+    fn remove_all(&self) {
+        let failed = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(e),
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.as_encoded_bytes();
+                    let half = name.starts_with(b".") && name.ends_with(b".tmp");
+                    half || name.ends_with(b".json") || name.starts_with(b"loose.jsonl")
+                })
+                .filter_map(|entry| std::fs::remove_file(entry.path()).err())
+                .find(|e| e.kind() != std::io::ErrorKind::NotFound),
+        };
+        // Said once, not every few seconds.
+        if !self.failing.swap(failed.is_some(), Ordering::Relaxed)
+            && let Some(e) = failed
+        {
+            log::line(format_args!(
+                "ai-dlp: could not remove the stored requests, trying again: {e}"
+            ));
         }
     }
 
@@ -123,7 +160,7 @@ impl Requests {
     /// Stores one copy; its id, or None when copies are off or it could not be written
     /// (logged). Blocking: the caller is on the scan's thread.
     pub(crate) fn store(&self, copy: &Copy) -> Option<String> {
-        if self.keep.load(Ordering::Relaxed) == 0 {
+        if self.is_off() {
             return None;
         }
         let (text, truncated) = match displayable_body(copy.body, copy.content_type) {
@@ -157,6 +194,10 @@ impl Requests {
         );
         let headers = safe_headers(copy.headers, copy.known);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Turned off meanwhile, and what was there is gone.
+        if self.is_off() {
+            return None;
+        }
         // Ids start with a strictly increasing millisecond time, so sorting them by name
         // orders them oldest first even when several arrive in the same millisecond.
         *state = now_ms().max(*state + 1);
@@ -592,7 +633,7 @@ mod tests {
             let all = std::fs::read_dir(base.join("requests"));
             all.unwrap().count()
         };
-        let mut add = |option: Option<&str>| {
+        let add = |option: Option<&str>| {
             store.set_keep(option);
             store.store(&copy(&[], &[])).is_some()
         };
@@ -602,6 +643,14 @@ mod tests {
         assert_eq!(count(), 5);
         assert!(add(None) && count() == 3);
         assert!(add(Some("9999")) && count() == 3, "not a number it takes");
+        // The side log and a copy half written go with them, each time it is looked at.
+        for _ in 0..2 {
+            for file in ["loose.jsonl", "loose.jsonl.1", ".1-a.tmp"] {
+                std::fs::write(base.join("requests").join(file), "x").unwrap();
+            }
+            store.set_keep(Some("0"));
+            assert!(store.is_off() && count() == 0);
+        }
         assert!(!add(Some("0")) && count() == 0);
         assert!(add(Some("1")) && count() == 1);
     }

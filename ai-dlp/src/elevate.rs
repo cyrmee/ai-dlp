@@ -46,8 +46,15 @@ pub fn elevate(args: &[&OsStr], input: Option<&[u8]>, sudo_if: Tty) -> io::Resul
     // SAFETY: isatty only looks at the descriptor.
     let tty = unsafe { libc::isatty(fd) } == 1;
     #[cfg(target_os = "macos")]
-    if !tty {
-        return crate::macos_password::elevate(args, input);
+    if !tty && !crate::admin::is_root() {
+        // A sudo that asks nothing now (the password was typed a moment ago, or none is wanted)
+        // needs no window.
+        let mut asks_nothing = Command::new("/usr/bin/sudo");
+        asks_nothing.args(["-n", "true"]).stdin(Stdio::null());
+        asks_nothing.stdout(Stdio::null()).stderr(Stdio::null());
+        if !asks_nothing.status().is_ok_and(|status| status.success()) {
+            return crate::macos_password::elevate(args, input);
+        }
     }
     let program = elevator(tty, crate::env::var("PATH"))?;
     run_elevated(&program, args, input)
@@ -188,6 +195,6 @@ mod tests {
     fn helpers_are_the_fixed_program() {
         let argv = admin_argv("allow-values", &[OsString::from("--fp")]);
         assert_eq!(argv[1..], ["admin", "allow-values", "--fp"]);
-        assert!(argv[0].to_string_lossy().ends_with("/usr/bin/ai-dlp"));
+        assert!(argv[0].to_string_lossy().ends_with(crate::admin::ADMIN_EXE));
     }
 }

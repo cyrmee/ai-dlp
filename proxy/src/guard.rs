@@ -603,6 +603,7 @@ mod tests {
     }
 
     /// A stop whose write fails changes nothing on disk, and the stop still holds.
+    #[cfg_attr(windows, ignore = "closes a folder by its mode")]
     #[test]
     fn a_stop_that_cannot_write_is_safe() {
         let dir = scratch("stop-fail");

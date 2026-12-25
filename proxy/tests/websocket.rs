@@ -936,6 +936,7 @@ async fn other_upgrades_are_refused() {
 /// process's memory stays about where it was (the claims would be 144 MiB), and the proxy
 /// goes on serving. (The budget side: websocket.rs's unit test
 /// `a_claimed_length_holds_nothing_until_its_bytes_arrive`.)
+#[cfg_attr(not(target_os = "linux"), ignore = "reads /proc")]
 #[tokio::test(flavor = "multi_thread")]
 async fn claimed_lengths_take_no_memory() {
     let w = world_alone("scan-memory = 64M\n");
