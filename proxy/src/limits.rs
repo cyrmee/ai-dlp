@@ -43,37 +43,12 @@ pub(crate) fn fitting_cap(cap: usize, limit: u64, pooled: u64) -> usize {
     fit.max(FLOOR).min(cap)
 }
 
-/// Raises the soft `RLIMIT_NOFILE` to the hard limit, and returns the cap that fits the
+/// Raises the open-file limit as far as it goes, and returns the cap that fits the
 /// limit now in force (logging one line when it is lower than asked).
 pub(crate) fn apply(cap: usize) -> usize {
-    let mut lim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    let Some(now) = crate::sys::raise_open_files() else {
+        return cap;
     };
-    // SAFETY: `lim` is valid for the kernel to write and read.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
-        return cap;
-    }
-    let mut now = lim.rlim_cur;
-    if lim.rlim_cur < lim.rlim_max {
-        let raised = libc::rlimit {
-            rlim_cur: lim.rlim_max,
-            rlim_max: lim.rlim_max,
-        };
-        // SAFETY: as above.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
-            now = lim.rlim_max;
-        } else {
-            log::line(format_args!(
-                "ai-dlp: cannot raise the open-file limit above {}: {}",
-                lim.rlim_cur,
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    if now == libc::RLIM_INFINITY {
-        return cap;
-    }
     let fitted = fitting_cap(cap, now, POOLED);
     if fitted < cap {
         log::line(format_args!(

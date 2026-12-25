@@ -37,6 +37,7 @@ dependencies = [
  "tower-service",
  "tungstenite",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "x509-parser",
  "zstd",
 ]

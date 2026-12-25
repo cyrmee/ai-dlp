@@ -2289,6 +2289,7 @@ fn raw_fault(fault: Option<Fault>) -> Result<(), ScanError> {
 fn abort() -> ! {
     // SAFETY: prctl(PR_SET_DUMPABLE, 0) takes no pointer and only changes this process's
     // dumpable flag.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0);
     }
@@ -2766,7 +2767,6 @@ mod tests {
         deadline: Duration,
         options: &str,
     ) -> (Arc<Scanner>, tempfile::TempDir) {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = tempfile::Builder::new()
             .prefix(&format!("scan-{name}-"))
             .tempdir()
@@ -2777,8 +2777,7 @@ mod tests {
         std::fs::write(dir.join("options.conf"), options).unwrap();
         for (tool, script) in tools {
             std::fs::write(bin.join(tool), format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(bin.join(tool), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
+            crate::test_support::set_mode(bin.join(tool), 0o755);
         }
         let path = bin.into_os_string().into_string().unwrap();
         let vars = crate::test_support::vars(&dir, &[("PATH", Some(path))]);

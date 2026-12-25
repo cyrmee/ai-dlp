@@ -10,3 +10,4 @@ tests/e2e/target/
 proxy/target/
 ai-dlp/target/
 app/target/
+/dist/

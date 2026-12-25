@@ -35,6 +35,7 @@
 use crate::inputs::{FileStamp, settled, stamp};
 use crate::log;
 use crate::lru::Ordered;
+use crate::sys::StopJob;
 use aidlp_scan::json::{self, Node};
 use aidlp_scan::pypatterns as pp;
 use aidlp_scan::pyre::Rx;
@@ -42,7 +43,6 @@ use aidlp_scan::text::{decode_surrogateescape, py_chars, py_len};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -426,7 +426,6 @@ fn digest(raw: &[u8]) -> u64 {
 /// mode 0600, then renamed over `path`. Here the file is also synced before the rename, and
 /// the temporary file removed when anything fails.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(format!(".{}.tmp", std::process::id()));
@@ -435,12 +434,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut f = crate::sys::private(&mut options, 0o600).open(&tmp)?;
     let done = f
         .write_all(data)
         .and_then(|()| f.sync_all())
@@ -674,43 +670,6 @@ pub(crate) async fn flush_loop(learned: Arc<Learned>) {
     }
 }
 
-/// How long a stop signal waits for the learned values' save and the crash guard's last
-/// write before the process ends by it.
-const STOP_WINDOW: Duration = Duration::from_secs(5);
-
-/// One of the things done on a stop signal, on a thread of its own.
-type StopJob = Box<dyn FnOnce() + Send>;
-
-/// The write end of the pipe the stop signals are reported on.
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-/// A stop signal came already.
-static STOPPING: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_stop_signal(sig: libc::c_int) {
-    // SAFETY: errno is this thread's; it is put back as it was before the handler returns.
-    let errno = unsafe { *libc::__errno_location() };
-    if STOPPING.swap(true, Ordering::SeqCst) {
-        // A second stop signal: the process ends by it at once (it is delivered as the
-        // handler returns). signal(2) and raise(3) are async-signal-safe.
-        unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-        }
-    } else {
-        let byte = sig as u8;
-        // SAFETY: write(2) is async-signal-safe; the byte is on this stack frame.
-        unsafe {
-            libc::write(
-                SIGNAL_PIPE.load(Ordering::SeqCst),
-                (&raw const byte).cast(),
-                1,
-            );
-        }
-    }
-    // SAFETY: as above.
-    unsafe { *libc::__errno_location() = errno };
-}
-
 /// 0.6.0's `done()`: when the proxy is stopped (SIGTERM or SIGINT), what was learned since
 /// the last save is saved, and `on_stop` runs (the crash guard forgets this process's
 /// scans: a deliberate stop is not a crash, [`crate::guard`]); both on threads of their
@@ -718,64 +677,11 @@ extern "C" fn on_stop_signal(sig: libc::c_int) {
 /// ends by it, as before), whether or not they finished. A second signal meanwhile ends it
 /// at once.
 pub(crate) fn save_on_exit(learned: Arc<Learned>, on_stop: impl FnOnce() + Send + 'static) {
-    let mut fds = [-1; 2];
-    // SAFETY: pipe2 fills the two descriptors it is given.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return;
-    }
-    SIGNAL_PIPE.store(fds[1], Ordering::SeqCst);
-    for sig in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: a plain sigaction with a handler that only writes one byte or re-raises;
-        // SA_RESETHAND gives the signal back its default action once it has been caught.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = on_stop_signal as *const () as libc::sighandler_t;
-            action.sa_flags = libc::SA_RESETHAND | libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(sig, &action, std::ptr::null_mut());
-        }
-    }
-    let read_fd = fds[0];
-    let spawned = std::thread::Builder::new()
-        .name("ai-dlp-stop".into())
-        .spawn(move || {
-            let mut byte = 0u8;
-            // SAFETY: reads one byte into a local.
-            let n = unsafe { libc::read(read_fd, (&raw mut byte).cast(), 1) };
-            if n != 1 {
-                return;
-            }
-            let sig = libc::c_int::from(byte);
-            let until = std::time::Instant::now() + STOP_WINDOW;
-            let (done, wait) = std::sync::mpsc::channel();
-            let guard_done = done.clone();
-            let jobs: [(&str, StopJob); 2] = [
-                ("ai-dlp-stop-guard", Box::new(on_stop)),
-                ("ai-dlp-save", Box::new(move || learned.save(true))),
-            ];
-            let mut started = 0;
-            for ((name, job), done) in jobs.into_iter().zip([guard_done, done]) {
-                let spawned = std::thread::Builder::new()
-                    .name(name.into())
-                    .spawn(move || {
-                        job();
-                        let _ = done.send(());
-                    });
-                started += usize::from(spawned.is_ok());
-            }
-            for _ in 0..started {
-                let left = until.saturating_duration_since(std::time::Instant::now());
-                if wait.recv_timeout(left).is_err() {
-                    break;
-                }
-            }
-            // SAFETY: raising the signal with its default action ends the process by it.
-            unsafe {
-                libc::signal(sig, libc::SIG_DFL);
-                libc::raise(sig);
-            }
-        });
-    if spawned.is_err() {
+    let jobs: Vec<(&str, StopJob)> = vec![
+        ("ai-dlp-stop-guard", Box::new(on_stop)),
+        ("ai-dlp-save", Box::new(move || learned.save(true))),
+    ];
+    if !crate::sys::on_stop(jobs) {
         log::line(format_args!(
             "ai-dlp: learned secrets are saved only every {LEARN_SAVE_EVERY} s (no thread \
              for the stop signal)"
@@ -786,7 +692,6 @@ pub(crate) fn save_on_exit(learned: Arc<Learned>, on_stop: impl FnOnce() + Send 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn scratch(name: &str) -> crate::test_support::Scratch {
         crate::test_support::Scratch::new(&format!("learned-{name}"))
@@ -971,9 +876,7 @@ mod tests {
         assert!(!path.exists(), "nothing learned, nothing written");
         learned.add(Some(1000), vec![pair("r", secret(1))]);
         // The first value is saved at once (0.6.0's _saved starts at 0).
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+        assert_eq!(crate::test_support::mode_or(&path, 0o600), 0o600);
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -992,6 +895,7 @@ mod tests {
         );
         // A leftover temporary file of ours is replaced; a symlink there is not followed.
         let tmp = dir.join(format!(".learned.json.{}.tmp", std::process::id()));
+        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("elsewhere"), &tmp).unwrap();
         learned.add(Some(1000), vec![pair("r", secret(3))]);
         learned.save(true);
@@ -1288,8 +1192,7 @@ mod tests {
         let dir = scratch("retry");
         let path = dir.join("learned.json");
         let learned = Learned::new(path.clone(), None);
-        let mode =
-            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let mode = |m: u32| crate::test_support::set_mode(&dir, m);
         mode(0o500);
         learned.add(Some(1), vec![pair("r", secret(1))]);
         mode(0o700);

@@ -22,8 +22,7 @@ use crate::log;
 use crate::passthrough::{self, SpliceError};
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -106,7 +105,14 @@ impl Listeners {
     #[allow(clippy::needless_update)] // the test-harness field
     pub fn packaged_default() -> Listeners {
         Listeners {
+            // Only Linux has container networks of its own.
+            #[cfg(target_os = "linux")]
             transparent: vec![HOST_LISTEN, CONTAINERS_LISTEN],
+            // Turned connections arrive at the address the app used (crate::origin).
+            #[cfg(windows)]
+            transparent: vec![(Ipv4Addr::UNSPECIFIED, HOST_LISTEN.port()).into()],
+            #[cfg(target_os = "macos")]
+            transparent: vec![HOST_LISTEN],
             ..Listeners::default()
         }
     }
@@ -120,13 +126,8 @@ impl Listeners {
     }
 }
 
-// `SO_ORIGINAL_DST` (linux/netfilter_ipv4.h) and `IP6T_SO_ORIGINAL_DST`
-// (linux/netfilter_ipv6/ip6_tables.h), both 80, at levels SOL_IP and SOL_IPV6.
-const SO_ORIGINAL_DST: libc::c_int = 80;
-const IP6T_SO_ORIGINAL_DST: libc::c_int = 80;
-
 /// `addr` with an IPv4-mapped IPv6 address turned into the IPv4 address.
-fn fold_mapped(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn fold_mapped(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
             Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
@@ -136,67 +137,12 @@ fn fold_mapped(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-fn original_v4(fd: libc::c_int) -> io::Result<SocketAddr> {
-    // SAFETY: `fd` is open for the call; `raw` and `len` are valid for the kernel to write.
-    let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_IP,
-            SO_ORIGINAL_DST,
-            (&raw mut raw).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let ip = Ipv4Addr::from(u32::from_be(raw.sin_addr.s_addr));
-    Ok(SocketAddr::new(IpAddr::V4(ip), u16::from_be(raw.sin_port)))
-}
-
-fn original_v6(fd: libc::c_int) -> io::Result<SocketAddr> {
-    // SAFETY: as in `original_v4`.
-    let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_IPV6,
-            IP6T_SO_ORIGINAL_DST,
-            (&raw mut raw).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let ip = Ipv6Addr::from(raw.sin6_addr.s6_addr);
-    Ok(SocketAddr::new(IpAddr::V6(ip), u16::from_be(raw.sin6_port)))
-}
-
-/// The destination the client meant before the redirect, from conntrack: `SO_ORIGINAL_DST`
-/// for an IPv4 connection, `IP6T_SO_ORIGINAL_DST` for IPv6 (an IPv6 socket is asked for
-/// both, since an IPv4 client reaches it as a mapped address). An IPv4-mapped answer is
-/// folded to IPv4. Fails when the connection was not redirected (no conntrack entry).
-pub fn original_destination(conn: &TcpStream) -> io::Result<SocketAddr> {
-    let fd = conn.as_raw_fd();
-    if conn.local_addr()?.is_ipv6() {
-        match original_v6(fd) {
-            Ok(addr) => return Ok(fold_mapped(addr)),
-            Err(e6) => return original_v4(fd).map_err(|_| e6),
-        }
-    }
-    original_v4(fd)
-}
-
 /// [`original_destination`], or when it fails the socket's local address, which for a
 /// connection nothing redirected is the listener's own address. The flag says whether the
 /// destination came from conntrack (a connection nothing redirected may still have an
 /// entry, whose destination is then the local address as well).
 pub fn destination_or_local(conn: &TcpStream) -> io::Result<(SocketAddr, bool)> {
-    match original_destination(conn) {
+    match crate::origin::original_destination(conn) {
         Ok(addr) => Ok((addr, true)),
         Err(_) => Ok((fold_mapped(conn.local_addr()?), false)),
     }
@@ -320,7 +266,7 @@ pub(crate) mod transparent {
     /// proxy's own listeners, or that nothing redirected, is closed: serving it would
     /// connect the proxy to itself, over and over.
     async fn serve(conn: TcpStream, shared: &Arc<Shared>) {
-        let client = conn.peer_addr().ok();
+        let client = crate::origin::client(&conn).ok();
         let peer = client.map_or_else(|| "?".into(), |a| a.to_string());
         let (dest, redirected) = match destination_or_local(&conn) {
             Ok(found) => found,

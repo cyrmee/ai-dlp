@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ai-dlp.firewall</string>
+  <!-- `ai-dlp on` enables it. Loads the rules, and again when something replaced them. -->
+  <key>Disabled</key><true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/ai-dlp/bin/ai-dlp</string>
+    <string>admin</string>
+    <string>firewall-up</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>15</integer>
+  <key>StandardOutPath</key><string>/var/log/ai-dlp-firewall.log</string>
+  <key>StandardErrorPath</key><string>/var/log/ai-dlp-firewall.log</string>
+</dict>
+</plist>

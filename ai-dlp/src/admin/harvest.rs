@@ -62,6 +62,14 @@ pub fn run(args: &[OsString]) -> i32 {
         eprintln!("usage: ai-dlp admin harvest");
         return 2;
     }
+    #[cfg(target_os = "macos")]
+    let _one = match one_at_a_time() {
+        Ok(lock) => lock,
+        Err(why) => {
+            eprintln!("ai-dlp: harvest: {why}");
+            return 1;
+        }
+    };
     match update(&AdminPaths::get()) {
         Ok(line) => {
             let mut out = Out::stdout();
@@ -75,6 +83,42 @@ pub fn run(args: &[OsString]) -> i32 {
             code
         }
     }
+}
+
+/// Waits for a scan that runs already: launchd's and `harvest now` may meet, and the one that
+/// looked first must not write last. (On Linux both are the same unit, which runs once.) At most
+/// as long as a scan may take.
+#[cfg(target_os = "macos")]
+fn one_at_a_time() -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Only root writes in this folder; and only root opens the file, or anyone could hold the lock.
+    let path = paths::under(
+        paths::test_root().as_deref(),
+        "/var/run/ai-dlp-harvest.lock",
+    );
+    let cannot = |e: io::Error| format!("cannot lock the scan: {}", super::error_text(&e, &path));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false).mode(0o600);
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(cannot)?;
+    let private = std::fs::Permissions::from_mode(0o600);
+    file.set_permissions(private).map_err(cannot)?;
+    let since = std::time::Instant::now();
+    // SAFETY: the descriptor is open; the lock goes when it is closed.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)) {
+            return Err(cannot(e));
+        }
+        if since.elapsed() > time_limit() {
+            return Err("another scan does not end".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(file)
 }
 
 /// Runs the scan and writes the list; the line to print, or the exit code and why not.
@@ -157,7 +201,9 @@ fn update(admin: &AdminPaths) -> Result<String, (i32, String)> {
     // An existing list keeps its owner and mode; a new one is the proxy's to read.
     let (before, as_whose) = match super::read_private(&admin.harvested, INPUT_LIMIT) {
         Ok(list) => (list, Owner::Keep),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), Owner::RootGroup("ai-dlp")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (Vec::new(), Owner::RootGroup(super::ACCOUNT))
+        }
         Err(e) => {
             let why = super::error_text(&e, &admin.harvested);
             return Err(fail(format!("cannot read the list: {why}")));
@@ -226,6 +272,13 @@ fn nothing_to_do(admin: &AdminPaths) -> Result<(), (i32, String)> {
     write_status(&lock, admin, &status)
 }
 
+/// What runs a program as another account, with the same arguments on both systems.
+const AS_USER: &str = if cfg!(target_os = "macos") {
+    "sudo"
+} else {
+    "runuser"
+};
+
 /// Runs `harvest-values` as `owner`.
 fn scan_as(
     owner: &str,
@@ -236,7 +289,7 @@ fn scan_as(
     let tool = |name: &str| super::system_tool(name).ok_or(format!("{name} is not installed"));
     let mut home_is = OsString::from("HOME=");
     home_is.push(home_dir);
-    let mut cmd = Command::new(tool("runuser")?);
+    let mut cmd = Command::new(tool(AS_USER)?);
     cmd.env_clear().current_dir("/");
     // `env -i`: not what runuser and PAM add either.
     cmd.args(["-u", owner, "--"])
@@ -248,7 +301,7 @@ fn scan_as(
         .args(["harvest-values", NEED_LIST])
         .arg(conf);
     capture_apart(&mut cmd, time_limit(), INPUT_LIMIT as usize)
-        .map_err(|e| format!("cannot run runuser: {e}"))
+        .map_err(|e| format!("cannot run {AS_USER}: {e}"))
 }
 
 /// `harvest: N value(s) from M file(s)`, and nothing else.

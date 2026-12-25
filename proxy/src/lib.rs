@@ -35,6 +35,7 @@ mod lru;
 mod memory;
 pub mod notes;
 mod ocr;
+pub mod origin;
 pub mod passthrough;
 pub mod pytext;
 mod refusal;
@@ -42,6 +43,7 @@ mod reveal;
 mod scan;
 pub mod stats;
 mod store;
+pub mod sys;
 pub mod upstream;
 mod vault;
 mod watchdog;
@@ -53,6 +55,8 @@ mod websocket;
 mod test_support;
 
 pub use account::listener_uids;
+#[cfg(windows)]
+pub use account::own_account;
 pub use config::{Config, ConfigError};
 pub use listen::Listeners;
 

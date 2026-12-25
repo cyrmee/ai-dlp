@@ -525,7 +525,7 @@ fn problems(cert: &X509Certificate, domains: &[String]) -> Vec<String> {
     }
     let found: BTreeSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
     if found != domains.iter().cloned().collect() {
-        let shown: Vec<String> = found.iter().map(crate::py::repr).collect();
+        let shown: Vec<String> = found.iter().map(proxy::pytext::py_repr).collect();
         problems.push(format!(
             "permitted names [{}] differ from the domain list",
             shown.join(", ")
@@ -618,9 +618,29 @@ fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Standard base64, padded.
+pub(crate) fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk
+            .iter()
+            .chain([&0, &0])
+            .take(3)
+            .fold(0u32, |n, &b| n << 8 | u32::from(b));
+        for i in 0..4 {
+            out.push(match i <= chunk.len() {
+                true => char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]),
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
 /// `der` as a PEM certificate, as OpenSSL and 0.6.0 write one.
 pub fn to_pem(der: &CertificateDer) -> String {
-    let text = crate::net::base64(der);
+    let text = base64(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
     for line in text.as_bytes().chunks(64) {
         out.extend(line.iter().map(|b| char::from(*b)));

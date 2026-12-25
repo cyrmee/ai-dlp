@@ -50,6 +50,25 @@ tungstenite = { version = "0.30", default-features = false }
 # (src/lastresort.rs); already built for the scan crate.
 memchr = "2"
 
+[target.'cfg(windows)'.dependencies]
+# What src/sys/windows.rs and src/account/windows.rs ask of Windows; already built for tokio.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio = { version = "1.54", features = ["test-util"] }
 # Scratch folders the tests remove however they end (ruling R-3.15); already built for scan.

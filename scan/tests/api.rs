@@ -499,7 +499,7 @@ fn a_long_list_that_changes_answers_as_a_new_one() {
         owned.learned.extend((next..next + some).map(pair));
         next += some;
         owned.learned.drain(..some / 2);
-        let gone = value(next - owned.learned.len() - 1);
+        let gone = value((next - owned.learned.len()).saturating_sub(1));
         let old = String::from_utf8(owned.learned[round].1.clone()).unwrap();
         let text = format!("{round} {old} {} {gone} Zz-listed-9x", value(next - 1));
         let body = serde_json::json!({ "a": text }).to_string();

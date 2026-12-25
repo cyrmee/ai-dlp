@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.ai-dlp.proxy</string>
+  <!-- Starts as root to open the firewall's device, then goes on as _ai-dlp. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/ai-dlp/bin/ai-dlp</string>
+    <string>proxy</string>
+    <string>--confdir=/var/lib/ai-dlp</string>
+    <string>--user=_ai-dlp</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>/var/lib/ai-dlp</string>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <!-- Always: with routing on, a proxy that stays down blocks all HTTPS. -->
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ExitTimeOut</key><integer>15</integer>
+  <key>StandardOutPath</key><string>/var/log/ai-dlp-proxy.log</string>
+  <key>StandardErrorPath</key><string>/var/log/ai-dlp-proxy.log</string>
+</dict>
+</plist>

@@ -273,9 +273,14 @@ impl Sandbox {
     }
 }
 
+/// macOS has no such lease, and runs the script all the same.
+#[cfg(not(target_os = "linux"))]
+fn no_writer_left(_: &Path) {}
+
 /// Waits until no process has `path` open for writing. A program another test thread starts just
 /// then holds a copy of this process's open files until its own exec, and a script that is open
 /// for writing anywhere cannot be run (ETXTBSY). A read lease is given only without writers.
+#[cfg(target_os = "linux")]
 fn no_writer_left(path: &Path) {
     use std::os::fd::AsRawFd;
     let file = std::fs::File::open(path).expect("open the fake");
@@ -360,8 +365,8 @@ pub fn run_on_pty(mut cmd: Command, on: OnPty) -> Ran {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());

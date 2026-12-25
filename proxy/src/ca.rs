@@ -976,14 +976,13 @@ pub(crate) mod tests {
     /// EMFILE): after a back-off of 1 s, not never.
     #[tokio::test]
     async fn a_failed_read_is_retried_when_nothing_changed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
         let (key, cert) = (dir.path().join(CA_FILE), dir.path().join("ca.pem"));
         let pem = test_ca_pem(&["anthropic.com"]);
         put(&key, &pem);
         put(&cert, &cert_only(&pem));
         for file in [&key, &cert] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            crate::test_support::set_mode(file, 0o000);
         }
         if std::fs::read(&key).is_ok() {
             eprintln!("skipped: permissions do not apply (root)");
@@ -993,7 +992,7 @@ pub(crate) mod tests {
         assert!(watch.current().await.ca.is_none(), "unreadable: no CA");
         let mtime = std::fs::metadata(&key).unwrap().modified().unwrap();
         for file in [&key, &cert] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            crate::test_support::set_mode(file, 0o600);
         }
         assert_eq!(std::fs::metadata(&key).unwrap().modified().unwrap(), mtime);
         let until = Instant::now() + Duration::from_secs(4);

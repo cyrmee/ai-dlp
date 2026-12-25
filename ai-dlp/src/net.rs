@@ -14,6 +14,7 @@
 //! - A test harness build connects only to this machine ([`tcp`]): a test that forgets its
 //!   local server or proxy fails instead of reaching a real host.
 
+use crate::ca::base64;
 use crate::env::Lookup;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -513,26 +514,6 @@ fn unquote(text: &str) -> Vec<u8> {
                 out.push(b);
                 at += 1;
             }
-        }
-    }
-    out
-}
-
-/// Standard base64, padded.
-pub(crate) fn base64(data: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let n = chunk
-            .iter()
-            .chain([&0, &0])
-            .take(3)
-            .fold(0u32, |n, &b| n << 8 | u32::from(b));
-        for i in 0..4 {
-            out.push(match i <= chunk.len() {
-                true => char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]),
-                false => '=',
-            });
         }
     }
     out
