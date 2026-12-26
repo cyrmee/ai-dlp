@@ -1,11 +1,12 @@
 name: ci
 
-# Pull requests, and main once merged. The installer and full-system tests need a systemd
+# Pull requests, main once merged, and a release's tag (called by packages.yml). The installer and full-system tests need a systemd
 # container with no network and are run by hand: tests/e2e/container/run-arch.sh.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
