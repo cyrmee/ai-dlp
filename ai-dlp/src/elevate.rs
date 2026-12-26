@@ -1,6 +1,7 @@
 //! Running a root helper from a user command, as 0.6.0's wrapper does (linux/ai-dlp:
 //! `elevate() { if [[ -t 0 ]] && command -v sudo >/dev/null; then sudo "$@"; else pkexec "$@"; fi; }`).
 //!
+//! - Root runs it as it is.
 //! - `sudo` (found on PATH) when the stream [`Tty`] names is a terminal, so it can ask for
 //!   the password there; else `pkexec` (found on PATH), which asks in a window.
 //! - The program runs in this process's process group, in the foreground, with this
@@ -55,6 +56,12 @@ pub fn elevate(args: &[&OsStr], input: Option<&[u8]>, sudo_if: Tty) -> io::Resul
         if !asks_nothing.status().is_ok_and(|status| status.success()) {
             return crate::macos_password::elevate(args, input);
         }
+    }
+    // Root asks nobody: a script, or a machine without a desktop, has no one to answer pkexec.
+    if crate::admin::is_root()
+        && let Some((program, rest)) = args.split_first()
+    {
+        return run_elevated(std::path::Path::new(program), rest, input);
     }
     let program = elevator(tty, crate::env::var("PATH"))?;
     run_elevated(&program, args, input)
