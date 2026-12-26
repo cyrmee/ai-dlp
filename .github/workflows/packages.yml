@@ -1,0 +1,229 @@
+name: packages
+
+# Every package: the .deb (Debian, Ubuntu) and the .rpm (Fedora) for Intel/AMD and ARM, the .msi
+# (Windows) and the .pkg (macOS, both kinds of processor). Each is installed, used, updated and
+# removed: in containers, on a Windows, on Macs. The run's artifact `ai-dlp-packages` has them all.
+#
+# A tag vX.Y.Z, the VERSION in scan/src/engine.rs, also runs all the other tests, and then makes a
+# draft release with the packages. Nobody sees it until it is published on GitHub.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.ref_type }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Linux package (${{ matrix.cpu }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpu: amd64, runner: ubuntu-24.04 }
+          - { cpu: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: packaging/linux/build-in-container.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-linux-${{ matrix.cpu }}
+          path: dist/
+          if-no-files-found: error
+
+  linux-test:
+    name: ${{ matrix.image }} (${{ matrix.cpu }}${{ matrix.old && ', over 0.6.0' || '' }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", cpu: amd64, runner: ubuntu-24.04 }
+          - { image: "debian:12", cpu: amd64, runner: ubuntu-24.04, old: "ai-dlp_0.6.0-1_amd64.deb" }
+          - { image: "debian:13", cpu: amd64, runner: ubuntu-24.04 }
+          - { image: "debian:13", cpu: arm64, runner: ubuntu-24.04-arm }
+          - { image: "ubuntu:22.04", cpu: amd64, runner: ubuntu-24.04 }
+          - { image: "ubuntu:24.04", cpu: amd64, runner: ubuntu-24.04 }
+          - { image: "ubuntu:26.04", cpu: amd64, runner: ubuntu-24.04 }
+          - { image: "fedora:43", cpu: amd64, runner: ubuntu-24.04, rpm: true }
+          - { image: "fedora:43", cpu: amd64, runner: ubuntu-24.04, rpm: true, old: "ai-dlp-0.6.0-1.x86_64.rpm" }
+          - { image: "fedora:44", cpu: amd64, runner: ubuntu-24.04, rpm: true }
+          - { image: "fedora:44", cpu: arm64, runner: ubuntu-24.04-arm, rpm: true }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-dlp-linux-${{ matrix.cpu }}
+          path: dist
+      - name: 0.6.0's package
+        if: matrix.old
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.6.0 -p '${{ matrix.old }}' -D old
+      - run: packaging/linux/test-package.sh '${{ matrix.image }}' dist/*.${{ matrix.rpm && 'rpm' || 'deb' }} ${{ matrix.old && format('old/{0}', matrix.old) || '' }}
+
+  macos:
+    name: macOS package
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-macos
+          path: dist/*.pkg
+          if-no-files-found: error
+
+  macos-test:
+    name: ${{ matrix.os }}
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-dlp-macos
+          path: dist
+      - name: installed, on, off, upgraded, removed
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          macos/ci-package.sh dist/*.pkg 2>&1 | tee "$RUNNER_TEMP/package.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows package, built and tried
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: bash
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        shell: bash
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add x86_64-pc-windows-msvc
+      - run: windows/build-msi.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-windows
+          path: dist/*.msi
+          if-no-files-found: error
+      - name: installed, on, off, upgraded, removed
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          # What a program says on stderr is no error here.
+          $ErrorActionPreference = 'Continue'
+          $msi = (Get-ChildItem dist\*.msi).FullName
+          $log = "$env:RUNNER_TEMP\package.log"
+          powershell -NoProfile -ExecutionPolicy Bypass -File windows\ci-package.ps1 $msi 2>&1 | ForEach-Object { "$_"; Add-Content -Encoding UTF8 $log "$_" }
+          exit $LASTEXITCODE
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-windows
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
+
+  together:
+    name: all packages
+    needs: [linux-test, macos-test, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ai-dlp-*
+          path: dist
+          merge-multiple: true
+      - name: none is missing, and their checksums
+        run: |
+          cd dist; ls -l
+          for kind in _amd64.deb _arm64.deb .x86_64.rpm .aarch64.rpm -macos.pkg -windows-x64.msi; do
+            files=(ai-dlp*"$kind")
+            [[ -f ${files[0]} && ${#files[@]} == 1 ]] || { echo "::error::not one package *$kind"; exit 1; }
+          done
+          [[ $(ls | wc -l) == 6 ]] || { echo "::error::there is more than the 6 packages"; exit 1; }
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"; mv "$RUNNER_TEMP/SHA256SUMS" .; cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-packages
+          path: dist/
+          if-no-files-found: error
+
+  # For a tag only.
+  version:
+    name: the tag is the version
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          version=$(sed -n 's/^pub const VERSION: &str = "\(.*\)";$/\1/p' scan/src/engine.rs)
+          [[ -n $version && $GITHUB_REF_NAME == "v$version" ]] || { echo "::error::the tag is $GITHUB_REF_NAME, VERSION is $version"; exit 1; }
+
+  linux-tests:
+    if: github.ref_type == 'tag'
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  macos-windows-tests:
+    if: github.ref_type == 'tag'
+    needs: version
+    uses: ./.github/workflows/macos-windows.yml
+
+  release:
+    name: draft release
+    if: github.ref_type == 'tag'
+    needs: [version, together, linux-tests, macos-windows-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-dlp-packages
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          notes=(); file=.github/release-notes/$GITHUB_REF_NAME.md
+          if [[ -f $file ]]; then notes=(--notes-file "$file"); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+            --title "ai-dlp ${GITHUB_REF_NAME#v}" --generate-notes "${notes[@]}"

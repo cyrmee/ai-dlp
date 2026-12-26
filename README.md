@@ -12,7 +12,7 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 Linux, on 64-bit Intel/AMD and ARM: Arch and distributions based on it, such as [Omarchy](https://omarchy.org); Debian 12 or later; Ubuntu 22.04 or later; Fedora 43 or later. Routing comes from nftables, services from systemd. ai-dlp is one Rust program; it needs no Python and no mitmproxy.
 
-macOS 12 or later and 64-bit Windows 10 or later have a version of their own, which is new: it is tested on GitHub's machines, and not yet on anybody's own computer. Build it on such a machine with `macos/build-pkg.sh` or `windows/build-msi.ps1`. The packages are not signed, so both systems warn about them. Containers are inspected on Linux only, and images are read only where `tesseract` is installed.
+macOS 12 or later and 64-bit Windows 10 or later have a version of their own, which is new: it is tested on GitHub's machines, and not yet on anybody's own computer. Its packages (`.pkg` and `.msi`) are in `ai-dlp-packages` too, at the end of a run of the [`packages` workflow](https://github.com/cyrmee/ai-dlp/actions/workflows/packages.yml); or build it on such a machine with `macos/build-pkg.sh` or `windows/build-msi.ps1`. The packages are not signed, so both systems warn about them. Containers are inspected on Linux only, and images are read only where `tesseract` is installed.
 
 ## How it works
 
@@ -76,7 +76,7 @@ A listed domain is only intercepted once the CA covers it, so editing the list n
 
 ### Debian, Ubuntu and Fedora
 
-One package for each family, with the desktop app in it. Build both with podman or docker (nothing else is needed, and nothing is installed by it), or take them from a run of the `linux-packages` workflow:
+One package for each family, with the desktop app in it. Build both with podman or docker (nothing else is needed, and nothing is installed by it), or take them from `ai-dlp-packages`, at the end of a run of the [`packages` workflow](https://github.com/cyrmee/ai-dlp/actions/workflows/packages.yml) (you must be signed in to GitHub):
 
 ```sh
 git clone https://github.com/cyrmee/ai-dlp && cd ai-dlp
