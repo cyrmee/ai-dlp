@@ -1,0 +1,107 @@
+name: macos
+
+# macOS, only when started by hand (Actions, macos, Run workflow): GitHub often has no Mac free, so
+# nothing waits for one. The tests, and the .pkg (both kinds of processor), tried on three Macs. The
+# package is the run's artifact `ai-dlp-macos`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: ${{ matrix.crate }} (macos-latest)
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [scan, proxy, ai-dlp, app]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # The commands of macOS are its own (ai-dlp/src/macos.rs), tried with the package: of the
+      # Linux program's tests, those of what both share.
+      ONLY: ${{ matrix.crate == 'ai-dlp' && '--lib --test toml --test stats --test domains' || '' }}
+      FEATURES: ${{ contains(fromJSON('["proxy", "ai-dlp"]'), matrix.crate) && '--features test-harness' || '' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    steps:
+      # As in the repository on every system: tests compare files byte by byte.
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . ../packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: the program builds
+        run: cargo build --locked --release
+      - name: the loopback addresses the tests listen at (Linux has all of 127.0.0.0/8)
+        working-directory: .
+        run: for n in 2 3 4 5 6 7 8 9; do sudo ifconfig lo0 alias 127.0.0.$n; done
+      - name: the tests build
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-run $FEATURES
+      # One that hangs is stopped, and the log says which: nothing here takes 15 minutes.
+      - name: tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast $FEATURES $ONLY 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: their log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-${{ matrix.crate }}-macos-latest
+          path: ${{ runner.temp }}/tests.log
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS package
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust (RUST_VERSION in packaging/runtime.env)
+        run: |
+          . packaging/runtime.env
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: macos/build-pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-dlp-macos
+          path: dist/*.pkg
+          if-no-files-found: error
+
+  macos-test:
+    name: ${{ matrix.os }}
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-dlp-macos
+          path: dist
+      - name: installed, on, off, upgraded, removed
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          macos/ci-package.sh dist/*.pkg 2>&1 | tee "$RUNNER_TEMP/package.log"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/package.log
+          if-no-files-found: ignore
