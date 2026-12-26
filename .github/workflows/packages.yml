@@ -1,8 +1,8 @@
 name: packages
 
-# Every package: the .deb (Debian, Ubuntu) and the .rpm (Fedora) for Intel/AMD and ARM, the .msi
-# (Windows) and the .pkg (macOS, both kinds of processor). Each is installed, used, updated and
-# removed: in containers, on a Windows, on Macs. The run's artifact `ai-dlp-packages` has them all.
+# The packages: the .deb (Debian, Ubuntu) and the .rpm (Fedora) for Intel/AMD and ARM, and the
+# .msi (Windows). Each is installed, used, updated and removed: in containers, and on a Windows.
+# The run's artifact `ai-dlp-packages` has them all. The .pkg for macOS is made by hand: macos.yml.
 #
 # A tag vX.Y.Z, the VERSION in scan/src/engine.rs, also runs all the other tests, and then makes a
 # draft release with the packages. Nobody sees it until it is published on GitHub.
@@ -72,52 +72,6 @@ jobs:
         run: gh release download v0.6.0 -p '${{ matrix.old }}' -D old
       - run: packaging/linux/test-package.sh '${{ matrix.image }}' dist/*.${{ matrix.rpm && 'rpm' || 'deb' }} ${{ matrix.old && format('old/{0}', matrix.old) || '' }}
 
-  macos:
-    name: macOS package
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v5
-      - name: Rust (RUST_VERSION in packaging/runtime.env)
-        run: |
-          . packaging/runtime.env
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - run: macos/build-pkg.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ai-dlp-macos
-          path: dist/*.pkg
-          if-no-files-found: error
-
-  macos-test:
-    name: ${{ matrix.os }}
-    needs: macos
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: ai-dlp-macos
-          path: dist
-      - name: installed, on, off, upgraded, removed
-        timeout-minutes: 12
-        run: |
-          set -o pipefail
-          macos/ci-package.sh dist/*.pkg 2>&1 | tee "$RUNNER_TEMP/package.log"
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: package-log-${{ matrix.os }}
-          path: ${{ runner.temp }}/package.log
-          if-no-files-found: ignore
-
   windows:
     name: Windows package, built and tried
     runs-on: windows-latest
@@ -159,7 +113,7 @@ jobs:
 
   together:
     name: all packages
-    needs: [linux-test, macos-test, windows]
+    needs: [linux-test, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -171,11 +125,11 @@ jobs:
       - name: none is missing, and their checksums
         run: |
           cd dist; ls -l
-          for kind in _amd64.deb _arm64.deb .x86_64.rpm .aarch64.rpm -macos.pkg -windows-x64.msi; do
+          for kind in _amd64.deb _arm64.deb .x86_64.rpm .aarch64.rpm -windows-x64.msi; do
             files=(ai-dlp*"$kind")
             [[ -f ${files[0]} && ${#files[@]} == 1 ]] || { echo "::error::not one package *$kind"; exit 1; }
           done
-          [[ $(ls | wc -l) == 6 ]] || { echo "::error::there is more than the 6 packages"; exit 1; }
+          [[ $(ls | wc -l) == 5 ]] || { echo "::error::there is more than the 5 packages"; exit 1; }
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"; mv "$RUNNER_TEMP/SHA256SUMS" .; cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -200,15 +154,15 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
-  macos-windows-tests:
+  windows-tests:
     if: github.ref_type == 'tag'
     needs: version
-    uses: ./.github/workflows/macos-windows.yml
+    uses: ./.github/workflows/windows.yml
 
   release:
     name: draft release
     if: github.ref_type == 'tag'
-    needs: [version, together, linux-tests, macos-windows-tests]
+    needs: [version, together, linux-tests, windows-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

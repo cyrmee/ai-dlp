@@ -1,6 +1,6 @@
-name: macos-windows
+name: windows
 
-# The tests on macOS and Windows: pull requests, main once merged, and a release's tag (called by
+# The tests on Windows: pull requests, main once merged, and a release's tag (called by
 # packages.yml). Every step runs whatever the ones before it did, so that one push shows all that
 # is left. The packages are packages.yml's.
 on:
@@ -14,19 +14,17 @@ permissions:
 
 jobs:
   rust:
-    name: ${{ matrix.crate }} (${{ matrix.os }})
+    name: ${{ matrix.crate }} (windows-latest)
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
         crate: [scan, proxy, ai-dlp, app]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
-      # The commands of macOS are its own (ai-dlp/src/macos.rs), tried with the package: of the
-      # Linux program's tests, those of what both share; on Windows, those of the administrator's
-      # prompt. The rest of its commands is tried with the MSI.
-      ONLY: ${{ matrix.crate == 'ai-dlp' && (startsWith(matrix.os, 'windows') && '--lib elevate' || '--lib --test toml --test stats --test domains') || '' }}
+      # Of the Linux program's tests, those of the administrator's prompt. The rest of its commands
+      # is tried with the MSI.
+      ONLY: ${{ matrix.crate == 'ai-dlp' && '--lib elevate' || '' }}
       FEATURES: ${{ contains(fromJSON('["proxy", "ai-dlp"]'), matrix.crate) && '--features test-harness' || '' }}
     defaults:
       run:
@@ -44,13 +42,9 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: the program builds
         run: cargo build --locked --release
-      - name: the loopback addresses the tests listen at (Linux has all of 127.0.0.0/8)
-        if: runner.os == 'macOS'
-        working-directory: .
-        run: for n in 2 3 4 5 6 7 8 9; do sudo ifconfig lo0 alias 127.0.0.$n; done
       - name: the tests build
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-run $FEATURES ${{ matrix.crate == 'ai-dlp' && startsWith(matrix.os, 'windows') && '--lib' || '' }}
+        run: cargo test --locked --no-run $FEATURES ${{ matrix.crate == 'ai-dlp' && '--lib' || '' }}
       # One that hangs is stopped, and the log says which: nothing here takes 15 minutes.
       - name: tests
         if: ${{ !cancelled() }}
@@ -62,6 +56,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: log-${{ matrix.crate }}-${{ matrix.os }}
+          name: log-${{ matrix.crate }}-windows-latest
           path: ${{ runner.temp }}/tests.log
           if-no-files-found: ignore
