@@ -6,8 +6,8 @@
 # as it was; after a new install turn it on with `ai-dlp on`.
 #
 # The package manager has replaced the program by now, so there is no way back to the old one
-# as in install.sh. When the new proxy does not work and routing is on, routing is turned off,
-# and it says so: programs could not reach any site otherwise.
+# as in install.sh. When the new proxy does not answer and routing is on, routing is turned off,
+# and it says so: programs could not reach any site otherwise. After any other failure it stays.
 set -euo pipefail
 
 SRC=$(dirname "$(readlink -f "$0")")
@@ -74,8 +74,42 @@ not_working() {
   exit 1
 }
 
+# Routing is on and the proxy answers, but something else is wrong. Without routing, AI traffic
+# would go out unscanned, so it stays: looked at, and loaded once more if the rules are gone.
+stays_on() {
+  if ! rules_loaded && ! { "$RUST" admin firewall-up && rules_loaded; }; then
+    echo "ai-dlp: $1 (above). ROUTING IS OFF NOW: AI TRAFFIC IS NOT SCANNED. Once that is solved: sudo $SRC/setup.sh, then: ai-dlp on" >&2
+    exit 1
+  fi
+  echo "ai-dlp: $1 (above). Routing is still on. Once that is solved: sudo $SRC/setup.sh" >&2
+  exit 1
+}
+
+# The new rules, in one step, so there is no moment without any: turn-on loads them only when
+# there are none. Then the program sees for itself that the proxy answers.
+route_again() {
+  local code=0 loaded=1
+  "$RUST" admin firewall-up || loaded=0
+  turn_on || code=$?
+  case $code in
+    0) (( loaded )) || stays_on "The new routing rules could not be loaded, the old ones are used" ;;
+    7|9) proxy_answers || not_working 1   # STAYS_ON, UNCHANGED in ai-dlp/src/admin/turn_on.rs
+         stays_on "The update was not finished" ;;
+    *) not_working 1 ;;
+  esac
+}
+
+# However it ends, env files are looked at again if they were before.
+HARVESTED=0
+at_exit() {
+  rm -rf -- "${STAGE:?}"
+  if (( HARVESTED )) && ! systemctl start ai-dlp-harvest.timer; then
+    echo "ai-dlp: env files are not looked at for new secrets now: sudo systemctl start ai-dlp-harvest.timer" >&2
+  fi
+}
+
 main() {
-  local routed=0 fresh=1 said
+  local routed=0 fresh=1 ca_failed=0 said
   (( EUID == 0 )) || { echo "Run it with sudo: sudo $0" >&2; exit 1; }
   export PATH=$SYSTEM_PATH LC_ALL=C.UTF-8
   umask 022
@@ -83,7 +117,7 @@ main() {
   flock -w 60 9 || { echo "Another install or uninstall of ai-dlp is running." >&2; exit 1; }
   STAGE=$(mktemp -d /run/ai-dlp-install.XXXXXX)
   chmod 711 "$STAGE"
-  trap 'rm -rf -- "${STAGE:?}"' EXIT
+  trap at_exit EXIT
   OWNER=$(find_owner) || OWNER=""
   ROUTED_USER=$OWNER
   if [[ $(installed_kind) != none ]]; then fresh=0; fi
@@ -95,6 +129,7 @@ main() {
     return 0
   fi
   if systemctl is-active -q ai-dlp-firewall; then routed=1; fi
+  if systemctl is-active -q ai-dlp-harvest.timer; then HARVESTED=1; fi
   systemctl stop ai-dlp-harvest.timer ai-dlp-harvest.service 2>/dev/null || true
   rule_files
   request_folders
@@ -103,12 +138,18 @@ main() {
   # So that a later 0.6.0 does not drop the learned values as if they were 0.4.1's.
   as_proxy touch "$STATE/.learned-0.4.2" 2>/dev/null || true
   # Makes the CA, or keeps it when it fits the domains, and has the system trust it.
-  said=$("$RUST" admin renew-ca) \
-    || { echo "The certificate authority could not be made (above). Once that is solved: sudo $SRC/setup.sh" >&2; not_working "$routed"; }
+  # When that fails, the new program may still work with the CA that is there: it is started and
+  # looked at first. The one that runs now is the old one, whose file is gone.
+  said=$("$RUST" admin renew-ca) || ca_failed=1
   flush
   systemctl restart ai-dlp-proxy
   proxy_answers || not_working "$routed"
-  if (( routed )); then "$RUST" admin turn-on || not_working 1; fi
+  if (( routed )); then route_again; fi
+  if (( ca_failed )); then
+    if (( routed )); then stays_on "The certificate authority could not be made or renewed"; fi
+    echo "The certificate authority could not be made or renewed (above). Once that is solved: sudo $SRC/setup.sh" >&2
+    exit 1
+  fi
   commands
   cleanup
 

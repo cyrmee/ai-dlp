@@ -187,19 +187,6 @@ final_check() {
   fi
 }
 
-# turn-on says on stderr why it fails. 9: something else has the helpers' lock just now.
-turn_on() {
-  local try code=0
-  for try in 1 2 3; do
-    code=0
-    "$RUST" admin turn-on || code=$?
-    if (( code != 9 )); then return "$code"; fi
-    say "Another ai-dlp command is at work; trying again"
-    sleep 2
-  done
-  return "$code"
-}
-
 write_build() {   # for reports from the trial
   local commit changes=unknown lines
   if commit=$(as_builder git --no-optional-locks -C "$CHECKOUT" rev-parse HEAD 2>/dev/null); then

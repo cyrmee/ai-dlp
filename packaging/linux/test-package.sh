@@ -108,9 +108,18 @@ check "the uninstaller points to the package manager" '! /usr/share/ai-dlp/linux
 
 step "installed again"
 run_in 'sha256sum /etc/ai-dlp/ca.pem /etc/ai-dlp/*.txt | grep -v harvested > /root/before'
+# Rules that an older version left loaded, here none: the new ones must replace them.
+run_in 'nft flush table inet ai_dlp'
 must "it installs again" "$reinstall $file"
 check "settings and the CA are kept" 'sha256sum -c /root/before'
 check "routing is still on, and redacts" "$redacts"
+
+step "an update that is not finished, but the proxy answers"
+# In a real one the program that runs is the old one, whose file is gone.
+check "it says so, and routing stays on" "flock -o /run/ai-dlp-admin.lock sleep 300 & sleep 1; $reinstall $file > /root/said 2>&1
+  kill %1; cat /root/said; grep -q 'Routing is still on' /root/said && systemctl is-active ai-dlp-firewall ai-dlp-harvest.timer && nft list table inet ai_dlp >/dev/null"
+check "a secret is still redacted" "$redacts"
+must "it is finished once that is solved" "/usr/share/ai-dlp/linux/setup.sh && $reinstall $file && $settled"
 
 step "an update that does not work"
 run_in 'printf "[Service]\nExecStart=\nExecStart=/bin/false\n" > /etc/systemd/system/ai-dlp-proxy.service.d/broken.conf'
