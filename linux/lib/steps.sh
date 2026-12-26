@@ -118,3 +118,16 @@ owner_files() {   # in the owner's home, as the owner
   as_user "$ROUTED_USER" sh -c '[ ! -d "$HOME/$1" ] || [ ! -r "$2" ] || { cp -r "$2/." "$HOME/$1/" && rm -f "$HOME/$1/dlpwatch"; }' \
     sh .config/omarchy/plugins/ai-dlp.widget "$CHECKOUT/omarchy/ai-dlp.widget"
 }
+
+# turn-on says on stderr why it fails. 9: something else has the helpers' lock just now.
+turn_on() {
+  local _ code=0
+  for _ in 1 2 3; do
+    code=0
+    "$RUST" admin turn-on || code=$?
+    if (( code != 9 )); then return "$code"; fi
+    say "Another ai-dlp command is at work; trying again"
+    sleep 2
+  done
+  return "$code"
+}

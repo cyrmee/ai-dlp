@@ -72,8 +72,8 @@ chmod -R u+rwX,go+rX,go-w "$work/stage"
 
 step "nfpm $NFPM_VERSION"
 tar=nfpm_${NFPM_VERSION}_Linux_$nfpm_arch.tar.gz url=https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION
-curl -fsSL --retry 3 -o "$work/sums" "$url/checksums.txt"
-fetch "$url/$tar" "$(awk -v f="$tar" '$2 == f {print $1}' "$work/sums")" "$work/$tar"
+sum=NFPM_${cpu^^}_SHA256
+fetch "$url/$tar" "${!sum}" "$work/$tar"
 tar -xzf "$work/$tar" -C "$work" nfpm
 sed -e "s|\${NFPM_ARCH}|$arch|g" -e "s|\${VERSION}|$VERSION|g" -e "s|\${STAGE}|$work/stage|g" \
   -e "s|\${SCRIPTS}|$HERE|g" -e "s|\${GLIBC_FLOOR}|$GLIBC_FLOOR|g" "$HERE/nfpm.yaml" > "$work/nfpm.yaml"
