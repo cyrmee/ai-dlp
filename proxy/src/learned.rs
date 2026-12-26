@@ -1004,6 +1004,9 @@ mod tests {
         set_mtime(&path, tick);
         assert_eq!(*learned.current(Some(4)), vec![pair("r", a.clone())]);
         // A rename over it (another inode) is read.
+        // On Windows files are told apart by when they were made, and its clock moves in steps
+        // of up to 16 ms.
+        std::thread::sleep(Duration::from_millis(100));
         std::fs::write(dir.join("new"), line(&b)).unwrap();
         set_mtime(&dir.join("new"), tick);
         std::fs::rename(dir.join("new"), &path).unwrap();
