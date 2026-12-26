@@ -39,7 +39,7 @@ check_system() {
   if grep -qE '^(ID=arch|ID_LIKE=.*\barch\b.*)$' "$OS_RELEASE" 2>/dev/null; then
     pass "Arch Linux, or based on it"
   else
-    fail "not Arch Linux: this version installs on Arch only"
+    fail "not Arch Linux: on Debian, Ubuntu and Fedora ai-dlp installs from its package, the .deb or the .rpm (see the README)"
   fi
   if [[ -d $SYSTEMD_RUN ]]; then pass "systemd is running"; else fail "systemd is not running"; fi
 }

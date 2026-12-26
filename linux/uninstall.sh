@@ -5,8 +5,8 @@
 #                                         list of values that are not secret, and logs
 #   sudo ./linux/uninstall.sh --purge     removes those too
 # Routing goes first, and nothing else is removed until it is off: HTTPS must never be routed
-# to a proxy that is gone. The .deb and .rpm remove their bundled runtime (/opt/ai-dlp)
-# themselves.
+# to a proxy that is gone. The .deb and the .rpm run it as they are removed (AI_DLP_PACKAGED=1),
+# and take their own files away themselves.
 set -uo pipefail
 
 RUST=/usr/bin/ai-dlp
@@ -25,6 +25,7 @@ YOURS=(allow.txt domains.txt options.conf secrets.txt)   # in $ETC
 # The detection rules, once they were changed in the desktop app.
 if [[ -e $ETC/gitleaks.own ]]; then YOURS+=(gitleaks.toml gitleaks.own); fi
 purge=0 user="" home=""
+packaged=${AI_DLP_PACKAGED:-0}   # 1: the .deb or the .rpm runs it, as it is removed
 left=()    # what could not be removed, or not be checked, and what to do
 notes=()   # other programs' files that name ai-dlp's settings
 
@@ -127,7 +128,7 @@ untrust() {
     left+=("    sudo $update      it must end without an error. Then run this uninstaller again.")
   elif (( ! checked )); then
     left+=("could not check whether ai-dlp's CA is still trusted: the programs trust or openssl, or the system's"
-      "CA bundle, are missing or do not work. Repair them (sudo pacman -S p11-kit ca-certificates-utils openssl),"
+      "CA bundle, are missing or do not work. Repair them first,"
       "run  sudo $update  and then this uninstaller again.")
   fi
 }
@@ -166,7 +167,8 @@ remove_files() {
   # The units are gone, on disk too, before the programs they name.
   sync -f "$UNITS"
   rm -f /var/lib/systemd/timers/stamp-ai-dlp-*
-  if path=$(pacman -Qqo "$RUST" 2>/dev/null); then
+  if (( packaged )); then :   # the package manager takes its own files
+  elif path=$(pacman -Qqo "$RUST" 2>/dev/null); then
     left+=("$RUST belongs to a package: sudo pacman -R $path")
   else
     rm -f "$RUST"
@@ -233,7 +235,7 @@ check_removed() {
   for path in "$RUST" /usr/bin/.ai-dlp.new /usr/local/bin/ai-dlp{,-secrets} /usr/local/lib/ai-dlp /usr/lib/ai-dlp \
     /var/lib/ai-dlp-{team,rollback} /etc/sysusers.d/ai-dlp.conf "$INSTALL_LOG" "$UNITS/$RECOVER" "${yours[@]}" \
     "$UNITS"/ai-dlp-{proxy,firewall,harvest,team}.{service,timer} "$UNITS"/ai-dlp-proxy.service.d; do
-    if [[ $path == "$RUST" ]] && pacman -Qqo "$RUST" >/dev/null 2>&1; then continue; fi
+    if [[ $path == "$RUST" ]] && { (( packaged )) || pacman -Qqo "$RUST" >/dev/null 2>&1; }; then continue; fi
     if [[ -e $path || -L $path ]]; then left+=("sudo rm -rf '$path'"); fi
   done
   for path in /etc/{opt/chrome,chromium,brave}/policies/managed/ai-dlp.json; do
@@ -270,7 +272,8 @@ say_what_stays() {
       printf '\nKept, for a later install:\n%s\n' "$yours"
       if [[ -e $STATE/marker.key ]]; then echo "  $STATE/marker.key  (allow.txt works only with it)"; fi
       echo "  and the account ai-dlp, which owns them."
-      echo "To delete them too:  sudo $0 --purge"
+      if (( packaged )); then echo "To delete them too:  sudo rm -rf $ETC $LOGS $STATE; sudo userdel ai-dlp"
+      else echo "To delete them too:  sudo $0 --purge"; fi
     fi
   fi
   printf '\nThese are yours and were left:\n'
@@ -279,7 +282,9 @@ say_what_stays() {
   fi
   for note in "${notes[@]}"; do echo "  $note"; done
   echo "  NODE_EXTRA_CA_CERTS in ~/.claude/settings.json, if you added it: remove that line."
-  echo "  The packages mitmproxy, gitleaks, tesseract and poppler, which other programs may use."
+  if (( ! packaged )); then
+    echo "  The packages mitmproxy, gitleaks, tesseract and poppler, which other programs may use."
+  fi
   echo "Log out and in again: your session still has NODE_EXTRA_CA_CERTS. Restart your browser."
 }
 
@@ -290,6 +295,14 @@ main() {
     *) echo "usage: $0 [--purge]" >&2; exit 2 ;;
   esac
   [[ $EUID -eq 0 ]] || { echo "Run as root: sudo $0" >&2; exit 1; }
+  if [[ $packaged != 1 ]]; then
+    packaged=0
+    if dpkg -S "$RUST" >/dev/null 2>&1; then
+      echo "ai-dlp is installed from its .deb. Remove it with: sudo apt remove ai-dlp   (apt purge: your settings too)" >&2; exit 1
+    elif command -v rpm >/dev/null && rpm -qf "$RUST" >/dev/null 2>&1; then
+      echo "ai-dlp is installed from its .rpm. Remove it with: sudo dnf remove ai-dlp" >&2; exit 1
+    fi
+  fi
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
   cd / || exit 1
   exec 9>> /run/ai-dlp-install.lock
@@ -311,7 +324,7 @@ The routing rules could not be removed, or nft does not say whether they are loa
 Nothing was removed: without the proxy no program could open an HTTPS connection.
 Run this, then the uninstaller again:
   sudo nft delete table inet ai_dlp
-If there is no nft: sudo pacman -S nftables
+If there is no nft, install the package nftables.
 TEXT
     exit 1
   fi

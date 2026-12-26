@@ -10,7 +10,7 @@ It targets the most common way secrets reach an AI service by accident: a coding
 
 ## Platforms
 
-Arch Linux and distributions based on it, such as [Omarchy](https://omarchy.org). Routing comes from nftables, services from systemd. ai-dlp is one Rust program; it needs no Python and no mitmproxy.
+Linux, on 64-bit Intel/AMD and ARM: Arch and distributions based on it, such as [Omarchy](https://omarchy.org); Debian 12 or later; Ubuntu 22.04 or later; Fedora 43 or later. Routing comes from nftables, services from systemd. ai-dlp is one Rust program; it needs no Python and no mitmproxy.
 
 macOS 12 or later and 64-bit Windows 10 or later have a version of their own, which is new: it is tested on GitHub's machines, and not yet on anybody's own computer. Build it on such a machine with `macos/build-pkg.sh` or `windows/build-msi.ps1`. The packages are not signed, so both systems warn about them. Containers are inspected on Linux only, and images are read only where `tesseract` is installed.
 
@@ -74,6 +74,22 @@ A listed domain is only intercepted once the CA covers it, so editing the list n
 
 ## Install
 
+### Debian, Ubuntu and Fedora
+
+One package for each family, with the desktop app in it. Build both with podman or docker (nothing else is needed, and nothing is installed by it), or take them from a run of the `linux-packages` workflow:
+
+```sh
+git clone https://github.com/cyrmee/ai-dlp && cd ai-dlp
+packaging/linux/build-in-container.sh       # makes dist/*.deb and dist/*.rpm
+sudo apt install ./dist/ai-dlp_*.deb        # Debian, Ubuntu
+sudo dnf install ./dist/ai-dlp-*.rpm        # Fedora
+ai-dlp on                                   # or open ai-dlp from your applications
+```
+
+Installing a newer package updates it, 0.6.0's packages too: settings, secrets, logs and the certificate authority are kept. There is no way back to 0.6.0 as on Arch. When an update does not work, routing is turned off and it says so. After editing `domains.txt` by hand: `sudo /usr/share/ai-dlp/linux/setup.sh`. The packages are not signed. On Fedora they are tested without SELinux, which a container does not have.
+
+### Arch Linux
+
 You need [Rust](https://rustup.rs), which builds the program as you, and these packages: `sudo pacman -S gitleaks nftables acl tesseract tesseract-data-eng poppler`.
 
 Use a normal terminal, not one inside an AI tool: an upgrade restarts the proxy that the tool's own connection goes through. Save open AI work first.
@@ -90,7 +106,7 @@ The same command upgrades an installed ai-dlp, 0.6.x (the Python version) includ
 
 The installer also:
 - sets browser policies for Chrome, Chromium, Brave and Firefox: no QUIC/HTTP3 and no Encrypted Client Hello, plus no DNS-over-HTTPS for Firefox;
-- trusts the CA system-wide (p11-kit);
+- trusts the CA system-wide;
 - sets `NODE_EXTRA_CA_CERTS` in `/etc/environment`. Restart your browser and AI apps afterwards.
 
 If the proxy stops while routing is on, HTTPS from your apps cannot connect until it restarts (automatic) or you run `ai-dlp off`. Unlisted sites are only relayed, never decrypted.
@@ -162,7 +178,7 @@ This means Google traffic (Gmail, Drive, YouTube) is decrypted inside the proxy,
 ./app/install.sh            # for you alone, in ~/.local; --remove takes it away
 ```
 
-It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). On macOS and Windows it comes with the package. Turning a service on or off makes a new certificate: restart your browser and AI apps afterwards.
+It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). On Debian, Ubuntu, Fedora, macOS and Windows it comes with the package. Turning a service on or off makes a new certificate: restart your browser and AI apps afterwards.
 
 ## Omarchy bar widget
 
@@ -180,7 +196,9 @@ It needs an ai-dlp from this checkout or later (`sudo ./linux/install.sh`). On m
 
 ## Uninstall
 
-`sudo ./linux/uninstall.sh`, or with `--purge` to delete your settings, secret list and logs too. It removes the proxy, the CA and its trust, the browser policies and all files.
+Debian and Ubuntu: `sudo apt remove ai-dlp`, or `purge` to delete your settings, secret list and logs too. Fedora: `sudo dnf remove ai-dlp`.
+
+Arch: `sudo ./linux/uninstall.sh`, or with `--purge` to delete your settings, secret list and logs too. It removes the proxy, the CA and its trust, the browser policies and all files.
 
 **Your own files are kept**, for a later install, unless you use `--purge`; 0.6.0's uninstaller deleted them. They are:
 - in `/etc/ai-dlp`: `secrets.txt`, `allow.txt`, `options.conf` and `domains.txt`;

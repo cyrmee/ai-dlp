@@ -1,0 +1,90 @@
+# nfpm config for the .deb and the .rpm (packaging/linux/build.sh fills in the ${...}).
+name: ai-dlp
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: ai-dlp <https://github.com/cyrmee/ai-dlp/issues>
+description: |
+  Local proxy that redacts secrets and personal IDs from traffic to AI services.
+  With a desktop app and commands. Installing it sets up the proxy, its certificate
+  authority (good only for the listed AI services) and the services; turn routing on in
+  the app, or with `ai-dlp on`.
+vendor: ai-dlp
+homepage: https://github.com/cyrmee/ai-dlp
+license: MIT
+
+contents:
+  - src: ${STAGE}/bin/ai-dlp
+    dst: /usr/bin/ai-dlp
+    file_info: {mode: 0755}
+  - src: ${STAGE}/bin/ai-dlp-app
+    dst: /usr/bin/ai-dlp-app
+    file_info: {mode: 0755}
+  - src: ${STAGE}/share
+    dst: /usr/share/ai-dlp
+    type: tree
+  - src: ${STAGE}/app/ai-dlp-app.desktop
+    dst: /usr/share/applications/ai-dlp-app.desktop
+    file_info: {mode: 0644}
+  - src: ${STAGE}/app/ai-dlp-app.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/ai-dlp-app.svg
+    file_info: {mode: 0644}
+  - src: ${STAGE}/LICENSE
+    dst: /usr/share/doc/ai-dlp/copyright
+    file_info: {mode: 0644}
+    packager: deb
+  - src: ${STAGE}/LICENSE
+    dst: /usr/share/licenses/ai-dlp/LICENSE
+    file_info: {mode: 0644}
+    type: license
+    packager: rpm
+
+scripts:
+  postinstall: ${SCRIPTS}/postinstall.sh
+  preremove: ${SCRIPTS}/preremove.sh
+  postremove: ${SCRIPTS}/postremove.sh
+
+# What the app's window needs (EGL, xkbcommon, a desktop portal) every desktop has; named here, it
+# would bring a desktop to a server.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= ${GLIBC_FLOOR})
+      - systemd
+      - nftables
+      - ca-certificates
+      - acl
+      - util-linux
+      - iproute2
+      - openssl
+      - pkexec | policykit-1
+    recommends:
+      - tesseract-ocr      # images are read
+      - tesseract-ocr-eng
+      - poppler-utils      # PDFs are read
+  rpm:
+    depends:
+      - glibc >= ${GLIBC_FLOOR}
+      - systemd
+      - nftables
+      - ca-certificates
+      - p11-kit-trust
+      - acl
+      - util-linux
+      - iproute
+      - openssl
+      - polkit
+    recommends:
+      - tesseract
+      - tesseract-langpack-eng
+      - poppler-utils
+
+deb:
+  fields:
+    Bugs: https://github.com/cyrmee/ai-dlp/issues
+rpm:
+  summary: Local proxy that redacts secrets and personal IDs from traffic to AI services
+  group: Applications/Internet
