@@ -3161,7 +3161,8 @@ mod tests {
             &name,
             &[("tesseract", script)],
             Duration::from_secs(120),
-            Duration::from_secs(120),
+            // All 16 in turn, by a debug build: 122 s on a slow Mac of GitHub's.
+            Duration::from_secs(600),
             "scan-memory = 64m\nscan-workers = 2\n",
         );
         let image = if declined { 3 << 20 } else { 9 << 20 };
