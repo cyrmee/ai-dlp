@@ -287,7 +287,9 @@ async fn exchange(
     let request = build_request(&conn, req)?;
     let io = TokioIo::new(conn.tls);
     let response = if conn.h2 {
-        let (mut sender, c) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        let (mut sender, c) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .max_header_list_size(crate::MAX_HEADER_LIST)
+            .handshake(io)
             .await
             .map_err(|e| format!("h2 handshake: {e}"))?;
         tokio::spawn(c);

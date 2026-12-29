@@ -35,6 +35,9 @@ pub use hyper::{HeaderMap, Version};
 use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
+/// The most header bytes a test client or fake upstream takes over h2: what Chrome does.
+pub(crate) const MAX_HEADER_LIST: u32 = 256 << 10;
+
 /// The runtime every fake upstream and client request runs on.
 pub(crate) fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();

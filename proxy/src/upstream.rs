@@ -47,6 +47,11 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 /// How many idle connections a route keeps (HTTP/1; an h2 connection is shared).
 pub(crate) const POOL_MAX_IDLE: usize = 32;
 
+/// The most bytes the headers of one h2 message add up to, from the upstream or the client:
+/// 256 KiB, what Chrome accepts. hyper's default is 16 KiB, and gemini.google.com answers
+/// with 27 KiB (its content-security-policy alone has 20): hyper then resets the stream.
+pub(crate) const MAX_HEADER_LIST: u32 = 256 << 10;
+
 /// Where and how an intercepted connection's requests go upstream.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Route {
@@ -118,6 +123,7 @@ impl Upstream {
             .pool_max_idle_per_host(POOL_MAX_IDLE)
             .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
+            .http2_max_header_list_size(MAX_HEADER_LIST)
             .build(connector);
         clients.insert(route.clone(), client.clone());
         client

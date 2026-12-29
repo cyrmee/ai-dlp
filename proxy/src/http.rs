@@ -24,7 +24,7 @@ use crate::reveal;
 #[cfg(feature = "test-harness")]
 use crate::scan::Fault;
 use crate::scan::{self, Outcome};
-use crate::upstream::{Body, Route};
+use crate::upstream::{Body, MAX_HEADER_LIST, Route};
 use crate::websocket;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -106,6 +106,7 @@ where
             .http2()
             .timer(TokioTimer::new())
             .max_concurrent_streams(MAX_STREAMS)
+            .max_header_list_size(MAX_HEADER_LIST)
             .initial_stream_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW);
         let _ = builder.http2_only().serve_connection(io, service).await;

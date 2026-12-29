@@ -31,6 +31,8 @@ pub enum Reply {
     Sse { chunks: Vec<Vec<u8>>, gap: Duration },
     /// This status, empty body.
     Status(u16),
+    /// 200, empty body, with this header.
+    Header(&'static str, String),
     /// A WebSocket (HTTP/1.1 upgrade) that sends back every text and binary message.
     WsEcho,
     /// Like `WsEcho`, but the upstream first sends this text frame of its own, before
@@ -248,6 +250,7 @@ async fn serve(acceptor: TlsAcceptor, tcp: tokio::net::TcpStream, shared: Shared
     let service = service_fn(move |req| handle(req, shared.clone()));
     if h2 {
         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .max_header_list_size(crate::MAX_HEADER_LIST)
             .serve_connection(io, service)
             .await;
     } else {
@@ -305,6 +308,12 @@ async fn handle(mut req: Request<Incoming>, shared: Shared) -> Result<Response<B
     Ok(match &*shared.reply {
         Reply::Json(body) => respond(200, "application/json", full(body.clone())),
         Reply::Status(code) => respond(*code, "", full(Vec::new())),
+        Reply::Header(name, value) => {
+            let mut resp = respond(200, "", full(Vec::new()));
+            resp.headers_mut()
+                .insert(*name, value.parse().expect("a header value"));
+            resp
+        }
         Reply::Sse { chunks, gap } => respond(200, "text/event-stream", sse(chunks.clone(), *gap)),
         Reply::WsEcho => ws_echo(
             &parts.headers,

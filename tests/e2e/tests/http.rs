@@ -106,6 +106,50 @@ fn h1_and_h2_both_redact_run() {
 fn h1_and_h2_both_redact() {
     h1_and_h2_both_redact_run();
 }
+
+/// A header longer than 16 KB (hyper's default limit for all of a message's h2 headers)
+/// passes in both directions, over HTTP/1.1 and h2. gemini.google.com answers with a
+/// content-security-policy of 20 KB; a browser's cookies can be as long.
+#[test]
+fn long_response_headers_pass() {
+    let long = "x".repeat(40 * 1024);
+    let (world, up) = setup(Reply::Header("content-security-policy", long.clone()));
+    for version in [Version::HTTP_11, Version::HTTP_2] {
+        let resp = send(
+            &world,
+            &up,
+            Req::post_json(HOST, "/v1/messages", json_with("hello")).with_version(version),
+        );
+        assert_eq!(resp.status, 200, "{version:?}");
+        assert_eq!(
+            resp.headers.get("content-security-policy").unwrap(),
+            long.as_str(),
+            "{version:?}"
+        );
+    }
+}
+
+#[test]
+fn long_request_headers_pass() {
+    let (world, up) = setup(ok_reply());
+    let long = "x".repeat(40 * 1024);
+    for version in [Version::HTTP_11, Version::HTTP_2] {
+        let resp = send(
+            &world,
+            &up,
+            Req::post_json(HOST, "/v1/messages", json_with("hello"))
+                .with_version(version)
+                .with_header("x-long", &long),
+        );
+        assert_eq!(resp.status, 200, "{version:?}");
+    }
+    let got = up.requests();
+    assert_eq!(got.len(), 2);
+    for r in &got {
+        assert_eq!(header(r, "x-long"), Some(long.as_str()), "{:?}", r.version);
+    }
+}
+
 /// The body goes in 3 pieces (h2: 3 DATA frames; HTTP/1.1: 3 chunks), the key cut
 /// between the second and the third. The proxy must scan the whole body, not the pieces.
 fn split_body_is_redacted(version: Version, seed: u64) {
